@@ -1,0 +1,2706 @@
+# opal-integration compiler/js-compiler - part 2 of 9
+# apply with: git apply --index <patch>
+
+diff --git a/lib/opal/compiler/cli/compile.mjs b/lib/opal/compiler/cli/compile.mjs
+new file mode 100644
+index 000000000..670701f19
+--- /dev/null
++++ b/lib/opal/compiler/cli/compile.mjs
+@@ -0,0 +1,139 @@
++// The compiled program's output: writes the JavaScript (or a directory of
++// files) instead of running it. Port of the former Ruby
++// lib/opal/cli_runners/compiler.rb - one of the CLI's runners back when
++// exe/opal had a runner registry; after the exe/opal / exe/drill split it is
++// simply what the compiler does with a program it built: one writer, no
++// registry. --watch uses fs.watch.
++import { writeFileSync, watch, openSync, ftruncateSync, writeSync, closeSync, fstatSync } from "node:fs";
++import { dirname } from "node:path";
++import { minifyJs } from "./minify.mjs";
++
++// Writes the program the CLI assembles to output: a file path, or a stream
++// such as stdout. createBuilder builds the program; --watch rebuilds it on
++// change, so every compile calls the factory again. The CLI's output-side
++// fields - mapFile, watch, noSourceMap, minify, mangle, directory - answer
++// how. Returns the process exit status.
++export function compileProgram(cli, { output, err = (s) => process.stderr.write(s) } = {}) {
++  return new OutputWriter(cli, output, err).start();
++}
++
++class OutputWriter {
++  constructor(cli, output, err) {
++    this.mapFile = cli.mapFile;
++    this.watch = cli.watch;
++    this.noSourceMap = cli.noSourceMap;
++    this.minify = cli.minify;
++    this.mangle = cli.mangle;
++    this.directory = cli.directory;
++    this.builderFactory = () => cli.createBuilder();
++    this.output = output;
++    this.err = err;
++  }
++
++  async compile() {
++    const builder = this.builderFactory();
++    if (this.directory) {
++      builder.compileToDirectory(this.output, { withSourceMap: !this.noSourceMap });
++    } else {
++      // terser doesn't keep the source map of the bundle
++      const noMap = this.noSourceMap || this.minify || this.mangle;
++      let code = builder.compiledSource({ withSourceMap: !noMap });
++      code = await minifyJs(code, { minify: this.minify, mangle: this.mangle });
++      if (!code.endsWith("\n")) code += "\n"; // like IO#puts
++      if (typeof this.output === "string") {
++        // a file: rewritten on every (re)compile
++        const fd = openSync(this.output, "w");
++        // (open "w" truncates regular files; the Ruby original's truncate(0)
++        // rode along, but devices and pipes reject ftruncate with EINVAL -
++        // `-o /dev/null` must work)
++        if (fstatSync(fd).isFile()) ftruncateSync(fd);
++        writeSync(fd, code);
++        closeSync(fd);
++      } else {
++        if (this.watch) this.failUnrewindable();
++        this.output.write(code);
++      }
++      if (this.mapFile && !noMap) writeFileSync(this.mapFile, JSON.stringify(builder.sourceMap.map()));
++    }
++    return builder;
++  }
++
++  async compileNoraise() {
++    try {
++      return await this.compile();
++    } catch (e) {
++      this.err(`* Compilation failed: ${e.message}\n`);
++      return null;
++    }
++  }
++
++  failUnrewindable() {
++    this.err("You have specified --watch, but for watch to work, you must specify an\n--output file.\n");
++    process.exit(1);
++  }
++
++  async start() {
++    if ((this.minify || this.mangle) && this.directory) {
++      this.err("opal: --minify and --mangle don't apply to --directory output\n");
++      return 64; // EX_USAGE, as in exe/opal
++    }
++    if (!this.watch) {
++      await this.compile();
++      return 0;
++    }
++    if (typeof this.output !== "string" || isTTY(this.output)) this.failUnrewindable();
++    return this.watchCompile();
++  }
++
++  // Recompiles on changes of the files the program depends on; resolves
++  // (never, until interrupted) to an exit status.
++  async watchCompile() {
++    const builder = await this.compile();
++    let watchers = [];
++    const rewatch = async (files) => {
++      for (const w of watchers) w.close();
++      const directories = topmostDirectories(files.map((f) => dirname(f)));
++      let timer = null;
++      watchers = directories.map((dir) => watch(dir, { recursive: true }, (_event, filename) => {
++        if (!filename) return;
++        clearTimeout(timer);
++        timer = setTimeout(async () => {
++          this.err(`* Modified code: ${filename}; rebuilding\n`);
++          const rebuilt = await this.compileNoraise();
++          // Ignore the bad compilation
++          if (rebuilt) await rewatch(rebuilt.dependentFiles);
++        }, 50);
++      }));
++    };
++    await rewatch(builder.dependentFiles);
++    this.err("* Opal successfully compiled your program in --watch mode\n");
++    return new Promise((resolve) => {
++      process.on("SIGINT", () => {
++        this.err("* Stopping watcher...\n");
++        for (const w of watchers) w.close();
++        resolve(0);
++      });
++    });
++  }
++}
++
++function isTTY(path) {
++  try {
++    const fd = openSync(path, "r");
++    const tty = fstatSync(fd).isCharacterDevice();
++    closeSync(fd);
++    return tty;
++  } catch {
++    return false;
++  }
++}
++
++// Only the topmost directories
++function topmostDirectories(dirs) {
++  const out = [];
++  for (const dir of [...new Set(dirs)].sort()) {
++    if (out.length && (dir === out[out.length - 1] || dir.startsWith(out[out.length - 1] + "/"))) continue;
++    out.push(dir);
++  }
++  return out;
++}
+diff --git a/lib/opal/compiler/cli/exe.mjs b/lib/opal/compiler/cli/exe.mjs
+new file mode 100644
+index 000000000..483144469
+--- /dev/null
++++ b/lib/opal/compiler/cli/exe.mjs
+@@ -0,0 +1,9 @@
++// The entry of the packaged compile CLI: the same opalMain() the `exe/opal`
++// launcher calls, as the entry of the one-file bundle tasks/opal_bundle.mjs
++// links (exe/opal-bundle). A bundle has no tree beside it, so Opal's load
++// paths come from the sources the bundle embeds (lib/opal/compiler/paths.mjs
++// unpacks them) and its file cache is keyed by the OPAL_COMPILER_KEY stamp -
++// both stamped by the task, not by this module.
++import { opalMain } from "./cli.mjs";
++
++Promise.resolve(opalMain(process.argv.slice(2))).then((status) => { process.exitCode = status; });
+diff --git a/lib/opal/compiler/cli/exe_compiler.mjs b/lib/opal/compiler/cli/exe_compiler.mjs
+new file mode 100644
+index 000000000..f2d61e52f
+--- /dev/null
++++ b/lib/opal/compiler/cli/exe_compiler.mjs
+@@ -0,0 +1,174 @@
++// Builds a standalone executable from a compiled program (--compile-to-exe).
++// Port of the former Ruby lib/opal/exe_compiler.rb.
++import { spawnSync } from "node:child_process";
++import { mkdtempSync, readFileSync, writeFileSync, unlinkSync, chmodSync, copyFileSync, rmSync, openSync, readSync, closeSync } from "node:fs";
++import { tmpdir, platform } from "node:os";
++import { join, basename } from "node:path";
++import { bundleNpmPackages } from "./npm_bundler.mjs";
++
++// Runtimes for --compile-to-exe (opal's option; drill has none).
++const isMacos = platform() === "darwin";
++export const EXE_RUNTIMES = ["node", ...(isMacos ? ["osascript"] : [])];
++
++const isWindows = platform() === "win32";
++
++function system(cmd, args, opts = {}) {
++  return spawnSync(cmd, args, { stdio: "inherit", ...opts }).status === 0;
++}
++
++// The Node.js fuse sentinel, assembled at run time: a bundle that carries
++// this module (exe/drill links it through the CLI) must not contain the
++// literal - `--build-sea` requires the fuse to occur exactly once in the
++// executable, and a copy in the JS payload would make it two. The
++// concatenation survives terser mangle-only (no compress pass to fold it).
++const SEA_FUSE = "NODE_SEA_" + "FUSE_" + "fce680ab2cc467b6e072b8b5df1996b2";
++
++// Whether the Node.js binary at `path` can be made into a single executable
++// application: null if it can, else why not. It needs Node.js 20 or later
++// and the application fuse (a sentinel string postject flips), which the
++// official builds have and some Linux distributions' builds (a small
++// launcher with a shared libnode) don't.
++export function seaUnsupported(path = process.execPath, version = process.versions.node) {
++  const why = (reason) => `opal: --compile-to-exe node needs a Node.js that supports single executable applications, but ${path} (v${version}) ${reason}. ` +
++    "Run opal with an official Node.js build (https://nodejs.org/en/download), for example: /path/to/node exe/opal --compile-to-exe node ...";
++  if (parseInt(version, 10) < 20) return why("is older than Node.js 20");
++  let fd;
++  try {
++    fd = openSync(path, "r");
++    const sentinel = Buffer.from(SEA_FUSE);
++    const chunk = Buffer.alloc(1 << 20);
++    let carry = Buffer.alloc(0);
++    for (let position = 0; ;) {
++      const read = readSync(fd, chunk, 0, chunk.length, position);
++      if (read === 0) break;
++      const data = Buffer.concat([carry, chunk.subarray(0, read)]);
++      if (data.includes(sentinel)) return null;
++      carry = data.subarray(Math.max(0, data.length - sentinel.length + 1));
++      position += read;
++    }
++  } catch (e) {
++    return why(`can't be read (${e.message})`);
++  } finally {
++    if (fd !== undefined) closeSync(fd);
++  }
++  return why("has no single executable application fuse (some Linux distributions build Node.js without it)");
++}
++
++// The configuration of a Node.js single executable application: with a
++// startup snapshot (see snapshotEntry), else with the V8 code cache of
++// the program; no "experimental feature" warning on every start. With
++// --build-sea (Node.js 26+) `output` names the executable, not a blob.
++export function seaConfig(main, { snapshot = false, output = "sea-prep.blob" } = {}) {
++  const config = { main, output, disableExperimentalSEAWarning: true };
++  if (snapshot) config.useSnapshot = true;
++  else config.useCodeCache = true;
++  return config;
++}
++
++// Whether this Node.js builds the whole executable in one step. Node.js 26
++// added --build-sea, which reads the config, copies the running binary and
++// injects the blob itself: no separate --experimental-sea-config run, no
++// postject (so no npx and its download), and no codesign/signtool around it.
++export function seaBuildSupported(version = process.versions.node) {
++  return parseInt(version, 10) >= 26;
++}
++
++// The cut of a compiled program for a startup snapshot: after the opal
++// boot (which already carries the Node.js platform). Its modules and the
++// corelib's are booted when the executable is built; the libraries required
++// after it and the program run at start (they could read the process's
++// state when they load).
++const SNAPSHOT_CUT = 'Opal.queue(()=>{ Opal.load_normalized("opal") });\n';
++
++// The main script of an executable with a startup snapshot (made of the
++// compiled program `source`), or null if the program has no place to cut.
++// At start it runs Opal.process_start_hooks (ARGV), then the rest.
++export function snapshotEntry(source) {
++  const cut = source.indexOf(SNAPSHOT_CUT);
++  if (cut === -1) return null;
++  const boot = source.slice(0, cut + SNAPSHOT_CUT.length);
++  const rest = source.slice(cut + SNAPSHOT_CUT.length).replace(/\n\/\/# sourceMappingURL=\S*\s*$/, "\n");
++  return [
++    boot,
++    // (corelib's Error.stackTraceLimit is skipped during the snapshot build,
++    // see corelib/error.rb; the main function sets it, so --stack-trace-limit
++    // is not kept over by the snapshot itself)
++    "delete Error.stackTraceLimit;",
++    'require("v8").startupSnapshot.setDeserializeMainFunction(function() {',
++    "Error.stackTraceLimit = 100;",
++    "(Opal.process_start_hooks || []).forEach(function(hook) { hook(); });",
++    rest,
++    "});",
++    "",
++  ].join("\n");
++}
++
++// srcPath: the compiled program (removed afterwards); returns an exit status.
++export function compileExe(type, srcPath, out = (s) => process.stdout.write(s)) {
++  if (!EXE_RUNTIMES.includes(type)) throw new Error(`Cannot compile exe: unsupported runtime type '${type}'`);
++  let outPath = srcPath;
++  out(`Creating ${outPath}:\n`);
++  const dir = mkdtempSync(join(tmpdir(), "opal-compile-exe-"));
++  let res;
++  try {
++    const src = join(dir, `${basename(outPath)}.js`);
++    writeFileSync(src, readFileSync(srcPath));
++    unlinkSync(srcPath);
++    const winExe = () => { if (isWindows && !outPath.toLowerCase().endsWith(".exe")) outPath += ".exe"; };
++    switch (type) {
++      case "node": {
++        // (each step must succeed; the blob is made by the Node.js that is
++        // copied into the executable, as they must match)
++        const run = (cmd, args) => system(cmd, args, { cwd: dir });
++        const node = join(dir, "node_copy.exe");
++        // (a startup snapshot of the booted corelib and platform, when the
++        // program has them; the npm packages it requires bundled in)
++        const program = readFileSync(src, "utf8");
++        const entry = snapshotEntry(program);
++        const npm = bundleNpmPackages(program);
++        for (const name of npm.missing) out(`opal: warning: the npm package ${name}, which the program requires, wasn't found; the executable can't load it\n`);
++        writeFileSync(src, npm.prelude + npm.wrap(entry || program));
++        if (seaBuildSupported()) {
++          // one step, and the config's output is the executable itself
++          winExe();
++          const exe = basename(outPath);
++          writeFileSync(join(dir, "sea-config.json"), JSON.stringify(seaConfig(src, { snapshot: !!entry, output: exe })));
++          res = run(process.execPath, ["--build-sea=sea-config.json"]);
++          if (res) copyFileSync(join(dir, exe), outPath);
++          break;
++        }
++        writeFileSync(join(dir, "sea-config.json"), JSON.stringify(seaConfig(src, { snapshot: !!entry })));
++        res = run(process.execPath, ["--experimental-sea-config", "sea-config.json"]);
++        if (res) {
++          copyFileSync(process.execPath, node);
++          chmodSync(node, 0o775);
++          if (isMacos) res = run("codesign", ["--remove-signature", "node_copy.exe"]);
++          else if (isWindows) res = run("signtool", ["remove", "/s", "node_copy.exe"]);
++        }
++        if (res) {
++          const postject = ["postject", "node_copy.exe", "NODE_SEA_BLOB", "sea-prep.blob", "--sentinel-fuse", SEA_FUSE];
++          if (isMacos) postject.push("--macho-segment-name", "NODE_SEA");
++          res = run("npx", ["--yes", ...postject]);
++          if (!res) out(`${seaUnsupported() || `opal: postject couldn't inject the application into a copy of ${process.execPath}`}\n`);
++        }
++        if (res) {
++          if (isMacos) res = run("codesign", ["--sign", "-", "node_copy.exe"]);
++          else if (isWindows) res = run("signtool", ["sign", "/fd", "SHA256", "node_copy.exe"]);
++        }
++        if (res) {
++          winExe();
++          copyFileSync(node, outPath);
++        }
++        break;
++      }
++      case "osascript":
++        if (!outPath.endsWith(".app")) outPath += ".app";
++        res = system("osacompile", ["-l", "JavaScript", "-o", outPath, "-s", src]);
++        break;
++    }
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++  out(res ? "Done.\n" : "Failed.\n");
++  return res ? 0 : 1;
++}
+diff --git a/lib/opal/compiler/cli/minify.mjs b/lib/opal/compiler/cli/minify.mjs
+new file mode 100644
+index 000000000..5f5263da4
+--- /dev/null
++++ b/lib/opal/compiler/cli/minify.mjs
+@@ -0,0 +1,52 @@
++// Minification of compiled JavaScript with terser, the --minify/--mangle
++// options of the CLI. terser is bundled in lib/opal/dependencies/node_modules
++// (like chrome-remote-interface for the browser runners), not the root one.
++import { createRequire } from "node:module";
++import { join } from "node:path";
++import { OPAL_ROOT, compilerHome } from "../paths.mjs";
++
++// The seed paths terser is required from, in order: the checkout (or unpacked
++// payload) this process loads Opal from, the program's own directory (an npm
++// project carries its own terser), and the import-based root - which inside a
++// bundle names the machine that built it, so it is tried last and answers
++// nothing there.
++function loadTerser() {
++  const home = compilerHome();
++  const seeds = [];
++  if (home) seeds.push(join(home, "lib", "opal", "dependencies", "index.mjs"));
++  seeds.push(join(process.cwd(), "__opal_cli__.js"), join(OPAL_ROOT, "lib", "opal", "dependencies", "index.mjs"));
++  for (const seed of seeds) {
++    try {
++      const terser = createRequire(seed)("terser");
++      if (typeof terser?.minify === "function") return terser;
++    } catch {
++      // this seed reaches no terser: the next one
++    }
++  }
++  throw new Error("minifying needs terser, which this Opal does not carry: it lives in "
++    + "lib/opal/dependencies/node_modules of a checkout (run without --minify/--mangle, "
++    + "or install terser where the program is compiled)");
++}
++
++let terser;
++
++// Returns the minified code; {minify} compresses, {mangle} mangles names.
++export async function minifyJs(code, { minify = false, mangle = false } = {}) {
++  if (!minify && !mangle) return code;
++  const result = await (terser ||= loadTerser()).minify(code, { compress: minify, mangle: mangle });
++  if (result.error) throw result.error;
++  return result.code;
++}
++
++// The synchronous twin (terser.minify_sync, terser >= 5.36) for call sites
++// that cannot await: the request path of stdlib/opal/assets.rb compiles
++// and compresses inside a synchronous Rack call. Note minify_sync lets a
++// parse error escape as terser's own JS_Parse_Error (the async form hands it
++// back as result.error instead), so both paths keep the result.error check
++// and the caller sees one raise either way.
++export function minifyJsSync(code, { minify = false, mangle = false } = {}) {
++  if (!minify && !mangle) return code;
++  const result = (terser ||= loadTerser()).minify_sync(code, { compress: minify, mangle: mangle });
++  if (result.error) throw result.error;
++  return result.code;
++}
+diff --git a/lib/opal/compiler/cli/node_download.mjs b/lib/opal/compiler/cli/node_download.mjs
+new file mode 100644
+index 000000000..955b3f114
+--- /dev/null
++++ b/lib/opal/compiler/cli/node_download.mjs
+@@ -0,0 +1,316 @@
++// Finding (or fetching) a Node.js that can build single-file executables.
++// `--compile-to-exe node` and the *_exe tasks need a Node.js with the SEA
++// fuse (seaUnsupported in ./exe_compiler.mjs), and Node.js 26 or later for
++// the one-step --build-sea path; many distribution packages fail that check.
++// Rather than telling the user to install one, the CLI (cli.mjs) and
++// tasks/sea_exe.mjs ask this module: it looks for a capable Node.js nearby
++// (OPAL_SEA_NODE, the nvm installs, a copy this module downloaded before) and,
++// when the policy allows, downloads the official Node.js 26 build from
++// nodejs.org, verified against the published SHASUMS256.txt, into a cached
++// directory. Nothing is installed or linked: the copy just runs from the cache
++// (the same model as the exe payloads' unpacked sources).
++import { spawnSync } from "node:child_process";
++import { createHash } from "node:crypto";
++import { existsSync, mkdirSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
++import { homedir, tmpdir } from "node:os";
++import { join } from "node:path";
++import { seaUnsupported } from "./exe_compiler.mjs";
++
++// The Node.js line a download follows: the one-step --build-sea path.
++export const SEA_NODE_MAJOR = 26;
++
++export const DIST_URL = "https://nodejs.org/dist";
++
++// The download's policy: OPAL_NODE_DOWNLOAD=ask|always|never. Default "ask":
++// ask on a terminal, refuse where nobody can answer (CI, pipes) with exit 69
++// kept, and say why.
++export function downloadPolicy({ env = process.env, tty = Boolean(process.stdin && process.stdin.isTTY) } = {}) {
++  const asked = (env.OPAL_NODE_DOWNLOAD || "ask").toLowerCase();
++  if (asked === "always") return "always";
++  if (asked === "never") return "never";
++  // "ask" (or an unknown value): a prompt only makes sense on a terminal
++  return tty ? "ask" : "never";
++}
++
++export function policyRefusedMessage(policy) {
++  if (policy === "never") {
++    return "opal: no Node.js with the single-executable-application fuse was found, and OPAL_NODE_DOWNLOAD=never refuses to fetch one. " +
++      "Install Node.js 26 or run without that setting (OPAL_NODE_DOWNLOAD=ask downloads an official build).";
++  }
++  return "opal: no Node.js with the single-executable-application fuse was found; this run cannot answer a prompt " +
++    "(OPAL_NODE_DOWNLOAD=always fetches an official Node.js build, =never refuses).";
++}
++
++// A usable SEA Node.js among `paths`: the first that answers seaUnsupported
++// with null, else null.
++export function pickSeaNode(paths) {
++  for (const path of paths) {
++    if (path && existsSync(path) && seaUnsupported(path) === null) return path;
++  }
++  return null;
++}
++
++// nvm's Node.js installs, newest first (nvm is a shell function, not a
++// program, so its versions directory is read directly).
++export function nvmNodePaths(env = process.env) {
++  const nvmDir = env.NVM_DIR || join(env.HOME || homedir(), ".nvm");
++  const dir = join(nvmDir, "versions", "node");
++  if (!existsSync(dir)) return [];
++  const binary = process.platform === "win32" ? "node.exe" : "node";
++  return readdirSync(dir).filter((v) => /^v\d+\./.test(v)).sort().reverse()
++    .map((v) => join(dir, v, "bin", binary));
++}
++
++// Where downloaded Node.js builds live (OPAL_NODE_CACHE overrides).
++export function nodeCacheDir(env = process.env) {
++  return env.OPAL_NODE_CACHE || join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "opal-node");
++}
++
++// "linux-x64" / "darwin-arm64" / "win-x64"...: nodejs.org's naming (their
++// Windows name is "win", not process.platform's "win32").
++export function distPlatform(platform = process.platform, arch = process.arch) {
++  return `${platform === "win32" ? "win" : platform}-${arch}`;
++}
++
++// The archive nodejs.org publishes for a version ("v26.12.1").
++export function archiveName(version, platform = process.platform, arch = process.arch) {
++  const base = `node-${version}-${distPlatform(platform, arch)}`;
++  return platform === "win32" ? `${base}.zip` : `${base}.tar.gz`;
++}
++
++// The newest release of `major` in a nodejs.org dist index (the JSON array;
++// pre-releases and lines other than `major` are skipped).
++export function pickVersion(index, major = SEA_NODE_MAJOR) {
++  const re = new RegExp(`^v${major}\\.\\d+\\.\\d+$`);
++  for (const entry of index) {
++    if (re.test(entry.version)) return entry.version;
++  }
++  return null;
++}
++
++// Whether a version is already in the cache, as a usable node path.
++export function cachedNodePath(version, { cacheDir = nodeCacheDir(), platform = process.platform } = {}) {
++  const dir = join(cacheDir, `${version}-${distPlatform(platform)}`);
++  const node = join(dir, platform === "win32" ? "node.exe" : "node");
++  return existsSync(node) ? node : null;
++}
++
++function sleepMs(ms) {
++  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
++}
++
++function mkdirSyncSafe(path) {
++  try {
++    mkdirSync(path);
++    return true;
++  } catch (e) {
++    return e.code === "EEXIST";
++  }
++}
++
++let mktempCounter = 0;
++function mktempSafe() {
++  for (;;) {
++    const path = join(tmpdir(), `opal-node-dl-${process.pid}-${(mktempCounter = (mktempCounter + 1) & 0xffff).toString(16)}`);
++    if (existsSync(path)) continue;
++    try {
++      mkdirSync(path);
++      return path;
++    } catch (e) {
++      if (e.code !== "EEXIST") throw e;
++    }
++  }
++}
++
++// GETs a url to a buffer, synchronously. fetch is asynchronous and this code
++// runs inside a synchronous CLI/task run (it cannot await the event loop: an
++// Opal queue may own it), so the transfer runs in a child Node.js process,
++// whose fetch answers https, redirects and certificates. `maxBytes` bounds a
++// broken answer.
++function downloadSync(url, { maxBytes = 256 * 1024 * 1024, timeout = 900_000 } = {}) {
++  const worker = [
++    "const fs = require('node:fs');",
++    `fetch(${JSON.stringify(url)}, { redirect: "follow" }).then(async (r) => {`,
++    `if (!r.ok) { console.error(${JSON.stringify(url)} + " answered " + r.status); process.exit(2); }`,
++    "const b = Buffer.from(await r.arrayBuffer());",
++    `if (b.length > ${maxBytes}) { console.error("too large: " + b.length); process.exit(3); }`,
++    `fs.writeFileSync("@@OUT@@", b);`,
++    "}).catch((e) => { console.error(String(e && e.message || e)); process.exit(1); });",
++  ].join(" ");
++  const out = mktempSafe();
++  const file = join(out, "body");
++  try {
++    const run = spawnSync(process.execPath, ["-e", worker.replace(/@@OUT@@/g, file)],
++      { encoding: "utf8", timeout });
++    if (run.status !== 0) {
++      const why = (run.stderr || "").trim() || `${url} could not be fetched (exit ${run.status ?? "timeout"})`;
++      throw new Error(why);
++    }
++    return readFileSync(file);
++  } finally {
++    rmSync(out, { recursive: true, force: true });
++  }
++}
++
++function fetchText(url, err) {
++  try {
++    return downloadSync(url, { maxBytes: 16 * 1024 * 1024 }).toString("utf8");
++  } catch (e) {
++    err(`opal: ${e.message}\n`);
++    return null;
++  }
++}
++
++function extract(archivePath, into, err) {
++  let ok;
++  if (process.platform === "win32") {
++    ok = spawnSync("powershell", ["-NoProfile", "-Command",
++      `Expand-Archive -LiteralPath '${archivePath}' -DestinationPath '${into}'`], { stdio: "inherit" }).status === 0;
++    if (!ok) err("opal: the downloaded archive could not be unpacked (Expand-Archive failed)\n");
++  } else {
++    ok = spawnSync("tar", ["xzf", archivePath, "-C", into], { stdio: "inherit" }).status === 0;
++    if (!ok) err("opal: the downloaded archive could not be unpacked (tar failed)\n");
++  }
++  return ok;
++}
++
++// A blocking yes/no on the terminal (the "ask" policy only prompts a TTY).
++// readSync, not readline: the question is asked from synchronous code, and
++// readline's question answers a promise nobody can await here.
++function askUser(question, { stdin = process.stdin, stdout = process.stdout } = {}) {
++  if (!stdin || !stdin.isTTY) return false;
++  stdout.write(`${question} [y/N] `);
++  const buffer = Buffer.alloc(256);
++  let text = "";
++  try {
++    for (;;) {
++      const fd = typeof stdin.fd === "number" ? stdin.fd : 0;
++      const read = readSync(fd, buffer, 0, buffer.length, null);
++      if (read === 0) break;
++      text += buffer.toString("utf8", 0, read);
++      if (text.includes("\n")) break;
++    }
++  } catch {
++    return false;
++  }
++  return /^y(es)?$/i.test(text.split("\n")[0].trim());
++}
++
++// Downloads and extracts `version` into the cache, atomically: the archive is
++// verified against the published SHASUMS256.txt, unpacked into a temporary
++// directory, and only the whole directory is moved into place (a reader that
++// finds it complete can trust it). A concurrent download of the same version
++// waits for the winner instead of racing it.
++function downloadNode(version, { cacheDir, err }) {
++  const target = join(cacheDir, `${version}-${distPlatform()}`);
++  const binary = process.platform === "win32" ? "node.exe" : "node";
++  const node = join(target, binary);
++  if (existsSync(node)) return node;
++  mkdirSync(cacheDir, { recursive: true });
++  const lock = `${target}.lock`;
++  if (!mkdirSyncSafe(lock)) {
++    for (let waited = 0; waited < 300_000; waited += 500) {
++      if (existsSync(node)) return node;
++      if (!existsSync(lock)) break;
++      sleepMs(500);
++    }
++    rmSync(lock, { recursive: true, force: true }); // a dead process's lock
++    if (!mkdirSyncSafe(lock)) return null;
++  }
++  const work = mktempSafe();
++  try {
++    const archive = archiveName(version);
++    err(`opal: downloading ${archive} from ${DIST_URL}/${version}/\n`);
++    let bytes;
++    try {
++      bytes = downloadSync(`${DIST_URL}/${version}/${archive}`);
++    } catch (e) {
++      err(`opal: ${e.message}\n`);
++      return null;
++    }
++    const shasums = fetchText(`${DIST_URL}/${version}/SHASUMS256.txt`, err);
++    if (shasums === null) return null;
++    const expected = shasums.split("\n")
++      .map((line) => line.trim().split(/\s+/))
++      .filter((parts) => parts[1] === archive)
++      .map((parts) => parts[0])[0];
++    const digest = createHash("sha256").update(bytes).digest("hex");
++    if (!expected || digest !== expected) {
++      err(`opal: the download of ${archive} did not match SHASUMS256.txt${expected ? ` (${digest} != ${expected})` : " (no entry for it)"}\n`);
++      return null;
++    }
++    const archivePath = join(work, archive);
++    writeFileSync(archivePath, bytes);
++    if (!extract(archivePath, work, err)) return null;
++    const inner = join(work, archive.replace(/\.(zip|tar\.gz)$/, ""));
++    if (!existsSync(join(inner, binary))) {
++      err(`opal: the downloaded archive has no node binary where expected (${inner})\n`);
++      return null;
++    }
++    try {
++      renameSync(inner, target);
++    } catch (e) {
++      // another process won the rename race; its copy is just as good
++      if (!existsSync(node)) throw e;
++    }
++    return existsSync(node) ? node : null;
++  } finally {
++    rmSync(work, { recursive: true, force: true });
++    rmSync(lock, { recursive: true, force: true });
++  }
++}
++
++// The whole search: the running Node.js, OPAL_SEA_NODE, nvm's installs and the
++// download cache; then, under the policy, an offer to fetch the official
++// Node.js 26 build. Answers the node path to build the executable with -
++// process.execPath when the running Node.js is capable, another binary when
++// found or downloaded (the caller then re-runs itself under it, because the
++// blob must be built by the Node.js that gets copied into the executable).
++export async function seaNode({
++  env = process.env,
++  err = (s) => process.stderr.write(s),
++  stdin = process.stdin,
++  stdout = process.stdout,
++  major = SEA_NODE_MAJOR,
++} = {}) {
++  if (seaUnsupported() === null) return process.execPath;
++  const candidates = [env.OPAL_SEA_NODE, ...nvmNodePaths(env), ...cachedNodes(env)];
++  const found = pickSeaNode(candidates);
++  if (found) return found;
++
++  const policy = downloadPolicy({ env, tty: Boolean(stdin && stdin.isTTY) });
++  if (policy === "never") {
++    err(policyRefusedMessage("never") + "\n");
++    return null;
++  }
++  let latest = null;
++  try {
++    const index = JSON.parse(fetchText(`${DIST_URL}/index.json`, err));
++    latest = pickVersion(Array.isArray(index) ? index : [], major);
++  } catch (e) {
++    err(`opal: ${DIST_URL}/index.json could not be read (${e.message})\n`);
++  }
++  if (!latest) {
++    err(`opal: no Node.js ${major} release could be found at ${DIST_URL}\n`);
++    return null;
++  }
++  const cacheDir = nodeCacheDir(env);
++  const cached = cachedNodePath(latest, { cacheDir });
++  if (cached && pickSeaNode([cached])) return cached;
++  if (policy === "ask" && !askUser(`opal: download the official Node.js ${latest} (about 50 MB) into ${cacheDir} to build the executable?`, { stdin, stdout })) {
++    err("opal: the download was declined, and no other Node.js with the single-executable-application fuse was found\n");
++    return null;
++  }
++  const node = downloadNode(latest, { cacheDir, err });
++  if (node && pickSeaNode([node])) return node;
++  if (node) err("opal: the downloaded Node.js could not be used for the executable\n");
++  return null;
++}
++
++function cachedNodes(env = process.env) {
++  const dir = nodeCacheDir(env);
++  if (!existsSync(dir)) return [];
++  const binary = process.platform === "win32" ? "node.exe" : "node";
++  return readdirSync(dir).filter((name) => /^v\d/.test(name)).sort().reverse()
++    .map((name) => join(dir, name, binary));
++}
+diff --git a/lib/opal/compiler/cli/npm_bundler.mjs b/lib/opal/compiler/cli/npm_bundler.mjs
+new file mode 100644
+index 000000000..ae5ae7dca
+--- /dev/null
++++ b/lib/opal/compiler/cli/npm_bundler.mjs
+@@ -0,0 +1,90 @@
++// Bundles the npm packages a compiled program requires (`require('name')`
++// in its JavaScript (an npm package a stdlib file requires) into it, for a Node.js
++// single executable application, where only Node's own modules can be
++// required. Packages are CommonJS modules (.js and .json files) found from
++// the current directory, Opal's stdlib/nodejs and NODE_PATH; their files
++// are the ones reached by static relative requires.
++import { readFileSync } from "node:fs";
++import { createRequire, isBuiltin } from "node:module";
++import { delimiter, join, relative } from "node:path";
++import { compilerHome } from "../paths.mjs";
++
++// (Node's require, not Opal's: Opal.require(...), self.$require(...))
++const NPM_REQUIRE = /(?<![.$\w])require\(\s*(['"])((?![./])[^'"]+)\1\s*\)/g;
++const RELATIVE_REQUIRE = /(?<![.$\w])require\(\s*(['"])(\.{1,2}\/[^'"]*|\.{1,2})\1\s*\)/g;
++
++// The names of the npm packages `source` requires.
++export function npmRequires(source) {
++  const names = new Set();
++  for (const m of source.matchAll(NPM_REQUIRE)) {
++    if (!isBuiltin(m[2])) names.add(m[2]);
++  }
++  return [...names];
++}
++
++// Returns { prelude, wrap(code), missing }: `prelude` defines the bundled
++// packages, and wrap(code) runs `code` with a `require` that serves them
++// (anything else goes to Node's require). `missing` are the packages that
++// weren't found (left out).
++export function bundleNpmPackages(source, { cwd = process.cwd(), nodePath = process.env.NODE_PATH } = {}) {
++  const names = npmRequires(source);
++  const home = compilerHome();
++  const paths = [cwd, ...(home ? [join(home, "stdlib", "nodejs")] : []), ...(nodePath || "").split(delimiter).filter(Boolean)];
++  const resolver = createRequire(join(cwd, "__opal_exe__.js"));
++  const files = new Map(); // path -> { id, code, deps: { spec: id } }
++  const entries = {}; // package name -> id of its main file
++  const missing = [];
++  const root = (path) => relative(cwd, path).split("\\").join("/");
++
++  const add = (path) => {
++    if (files.has(path)) return files.get(path).id;
++    const entry = { id: root(path), code: readFileSync(path, "utf8"), deps: {} };
++    files.set(path, entry);
++    if (path.endsWith(".js") || path.endsWith(".cjs")) {
++      const fileRequire = createRequire(path);
++      for (const m of entry.code.matchAll(RELATIVE_REQUIRE)) {
++        entry.deps[m[2]] = add(fileRequire.resolve(m[2]));
++      }
++    }
++    return entry.id;
++  };
++
++  for (const name of names) {
++    try {
++      entries[name] = add(resolver.resolve(name, { paths }));
++    } catch {
++      missing.push(name);
++    }
++  }
++
++  const definitions = [...files.values()].map(({ id, code, deps }) => {
++    const body = id.endsWith(".json") ? `module.exports = ${code.trim()};` : code;
++    return `${JSON.stringify(id)}: [function(module, exports, require, __filename, __dirname) {\n${body}\n}, ${JSON.stringify(deps)}]`;
++  });
++  const prelude = [
++    "var __opal_npm_require__ = (function(nodeRequire) {",
++    `  var modules = {\n${definitions.join(",\n")}\n  };`,
++    `  var entries = ${JSON.stringify(entries)};`,
++    "  var cache = {};",
++    "  function load(id) {",
++    "    if (cache[id]) return cache[id].exports;",
++    "    var module = cache[id] = { exports: {} }, definition = modules[id];",
++    "    var dir = id.indexOf('/') === -1 ? '.' : id.slice(0, id.lastIndexOf('/'));",
++    "    definition[0].call(module.exports, module, module.exports, function(spec) {",
++    "      return definition[1][spec] !== undefined ? load(definition[1][spec]) : bundledRequire(spec);",
++    "    }, id, dir);",
++    "    return module.exports;",
++    "  }",
++    "  function bundledRequire(spec) {",
++    "    return entries[spec] !== undefined ? load(entries[spec]) : nodeRequire(spec);",
++    "  }",
++    "  return bundledRequire;",
++    "})(require);",
++  ].join("\n");
++  return {
++    prelude: files.size ? prelude : "",
++    wrap: (code) => files.size ? `(function(require) {\n${code}\n})(__opal_npm_require__);\n` : code,
++    missing,
++    packages: Object.keys(entries),
++  };
++}
+diff --git a/lib/opal/compiler/cli/options.mjs b/lib/opal/compiler/cli/options.mjs
+new file mode 100644
+index 000000000..064496e89
+--- /dev/null
++++ b/lib/opal/compiler/cli/options.mjs
+@@ -0,0 +1,284 @@
++// Command line options and the parsing machinery shared by the CLIs: the
++// `opal` compiler (OPAL_OPTIONS) and the `drill` runner (its table in
++// lib/opal/drill/options.mjs). Port of the former Ruby lib/opal/cli_options.rb;
++// parses like Ruby's OptionParser: clustered short flags (-OE), attached
++// arguments (-Ilib, --output=x), options after the program file, and `--` to
++// end the options. Prefix abbreviations of long options resolve within the
++// table being parsed.
++import { VERSION } from "../version.mjs";
++import { EXE_RUNTIMES } from "./exe_compiler.mjs";
++
++export class InvalidOption extends Error {}
++
++const push = (key) => (o, v) => { (o[key] ||= []).push(v); };
++const set = (key, value = true) => (o) => { o[key] = value; };
++
++export function choice(values, name) {
++  return (v) => {
++    if (!values.includes(v)) throw new InvalidOption(`invalid argument: ${name} ${v}`);
++    return v;
++  };
++}
++
++export const SEVERITIES = ["error", "warning", "ignore"];
++
++// [short, long, argument ("required"/"optional"/null), description lines, apply]
++// Named entries: the CLI tables (opal's below, drill's in lib/opal/drill/)
++// assemble from these, and the one -h entry answers with the help of the
++// table being parsed (parseOptions puts helpText on the ctx).
++export const ENTRY = {
++  exe: [null, "--compile-to-exe RUNTIME", "required",
++    [`Compiles and builds a standalone application with RUNTIME. The following RUNTIMEs are available: ${EXE_RUNTIMES.join(", ")}`],
++    (o, v) => {
++      choice(EXE_RUNTIMES, "--compile-to-exe")(v);
++      o.exe_type = v;
++      // an executable is shipped, not read: minify and mangle it by default
++      o.minify = true;
++      o.mangle = true;
++      o.output ||= `opal_${v}_exe`;
++    }],
++  verbose: ["-v", "--verbose", null, ["print version number, then turn on verbose mode"], (o, _v, ctx) => {
++    if (ctx.flag === "-v") ctx.out(`Opal v${VERSION}\n`);
++    o.verbose = true;
++  }],
++  verboseLong: [null, "--verbose", null, ["turn on verbose mode (set $VERBOSE to true)"], set("verbose")],
++  debug: ["-d", "--debug", null, ["turn on debug mode (set $DEBUG to true)"], set("debug")],
++  version: [null, "--version", null, ["Print the version"], (_o, _v, ctx) => ctx.exit(`Opal v${VERSION}\n`)],
++  help: ["-h", "--help", null, ["Show this message"], (_o, _v, ctx) => ctx.exit(ctx.helpText())],
++  eval: ["-e", "--eval SOURCE", "required", ["One line of script. Several -e's allowed. Omit [programfile]"], push("evals")],
++  require: ["-r", "--require LIBRARY", "required", ["Require the library before executing your script"], push("requires")],
++  plugin: ["-q", "--plugin MODULE", "required", ["Import the JavaScript module before compiling (its default export gets the program assembly, e.g. to set compiler options)"], push("plugins")],
++  include: ["-I", "--include DIR", "required", ["Append a load path (may be used more than once)"], push("load_paths")],
++  stub: ["-s", "--stub FILE", "required", ["Stubbed files will be compiled as empty files"], push("stubs")],
++  preload: ["-p", "--preload FILE", "required", ["Preloaded files will be prepared for dynamic requires"], push("preload")],
++  gem: ["-g", "--gem GEM_NAME", "required", ["Adds the specified GEM_NAME to Opal's load path.", "Installed gems come from GEM_HOME/GEM_PATH, compiled trees first."], push("gems")],
++  minify: [null, "--minify", null, ["Compress the compiled JavaScript with terser (not with --directory; source maps are dropped)"], set("minify")],
++  mangle: [null, "--mangle", null, ["Mangle the names in the compiled JavaScript with terser (not with --directory; source maps are dropped)"], set("mangle")],
++  output: ["-o", "--output FILE", "required", ["Output JavaScript to FILE (or directory if --directory enabled)"], (o, v) => { o.output = v; }],
++  map: ["-P", "--map FILE", "required", ["Output source map to FILE"], (o, v) => { o.map_file = v; }],
++  noSourceMap: [null, "--no-source-map", null, ["Don't append source map to a compiled file"], set("no_source_map")],
++  watch: [null, "--watch", null, ["Run the compiler in foreground, recompiling every filesystem change"], set("watch")],
++  noCache: [null, "--no-cache", null, ["Disable filesystem cache"], set("no_cache")],
++  library: ["-L", "--library", null, ["Compile only required libraries. Omit [programfile] and [-e]. Assumed [-OE]."], (o) => {
++    o.lib_only = true;
++    o.no_exit = true;
++    o.skip_opal_require = true;
++  }],
++  noOpal: ["-O", "--no-opal", null, ["Disable implicit `require \"opal\"`"], set("skip_opal_require")],
++  noExit: ["-E", "--no-exit", null, ["Do not append a Kernel#exit at the end of file"], set("no_exit")],
++  dce: [null, "--dce [OPTIONS]", "optional", ["EXPERIMENTAL: Enable dead code elimination to reduce bundle size.",
++    "You can select multiple optimizations separated with a comma (,):", "method (default), const"],
++    (o, v) => { o.dce = (v || "method").split(","); }],
++  enable: [null, "--enable NAME", "required", ["Ruby's --enable: frozen_string_literal freezes every literal of the program.", "Opal string literals are already immutable, so that one is accepted and has no effect."],
++    (o, v) => {
++      const feature = v.replaceAll("-", "_");
++      if (feature === "frozen_string_literal") return;
++      throw new InvalidOption(`unknown feature: ${v}`);
++    }],
++  useStrict: [null, "--use-strict", null, ["Enables JavaScript's strict mode (i.e., adds 'use strict'; statement)"], set("use_strict")],
++  esm: [null, "--esm", null, ["Wraps compiled bundle as ES6 module"], set("esm")],
++  directory: [null, "--directory", null, ["Builds the program as a directory of JS files"], set("directory")],
++  arityCheck: ["-A", "--arity-check", null, ["Enable arity check"], set("arity_check")],
++  dynamicRequire: ["-D", "--dynamic-require LEVEL", "required", ["Set level of dynamic require severity.", `(default: error, values: ${SEVERITIES.join(", ")})`],
++    (o, v) => { o.dynamic_require_severity = choice(SEVERITIES, "--dynamic-require")(v); }],
++  missingRequire: [null, "--missing-require LEVEL", "required", ["Set level of missing require severity.", `(default: error, values: ${SEVERITIES.join(", ")})`],
++    (o, v) => { o.missing_require_severity = choice(SEVERITIES, "--missing-require")(v); }],
++  enableSourceLocation: [null, "--enable-source-location", null, ["Compiles source location for each method definition."], set("enable_source_location")],
++  xstringSourceMaps: [null, "--xstring-source-maps", null, ["Gives each x-string body its own source map source, so the JavaScript", "inside it maps to JavaScript positions instead of the Ruby lines."], set("xstring_source_maps")],
++  coverage: [null, "--coverage", null, ["Compiles per-line code-coverage counters (Opal.coverage, stdlib coverage library)."], set("coverage")],
++  parseComments: [null, "--parse-comments", null, ["Compiles comments for each method definition."], set("parse_comments")],
++  enableFileSourceEmbed: [null, "--enable-file-source-embed", null, ["Embeds file sources to be accessed by applications."], set("enable_file_source_embed")],
++  await: [null, "--await", null, ["Enable async/await support"], set("await")],
++  noMethodMissing: ["-M", "--no-method-missing", null, ["Disable method missing"], set("method_missing", false)],
++  file: ["-F", "--file FILE", "required", ["Set filename for compiled code"], (o, v) => { o.file = v; }],
++  inlineOperators: ["-V", null, null, ["(deprecated; always enabled) Enable inline Operators"], (o, _v, ctx) => {
++    ctx.err("* -V is deprecated and has no effect\n");
++    o.inline_operators = true;
++  }],
++  sexp: [null, "--sexp", null, ["Show the syntax tree"], set("sexp")],
++  debugSourceMap: [null, "--debug-source-map", null, ["Debug source map"], set("debug_source_map")],
++};
++
++// The `opal` compiler CLI's table: input in, JavaScript out. The Running
++// Options and -e left for drill (lib/opal/drill/options.mjs): opal answers
++// them with the pointer in cli.mjs's moved-options map.
++export const OPAL_OPTIONS = [
++  ["section", "Basic Options:"],
++  ENTRY.exe,
++  ENTRY.verbose,
++  ENTRY.verboseLong,
++  ENTRY.debug,
++  ENTRY.version,
++  ENTRY.help,
++  ENTRY.require,
++  ENTRY.plugin,
++  ENTRY.include,
++  ENTRY.stub,
++  ENTRY.preload,
++  ENTRY.gem,
++  ["section", "Builder Options:"],
++  ENTRY.minify,
++  ENTRY.mangle,
++  ENTRY.output,
++  ENTRY.map,
++  ENTRY.noSourceMap,
++  ENTRY.watch,
++  ENTRY.noCache,
++  ENTRY.library,
++  ENTRY.noOpal,
++  ENTRY.noExit,
++  ENTRY.dce,
++  ["section", "Compiler Options:"],
++  ENTRY.enable,
++  ENTRY.useStrict,
++  ENTRY.esm,
++  ENTRY.directory,
++  ENTRY.arityCheck,
++  ENTRY.dynamicRequire,
++  ENTRY.missingRequire,
++  ENTRY.enableSourceLocation,
++  ENTRY.xstringSourceMaps,
++  ENTRY.coverage,
++  ENTRY.parseComments,
++  ENTRY.enableFileSourceEmbed,
++  ENTRY.await,
++  ENTRY.noMethodMissing,
++  ENTRY.file,
++  ENTRY.inlineOperators,
++  ["section", "Debug Options:"],
++  ENTRY.sexp,
++  ENTRY.debugSourceMap,
++];
++
++const OPAL_USAGE = "Usage: opal [options] -- [programfile]";
++OPAL_OPTIONS.usage = OPAL_USAGE;
++
++const ENTRIES_CACHE = new WeakMap();
++
++// The option entries of a table (the section lines left out), memoized so the
++// entry objects keep one hidden class per table as the plain literal did.
++function tableEntries(table) {
++  let entries = ENTRIES_CACHE.get(table);
++  if (!entries) {
++    entries = table.filter((e) => e[0] !== "section").map(([short, long, arg, desc, apply]) => ({
++      short,
++      long: long && long.split(" ")[0],
++      argName: long && long.split(" ")[1],
++      arg,
++      desc,
++      apply,
++    }));
++    ENTRIES_CACHE.set(table, entries);
++  }
++  return entries;
++}
++
++// Each table carries its own usage line (the first line of its help).
++export function helpText(table = OPAL_OPTIONS, usage = table.usage || OPAL_USAGE) {
++  const lines = [usage, ""];
++  for (const entry of table) {
++    if (entry[0] === "section") {
++      lines.push("", entry[1], "");
++      continue;
++    }
++    const [short, long, , desc] = entry;
++    const head = `    ${short ? short + (long ? ", " : "") : "    "}${long || ""}`;
++    desc.forEach((d, i) => {
++      if (i === 0 && head.length < 37) lines.push(head.padEnd(37) + d);
++      else if (i === 0) lines.push(head, " ".repeat(37) + d);
++      else lines.push(" ".repeat(37) + d);
++    });
++  }
++  lines.push("");
++  return lines.join("\n") + "\n";
++}
++
++// Options an exe no longer owns, moved to its sibling: parsing would answer
++// "invalid option", so the mains scan argv for them first and replace the
++// message with the pointer the muscle memory needs. Answers the first moved
++// token found ("--name", or a short flag inside a cluster - the walk stops
++// at the first option whose value follows), else null.
++export function movedOption(args, table, moved) {
++  for (const a of args) {
++    if (a === "--") break;
++    if (a.startsWith("--")) {
++      const name = a.split("=")[0];
++      if (moved.has(name)) return `${name}: ${moved.get(name)}`;
++    } else if (a.length > 1 && a.startsWith("-")) {
++      for (let j = 1; j < a.length; j++) {
++        const flag = `-${a[j]}`;
++        if (moved.has(flag)) return `${flag}: ${moved.get(flag)}`;
++        const entry = table.find((e) => e[0] !== "section" && e[0] === flag);
++        if (entry && entry[2]) break;
++      }
++    }
++  }
++  return null;
++}
++
++// Long options can be abbreviated to any unambiguous prefix, as in
++// OptionParser; the resolution runs over the table being parsed.
++function findLong(entries, name) {
++  const exact = entries.filter((e) => e.long === name);
++  // a later definition wins (`-v, --verbose` and `--verbose`)
++  if (exact.length) return exact[exact.length - 1];
++  const prefixed = entries.filter((e) => e.long && e.long.startsWith(name));
++  const longs = [...new Set(prefixed.map((e) => e.long))];
++  if (longs.length === 1) return prefixed[0];
++  if (longs.length > 1) throw new InvalidOption(`ambiguous option: ${name}`);
++  throw new InvalidOption(`invalid option: ${name}`);
++}
++
++// Parses argv: returns { options, argv } (argv: the remaining arguments).
++// ctx: { out, err, exit } for -v/-h/--version; parseOptions adds the
++// helpText of the table being parsed to it.
++export function parseOptions(args, ctx, table = OPAL_OPTIONS) {
++  const entries = tableEntries(table);
++  const fullCtx = { helpText: () => helpText(table), ...ctx };
++  const options = {};
++  const rest = [];
++  for (let i = 0; i < args.length; i++) {
++    const a = args[i];
++    if (a === "--") {
++      rest.push(...args.slice(i + 1));
++      break;
++    }
++    if (a.startsWith("--")) {
++      const eq = a.indexOf("=");
++      const name = eq === -1 ? a : a.slice(0, eq);
++      const entry = findLong(entries, name);
++      let value;
++      if (entry.arg === "required") {
++        if (eq !== -1) value = a.slice(eq + 1);
++        else if (i + 1 < args.length) value = args[++i];
++        else throw new InvalidOption(`missing argument: ${a}`);
++      } else if (entry.arg === "optional") {
++        if (eq !== -1) value = a.slice(eq + 1);
++        else if (i + 1 < args.length && !args[i + 1].startsWith("-")) value = args[++i];
++      } else if (eq !== -1) {
++        throw new InvalidOption(`needless argument: ${a}`);
++      }
++      entry.apply(options, value, { ...fullCtx, flag: entry.long });
++    } else if (a.startsWith("-") && a.length > 1) {
++      for (let j = 1; j < a.length; j++) {
++        const flag = `-${a[j]}`;
++        const entry = entries.find((e) => e.short === flag);
++        if (!entry) throw new InvalidOption(`invalid option: ${flag}`);
++        if (entry.arg) {
++          let value = a.slice(j + 1);
++          if (value === "") {
++            if (i + 1 < args.length) value = args[++i];
++            else if (entry.arg === "required") throw new InvalidOption(`missing argument: ${flag}`);
++            else value = undefined;
++          }
++          entry.apply(options, value, { ...fullCtx, flag });
++          break;
++        }
++        entry.apply(options, undefined, { ...fullCtx, flag });
++      }
++    } else {
++      rest.push(a);
++    }
++  }
++  return { options, argv: rest };
++}
+diff --git a/lib/opal/compiler/cli/program.mjs b/lib/opal/compiler/cli/program.mjs
+new file mode 100644
+index 000000000..c4cd99051
+--- /dev/null
++++ b/lib/opal/compiler/cli/program.mjs
+@@ -0,0 +1,187 @@
++// The program assembly shared by the toolchain's CLIs: the options that say
++// what the program *is* - its source (--eval, a file, stdin), the opal boot,
++// load paths, gems, stubs, preload, requires, the $VERBOSE/$DEBUG flags and
++// the builder/compiler options - and the Builder it assembles. What becomes
++// of the compiled JavaScript is the CLI's output side (cli.mjs); how the
++// program runs is the drill runner side (exe/drill builds through this
++// class; the import direction stays drill -> compiler, never back).
++import { readFileSync } from "node:fs";
++import { resolve } from "node:path";
++import { pathToFileURL } from "node:url";
++import { Builder } from "../builder/builder.mjs";
++import { FileCache, NullCache } from "../builder/cache.mjs";
++import { gemLoadPaths } from "../builder/gem_paths.mjs";
++import { decodeSource } from "../builder/path_reader.mjs";
++
++// Options passed on to the compiler (CLI#compiler_option_names)
++const COMPILER_OPTION_NAMES = [
++  "method_missing", "arity_check", "dynamic_require_severity", "inline_operators",
++  "enable_source_location", "enable_file_source_embed", "use_strict", "parse_comments",
++  "esm", "directory", "await", "coverage", "xstring_source_maps",
++];
++
++export class Program {
++  // options: as produced by parseOptions, plus argv, and optionally
++  // stdout/stderr/stdin for embedding and tests. What the outer exe owns
++  // (the CLI's output shaping, a runner exe's runner choice) is left in the
++  // pending set: take() consumes this class's keys, and the outermost
++  // constructor takes its own before checkOptions() answers the leftovers.
++  constructor(options = {}) {
++    options = { ...options };
++    this.options = options; // consumed by take(); what remains is unknown
++    const take = (key, fallback) => this.take(key, fallback);
++    this.noExit = take("no_exit");
++    this.libOnly = take("lib_only");
++    this.argv = take("argv", []);
++    this.evals = take("evals", []);
++    this.loadPaths = take("load_paths", []);
++    this.gems = take("gems", []);
++    this.stubs = take("stubs", []);
++    this.preload = take("preload", []);
++    this.verbose = take("verbose", false);
++    this.debug = take("debug", false);
++    this.requires = [...take("requires", [])];
++    this.noCache = take("no_cache", false);
++    // A runner exe (drill) that may run without the checkout beside it
++    // passes its Builder's load paths and cache key (lib/opal/drill/paths.mjs
++    // resolves both at run time); the CLI's own defaults come from the tree
++    // it runs in - and for a bundle with no tree, from the sources it embeds
++    // (lib/opal/compiler/paths.mjs), the payload and OPAL_COMPILER_KEY both
++    // stamped by tasks/opal_bundle/bundle.mjs.
++    this.builderPaths = take("builder_paths", null);
++    this.compilerKey = take("compiler_key", globalThis.OPAL_COMPILER_KEY || null);
++    this.plugins = take("plugins", []);
++    this.dce = take("dce", false);
++    this.file = take("file");
++    this.missingRequireSeverity = take("missing_require_severity", "error");
++    this.stdout = take("stdout", process.stdout);
++    this.stderr = take("stderr", process.stderr);
++    this.stdin = take("stdin", null);
++    if (!take("skip_opal_require")) this.requires.unshift("opal");
++
++    this.compilerOptions = {};
++    for (const name of COMPILER_OPTION_NAMES) {
++      if (name in options) this.compilerOptions[name] = take(name);
++    }
++    take("inline_operators");
++
++    // directory is both the builder's output shape and a runner option:
++    // the CLI's writer and drill's runners read it from here
++    this.directory = this.compilerOptions.directory;
++  }
++
++  // Consumes one option key from the pending set (the options the caller
++  // passed, minus what every constructor has taken so far).
++  take(key, fallback) {
++    const value = key in this.options ? this.options[key] : fallback;
++    delete this.options[key];
++    return value;
++  }
++
++  // The library-only checks and where the program comes from: --eval, a
++  // file argument, or stdin. The outermost constructor calls this after its
++  // own options are taken, so no half-built program is ever visible.
++  resolveInput() {
++    if (this.libOnly) {
++      if (this.requires.length === 0) throw new Error("no libraries to compile");
++      if (this.argv.length || this.evals.length) throw new Error("can't accept evals, file, or extra arguments in `library only` mode");
++    } else if (this.evals.length) {
++      this.filename = "-e";
++      this.sourceFn = () => this.evals.join("\n");
++    } else if (this.argv[0] && this.argv[0] !== "-") {
++      this.filename = this.argv.shift();
++      const filename = this.filename;
++      this.sourceFn = () => decodeSource(readFileSync(filename));
++    } else {
++      this.filename = this.argv.shift() || "-";
++      this.sourceFn = () => (this.stdin != null ? String(this.stdin) : readFileSync(0, "utf8"));
++    }
++  }
++
++  // Answers for option keys no constructor took: the caller passed a typo or
++  // a flag this exe's option table cannot produce.
++  checkOptions() {
++    const unknown = Object.keys(this.options);
++    if (unknown.length) throw new Error(`unknown options: ${unknown.join(", ")}`);
++  }
++
++  // The program's source (read once).
++  get source() {
++    if (this.libOnly) return null;
++    if (this.sourceValue === undefined) this.sourceValue = this.sourceFn();
++    return this.sourceValue;
++  }
++
++  // --plugin: JavaScript modules that adjust the program (their default
++  // export gets this assembly, e.g. to set compiler options).
++  async loadPlugins() {
++    for (const plugin of this.plugins) {
++      const mod = await import(pathToFileURL(resolve(plugin)).href);
++      if (typeof mod.default === "function") await mod.default(this);
++    }
++  }
++
++  createBuilder() {
++    const builder = new Builder({
++      stubs: this.stubs,
++      compilerOptions: this.compilerOptions,
++      missingRequireSeverity: this.missingRequireSeverity,
++      dce: this.dce,
++      cache: this.noCache ? new NullCache() : (this.compilerKey ? new FileCache({ compilerKey: this.compilerKey }) : null),
++      warn: (msg) => this.stderr.write(msg + "\n"),
++      ...(this.builderPaths ? { paths: this.builderPaths } : {}),
++    });
++
++    // --include
++    builder.appendPaths(...this.loadPaths);
++
++    // --gem
++    for (const gem of this.gems) {
++      const paths = gemLoadPaths(gem);
++      if (paths.length === 0) {
++        this.stderr.write(`Opal: gem ${gem} is not installed in the gem repositories of this process (GEM_HOME, GEM_PATH); \`--gem ${gem}\` adds no path.\n`);
++      }
++      builder.appendPaths(...paths);
++    }
++
++    // --require
++    for (const required of this.requires) builder.build(required, { requirable: true, load: true });
++
++    // --preload
++    for (const path of this.preload) builder.buildRequire(path);
++
++    // --verbose
++    // (CRuby -w also switches the :deprecated warning category on at
++    // boot; corelib/warning.rb fixes that category from the verbose level
++    // when it boots, before this boot line runs, so stamp it directly.)
++    if (this.verbose) builder.buildStr('$VERBOSE = true; ::Warning[:deprecated] = true', "(flags)", { no_export: true });
++
++    // --debug
++    if (this.debug) builder.buildStr("$DEBUG = true", "(flags)", { no_export: true });
++
++    // --coverage: the platform loaders read this to instrument the files
++    // the program runtime-requires (not only the ones built here), and the
++    // process dumps its counters at exit (opal/runtime/coverage.js). The
++    // dump directory (OPAL_COVERAGE_OUTPUT) is stamped into the payload:
++    // browsers have no environment, and the stamp must precede the program
++    // because the at_exit dump runs while the program exits.
++    if (this.compilerOptions.coverage) {
++      const out = process.env.OPAL_COVERAGE_OUTPUT;
++      const stamp = out ? `  Opal.coverage.output_dir = ${JSON.stringify(resolve(out))}\n` : "";
++      // the block answers nil: stdlib/await.rb's async Kernel#exit runs
++      // each at_exit block's value through .await, and undefined would crash
++      builder.buildStr("# backtick_javascript: true\n%x{\n  Opal.coverage.compile_enabled = true\n}\n" +
++        (stamp ? `%x{\n${stamp}}\n` : "") +
++        "at_exit do\n  %x{ Opal.coverage_dump() }\n  nil\nend\n", "(flags)", { no_export: true });
++    }
++
++    // --eval / stdin / file
++    const source = this.source;
++    if (source != null) builder.buildStr(source, this.file || this.filename);
++
++    // --no-exit
++    if (!this.noExit) builder.buildStr("::Kernel.exit", "(exit)", { no_export: true });
++
++    return builder;
++  }
++}
+diff --git a/lib/opal/compiler/closure.mjs b/lib/opal/compiler/closure.mjs
+new file mode 100644
+index 000000000..490eadff7
+--- /dev/null
++++ b/lib/opal/compiler/closure.mjs
+@@ -0,0 +1,305 @@
++// This module takes care of providing information about the
++// closure stack that we have for the nodes during compile time.
++//
++// Also, while loops are not closures per se, this module also
++// takes a note about them.
++//
++// Then we can use this information for control flow like
++// generating breaks, nexts, returns.
++// Port of the former Ruby lib/opal/nodes/closure.rb.
++export const NONE = 0;
++export const JS_FUNCTION = 1 << 0; // everything that generates an IIFE
++export const JS_LOOP = 1 << 1; // exerything that generates a JS loop
++export const JS_LOOP_INSIDE = 1 << 2; // everything that generates an inside of a loop
++export const DEF = 1 << 3; // def
++export const LAMBDA = 1 << 4; // lambda
++export const ITER = 1 << 5; // iter, lambda
++export const MODULE = 1 << 6;
++export const LOOP = 1 << 7; // for building a catcher outside a loop
++export const LOOP_INSIDE = 1 << 8; // for building a catcher inside a loop
++export const SEND = 1 << 9; // to generate a break catcher after send with a block
++export const TOP = 1 << 10;
++export const RESCUE_RETRIER = 1 << 11; // a virtual loop to catch a retrier
++export const RETRY_CONTAINER = 1 << 12; // a loop or inside loop that contains a retry
++export const ANY = 0xffffffff;
++
++export class Closure {
++  constructor(node, type, parent) {
++    this.node = node;
++    this.type = type;
++    this.parent = parent;
++    this.catchers = [];
++    this.throwers = new Map();
++  }
++
++  registerCatcher(type = "return") {
++    if (!this.catchers.includes(type)) this.catchers.push(type);
++    return `$t_${type}`;
++  }
++
++  registerThrower(type, id) {
++    this.throwers.set(type, id);
++  }
++
++  is(type) {
++    return (this.type & type) !== 0;
++  }
++}
++
++// Mixed into the node base class (NodeSupport in closure.rb).
++export const ClosureSupport = {
++  pushClosure(type = JS_FUNCTION) {
++    const closure = new Closure(this, type, this.selectClosure());
++    this.compiler.closureStack.push(closure);
++    this.closure = closure;
++    return closure;
++  },
++
++  popClosure() {
++    this.compileCatcher();
++    const stack = this.compiler.closureStack;
++    stack.pop();
++    const last = stack[stack.length - 1];
++    if (last && last.node === this) this.closure = last;
++  },
++
++  inClosure(type, fn) {
++    const closure = this.pushClosure(type);
++    const out = fn(closure);
++    this.popClosure();
++    return out;
++  },
++
++  selectClosure(type = ANY, breakAfter = NONE) {
++    const stack = this.compiler.closureStack;
++    for (let i = stack.length - 1; i >= 0; i--) {
++      const closure = stack[i];
++      if ((closure.type & breakAfter) !== 0) return undefined;
++      if ((closure.type & type) !== 0) return closure;
++    }
++    return undefined;
++  },
++
++  generateThrower(type, closure, value) {
++    const id = closure.registerCatcher(type);
++    closure.registerThrower(type, id);
++    this.scope.identityUsed = true;
++    this.push(id, ".$throw(", this.exprOrNil(value), ", ", this.scope.identify(), ".$$is_lambda)");
++    return id;
++  },
++
++  generateThrowerWithoutCatcher(type, closure, value) {
++    this.helper("thrower");
++
++    let id;
++    if (closure.throwers.has(type)) {
++      id = closure.throwers.get(type);
++    } else {
++      id = this.compiler.uniqueTemp("t_");
++      const parentScope = (closure.node.scope && closure.node.scope.parent) || this.topScope;
++      parentScope.addScopeTemp(`${id} = $thrower('${type}')`);
++      closure.registerThrower(type, id);
++    }
++    this.scope.identityUsed = true;
++    this.push(id, ".$throw(", this.exprOrNil(value), ", ", this.scope.identify(), ".$$is_lambda)");
++    return id;
++  },
++
++  thrower(type, value = null) {
++    switch (type) {
++      case "return": {
++        const throwerClosure = this.selectClosure(DEF, MODULE | TOP);
++        const lastClosure = this.selectClosure(JS_FUNCTION);
++
++        if (!throwerClosure) {
++          const iterClosure = this.selectClosure(ITER, DEF | MODULE | TOP);
++          if (iterClosure && this.compiler.isEval) {
++            if (this.compiler.option("eval_return_orphan")) {
++              // the eval call site has no lambda-style frame to return from:
++              // CRuby's LocalJumpError (the shared thrower's orphan path)
++              this.helper("raise");
++              this.push("$raise(Opal.LocalJumpError, 'unexpected return', ", this.exprOrNil(value), ', "return")');
++            } else {
++              // A return inside a block of an eval'd program rides the shared
++              // eval-return thrower so it reaches the frame that called eval
++              // (CRuby's eval return); the block still captures it in $$ret so
++              // a lambda can return from itself.
++              iterClosure.registerThrower("return", "Opal.t_eval_return");
++              this.push("Opal.t_eval_return.$throw(", this.exprOrNil(value), ", false)");
++            }
++          } else if (iterClosure) {
++            const frameClosure = this.selectClosure(MODULE | TOP);
++            if (frameClosure) {
++              // A return inside a block at the top level of a file acts as
++              // the top-level return: the file's TOP closure catches it and
++              // ends the file. Inside a class/module body there is nothing
++              // to return from: the MODULE catcher reifies CRuby's
++              // LocalJumpError. The block keeps $$ret so a lambda returns
++              // from itself.
++              const id = this.generateThrower("return", frameClosure, value);
++              iterClosure.registerThrower("return", id);
++            } else {
++              this.generateThrowerWithoutCatcher("return", iterClosure, value);
++            }
++          } else if (this.compiler.isEval) {
++            if (this.compiler.option("eval_return_orphan")) {
++              this.helper("raise");
++              this.push("$raise(Opal.LocalJumpError, 'unexpected return', ", this.exprOrNil(value), ', "return")');
++            } else {
++              this.push("Opal.t_eval_return.$throw(", this.exprOrNil(value), ", false)");
++            }
++          } else if (this.selectClosure(TOP, MODULE)) {
++            // a top-level return ends the file (its value is ignored)
++            const topClosure = this.selectClosure(TOP, MODULE);
++            if (topClosure === lastClosure) {
++              if (this.node && this.node.arguments && this.node.arguments.arguments.length > 0) {
++                this.compiler.warning("argument of top-level return is ignored", this.compiler.lineOf(this.node));
++              }
++              this.push("return nil");
++            } else {
++              const id = topClosure.registerCatcher("return");
++              topClosure.registerThrower("return", id);
++              this.push(id, ".$throw(nil, false)");
++            }
++          } else {
++            this.error("Invalid return");
++          }
++        } else if (throwerClosure === lastClosure) {
++          this.push("return ", this.exprOrNil(value));
++        } else {
++          const id = this.generateThrower("return", throwerClosure, value);
++          // Additionally, register our thrower on the surrounding iter, if present
++          const iterClosure = this.selectClosure(ITER, DEF | MODULE | TOP);
++          if (iterClosure) iterClosure.registerThrower("return", id);
++        }
++        break;
++      }
++      case "eval_return": {
++        const throwerClosure = this.selectClosure(DEF | LAMBDA, MODULE | TOP);
++        if (throwerClosure) {
++          throwerClosure.registerCatcher("eval_return");
++          return "caught";
++        }
++        // CRuby's eval return looks for a lambda-style frame to return from.
++        // At the very top level of a file the frame itself can return (the
++        // program ends), but a block with no method or lambda above it has
++        // nothing to return from: LocalJumpError, reported by the eval'd
++        // program (option eval_return_orphan).
++        const topClosure = this.selectClosure(TOP, ITER | MODULE | DEF | LAMBDA);
++        if (topClosure) {
++          topClosure.registerCatcher("eval_return");
++          return "caught";
++        }
++        return "orphan";
++      }
++      case "next":
++      case "redo": {
++        const throwerClosure = this.selectClosure(ITER | LOOP_INSIDE, DEF | MODULE | TOP);
++        const lastClosure = this.selectClosure(JS_FUNCTION | JS_LOOP_INSIDE);
++
++        if (!throwerClosure) {
++          this.error("Invalid next");
++        } else if (throwerClosure === lastClosure) {
++          if (throwerClosure.is(RETRY_CONTAINER)) {
++            this.generateThrower("next", throwerClosure, value);
++          } else if (throwerClosure.is(LOOP_INSIDE)) {
++            this.push("continue");
++          } else if (throwerClosure.is(ITER | LAMBDA)) {
++            this.push("return ", this.exprOrNil(value));
++          }
++        } else {
++          this.generateThrower("next", throwerClosure, value);
++        }
++        break;
++      }
++      case "break": {
++        const throwerClosure = this.selectClosure(SEND | LAMBDA | LOOP, DEF | MODULE | TOP);
++        const lastClosure = this.selectClosure(JS_FUNCTION | JS_LOOP);
++
++        if (!throwerClosure) {
++          const iterClosure = this.selectClosure(ITER, DEF | MODULE | TOP);
++          if (iterClosure) {
++            this.generateThrowerWithoutCatcher("break", iterClosure, value);
++          } else {
++            this.error("Invalid break");
++          }
++        } else if (throwerClosure === lastClosure) {
++          if (throwerClosure.is(RETRY_CONTAINER)) {
++            this.generateThrower("break", throwerClosure, value);
++          } else if (throwerClosure.is(JS_FUNCTION | LAMBDA)) {
++            this.push("return ", this.exprOrNil(value));
++          } else if (throwerClosure.is(LOOP)) {
++            this.push("break");
++          }
++        } else {
++          this.generateThrower("break", throwerClosure, value);
++        }
++        break;
++      }
++      case "retry": {
++        const throwerClosure = this.selectClosure(RESCUE_RETRIER, DEF | MODULE | TOP);
++        const lastClosure = this.selectClosure(JS_LOOP_INSIDE);
++
++        if (!throwerClosure) {
++          this.error("Invalid retry");
++        } else if (throwerClosure === lastClosure) {
++          this.push("continue");
++        } else {
++          this.generateThrower("retry", throwerClosure, value);
++        }
++        break;
++      }
++    }
++  },
++
++  closureIs(type) {
++    return this.closure.is(type);
++  },
++
++  // Generate a catcher if thrower has been used
++  compileCatcher() {
++    const catchers = this.closure.catchers;
++    if (catchers.length === 0) return;
++
++    this.helper("thrower");
++
++    const withoutEvalReturn = catchers.filter((type) => type !== "eval_return");
++
++    this.push("} catch($e) {");
++    this.indent(() => {
++      for (const type of catchers) {
++        if (type === "eval_return") {
++          this.line("if ($e === Opal.t_eval_return) return $e.$v;");
++        } else if (type === "return" && this.closureIs(MODULE)) {
++          // A class/module body has nothing to return from: CRuby answers
++          // LocalJumpError when such a block's return unwinds into it.
++          this.helper("raise");
++          this.line(`if ($e === $t_${type}) $raise(Opal.LocalJumpError, 'unexpected ${type}');`);
++        } else {
++          this.line(`if ($e === $t_${type}) return $e.$v;`);
++        }
++      }
++      this.line("throw $e;");
++    });
++    this.line("}");
++
++    if (withoutEvalReturn.length > 0) {
++      this.push(" finally {", ...withoutEvalReturn.map((type) => `$t_${type}.is_orphan = true;`), "}");
++    }
++
++    if (this.closureIs(SEND)) this.unshift("return ");
++
++    if (withoutEvalReturn.length > 0) {
++      this.unshift("var ", withoutEvalReturn.map((type) => `$t_${type} = $thrower('${type}')`).join(", "), "; ");
++    }
++    this.unshift("try { ");
++
++    if (!this.closureIs(JS_FUNCTION)) {
++      if (this.scope.awaitEncountered) {
++        this.wrap("(await (async function(){", "})())");
++      } else {
++        this.wrap("(function(){", "})()");
++      }
++    }
++  },
++};
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+new file mode 100644
+index 000000000..8cdf7425f
+--- /dev/null
++++ b/lib/opal/compiler/compiler.mjs
+@@ -0,0 +1,689 @@
++// Compiles a string of ruby code into javascript. Port of
++// lib/opal/compiler.rb, using Opal's built-in parser (lib/opal/parser).
++import { parseWithMetadata } from "../parser/index.mjs";
++import { pm_options_filepath_set, pm_options_version_set } from "../parser/options.mjs";
++import { Fragment, flatten, eachFragment, codeOf, lastFragment } from "./fragment.mjs";
++import { sourceTextEncoding } from "./nodes/literal.mjs";
++import { cleanpath } from "./helpers.mjs";
++import { SourceMapFile } from "./source_map/file.mjs";
++import { XstrRegion } from "./source_map/xstring.mjs";
++import { handlers } from "./nodes/base.mjs";
++import { transform } from "./transforms/index.mjs";
++import "./nodes/index.mjs";
++
++// Generated code gets indented with two spaces on each scope
++const INDENT = "  ";
++
++// Verbose-level parse warnings CRuby answers at -w (the parse-warning
++// forwarding gate; Prism emits a wider verbose set than CRuby).
++const VERBOSE_WARNINGS = new Set(["duplicated_when_clause"]);
++
++const MAGIC_COMMENT_RE = /^# *(\w+) *: *(\S+.*?) *$/;
++const EMACS_MAGIC_COMMENT_RE = /^# *-\*- *(\w+) *: *(\S+.*?) *-\*- *$/;
++
++// Raised for parse errors and for errors found while compiling, with the
++// file, line and source line it refers to (Opal::SyntaxError).
++export class OpalSyntaxError extends SyntaxError {
++  constructor(message, { file = null, line = null, column = null, sourceLine = null } = {}) {
++    super(message);
++    this.name = "OpalSyntaxError";
++    this.file = file;
++    this.line = line;
++    this.column = column;
++    this.sourceLine = sourceLine;
++  }
++
++  // "file:line:in `label'", as Opal::OpalBacktraceLocation#to_s
++  get location() {
++    let string = this.file || "(file)";
++    if (this.line) string += `:${this.line}`;
++    string += ":in ";
++    string += this.sourceLine != null ? `\`${this.sourceLine}'` : "unknown";
++    return string;
++  }
++}
++
++// Compiler options: name -> { default, magicComment, validValues }.
++const OPTIONS = {
++  // The filename to use for compiling this code. Used for __FILE__ directives
++  // as well as finding relative require()
++  file: { default: "(file)" },
++  // adds method stubs for all used methods in file
++  method_missing: { default: true },
++  // adds an arity check to every method definition
++  arity_check: { default: false },
++  // @deprecated: stubs out #freeze and #frozen?
++  freezing: { default: true },
++  // compile top level local vars with support for irb style vars
++  irb: { default: false },
++  // how to handle dynamic requires (error, warning, ignore)
++  dynamic_require_severity: { default: "ignore", validValues: ["error", "warning", "ignore"] },
++  // Prepare the code for future requires
++  requirable: { default: false },
++  // Instantly load a requirable module
++  load: { default: false },
++  // Encourage ESM semantics, eg. exporting run result
++  esm: { default: false },
++  // Don't export this compile, even if ESM mode is enabled.
++  no_export: { default: false },
++  // are operators compiled inline
++  inline_operators: { default: true },
++  eval: { default: false },
++  // an eval'd program whose call site has no lambda-style frame to return
++  // from: its `return` raises LocalJumpError (closure.mjs)
++  eval_return_orphan: { default: false },
++  // eval/instance_eval programs that read the caller's $nesting through the
++  // JS eval closure instead of declaring a self-based one (top.mjs)
++  nesting_inherit: { default: false },
++  // Adds source_location for every method definition
++  enable_source_location: { default: false },
++  // Embeds source code along compiled files
++  enable_file_source_embed: { default: false },
++  // Gives every x-string body its own source-map "mirror" source, so the
++  // JavaScript spliced into the program maps to JavaScript positions instead of
++  // the surrounding Ruby text (source_map/xstring.mjs, VSDEBUG.md §5a(ii)).
++  xstring_source_maps: { default: false },
++  // Enables JavaScript's strict mode (i.e., adds 'use strict'; statement)
++  use_strict: { default: false, magicComment: true },
++  // Builds a JavaScript file that is aimed to reside as part of a directory
++  // for an import map build or something similar.
++  directory: { default: false },
++  // Adds comments for every method definition
++  parse_comments: { default: false },
++  // Allows use of a backtick operator (and `%x{}`) to embed verbatim JavaScript.
++  backtick_javascript: { default: false, magicComment: true },
++  // Generates code for runtime use, only suitable for early runtime functions.
++  opal_runtime_mode: { default: false, magicComment: true },
++  // Caches fragments.
++  cache_fragments: { default: false },
++  // Whether dead code elimination will read this compile: with it off the
++  // compiler emits no post-processor directives (see Builder#dce, which sets
++  // both this and cache_fragments).
++  dce: { default: false },
++  // Injects per-line code-coverage counters (transforms/coverage.mjs,
++  // opal/runtime/coverage.js); $cov$ is registered per file by nodes/top.mjs.
++  coverage: { default: false },
++  // The name the coverage registry keys the file under (nodes/top.mjs): the
++  // loader/builder pass the real path, since `file` is the require name the
++  // compiled module registers itself with. Defaults to `file`.
++  coverage_path: { default: null },
++  scope_variables: { default: [] },
++  // Enable async/await support and optionally enable auto-await.
++  await: { default: false, magicComment: true },
++  // ruby/spec support: filtered spec names and the mspec special calls
++  rubyspec_filters: { default: null },
++  rubyspec_specials: { default: false },
++  // The real path the source was read from (builder/processors.mjs): the
++  // compile-time fixture() expansion (transforms/rubyspec_filters.mjs)
++  // roots __FILE__ with it, as mspec's File.realpath does.
++  absolute_path: { default: null },
++};
++
++
++const PLAIN_TEMP_NAME = /^[\w$]*$/;
++
++// `require path` (a compiler-made call, with a plain string argument).
++function requireNode(path, location) {
++  const string = { type: "StringNode", location, unescaped: path, flags: [], synthetic: true };
++  const args = { type: "ArgumentsNode", location, arguments: [string], flags: [] };
++  return { type: "CallNode", location, receiver: null, name: "require", arguments: args, block: null, flags: ["ignore_visibility"] };
++}
++export class Compiler {
++  // Path without extension, normalized (Compiler.module_name).
++  static moduleName(path) {
++    const slash = path.lastIndexOf("/");
++    const dir = slash === -1 ? "." : path.slice(0, slash) || "/";
++    const base = path.slice(slash + 1).split(".")[0];
++    // Opal.normalize drops the leading "/" at require time (its segment walk
++    // skips empty parts), so the registration name must drop it too: an
++    // absolute path bundled by the Builder (fixture()-expanded autoloads,
++    // require_relative of an absolute script) would otherwise sit in
++    // Opal.modules under a key no runtime require can ask.
++    return cleanpath(`${dir}/${base}`).replace(/^\/+/, "");
++  }
++
++  constructor(source, options = {}) {
++    this.source = source;
++    this.indentStr = "";
++    this.uniqueCounter = 0;
++    this.options = options instanceof Map ? Object.fromEntries(options) : { ...options };
++    this.comments = new Map();
++    this.caseStmt = null;
++    this.methodCalls = new Set();
++    this.optionValues = new Map();
++    this.magicComments = {};
++    this.dynamicCacheResult = false;
++    this.scope = null;
++    this.topScope = null;
++    this.closureStack = [];
++    this.requires = [];
++    this.requiredTrees = [];
++    this.autoloads = [];
++    this.eofContent = null;
++    this.whileLoop = null;
++    this.coverageData = null;
++    // The x-string bodies that get a mirror source (nodes/x_string.mjs)
++    this.xstrRegions = [];
++  }
++
++  // Fetches and memoizes the value for an option.
++  option(name) {
++    if (this.optionValues.has(name)) return this.optionValues.get(name);
++
++    const config = OPTIONS[name];
++    let value = Object.prototype.hasOwnProperty.call(this.options, name) ? this.options[name] : config.default;
++
++    if (config.magicComment && Object.prototype.hasOwnProperty.call(this.magicComments, name)) {
++      value = this.magicComments[name];
++    }
++
++    if (config.validValues && !config.validValues.includes(value)) {
++      throw new TypeError(`invalid value ${JSON.stringify(value)} for option ${name} (valid values: ${JSON.stringify(config.validValues)})`);
++    }
++
++    this.optionValues.set(name, value);
++    return value;
++  }
++
++  get file() { return this.option("file"); }
++  get isMethodMissing() { return this.option("method_missing"); }
++  get isArityCheck() { return this.option("arity_check"); }
++  get isIrb() { return this.option("irb"); }
++  get dynamicRequireSeverity() { return this.option("dynamic_require_severity"); }
++  get isRequirable() { return this.option("requirable"); }
++  get isLoad() { return this.option("load"); }
++  get isEsm() { return this.option("esm"); }
++  get isNoExport() { return this.option("no_export"); }
++  get isInlineOperators() { return this.option("inline_operators"); }
++  get isEval() { return this.option("eval"); }
++  get isEnableSourceLocation() { return this.option("enable_source_location"); }
++  get isEnableFileSourceEmbed() { return this.option("enable_file_source_embed"); }
++  get isXstringSourceMaps() { return this.option("xstring_source_maps"); }
++  get isUseStrict() { return this.option("use_strict"); }
++  get isDirectory() { return this.option("directory"); }
++  get isParseComments() { return this.option("parse_comments"); }
++  get isBacktickJavascript() { return this.option("backtick_javascript"); }
++  get isRuntimeMode() { return this.option("opal_runtime_mode"); }
++  get isCacheFragments() { return this.option("cache_fragments"); }
++  get isDce() { return this.option("dce"); }
++  get isCoverage() { return this.option("coverage"); }
++  get scopeVariables() { return this.option("scope_variables"); }
++
++  // Warn about impending compatibility break
++  isBacktickJavascriptOrWarn() {
++    const value = this.isBacktickJavascript;
++    if (value === true) return true;
++    if (value === false) return false;
++    if (!this.backtickJavascriptWarned) {
++      this.warning("Backtick operator usage interpreted as intent to embed JavaScript; this code will " +
++        "break in Opal 2.0; add a magic comment: `# backtick_javascript: true`");
++      this.backtickJavascriptWarned = true;
++    }
++    return true;
++  }
++
++  // Auto-await setting: false, true, or a RegExp of method names to await.
++  get asyncAwait() {
++    if (this.asyncAwaitValue !== undefined) return this.asyncAwaitValue;
++
++    const original = this.option("await");
++    let value;
++    if (typeof original === "string") {
++      value = asyncAwaitSetToRegexp(original.split(",").map((h) => h.trim()));
++    } else if (Array.isArray(original) || original instanceof Set) {
++      value = asyncAwaitSetToRegexp([...original].map(String));
++    } else if (original instanceof RegExp || original === true || original === false) {
++      value = original;
++    } else {
++      throw new TypeError("A value of await compiler option can be either a Set, an Array, a String or a Boolean.");
++    }
++    this.asyncAwaitValue = value;
++    return value;
++  }
++
++  // The compiled fragment tree (nested arrays of fragments/directives).
++  get fragmentTree() {
++    if (this.fragmentTreeValue === undefined) {
++      this.parse();
++      this.fragmentTreeValue = this.reRaiseWithLocation(() => this.process(this.ast));
++    }
++    return this.fragmentTreeValue;
++  }
++
++  // The fragments of the compiled code as a flat list (made from the tree
++  // on demand; compile and sourceMap work on the tree).
++  get fragments() {
++    if (this.fragmentsValue) return this.fragmentsValue;
++
++    const fragments = flatten(this.fragmentTree);
++    if (!fragments[fragments.length - 1].code.endsWith("\n")) {
++      fragments.push(new Fragment("\n", null, null));
++    }
++    this.fragmentsValue = fragments;
++    return fragments;
++  }
++
++  // For post-processors (DCE) replacing the fragments.
++  set fragments(fragments) {
++    this.result = null;
++    this.fragmentsValue = fragments;
++  }
++
++  // The fragments of the compiled code for a single pass (the flat list,
++  // or the tree, which adds a final newline as the list does): an object
++  // with forEach(fn), see eachFragment.
++  get fragmentSequence() {
++    if (this.fragmentsValue) return this.fragmentsValue;
++    const tree = this.fragmentTree;
++    const finalNewline = this.needsFinalNewline();
++    return {
++      forEach(fn) {
++        eachFragment(tree, fn);
++        if (finalNewline) fn(new Fragment("\n", null, null));
++      },
++    };
++  }
++
++  // Does the fragment tree need a final newline (its last fragment's code
++  // doesn't end with one)?
++  needsFinalNewline() {
++    const last = lastFragment(this.fragmentTree);
++    return last === null || !last.code.endsWith("\n");
++  }
++
++  // Compile some ruby code to a string.
++  compile() {
++    if (this.result == null) {
++      if (this.fragmentsValue) {
++        let result = "";
++        for (const fragment of this.fragmentsValue) result += fragment.code;
++        this.result = result;
++      } else {
++        const tree = this.fragmentTree;
++        this.result = codeOf(tree) + (this.needsFinalNewline() ? "\n" : "");
++      }
++    }
++    return this.result;
++  }
++
++  // Returns a source map that can be used in the browser to map back to
++  // original ruby code.
++  get sourceMap() {
++    return new SourceMapFile(this.fragmentSequence, this.file, this.source, this.compile());
++  }
++
++  // Records an x-string body as a mirror source region (source_map/xstring.mjs)
++  // and returns it, or null when the body is empty. The index numbers the
++  // mirror's name, so it stays inside `xstrRegions`.
++  addXstrRegion(node, parts) {
++    const region = new XstrRegion(this.file, this.xstrRegions.length, this.source, node, parts, this.lineOf(node));
++    if (region.isEmpty) return null;
++    this.xstrRegions.push(region);
++    return region;
++  }
++
++  parse() {
++    const options = {};
++    pm_options_filepath_set(options, this.file);
++    pm_options_version_set(options, "4.1", 3);
++
++    const envelope = parseWithMetadata(this.source, options);
++    this.envelope = envelope;
++    this.lineOffsets = envelope.offsets;
++
++    if (envelope.errors.length > 0) {
++      const error = envelope.errors[0];
++      const line = this.lineOf({ location: error });
++      throw new OpalSyntaxError(error.message, {
++        file: this.file,
++        line,
++        column: this.columnOf(error.start),
++        sourceLine: this.sourceLine(line),
++      });
++    }
++
++    for (const warning of envelope.warnings) {
++      // Verbose-level parse warnings go through the same handler only when
++      // the caller opted in AND the warning is one CRuby answers at -w:
++      // Prism emits more verbose diagnostics than CRuby (unused locals are
++      // a CRuby -W2 warning, not a -w one), so forward a whitelist.
++      if (
++        warning.level === "default" ||
++        (warning.level === "verbose" && this.options.verbose_warnings && VERBOSE_WARNINGS.has(warning.type))
++      ) {
++        this.warning(warning.message, this.lineOf({ location: warning }));
++      }
++    }
++
++    const program = envelope.ast;
++    const body = program.statements.body;
++    const firstNode = body.length > 0 ? body[0] : null;
++
++    this.magicComments = this.parseMagicComments(firstNode, envelope.comments);
++    this.eofContent = this.parseEofContent(envelope.data_loc);
++
++    // A source in Shift_JIS or EUC-JP requires the corelib file of its
++    // encoding first (its string literals are in that encoding).
++    const textEncoding = sourceTextEncoding(this);
++    if (textEncoding) body.unshift(requireNode(textEncoding.require, firstNode ? firstNode.location : { start: 0, end: 0 }));
++
++    let kind = "main";
++    if (this.isRequirable) kind = "require";
++    else if (this.isEval) kind = "eval";
++
++    // the file top level has no location, as s(:top) in the Ruby compiler
++    this.ast = transform(this, { type: "OpalTop", location: null, body: program.statements, kind });
++  }
++
++  // Magic comment flags from the comments before the first line of code
++  // (Opal::MagicComments.parse).
++  parseMagicComments(firstNode, comments) {
++    const flags = {};
++    const firstLine = firstNode ? this.lineOf(firstNode) : null;
++
++    for (const comment of comments) {
++      if (firstLine && this.lineOf({ location: comment }) >= firstLine) continue;
++
++      const text = this.source.slice(comment.start, comment.end).replace(/\r$/, "");
++      const m = MAGIC_COMMENT_RE.exec(text) || EMACS_MAGIC_COMMENT_RE.exec(text);
++      if (m) {
++        const [, key, value] = m;
++        flags[key] = value === "true" ? true : value === "false" ? false : value;
++      }
++    }
++
++    return flags;
++  }
++
++  // Any content after __END__ (Opal::EofContent).
++  parseEofContent(dataLoc) {
++    if (!dataLoc) return null;
++    const data = this.source.slice(dataLoc.start, dataLoc.end);
++    const newline = data.indexOf("\n");
++    return newline === -1 ? "" : data.slice(newline + 1);
++  }
++
++  // 1-based line of a node (or of anything with a `location`), or null.
++  lineOf(node) {
++    if (!node || !node.location) return null;
++    return this.lineAt(node.location.start);
++  }
++
++  lineAt(offset) {
++    const offsets = this.lineOffsets;
++    let low = 0;
++    let high = offsets.length - 1;
++    while (low < high) {
++      const mid = (low + high + 1) >> 1;
++      if (offsets[mid] <= offset) low = mid;
++      else high = mid - 1;
++    }
++    return low + 1;
++  }
++
++  // 0-based column (in UTF-16 code units) of an offset.
++  columnOf(offset) {
++    return offset - this.lineOffsets[this.lineAt(offset) - 1];
++  }
++
++  sourceLine(line) {
++    const lines = this.source.split("\n");
++    const text = lines[line - 1];
++    return text == null ? null : text.trim();
++  }
++
++  // Any helpers required by this file. Used by the top node to reference
++  // runtime helpers that are needed.
++  get helpers() {
++    this.helpersValue ??= new Set(
++      String(this.magicComments.helpers || "").split(",").map((h) => h.trim()).filter((h) => h !== "")
++    );
++    return this.helpersValue;
++  }
++
++  recordMethodCall(mid) {
++    this.methodCalls.add(mid);
++  }
++
++  // This is called when a parsing/processing error occurs.
++  error(msg, line = null) {
++    throw new OpalSyntaxError(msg, { file: this.file, line, sourceLine: line ? this.sourceLine(line) : null });
++  }
++
++  reRaiseWithLocation(fn) {
++    try {
++      return fn();
++    } catch (error) {
++      if (error instanceof OpalSyntaxError) throw error;
++      const wrapped = new OpalSyntaxError(error.message, { file: this.file });
++      wrapped.cause = error;
++      throw wrapped;
++    }
++  }
++
++  // This is called when a parsing/processing warning occurs.
++  warning(msg, line = null) {
++    const handler = this.options.warning;
++    const text = `warning: ${msg} -- ${this.file}:${line == null ? "" : line}`;
++    if (typeof handler === "function") handler(text);
++    else console.warn(text);
++  }
++
++  get parserIndent() {
++    return this.indentStr;
++  }
++
++  fragment(str, scope, node = null) {
++    return new Fragment(str, scope, node);
++  }
++
++  // Used to generate a unique id name per file. These are used
++  // mainly to name method bodies for methods that use blocks.
++  uniqueTemp(name) {
++    name = String(name);
++    // (only names with operator characters need replacements)
++    if (name !== "" && !PLAIN_TEMP_NAME.test(name)) {
++      name = name
++        .replaceAll("<=>", "$lt_eq_gt")
++        .replaceAll("===", "$eq_eq_eq")
++        .replaceAll("==", "$eq_eq")
++        .replaceAll("=~", "$eq_tilde")
++        .replaceAll("!~", "$excl_tilde")
++        .replaceAll("!=", "$not_eq")
++        .replaceAll("<=", "$lt_eq")
++        .replaceAll(">=", "$gt_eq")
++        .replaceAll("=", "$eq")
++        .replaceAll("?", "$ques")
++        .replaceAll("!", "$excl")
++        .replaceAll("/", "$slash")
++        .replaceAll("%", "$percent")
++        .replaceAll("+", "$plus")
++        .replaceAll("-", "$minus")
++        .replaceAll("<", "$lt")
++        .replaceAll(">", "$gt")
++        .replace(/[^\w$]/gu, "$");
++    }
++    const unique = (this.uniqueCounter += 1);
++    return `${name.startsWith("$") ? "" : "$"}${name}$${unique}`;
++  }
++
++  // Use the given helper
++  helper(name) {
++    this.helpers.add(name);
++  }
++
++  // To keep code blocks nicely indented, this will yield a block after
++  // adding an extra layer of indent, and then returning the resulting
++  // code after reverting the indent.
++  indent(fn) {
++    const indent = this.indentStr;
++    this.indentStr += INDENT;
++    const res = fn();
++    this.indentStr = indent;
++    return res;
++  }
++
++  // Temporary varibales will be needed from time to time in the
++  // generated code, and this method will assign (or reuse) on
++  // while the block is yielding, and queue it back up once it is
++  // finished.
++  withTemp(fn) {
++    const tmp = this.scope.newTemp();
++    const res = fn(tmp);
++    this.scope.queueTemp(tmp);
++    return res;
++  }
++
++  // Used when we enter a while statement. This pushes onto the current
++  // scope's while stack so we know how to handle break, next etc.
++  inWhile(fn) {
++    this.whileLoop = this.scope.pushWhile();
++    const result = fn();
++    this.scope.popWhile();
++    return result;
++  }
++
++  inCase(fn) {
++    const old = this.caseStmt;
++    this.caseStmt = {};
++    fn();
++    this.caseStmt = old;
++  }
++
++  // Returns true if the parser is curently handling a while node
++  inWhileP() {
++    return this.scope.inWhileP();
++  }
++
++  // Process the given node by creating a node instance, based on its type,
++  // and compiling it to fragments.
++  process(node, level = "expr") {
++    if (node == null) return [this.fragment("", this.scope)];
++
++    const Handler = handlers.get(node.type);
++    if (!Handler) this.error(`Unsupported node: ${node.type}`, this.lineOf(node));
++    return new Handler(node, level, this).compileToFragments();
++  }
++
++  trackRequire(mod) {
++    this.requires.push(mod);
++  }
++
++  // The last statements in method bodies, for example, need to be returned
++  // in the compiled javascript. Due to syntax differences between
++  // javascript any ruby, some nodes need to be handled specially. For
++  // example, `if` statemented cannot be returned in javascript, so
++  // instead the "truthy" and "falsy" parts of the if statement both
++  // need to be returned instead.
++  //
++  // Nodes that need to be returned are passed to this method, and the
++  // altered/new nodes are returned and should be used instead.
++  returns(node) {
++    if (!node) return this.returns({ type: "NilNode", location: null });
++
++    const s = (type, props) => ({ type, location: node.location, ...props });
++
++    switch (node.type) {
++      case "UndefNode":
++        // undef :method_name always returns nil
++        return this.returns(s("OpalBegin", { body: [node, s("NilNode", {})] }));
++      case "BreakNode":
++      case "NextNode":
++      case "RedoNode":
++      case "RetryNode":
++        return node;
++      case "YieldNode":
++        return s("OpalReturnableYield", { yield: node });
++      case "StatementsNode":
++        if (node.body.length === 1) return this.returns(node.body[0]);
++        return returnsLast(this, node, "body");
++      case "OpalBegin":
++      case "OpalKwbegin":
++        return returnsLast(this, node, "body");
++      case "ParenthesesNode": {
++        const body = node.body && node.body.type === "StatementsNode" ? node.body.body : node.body ? [node.body] : [];
++        return returnsLast(this, s("OpalBegin", { body }), "body");
++      }
++      case "OpalRescue":
++        return {
++          ...node,
++          body: this.returns(node.body),
++          resbodies: node.resbodies.map((resbody) => this.returns(resbody)),
++          elseBody: node.elseBody && this.returns(node.elseBody),
++        };
++      case "OpalResbody":
++        return { ...node, body: this.returns(node.body) };
++      case "OpalEnsure":
++        return s("OpalJsReturn", { value: { ...node, body: this.returns(node.body) } });
++      case "WhileNode":
++      case "UntilNode":
++      case "ReturnNode":
++      case "OpalJsReturn":
++      case "OpalReturnableYield":
++        return node;
++      case "XStringNode":
++      case "InterpolatedXStringNode":
++        if (this.isBacktickJavascriptOrWarn()) return { ...node, returning: true };
++        return node;
++      case "OpalIf":
++        return { ...node, trueBody: this.returns(node.trueBody), falseBody: this.returns(node.falseBody), returning: true };
++      case "CallNode":
++        if (!node.receiver && node.name === "debugger" && !node.arguments && !node.block) {
++          // debugger is a statement, so it doesn't return a value
++          // and returning it is invalid. Therefore we update it
++          // to do `debugger; return nil`.
++          return s("OpalBegin", { body: [node, s("OpalJsReturn", { value: s("NilNode", {}) })] });
++        }
++        return s("OpalJsReturn", { value: node });
++      default:
++        return s("OpalJsReturn", { value: node });
++    }
++  }
++
++  // The comment lines directly before a node (for the parse_comments
++  // option): the comments with nothing but whitespace between them and
++  // the node.
++  commentsBefore(node) {
++    const comments = this.envelope.comments;
++    const out = [];
++    let pos = node.location.start;
++    for (let i = comments.length - 1; i >= 0; i--) {
++      const comment = comments[i];
++      if (comment.end > pos) continue;
++      if (this.source.slice(comment.end, pos).trim() !== "") break;
++      out.unshift(this.source.slice(comment.start, comment.end).replace(/\r$/, ""));
++      pos = comment.start;
++    }
++    return out;
++  }
++
++  handleBlockGivenCall(node) {
++    this.scope.usesBlock();
++    if (this.scope.blockName) {
++      return this.fragment(`(${this.scope.blockName} !== nil)`, this.scope, node);
++    }
++    const scope = this.scope.findParentDef();
++    if (scope && scope.blockName) {
++      return this.fragment(`(${scope.blockName} !== nil)`, this.scope, node);
++    }
++    return this.fragment("false", this.scope, node);
++  }
++}
++
++// A begin-like node with its last statement returned (or `return nil`
++// when it is empty).
++function returnsLast(compiler, node, key) {
++  const list = node[key];
++  const body = list.slice(0, -1);
++  body.push(compiler.returns(list.length > 0 ? list[list.length - 1] : null));
++  return { ...node, [key]: body };
++}
++
++function asyncAwaitSetToRegexp(set) {
++  const pattern = set
++    .map((name) => String(name).replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&").replaceAll("\\*", ".*?"))
++    .join("|");
++  return new RegExp(`^(${pattern})$`);
++}
++
++export { cleanpath };
+diff --git a/lib/opal/compiler/erb.mjs b/lib/opal/compiler/erb.mjs
+new file mode 100644
+index 000000000..c1f0c1705
+--- /dev/null
++++ b/lib/opal/compiler/erb.mjs
+@@ -0,0 +1,92 @@
++// Turns an .opalerb template into Ruby code for Opal's Template class.
++// Port of the former Ruby lib/opal/erb.rb.
++import { Compiler } from "./compiler.mjs";
++
++const BLOCK_EXPR = /\s+(do|\{)(\s*\|[^|]*\|)?\s*$/;
++
++export function prepareErb(source, fileName = "(erb)") {
++  let result = source.replaceAll('"', '\\"');
++  result = result.replace(/<%=([\s\S]+?)%>/g, (_, inner) => {
++    inner = inner.replaceAll("\\'", "'").replaceAll('\\"', '"');
++    if (BLOCK_EXPR.test(inner)) return `")\noutput_buffer.append= ${inner}\noutput_buffer.append("`;
++    return `")\noutput_buffer.append=(${inner})\noutput_buffer.append("`;
++  });
++  result = result.replace(/<%([\s\S]+?)%>/g, (_, inner) => `")\n${inner.replaceAll('\\"', '"')}\noutput_buffer.append("`);
++  const path = fileName.replace(/\.opalerb$/, "");
++  result = `Template.new('${path}') do |output_buffer|\noutput_buffer.append("${result}")\noutput_buffer.join\nend\n`;
++  return 'require "erb";' + result;
++}
++
++// Ruby ERB templates (.rb.erb, .js.erb), evaluated at build time.
++//
++// erbToRuby turns a template into Ruby code that returns the result, like
++// Ruby's ERB in its default mode: <%= expr %> outputs, <% code %> runs,
++// <%# comment %> is ignored, <%% is a literal <% (and %%> a literal %> in
++// a tag). Lines stay in sync with the template (for __LINE__ and errors).
++export function erbToRuby(source) {
++  const out = ["_erbout = []; "];
++  const text = (str) => {
++    if (str === "") return;
++    out.push(`_erbout << ${rubyStringLiteral(str)}; `, "\n".repeat((str.match(/\n/g) || []).length));
++  };
++  let i = 0;
++  let pending = "";
++  while (i < source.length) {
++    const open = source.indexOf("<%", i);
++    if (open === -1) {
++      pending += source.slice(i);
++      break;
++    }
++    pending += source.slice(i, open);
++    if (source[open + 2] === "%") {
++      // <%% is a literal <%
++      pending += "<%";
++      i = open + 3;
++      continue;
++    }
++    text(pending);
++    pending = "";
++    let start = open + 2;
++    const kind = source[start] === "=" || source[start] === "#" ? source[start++] : "";
++    // the tag ends at the first %> that isn't %%>
++    let code = "";
++    let j = start;
++    for (;;) {
++      const close = source.indexOf("%>", j);
++      if (close === -1) throw new SyntaxError("ERB: a tag is not closed (missing %>)");
++      if (source[close - 1] === "%") {
++        code += source.slice(j, close - 1) + "%>";
++        j = close + 2;
++        continue;
++      }
++      code += source.slice(j, close);
++      i = close + 2;
++      break;
++    }
++    if (kind === "=") out.push(`_erbout << ((${code}).to_s); `);
++    else if (kind === "#") out.push("\n".repeat((code.match(/\n/g) || []).length));
++    else out.push(`${code}; `);
++  }
++  text(pending);
++  out.push("_erbout.join");
++  return out.join("");
++}
++
++// A Ruby double-quoted string literal of str.
++function rubyStringLiteral(str) {
++  return '"' + str.replace(/[\\"#\n\r\t]/g, (c) => ({ "\\": "\\\\", '"': '\\"', "#": "\\#", "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c]) + '"';
++}
++
++// Renders a Ruby ERB template: run(js) runs compiled Ruby code (compiled
++// in eval mode) in an Opal runtime and returns its value. `file` is the
++// template's path (__FILE__, __dir__ and error messages).
++export function renderErb(source, { file = "(erb)", run }) {
++  const js = new Compiler(erbToRuby(source), { file, eval: true }).compile();
++  return String(run(js));
++}
++
++// A runner for the Opal runtime the code runs in (a browser page with
++// opal-parser, or any Opal program): renderErb(source, { run: opalErbRunner(Opal) }).
++export function opalErbRunner(Opal) {
++  return (js) => new Function("Opal", "self", `return ${js}`)(Opal, Opal.top);
++}
+diff --git a/lib/opal/compiler/fragment.mjs b/lib/opal/compiler/fragment.mjs
+new file mode 100644
+index 000000000..dd24ce1e6
+--- /dev/null
++++ b/lib/opal/compiler/fragment.mjs
+@@ -0,0 +1,91 @@
++// A fragment holds a string of generated javascript that will be written
++// to the destination. It also keeps hold of the original node from which
++// it was generated. Using this node, when writing fragments in order, a
++// mapping can be created of the original location => target location,
++// aka, source-maps!
++//
++// These are generated by nodes, so will not have to create directly.
++// Port of the former Ruby lib/opal/fragment.rb.
++export class Fragment {
++  // node: a Prism node (or compiler-made node with a location), null for
++  // no location, or false to skip the fragment in source maps.
++  constructor(code, scope, node = null) {
++    this.code = String(code);
++    this.scope = scope;
++    this.node = node;
++  }
++
++  inspect() {
++    return `f(${JSON.stringify(this.code)})`;
++  }
++
++  // The location the fragment maps back to: for calls the `.`/selector,
++  // for blocks the opening brace, otherwise the node itself.
++  get location() {
++    const node = this.node;
++    if (!node) return null;
++    switch (node.type) {
++      case "CallNode":
++      case "OpalCall":
++        return node.call_operator_loc || node.message_loc || node.location;
++      case "BlockNode":
++        return node.opening_loc || node.location;
++      default:
++        return node.location || null;
++    }
++  }
++
++  skipSourceMap() {
++    return this.node === false;
++  }
++}
++
++// Post-processor directives (lib/opal/builder/post_processor.rb) travel in
++// the fragment stream but generate no code.
++export class Directive {
++  constructor(name, params) {
++    this.name = name;
++    this.params = params;
++    this.code = "";
++  }
++}
++
++// Calls fn with each fragment/directive of nested fragment arrays, in
++// order.
++export function eachFragment(list, fn) {
++  for (let i = 0; i < list.length; i++) {
++    const item = list[i];
++    if (Array.isArray(item)) eachFragment(item, fn);
++    else if (item != null) fn(item);
++  }
++}
++
++// The code of nested fragment arrays.
++export function codeOf(list) {
++  let code = "";
++  for (let i = 0; i < list.length; i++) {
++    const item = list[i];
++    if (Array.isArray(item)) code += codeOf(item);
++    else if (item != null) code += item.code;
++  }
++  return code;
++}
++
++// The last fragment/directive of nested fragment arrays, or null.
++export function lastFragment(list) {
++  for (let i = list.length - 1; i >= 0; i--) {
++    const item = list[i];
++    const last = Array.isArray(item) ? lastFragment(item) : item;
++    if (last != null) return last;
++  }
++  return null;
++}
++
++// Flattens nested arrays of fragments/directives.
++export function flatten(list, out = []) {
++  for (const item of list) {
++    if (Array.isArray(item)) flatten(item, out);
++    else if (item != null) out.push(item);
++  }
++  return out;
++}
+diff --git a/lib/opal/compiler/helpers.mjs b/lib/opal/compiler/helpers.mjs
+new file mode 100644
+index 000000000..1c33fe2b6
+--- /dev/null
++++ b/lib/opal/compiler/helpers.mjs
+@@ -0,0 +1,177 @@
++// Helpers shared by the code generators: Ruby-compatible literal formatting
++// (String#inspect, Float#to_s) and JS identifier/property handling.
++//
++// The Ruby compiler (lib/opal/nodes/helpers.rb, lib/opal/rewriters/
++// js_reserved_words.rb) relies on Ruby's own String#inspect and Float#to_s
++// to print literals; these are faithful JS re-implementations so the JS
++// compiler emits the same code.
++
++// Code points String#inspect prints as an escape: control characters,
++// unassigned code points and the line/paragraph separators. Everything else
++// (including format characters like U+200B) is printed as is.
++const NON_PRINTABLE = /[\p{Cc}\p{Cn}\p{Zl}\p{Zp}]/u;
++
++const SIMPLE_ESCAPES = {
++  "\n": "\\n",
++  "\t": "\\t",
++  "\r": "\\r",
++  "\f": "\\f",
++  "\v": "\\v",
++  "\b": "\\b",
++  "\x07": "\\a",
++  "\x1b": "\\e",
++  '"': '\\"',
++  "\\": "\\\\",
++};
++
++function hex(cp, width) {
++  return cp.toString(16).toUpperCase().padStart(width, "0");
++}
++
++// Ruby's String#inspect for a UTF-8 string, including the surrounding
++// double quotes.
++export function rubyInspect(str) {
++  let out = '"';
++  const chars = [...str];
++  for (let i = 0; i < chars.length; i++) {
++    const ch = chars[i];
++    const simple = SIMPLE_ESCAPES[ch];
++    if (simple !== undefined) {
++      out += simple;
++    } else if (ch === "#") {
++      const next = chars[i + 1];
++      out += next === "{" || next === "$" || next === "@" ? "\\#" : "#";
++    } else if (NON_PRINTABLE.test(ch)) {
++      const cp = ch.codePointAt(0);
++      out += cp > 0xffff ? `\\u{${hex(cp, 1)}}` : `\\u${hex(cp, 4)}`;
++    } else {
++      out += ch;
++    }
++  }
++  return out + '"';
++}
++
++// Opal::Nodes::StringNode#sanitize_utf16 + #translate_escape_chars applied
++// to a string: JS has no \a or \e escapes, and \u{...} escapes that fit in
++// UTF-16 are written as \uXXXX.
++export function jsStringLiteral(str) {
++  return jsifyInspected(rubyInspect(str));
++}
++
++// The same for an already inspected string.
++export function jsifyInspected(inspected) {
++  return inspected
++    .replace(/(\\+)u\{([0-9a-f]+)\}/g, (match, slashes, digits) => {
++      if (slashes.length % 2 === 0) return match;
++      const cp = parseInt(digits, 16);
++      if (cp > 0xffff) return match;
++      return slashes.slice(0, -1) + "\\u" + cp.toString(16).toUpperCase().padStart(4, "0");
++    })
++    .replace(/(\\+)([ae])/g, (match, slashes, letter) => {
++      if (slashes.length % 2 === 0) return match;
++      return slashes.slice(0, -1) + (letter === "a" ? "\\u0007" : "\\u001b");
++    });
++}
++
++// Ruby's Float#to_s.
++export function rubyFloatToS(value) {
++  if (Number.isNaN(value)) return "NaN";
++  if (value === Infinity) return "Infinity";
++  if (value === -Infinity) return "-Infinity";
++  if (value === 0) return Object.is(value, -0) ? "-0.0" : "0.0";
++
++  const sign = value < 0 ? "-" : "";
++  const [mantissa, expPart] = Math.abs(value).toExponential().split("e");
++  const digits = mantissa.replace(".", "");
++  const exp = Number(expPart);
++  // Position of the decimal point relative to the digits (numeric.c flo_to_s)
++  const decpt = exp + 1;
++
++  if (decpt > 0) {
++    if (decpt < digits.length) return `${sign}${digits.slice(0, decpt)}.${digits.slice(decpt)}`;
++    if (decpt <= 15) return `${sign}${digits}${"0".repeat(decpt - digits.length)}.0`;
++  } else if (decpt > -4) {
++    return `${sign}0.${"0".repeat(-decpt)}${digits}`;
++  }
++
++  const rest = digits.slice(1) || "0";
++  const expSign = exp < 0 ? "-" : "+";
++  return `${sign}${digits[0]}.${rest}e${expSign}${String(Math.abs(exp)).padStart(2, "0")}`;
++}
++
++// Reserved javascript keywords - we cannot create variables with the
++// same name (ref: http://stackoverflow.com/a/9337272/601782)
++const ES51_RESERVED_WORD = /^(?:do|if|in|for|let|new|try|var|case|else|enum|eval|false|null|this|true|void|with|break|catch|class|const|super|throw|while|yield|delete|export|import|public|return|static|switch|typeof|default|extends|finally|package|private|continue|debugger|function|arguments|interface|protected|implements|instanceof)$/;
++
++// ES3 reserved words that aren't ES5.1 reserved words
++const ES3_RESERVED_WORD_EXCLUSIVE = /^(?:int|byte|char|goto|long|final|float|short|double|native|throws|boolean|abstract|volatile|transient|synchronized)$/;
++
++// Prototype special properties.
++const PROTO_SPECIAL_PROPS = /^(?:constructor|displayName|__proto__|__parent__|__noSuchMethod__|__count__)$/;
++
++// Prototype special methods.
++const PROTO_SPECIAL_METHODS = /^(?:hasOwnProperty|valueOf)$/;
++
++// Immutable properties of the global object
++const IMMUTABLE_PROPS = /^(?:NaN|Infinity|undefined)$/;
++
++// Doesn't take in account utf8
++const BASIC_IDENTIFIER_RULES = /^[$_a-z][$_a-z\d]*$/i;
++
++export function isValidName(name) {
++  return BASIC_IDENTIFIER_RULES.test(name) &&
++    !(ES51_RESERVED_WORD.test(name) || ES3_RESERVED_WORD_EXCLUSIVE.test(name) || IMMUTABLE_PROPS.test(name));
++}
++
++export function isValidIvarName(name) {
++  return !(PROTO_SPECIAL_PROPS.test(name) || PROTO_SPECIAL_METHODS.test(name));
++}
++
++// Local variable names that clash with JS get a trailing `$`.
++export function fixVarName(name) {
++  return isValidName(name) ? name : `${name}$`;
++}
++
++// Instance variable names (with the leading @) that clash with prototype
++// properties get a trailing `$`.
++export function fixIvarName(name) {
++  return isValidIvarName(name.slice(1)) ? name : `${name}$`;
++}
++
++// `.name` when name is a valid JS identifier, `["name"]` otherwise.
++export function property(name) {
++  return isValidName(name) ? `.${name}` : `[${rubyInspect(name)}]`;
++}
++
++// Converts a ruby method name into its javascript equivalent for
++// a method/function call. All ruby method names get prefixed with
++// a '$', and if the name is a valid javascript identifier, it will
++// have a '.' prefix (for dot-calling), otherwise it will be
++// wrapped in brackets to use reference notation calling.
++export function midToJsid(mid) {
++  if (/[=+\-*/!?<>&|^%~[`]/.test(mid)) return `['$${mid}']`;
++  return ".$" + mid;
++}
++
++// Ruby's Array#inspect for an array of strings, e.g. ["a", "b"].
++export function inspectStringArray(strings) {
++  return "[" + strings.map(rubyInspect).join(", ") + "]";
++}
++
++// Pathname#cleanpath for relative or absolute "/"-separated paths.
++export function cleanpath(path) {
++  const absolute = path.startsWith("/");
++  const out = [];
++  for (const part of path.split("/")) {
++    if (part === "" || part === ".") continue;
++    if (part === "..") {
++      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
++      else if (!absolute) out.push("..");
++    } else {
++      out.push(part);
++    }
++  }
++  const joined = out.join("/");
++  if (absolute) return "/" + joined;
++  return joined === "" ? "." : joined;
++}
+diff --git a/lib/opal/compiler/index.mjs b/lib/opal/compiler/index.mjs
+new file mode 100644
+index 000000000..67253fd0a
+--- /dev/null
++++ b/lib/opal/compiler/index.mjs
+@@ -0,0 +1,14 @@
++// Opal's Ruby-to-JavaScript compiler.
++//
++//   import { compile } from "./lib/opal/compiler/index.mjs";
++//   compile("puts 'hello'", { file: "hello.rb" }); // => JavaScript source
++export { Compiler, OpalSyntaxError } from "./compiler.mjs";
++export { VERSION } from "./version.mjs";
++export { prepareErb, erbToRuby, renderErb, opalErbRunner } from "./erb.mjs";
++import { Compiler } from "./compiler.mjs";
++
++// Compiles ruby source to javascript. Options are the Ruby compiler's
++// options with the same names (file, requirable, esm, eval, ...).
++export function compile(source, options = {}) {
++  return new Compiler(source, options).compile();
++}

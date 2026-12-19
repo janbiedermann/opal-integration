@@ -1,0 +1,975 @@
+# opal-integration coverage/coverage
+# apply with: git apply --index <patch>
+
+diff --git a/docs/coverage.md b/docs/coverage.md
+new file mode 100644
+index 000000000..9c8e6ac8e
+--- /dev/null
++++ b/docs/coverage.md
+@@ -0,0 +1,125 @@
++# Code coverage
++
++Opal measures line coverage of the code it runs: the compiler instruments
++every statement line, the runtime counts executions, and the standard
++library exposes the plain-Ruby `Coverage` module on top. Everything runs in
++the same process, on Node.js and in the browsers - no profiler, no attached
++debugger.
++
++## The Ruby API
++
++`Coverage` is the CRuby module, so a program written against it works
++unchanged:
++
++```ruby
++require "coverage"
++
++Coverage.start
++require "./my_code"
++MyClass.new.run
++result = Coverage.result
++# => {"/path/to/my_code.rb" => [nil, 1, 2, nil, 0, ...]}
++```
++
++The array has one entry per line of the file:
++
++- `nil` - the line holds no statement (a blank line, `end`, a comment),
++- `0` - the line has a statement that never ran,
++- `N` - the line's statement ran `N` times.
++
++`Coverage.start` may name what to measure (`:lines` is the only measure
++and `eval:` the only switch - asking for `:branches` or `:methods` raises
++`ArgumentError`, and `Coverage.supported?` answers `false` for them;
++`eval: true` measures strings that `eval`, `instance_eval`, `module_eval`
++and `class_eval` compile, folded into the array of the file their file
++argument names, and the keyword form switches the result over to
++`{lines: [...]}` hashes). Calling it again while
++a measurement is running raises. `Coverage.result` stops the measurement
++and answers the counts; `Coverage.peek_result` answers them without
++stopping, and `Coverage.running?` tells whether one is running. A second
++`Coverage.start` after a `result` begins a fresh session: every file starts
++from zero again (pass `merge: true` to `result`/`peek_result` to add the
++counts to the previous session's instead).
++
++## Compiling with coverage
++
++Counting is decided at compile time: the counters are compiled in. The
++`drill` and `opal` commands take a `--coverage` flag that instruments
++*every file the program loads*, including the ones it requires at run time:
++
++```console
++$ node exe/drill --coverage measure.rb
++```
++
++Only lines actually reached are counted - but only files *loaded while
++coverage runs* are tracked at all. A file required before `Coverage.start`
++is never measured, and `Coverage.result` answers nothing until
++`Coverage.start` has run.
++
++The same flag reaches `ruby` through the environment: run a program under
++`exe/ruby` with `OPAL_COVERAGE=1` and its whole load is instrumented. When
++`OPAL_COVERAGE_OUTPUT` names a directory, each instrumented process also
++writes its counters out to a `dump-<pid>.json` file there when it exits,
++which is what the suite measurement below reads.
++
++## Measuring the test suite
++
++`npm test -- --coverage` runs the test matrix instrumented. Every process
++involved dumps its counters into `tmp/coverage/current/`:
++
++```console
++$ npm test -- --coverage mspec_ruby
++```
++
++`npm run coverage` runs the whole measurable suite set (mspec_opal,
++mspec_ruby, minitest_cruby, minitest_node) with a pinned seed and prints
++the percentage table:
++
++```console
++$ npm run coverage                 # the current checkout
++$ npm run coverage -- v1.0.0       # compared against a ref
++```
++
++With a ref, the task checks that ref out, runs the same suites at the same
++seed into `tmp/coverage/previous/`, and compares (the working tree must be
++clean, as with `npm run codesize -- <ref>`). The machine-readable result of
++each side lands in `tmp/coverage/<side>/report.json`.
++
++## Reading the table
++
++```
++   corelib:   90.35% (6527/7224) -> 90.40% (6532/7226)  (+0.05 pp)
++   runtime:   97.14% (68/70) -> 97.14% (68/70)  (+0.00 pp)
++    stdlib:   62.66% (17638/28150) -> 62.70% (17660/28166)  (+0.04 pp)
++      spec:   81.04% (91132/112453) -> 81.04% (91132/112453)  (+0.00 pp)
++```
++
++- a percentage is *covered statement lines / registered statement lines*
++  (C0 line coverage: a line counts once its counter is non-zero), summed
++  over the files of the group;
++- the groups are repository paths: `opal/corelib/`, `opal/runtime/`,
++  `stdlib/` and `lib/` are the **measured** tree;
++- `spec/`, `test/`, `examples/` and `benchmark/` run and are reported for
++  context, but never gate - they are the measuring stick, not the measured;
++- the CI job (`npm run coverage`, run against the pull request's base)
++  **fails when any measured group's percentage is lower than the base's**,
++  and lists the ten files that lost the most covered lines - a line that
++  stopped being covered means a removed or filtered spec, or code that
++  stopped being exercised.
++
++## Limitations
++
++- Line/statement granularity only: `:branches` and `:methods` answer
++  `supported? == false` (the `eval:` switch has no reporting of its own -
++  an eval'd string's lines fold into the file it names), and
++  `Coverage::OneLineMode` and `line_stub` are not implemented.
++- Several statements sharing one line (a modifier `if`, a one-line `def`,
++  `a; b`) share that line's counter.
++- Files loaded before `Coverage.start` are not tracked, including parts of
++  the coverage specs themselves; the dedicated `library/coverage` job runs
++  instrumented for that reason (see `spec/filters` and the test task).
++- The JavaScript runtime helpers under `opal/runtime/` are not instrumented
++  (the `runtime` group only measures the Ruby files there); the toolchain's
++  own `lib/` measures nothing until the exes can be built with coverage.
++- A file's counts key on its real source path (the same file reached by two
++  require spellings is counted once).
+diff --git a/lib/opal/compiler/transforms/coverage.mjs b/lib/opal/compiler/transforms/coverage.mjs
+new file mode 100644
+index 000000000..57e8da805
+--- /dev/null
++++ b/lib/opal/compiler/transforms/coverage.mjs
+@@ -0,0 +1,72 @@
++// Per-line code-coverage counters for the `coverage` compiler option.
++//
++// Every statement in a statement list gets a preceding OpalCoverageHit for
++// its starting line. The file's counter array is registered where the file
++// body starts: nodes/top.mjs turns compiler.coverageData into the $cov$
++// scope temp of the file function, which every hit in the file closes over.
++// The registry lives in opal/runtime/coverage.js.
++//
++// Interpolation and backtick bodies stay out (their statements are not the
++// file's line-executed statements), as do runtime-mode files (the
++// opal/runtime splice). A backtick block itself counts as a line like any
++// other statement: nodes/begin.mjs routes the lists holding one through the
++// paths that close themselves, where a hit is just another statement.
++import { mapChildren } from "./walk.mjs";
++
++// Nodes whose statements don't run as lines of the file. defined? never
++// evaluates its argument (nodes/defined.mjs reads the tree, not runs it).
++const OPAQUE = new Set(["EmbeddedStatementsNode", "XStringNode", "InterpolatedXStringNode", "DefinedNode"]);
++
++export function coverage(compiler, ast) {
++  if (!compiler.isCoverage || compiler.isRuntimeMode) return ast;
++
++  const source = compiler.source;
++  const lines = new Set();
++
++  // Skip compiler-made statements (no source location, or synthetic nodes of
++  // the earlier rewrites): their lines are not lines of the file.
++  const countable = (node) => node.location != null && node.synthetic !== true;
++
++  const walk = (node) => {
++    if (OPAQUE.has(node.type)) return node;
++
++    // The guard of a pattern match (`in X if cond`) is an IfNode/UnlessNode
++    // wrapping the pattern: normalize (a later pass) takes its
++    // statements.body[0] as the pattern node itself, so the hit insertion
++    // below must not run on that list - a hit there becomes the pattern.
++    if (node.type === "InNode" && (node.pattern?.type === "IfNode" || node.pattern?.type === "UnlessNode")) {
++      const guard = node.pattern;
++      guard.predicate = walk(guard.predicate);
++      guard.statements = mapChildren(guard.statements, walk);
++      if (node.statements) node.statements = walk(node.statements);
++      return node;
++    }
++
++    if (node.type === "StatementsNode") {
++      const body = [];
++      for (const stmt of node.body) {
++        if (countable(stmt)) {
++          const line = compiler.lineOf(stmt);
++          if (line != null) {
++            lines.add(line);
++            body.push({ type: "OpalCoverageHit", location: stmt.location, line });
++          }
++        }
++        body.push(walk(stmt));
++      }
++      node.body = body;
++      return node;
++    }
++
++    return mapChildren(node, walk);
++  };
++
++  ast = walk(ast);
++
++  // Ruby's count of the file's lines (the length of its result array).
++  let total = 0;
++  for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) === 10) total++;
++  if (total === 0 || !source.endsWith("\n")) total++;
++  compiler.coverageData = { total, lines: [...lines].sort((a, b) => a - b) };
++  return ast;
++}
+diff --git a/opal/runtime/coverage.js b/opal/runtime/coverage.js
+new file mode 100644
+index 000000000..f7f2e6a0a
+--- /dev/null
++++ b/opal/runtime/coverage.js
+@@ -0,0 +1,199 @@
++// The counter registry of the compiler's `coverage` option: each
++// instrumented file's function registers itself with
++// Opal.coverage_register when it runs (the $cov$ scope temp, injected by
++// lib/opal/compiler/nodes/top.mjs from the lines transforms/coverage.mjs
++// collected) and counts its statement lines with the hits of
++// nodes/coverage.mjs. The Ruby front-end is stdlib/coverage.rb.
++//
++// The session set (`Opal.coverage.session`) is what makes only the files
++// that *run* while coverage is started show up in the result. session_id
++// tells an entry of the current session from one a re-executed file leaves
++// behind: Coverage.start bumps it, so a file whose body runs again in a new
++// session (a re-require after $LOADED_FEATURES.delete, a Kernel#load)
++// registers fresh counters instead of accumulating onto the old ones.
++Opal.coverage = {
++  counters: Object.create(null), // file -> { file, total, lines, hits, session_id }
++  session: null, // { files: [], seen: Object.create(null) } while running
++  session_id: 0,
++};
++
++// Called by Coverage.start: from here, the platform loaders also compile
++// with coverage (they read compile_enabled), and registers join the session.
++// The start's mode keywords ride along: eval_enabled lets the eval bridges
++// (Kernel#eval, Module#module_eval, BasicObject#instance_eval) decide whether
++// to instrument the string they compile, and hash_form records that the
++// kwargs form was used, the one whose result values are {lines: [...]}
++// hashes rather than the bare arrays.
++Opal.coverage_start = function (eval_enabled, hash_form) {
++  var coverage = Opal.coverage;
++  coverage.session_id++;
++  coverage.session = { files: [], seen: Object.create(null) };
++  coverage.compile_enabled = true;
++  coverage.eval_enabled = !!eval_enabled;
++  coverage.hash_form = !!hash_form;
++};
++
++// True while an eval'd string should be instrumented: a session is running
++// and it was started with the eval: mode.
++Opal.coverage_eval_on = function () {
++  var coverage = Opal.coverage;
++  return coverage.session !== null && coverage.eval_enabled === true;
++};
++
++// The eval bridges' seam (the compiler's instance_eval/module_eval/
++// class_eval/eval special forms, the corelib and opal-parser methods behind
++// them, and stdlib/coverage.rb's Coverage.eval_coverage): when the running
++// session started with the eval: mode, the string being eval'd is compiled
++// with line counters keyed by its file argument, and the line argument is
++// honored by padding newlines (the compiler takes no line offset), since
++// CRuby folds those lines into the file's one array. A file-less eval gets
++// CRuby's "(eval at FILE:LINE)" entry (callFile/callLine name the call
++// site, compiled in): the string's shape, no line counted, and its own
++// compile stays uninstrumented. Answers null when eval: mode is off.
++Opal.coverage_eval_opts = function (source, file, lineno, callFile, callLine) {
++  var coverage = Opal.coverage;
++  if (coverage.session === null || coverage.eval_enabled !== true) return null;
++  var opts;
++  if (file && file.$$is_string) {
++    // a Ruby nil answers false here (Opal's nil is an object), as intended
++    var path = resolveEvalKey(String(file));
++    lineno = Number(lineno);
++    if (lineno > 1) source = "\n".repeat(lineno - 1) + source;
++    opts = { coverage: true, coverage_path: path, source: source };
++  } else {
++    var anon = "(eval at " + callFile + ":" + callLine + ")";
++    var lines = String(source).replace(/\n$/, "").split("\n").length;
++    lineno = Number(lineno);
++    if (lineno > lines) lines = lineno;
++    Opal.coverage_register(anon, lines, []);
++    opts = { source: source };
++  }
++  return opts;
++};
++
++// The file argument of an eval names the enclosing file by its requirable
++// name (the __FILE__ literal) while the file's own registration is keyed
++// by the real path the Builder read it from (coverage_path). Fold the
++// argument onto that registered key when exactly one entry matches under
++// the leading-slash and .rb spelling changes; CRuby keeps one array per
++// file and the snippet belongs in it.
++function resolveEvalKey(path) {
++  var counters = Opal.coverage.counters;
++  if (Object.hasOwn(counters, path)) return path;
++  var bare = path.replace(/^\/+/, "").replace(/\.rb$/, "");
++  var found = null, n = 0;
++  for (var k in counters) {
++    if (k.replace(/^\/+/, "").replace(/\.rb$/, "") === bare) {
++      found = k;
++      n++;
++    }
++  }
++  return n === 1 ? found : path;
++}
++
++// The Ruby-side bridges' wrapper (stdlib/coverage.rb's eval_coverage):
++// puts the instrumenting options into the method's options Hash and
++// answers the (possibly padded) source.
++Opal.coverage_apply_eval_opts = function (options, source, file, lineno, key, key_line) {
++  var opts = Opal.coverage_eval_opts(source, file, lineno, key, key_line);
++  if (opts === null) return source;
++  if (opts.coverage) {
++    Opal.hash_put(options, "coverage", true);
++    Opal.hash_put(options, "coverage_path", opts.coverage_path);
++  }
++  return opts.source;
++};
++
++Opal.coverage_stop = function () {
++  Opal.coverage.session = null;
++};
++
++// The dump of a --coverage run: the boot line (compiler/cli/program.mjs)
++// registers it as an at_exit block, so every instrumented process writes
++// its counters out when it exits, under the OPAL_COVERAGE_OUTPUT directory.
++// The dump carries the whole registry (not just the session): what ran is
++// told by the hit counts. Browsers have no environment: the boot line
++// stamps the directory into the payload as Opal.coverage.output_dir
++// (compiler/cli/program.mjs) and the dump rides the runner server's
++// /File.write POST route (runners/browser_server.mjs).
++Opal.coverage_dump = function () {
++  var coverage = Opal.coverage;
++  var platform = Opal.platform;
++  var files = Object.keys(coverage.counters);
++  if (files.length === 0) return;
++  var data = JSON.stringify((function () {
++    var out = {};
++    for (var i = 0; i < files.length; i++) {
++      var c = coverage.counters[files[i]];
++      out[files[i]] = { total: c.total, lines: c.lines, hits: Array.prototype.slice.call(c.hits) };
++    }
++    return out;
++  })());
++
++  if (platform.modules && platform.modules.fs) {
++    var dir = coverage.output_dir || (typeof process !== "undefined" && process.env.OPAL_COVERAGE_OUTPUT);
++    if (!dir) return;
++    var fs = platform.modules.fs;
++    fs.mkdirSync(String(dir), { recursive: true });
++    var pid = platform.getpid ? platform.getpid() : "node";
++    fs.writeFileSync(String(dir) + "/dump-" + pid + ".json", data);
++  } else if (coverage.output_dir && typeof XMLHttpRequest !== "undefined" &&
++      typeof window !== "undefined" && window.OPAL_CDP_SHARED_SECRET) {
++    var token = Date.now() + "-" + Math.floor(Math.random() * 1000000);
++    var http = new XMLHttpRequest();
++    http.open("POST", "/File.write", false);
++    http.setRequestHeader("Content-Type", "application/json");
++    http.send(JSON.stringify({
++      filename: coverage.output_dir + "/dump-browser-" + token + ".json",
++      data: data,
++      secret: window.OPAL_CDP_SHARED_SECRET,
++    }));
++  }
++};
++
++Opal.coverage_register = function (file, total, lines) {
++  var coverage = Opal.coverage;
++  var counters = coverage.counters;
++  var entry = Object.hasOwn(counters, file) ? counters[file] : null;
++  if (entry === null || entry.session_id !== coverage.session_id) {
++    // a first run or a run in a new session: fresh counters
++    entry = counters[file] = {
++      file: file, total: total, lines: lines,
++      hits: new Int32Array(total + 1), session_id: coverage.session_id,
++    };
++  } else if (total > entry.total || lines.length > 0) {
++    // the same path registered again within one session: the eval bridges
++    // compile a snippet under the file argument it names, and CRuby folds
++    // those lines into the file's one array - so the lines union, the total
++    // grows, and the two compilations share one hits array.
++    if (total > entry.total) {
++      var hits = new Int32Array(total + 1);
++      hits.set(entry.hits);
++      entry.hits = hits;
++      entry.total = total;
++    }
++    entry.lines = unionLines(entry.lines, lines);
++  }
++  var session = coverage.session;
++  if (session !== null && !Object.hasOwn(session.seen, file)) {
++    session.seen[file] = true;
++    session.files.push(file);
++  }
++  return entry.hits;
++};
++
++// The sorted union of two registered line lists (each ascending with no
++// duplicates of its own).
++function unionLines(a, b) {
++  if (b.length === 0) return a;
++  if (a.length === 0) return b;
++  var out = [], i = 0, j = 0;
++  while (i < a.length && j < b.length) {
++    if (a[i] < b[j]) out.push(a[i++]);
++    else if (a[i] > b[j]) out.push(b[j++]);
++    else { out.push(a[i]); i++; j++; }
++  }
++  while (i < a.length) out.push(a[i++]);
++  while (j < b.length) out.push(b[j++]);
++  return out;
++}
+diff --git a/spec/opal/library/coverage/eval_spec.rb b/spec/opal/library/coverage/eval_spec.rb
+new file mode 100644
+index 000000000..9b4668894
+--- /dev/null
++++ b/spec/opal/library/coverage/eval_spec.rb
+@@ -0,0 +1,69 @@
++# backtick_javascript: true
++require 'spec_helper'
++require 'coverage'
++
++# The eval: mode's registry semantics, below the instrumented compile that
++# only the dedicated COVERAGE=true job builds (so the ruby/spec
++# library/coverage suite exercises those): the keyword start form's result
++# shape, the folding of an eval's file argument onto the key the file
++# registered under, the within-session merge, and the "(eval at ...)"
++# shape entry for a file-less eval. The counters here come straight from
++# Opal.coverage_register, the seam instrumented files call.
++describe 'Coverage eval mode' do
++  it 'answers the keyword start form as {lines: ...} hashes' do
++    Coverage.start(lines: true, eval: true)
++    `Opal.coverage_register('/cov_eval_spec/a.rb', 3, [1, 3])`
++    result = Coverage.result
++    result['/cov_eval_spec/a.rb'].should == { lines: [0, nil, 0] }
++  end
++
++  it 'folds the file argument onto the registered path' do
++    Coverage.start(lines: true, eval: true)
++    `Opal.coverage_register('/cov_eval_spec/b.rb', 3, [1])`
++    opts = {}
++    Coverage.eval_coverage("2\n3\n", '/cov_eval_spec/b', 2, opts)
++    opts[:coverage].should == true
++    opts[:coverage_path].should == '/cov_eval_spec/b.rb'
++    Coverage.result
++  end
++
++  it 'merges a re-registered path within the session' do
++    Coverage.start(lines: true, eval: true)
++    `Opal.coverage_register('/cov_eval_spec/c.rb', 5, [1, 5])`
++    `Opal.coverage_register('/cov_eval_spec/c.rb', 7, [6, 7])`
++    result = Coverage.result
++    result['/cov_eval_spec/c.rb'].should == { lines: [0, nil, nil, nil, 0, 0, 0] }
++  end
++
++  it 'pads the source to the line argument' do
++    Coverage.start(lines: true, eval: true)
++    opts = {}
++    source = Coverage.eval_coverage("x\n", '/cov_eval_spec/d.rb', 4, opts)
++    source.lines.size.should == 4
++    source.should == "\n\n\nx\n"
++    Coverage.result
++  end
++
++  it 'registers a file-less eval as an uncounted (eval at ...) entry' do
++    Coverage.start(lines: true, eval: true)
++    opts = {}
++    Coverage.eval_coverage("1\n2\n", nil, nil, opts, 1)
++    opts.key?(:coverage).should == false
++    result = Coverage.result
++    key = result.keys.find { |k| k.start_with?('(eval at ') }
++    key.should be_kind_of String
++    key.to_s.should include 'coverage/eval_spec.rb:'
++    result[key].should == { lines: [nil, nil] }
++  end
++
++  it 'answers plain arrays in the bare start form' do
++    Coverage.start
++    `Opal.coverage_register('/cov_eval_spec/e.rb', 2, [1, 2])`
++    result = Coverage.result
++    result['/cov_eval_spec/e.rb'].should == [0, 0]
++  end
++
++  it 'supports the eval mode' do
++    Coverage.supported?(:eval).should == true
++  end
++end
+diff --git a/stdlib/coverage.rb b/stdlib/coverage.rb
+new file mode 100644
+index 000000000..7e5669c0f
+--- /dev/null
++++ b/stdlib/coverage.rb
+@@ -0,0 +1,146 @@
++# backtick_javascript: true
++# The Coverage module: which lines of the files that run while coverage is
++# started get executed, and how often. It is the Ruby front-end of the
++# compiler's `coverage` option - lib/opal/compiler/transforms/coverage.mjs
++# counts the lines, opal/runtime/coverage.js keeps the registry this module
++# reads.
++#
++# Counting is decided at compile time: Coverage.start switches it on for
++# everything the platform loaders compile from there on
++# (Opal.coverage.compile_enabled), so a file required *before* the start is
++# not tracked (as in CRuby, the file that starts coverage is not tracked
++# either; files loaded before the start and executed later are not tracked
++# here, where CRuby would track them).
++#
++# Only line coverage and its eval: true switch exist: Coverage.supported?
++# answers false for :branches, :methods, :one_line and :diary, and asking
++# start for one of those raises.
++module ::Coverage
++  # The modes CRuby knows but this build does not measure.
++  UNSUPPORTED_MODES = [:branches, :methods, :one_line, :diary].freeze
++
++  class << self
++    # Starts measuring lines. The arguments (symbols, or arrays of them)
++    # and the keyword arguments name what to measure; lines and the eval:
++    # switch are supported, and starting twice raises. As in CRuby, the
++    # keyword form switches the result over: its values are {lines: [...]}
++    # hashes where the bare form answers the arrays.
++    def start(*args, **kwargs)
++      raise 'coverage measurement is already setup' if running?
++
++      modes = []
++      for arg in args
++        arg.is_a?(Array) ? modes.concat(arg) : modes.push(arg)
++      end
++      kwargs.each { |mode, on| modes.push(mode) if on }
++
++      for mode in modes
++        next if mode == :lines || mode == :eval
++        if UNSUPPORTED_MODES.include?(mode)
++          raise ArgumentError, "coverage measurement for #{mode} is not supported"
++        end
++        raise ArgumentError, "unexpected mode #{mode.inspect}"
++      end
++
++      `Opal.coverage_start(#{kwargs[:eval] ? true : false}, #{!kwargs.empty?})`
++      nil
++    end
++
++    # Stops measuring and answers the counts: file path -> an array with
++    # one entry per line of the file, nil for a line that holds no
++    # statement and the number of executions for one that does (that array
++    # wrapped in a {lines: ...} Hash in the keyword start form).
++    # merge: true adds the counts to the previous result instead.
++    def result(merge: nil)
++      out = peek_result(merge: merge)
++      `Opal.coverage_stop()`
++      @last_result = out
++      out
++    end
++
++    # The same counts without stopping the measurement.
++    def peek_result(merge: nil)
++      raise 'coverage measurement is not enabled' unless running?
++
++      hash_form = `Opal.coverage.hash_form`
++      out = {}
++      `Opal.coverage.session.files`.each do |path|
++        entry = `Opal.coverage.counters[#{path}]`
++        counts = Array.new(`entry.total`)
++        `entry.lines`.each do |line|
++          counts[line - 1] = `entry.hits[#{line}]`
++        end
++        out[path] = hash_form ? { lines: counts } : counts
++      end
++      merge && @last_result ? merge_results(@last_result, out) : out
++    end
++
++    # True while a measurement is running.
++    def running?
++      `Opal.coverage.session !== null`
++    end
++
++    # The eval bridges' seam (Kernel#eval, Module#module_eval,
++    # BasicObject#instance_eval - the paths behind the compiler's eval
++    # special forms), called while a session started with the eval: mode
++    # runs. All the semantics live in opal/runtime/coverage.js's
++    # coverage_eval_opts; this only names the call site for a file-less
++    # eval, which the special forms know at compile time but these runtime
++    # paths must read from the caller. Answers the (possibly padded)
++    # string; options is updated in place. backtrace counts the caller's
++    # frame: 2 behind the bridge methods, 1 for a direct call.
++    def eval_coverage(string, file, lineno, options, backtrace = 2)
++      return string unless `Opal.coverage_eval_on()`
++
++      key = "(eval)"
++      key_line = 0
++      if file.nil?
++        frame = caller(backtrace, 1)&.first
++        m = frame&.match(/\A(.*?):(\d+)(?::\d+)?:/)
++        key = m[1] if m
++        key_line = m[2].to_i if m
++      end
++      `Opal.coverage_apply_eval_opts(#{options}, #{string}, #{file}, #{lineno}, #{key}, #{key_line})`
++    end
++
++    # Line coverage and the eval: switch are what this Opal build measures.
++    # (Unlike CRuby, Opal makes no difference between a Symbol and a String,
++    # so a String argument is answered too.)
++    def supported?(feature)
++      feature == :lines || feature == :eval
++    end
++
++    private
++
++    # CRuby's merge: elementwise sums of two results, nil where only one
++    # side tracks the line. Values are arrays, or {lines: [...]} hashes in
++    # the keyword start form.
++    def merge_results(previous, current)
++      out = {}
++      for path in (previous.keys | current.keys)
++        a = previous[path]
++        b = current[path]
++        if a.nil?
++          out[path] = b
++        elsif b.nil?
++          out[path] = a
++        elsif Hash === a
++          out[path] = { lines: merge_lines(a[:lines], b[:lines]) }
++        else
++          out[path] = merge_lines(a, b)
++        end
++      end
++      out
++    end
++
++    def merge_lines(a, b)
++      merged = Array.new(b.length)
++      b.each_index do |i|
++        x = a[i]
++        y = b[i]
++        merged[i] = x.nil? ? y : (y.nil? ? x : x + y)
++      end
++      merged
++    end
++  end
++end
+diff --git a/tasks/coverage.mjs b/tasks/coverage.mjs
+new file mode 100644
+index 000000000..0af0a4f27
+--- /dev/null
++++ b/tasks/coverage.mjs
+@@ -0,0 +1,283 @@
++#!/usr/bin/env node
++// Line coverage of the measured tree, read from the dumps an instrumented
++// test run leaves behind (opal/runtime/coverage.js writes one
++// dump-<pid>.json per process when --coverage runs with
++// OPAL_COVERAGE_OUTPUT set; tasks/test.mjs --coverage arranges both).
++//
++//   npm run coverage                # only the current checkout
++//   npm run coverage -- <ref>       # compared with <ref>
++//   GIT_BASE_REF=master npm run coverage   # the CI form
++//
++// The suites run on Node.js (mspec_opal, mspec_ruby, minitest_cruby,
++// minitest_node) with one pinned seed, so a comparison sees the same
++// example order and selection on both sides. With a ref given, the
++// suites run again with that ref checked out (a clean working tree is
++// required, as with tasks/codesize.mjs). Percentages are covered lines /
++// registered statement lines, per group; the measured groups' percentages
++// may not go down: any drop fails the run, and a group the ref had is a
++// failure when it is gone. The spec/test/examples/benchmark groups run and
++// are reported, but never gate: they are the measuring stick, not the
++// measured. The machine-readable result is tmp/coverage/<label>/report.json.
++import { execSync, spawnSync } from "node:child_process";
++import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { join } from "node:path";
++import { pathToFileURL } from "node:url";
++import { ROOT } from "./testing/common.mjs";
++
++const COVERAGE = join(ROOT, "tmp", "coverage");
++
++// The suites the drill-driven test matrix can run instrumented; the
++// spec/lib/* node-test suites spawn exes and land with the coverage-built
++// exes (COVERAGE.md phase 6).
++const SUITES = ["mspec_opal", "mspec_ruby", "minitest_cruby", "minitest_node"];
++
++// One seed for both sides of a comparison: the selection and example order
++// must match, or the percentages drift.
++const SEED = process.env.RANDOM_SEED || "4242";
++
++// The gate holds for the measured groups; the rest is reported for
++// context. Prefixes match repository-relative paths, first match wins.
++const GROUPS = [
++  { name: "corelib", prefix: "opal/corelib/", gate: true },
++  { name: "runtime", prefix: "opal/runtime/", gate: true },
++  { name: "stdlib", prefix: "stdlib/", gate: true },
++  { name: "lib", prefix: "lib/", gate: true },
++  { name: "spec", prefix: "spec/", gate: false },
++  { name: "test", prefix: "test/", gate: false },
++  { name: "examples", prefix: "examples/", gate: false },
++  { name: "benchmark", prefix: "benchmark/", gate: false },
++];
++
++const failures = [];
++
++// Merge every dump of one run side: one file can be executed by several
++// processes (mspec spawns probes through RUBY_EXE), and one process can
++// register it once, so the merge sums hit counts per line and unions the
++// registered-line sets.
++export function mergeDumps(dir) {
++  const merged = new Map();
++  let dumps = 0;
++  for (const name of existsSync(dir) ? readdirSync(dir) : []) {
++    if (!name.endsWith(".json")) continue;
++    const data = JSON.parse(readFileSync(join(dir, name), "utf8"));
++    dumps += 1;
++    for (const [path, entry] of Object.entries(data)) {
++      const rel = path.startsWith(ROOT + "/") ? path.slice(ROOT.length + 1) : path;
++      let file = merged.get(rel);
++      if (!file) merged.set(rel, file = { lines: new Set(), hits: new Map() });
++      for (const line of entry.lines) file.lines.add(line);
++      for (let line = 0; line < entry.hits.length; line++) {
++        if (entry.hits[line] > 0) file.hits.set(line, (file.hits.get(line) ?? 0) + entry.hits[line]);
++      }
++    }
++  }
++  const files = new Map();
++  for (const [rel, file] of merged) {
++    let covered = 0;
++    for (const line of file.lines) if ((file.hits.get(line) ?? 0) > 0) covered += 1;
++    files.set(rel, { covered, registered: file.lines.size });
++  }
++  return { dumps, files };
++}
++
++export function groupOf(rel) {
++  for (const group of GROUPS) if (rel.startsWith(group.prefix)) return group;
++  return { name: "other", prefix: null, gate: false };
++}
++
++// Per-group sums over the merged dumps.
++export function groupStats(merged) {
++  const groups = new Map();
++  for (const [rel, file] of merged.files) {
++    const group = groupOf(rel);
++    let stats = groups.get(group.name);
++    if (!stats) groups.set(group.name, stats = { covered: 0, registered: 0, gate: group.gate, files: new Map() });
++    stats.covered += file.covered;
++    stats.registered += file.registered;
++    stats.files.set(rel, file);
++  }
++  return { dumps: merged.dumps, groups };
++}
++
++const pct = (stats) => stats.registered > 0 ? (100 * stats.covered) / stats.registered : null;
++
++// The gate: no measured group may lose percentage against the ref, and a
++// group the ref covered must still be there. Percentages are pinned (same
++// seed, same selection), so there is no slack; if runs ever drift, raise
++// the constant - an env knob would gut the gate.
++const EPSILON = 0;
++
++export function compareStats(current, previous) {
++  const failures = [];
++  const regressions = [];
++  for (const [name, prev] of previous.groups) {
++    if (!prev.gate || prev.registered === 0) continue;
++    const cur = current.groups.get(name);
++    if (!cur || cur.registered === 0) {
++      failures.push(`${name}: the ref measured ${prev.registered} lines, this run measured none`);
++      continue;
++    }
++    const drop = pct(prev) - pct(cur);
++    if (drop > EPSILON) {
++      failures.push(`${name}: ${pct(prev).toFixed(2)}% -> ${pct(cur).toFixed(2)}% (-${drop.toFixed(2)} pp)`);
++      for (const [rel, file] of prev.files) {
++        const curFile = cur.files.get(rel);
++        if (!curFile || curFile.covered < file.covered) {
++          regressions.push({ group: name, rel, lost: file.covered - (curFile ? curFile.covered : 0) });
++        }
++      }
++    }
++  }
++  regressions.sort((a, b) => b.lost - a.lost);
++  return { failures, regressions: regressions.slice(0, 10) };
++}
++
++function line(name, current, previous) {
++  const cur = pct(current);
++  if (!previous) {
++    console.log(`${name.padStart(10)}: ${cur === null ? "      n/a" : `${cur.toFixed(2).padStart(7)}%`} (${current.covered}/${current.registered})`);
++    return;
++  }
++  const prev = pct(previous);
++  let tail;
++  if (cur === null || prev === null) tail = "";
++  else {
++    const change = cur - prev;
++    tail = `  (${change >= 0 ? "+" : ""}${change.toFixed(2)} pp)`;
++  }
++  console.log(`${name.padStart(10)}: ${prev === null ? "      n/a" : `${prev.toFixed(2).padStart(7)}%`} (${previous.covered}/${previous.registered}) -> ` +
++    `${cur === null ? "      n/a" : `${cur.toFixed(2).padStart(7)}%`} (${current.covered}/${current.registered})${tail}`);
++}
++
++function printTable(current, previous) {
++  for (const { name } of GROUPS) {
++    if (!current.groups.has(name) && !(previous && previous.groups.has(name))) continue;
++    line(name, current.groups.get(name) ?? { covered: 0, registered: 0 }, previous && previous.groups.get(name));
++  }
++  if (current.groups.has("other")) {
++    line("other", current.groups.get("other"), previous && previous.groups.get("other"));
++  }
++}
++
++function writeReport(label, stats) {
++  const out = { label, seed: SEED, groups: {}, files: {} };
++  for (const [name, group] of stats.groups) {
++    out.groups[name] = { covered: group.covered, registered: group.registered, gate: group.gate };
++    for (const [rel, file] of group.files) out.files[rel] = file;
++  }
++  writeFileSync(join(COVERAGE, label, "report.json"), JSON.stringify(out, null, 1) + "\n");
++}
++
++// Runs the instrumented suites into tmp/coverage/<label>/ and merges the
++// dumps. The suite drivers (tasks/testing/{mspec,minitest}.mjs) turn
++// COVERAGE/OPAL_COVERAGE_OUTPUT from the environment into --coverage.
++async function measure(label) {
++  const dir = join(COVERAGE, label);
++  rmSync(dir, { recursive: true, force: true });
++  mkdirSync(dir, { recursive: true });
++  console.log(`\n* Running ${SUITES.join(", ")} with coverage (seed ${SEED})...`);
++  const status = spawnSync(process.execPath, [join(ROOT, "tasks", "test.mjs"), "--coverage", ...SUITES], {
++    cwd: ROOT,
++    stdio: "inherit",
++    env: { ...process.env, OPAL_COVERAGE_OUTPUT: dir, RANDOM_SEED: SEED },
++  }).status;
++  if (status !== 0) throw new Error(`the coverage suite run failed (exit ${status})`);
++  const stats = groupStats(mergeDumps(dir));
++  if (stats.dumps === 0) throw new Error(`no coverage dumps landed in ${dir}`);
++  console.log(`(merged ${stats.dumps} dump files)`);
++  writeReport(label, stats);
++  return stats;
++}
++
++function resolveRef(ref) {
++  for (const candidate of [ref, `origin/${ref}`]) {
++    if (spawnSync("git", ["rev-parse", "--verify", "-q", candidate], { cwd: ROOT }).status === 0) return candidate;
++  }
++  return null;
++}
++
++const sh = (cmd) => execSync(cmd, { cwd: ROOT, stdio: "inherit" });
++
++// A ref predating the compiler's coverage support, or the test task's
++// OPAL_COVERAGE_OUTPUT seam, cannot be measured - probed without a
++// checkout. CI (asking through GIT_BASE_REF) gets a warning, an explicit
++// ref an error.
++function refCanMeasureCoverage(ref) {
++  const probe = (args) => spawnSync("git", args, { cwd: ROOT }).status === 0;
++  if (!probe(["cat-file", "-e", `${ref}:lib/opal/compiler/transforms/coverage.mjs`])) return false;
++  const out = spawnSync("git", ["show", `${ref}:tasks/test.mjs`], { cwd: ROOT, encoding: "utf8" }).stdout;
++  return !!out && out.includes("OPAL_COVERAGE_OUTPUT");
++}
++
++async function compare(requested, explicit) {
++  const ref = resolveRef(requested);
++  if (!ref) {
++    console.log(`The ref ${requested} is not available in this checkout (fetch the history,`);
++    console.log("for example with fetch-depth 0).");
++    return 1;
++  }
++  if (execSync("git status --porcelain --untracked-files=no", { cwd: ROOT, encoding: "utf8" }).trim()) {
++    console.log("A comparison checks the working tree out to the ref: commit or stash your changes first.");
++    return 1;
++  }
++
++  // Probed without a checkout first: a ref predating the feature gets
++  // answered before either side pays for a suite run.
++  if (!refCanMeasureCoverage(ref)) {
++    console.log(`\nThe ref ${ref} predates the coverage measurement task - its suite cannot be measured.`);
++    return explicit ? 1 : 0;
++  }
++
++  const thisRef = execSync("git describe --tags --always", { cwd: ROOT, encoding: "utf8" }).trim();
++
++  // Where we started, to check back out at the end: `git checkout -` is
++  // not safe here - after the detach below it restores the *last branch
++  // switched from*, which is not where we were when HEAD was detached or
++  // the repo had other checkouts since.
++  const startBranch = spawnSync("git", ["symbolic-ref", "-q", "--short", "HEAD"], { cwd: ROOT, encoding: "utf8" }).stdout.trim();
++  const startPosition = startBranch || execSync("git rev-parse HEAD", { cwd: ROOT, encoding: "utf8" }).trim();
++
++  const current = await measure("current");
++
++  let previous;
++  sh(`git checkout --recurse-submodules ${ref}`);
++  try {
++    previous = await measure("previous");
++  } finally {
++    sh(`git checkout --recurse-submodules ${startPosition}`);
++  }
++
++  console.log("\n=== Summary ===");
++  console.log(`Coverage of (previous) ${ref} vs (current) ${thisRef}:\n`);
++  printTable(current, previous);
++
++  const gate = compareStats(current, previous);
++  failures.push(...gate.failures);
++  if (failures.length) {
++    console.log("\n--- Failures ---");
++    for (const f of failures) console.log(` - ${f}`);
++    if (gate.regressions.length) {
++      console.log("\nMost-covered-line losses in the failed groups (covered lines lost):");
++      for (const r of gate.regressions) console.log(` - ${r.group}: ${r.rel} (-${r.lost})`);
++    }
++    console.log("\nThis run failed - coverage did not hold against the ref.");
++    console.log("The CI matrix gates on this task, so it fails the build there; a line that");
++    console.log("stopped being covered is a removed or filtered spec, or deleted code: worth");
++    console.log("checking with a pull request reviewer.");
++    return 1;
++  }
++  return 0;
++}
++
++async function current() {
++  const stats = await measure("current");
++  console.log("\n=== Summary ===");
++  printTable(stats, null);
++  return 0;
++}
++
++if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
++  const explicit = process.argv.slice(2).find((a) => !a.startsWith("-"));
++  const requested = explicit || process.env.GIT_BASE_REF;
++  process.exitCode = requested ? await compare(requested, !!explicit) : await current();
++}
+diff --git a/test/opal/test_coverage_eval.rb b/test/opal/test_coverage_eval.rb
+new file mode 100644
+index 000000000..2302285e0
+--- /dev/null
++++ b/test/opal/test_coverage_eval.rb
+@@ -0,0 +1,36 @@
++# frozen_string_literal: false
++# The eval bridges (Module#module_eval, BasicObject#instance_eval,
++# Kernel#eval) with the eval: coverage mode. The compiler's eval special
++# forms compile plain-shape calls themselves and never reach these methods
++# - send-shape calls do - and the mode's session instruments the string at
++# its runtime compile, so this test measures itself even in a run whose
++# program was not built with --coverage.
++require "test/unit"
++require "coverage"
++
++class TestCoverageEval < Test::Unit::TestCase
++  def test_eval_bridges_measure_the_string
++    Coverage.start(lines: true, eval: true)
++    mod = Module.new
++    mod.send(:module_eval, "attr_reader :zz\n", "cov_eval_module.rb", 2)
++    obj = Object.new
++    obj.send(:instance_eval, "def zz; 1 + 1; end\n", "cov_eval_object.rb", 1)
++    eval("1 + 1\n", binding, "cov_eval_kernel.rb", 1)
++    result = Coverage.result
++
++    # The line argument pads the snippet, and the keyword start form
++    # answers {lines: ...} hashes.
++    assert_equal({lines: [nil, 1]}, result["cov_eval_module.rb"])
++    assert_equal({lines: [1]}, result["cov_eval_object.rb"])
++    assert_equal({lines: [1]}, result["cov_eval_kernel.rb"])
++    assert_equal(2, obj.zz)
++  end
++
++  def test_eval_bridges_leave_the_string_alone_without_the_mode
++    Coverage.start(lines: true)
++    mod = Module.new
++    mod.send(:module_eval, "attr_reader :yy\n", "cov_eval_off.rb", 1)
++    result = Coverage.result
++    assert_nil(result["cov_eval_off.rb"])
++  end
++end

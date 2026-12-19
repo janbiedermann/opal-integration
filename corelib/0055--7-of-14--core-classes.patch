@@ -1,0 +1,3285 @@
+# opal-integration corelib/core-classes - part 7 of 14
+# apply with: git apply --index <patch>
+
+diff --git a/opal/corelib/object_space.rb b/opal/corelib/object_space.rb
+index 95e5c7bc7..68f82624d 100644
+--- a/opal/corelib/object_space.rb
++++ b/opal/corelib/object_space.rb
+@@ -1,37 +1,59 @@
+ # backtick_javascript: true
+-# helpers: respond_to, truthy
++# helpers: respond_to, truthy, raise, yield1, deny_frozen_access, coerce_to_or_raise, is_a, gvars, kernel
+ 
+ module ::ObjectSpace
+   module_function
+ 
+   %x{
+-    var callers = {}, registry, add_caller, delete_callers;
+-    if (typeof FinalizationRegistry === "function") {
+-      registry = new FinalizationRegistry(function(id) {
+-        if (typeof callers[id] !== "undefined") {
+-          for (var i = 0; i < callers[id].length; i++) {
+-            #{`callers[id][i]`.call(`id`)};
++    // (CRuby's finalizer table holds the target objects strongly until the
++    // VM exits, and its shutdown step runs every remaining finalizer - even
++    // finalizers defined by a running finalizer join that sweep. A JS
++    // FinalizationRegistry cannot offer that (its callback may never run),
++    // so the emulation is: entries stay registered, and the exit paths
++    // (misc.rb's run_end_procs_and_exit and await.rb's Kernel#exit) call
++    // Opal.run_finalizers after the at_exit blocks, as CRuby does.)
++    var callers = {}, finalizer_entries = [];
++
++    function add_caller(id, value) {
++      callers[id] = callers[id] || [];
++      callers[id].push(value);
++    }
++    function delete_callers(id) {
++      delete callers[id];
++    }
++
++    Opal.run_finalizers = function () {
++      if (Opal.finalizers_ran) return;
++      Opal.finalizers_ran = true;
++      var i = 0;
++      while (i < finalizer_entries.length) {
++        var entry = finalizer_entries[i++];
++        var list = callers[entry.id];
++        if (list === undefined) continue; // undefined by undefine_finalizer
++        for (var j = 0; j < list.length; j++) {
++          try {
++            list[j]['$call'](entry.id);
++          } catch (e) {
++            // (CRuby reports the dying finalizer - even the SystemExit of an
++            // exit called inside one - and carries on with the sweep)
++            if ($gvars.VERBOSE !== nil && $gvars.VERBOSE !== undefined) {
++              var msg = "warning: Exception in finalizer " + list[j].$inspect();
++              if (typeof process === "object" && process.stderr) {
++                process.stderr.write(String(msg.valueOf()) + "\n");
++                try {
++                  process.stderr.write(
++                    String(e.$message().valueOf()) + " (" + e.$class().$to_s() + ")\n");
++                } catch (e2) {}
++              } else {
++                $Kernel.$warn(msg);
++              }
++            }
+           }
+-          delete callers[id];
+         }
+-      });
+-      add_caller = function(id, value) {
+-        callers[id] = callers[id] || [];
+-        callers[id].push(value);
+-      }
+-      delete_callers = function(id) {
+-        delete callers[id];
+       }
+-    }
+-    else {
+-      // A weak polyfill for FinalizationRegistry
+-      registry = {
+-        register: function(){},
+-        unregister: function(){}
+-      };
+-      add_caller = function(){};
+-      delete_callers = function(){};
+-    }
++      finalizer_entries.length = 0;
++      callers = {};
++    };
+   }
+ 
+   def define_finalizer(obj, aproc = undefined, &block)
+@@ -41,64 +63,314 @@ module ::ObjectSpace
+       if (!$respond_to(aproc, '$call')) {
+         #{::Kernel.raise ::ArgumentError, "Wrong type argument #{aproc.class} (should be callable)"};
+       }
+-      var id = #{obj.__id__};
+-      add_caller(id, aproc);
+-      try {
+-        registry.register(obj, id, obj);
+-      }
+-      catch (e) {
+-        delete_callers(id);
++      // (CRuby refuses finalizers on immediates: Integer, nil, true, false)
++      if (obj.$$is_number || obj === nil || obj === true || obj === false) {
+         #{::Kernel.raise ::ArgumentError, "cannot define finalizer for #{obj.class}"};
+       }
++      // (CRuby warns when a bound-method finalizer would keep the target
++      // alive through its receiver; a proc's closure is opaque in JS -
++      // the capture-time self is never stamped on the function - and
++      // Method objects hold @receiver as a plain JS property)
++      if (aproc.receiver === obj)
++        #{::Kernel.warn "warning: finalizer references object to be finalized"};
++      var id = #{obj.__id__};
++      // (CRuby registers one finalizer per callable: Proc#== is the original
++      // body's identity, so a p.dup pair dedupes and the answer carries the
++      // stored callable)
++      var list = callers[id];
++      if (list) {
++        for (var i = 0; i < list.length; i++) {
++          if (list[i]['$=='](aproc)) return [0, list[i]];
++        }
++      } else {
++        // (the table holds the object strongly until exit, as CRuby's does)
++        finalizer_entries.push({ obj: obj, id: id });
++      }
++      add_caller(id, aproc);
+       return [0, aproc];
+     }
+   end
+ 
+   def undefine_finalizer(obj)
+     %x{
++      // (CRuby's undefine_finalizer is a modification: it raises on a frozen
++      // object and leaves that object's finalizers in place)
++      $deny_frozen_access(obj);
+       var id = #{obj.__id__};
+-      registry.unregister(obj);
+       delete_callers(id);
+       return obj;
+     }
+   end
+ 
++  # CRuby's garbage_collect starts a GC and answers nil; the keywords and the
++  # block are accepted and otherwise ignored (node offers no GC handle).
++  def garbage_collect(full_marking: false, **kwargs, &block)
++    nil
++  end
++
++  # each_object(klass) walks the live objects of klass and its descendants:
++  # the instances the runtime created through Class#allocate (tracked in
++  # per-class WeakRef lists) and, when klass is Class or Module, the classes
++  # and modules themselves (boot.js remembers every allocation weakly). With
++  # no argument it answers every such object. CRuby's walk also covers
++  # literal-backed values (Strings, Arrays, ...), which Opal cannot see.
++  def each_object(klass = nil, &block)
++    return enum_for(:each_object, klass) unless block_given?
++    %x{
++      var objs = [];
++      function collect(k) {
++        var ls = k.$$live;
++        if (ls) for (var i = 0; i < ls.length; i++) {
++          var o = ls[i].deref();
++          if (o !== undefined) objs.push(o);
++        }
++        var subs = k.$$subclasses || [];
++        for (var j = 0; j < subs.length; j++) {
++          var sub = subs[j].deref();
++          if (sub !== undefined) collect(sub);
++        }
++      }
++      // (Opal.all_modules grows as classes and hidden metaclasses are
++      // created - an is_a? check inside the walk's own block materializes
++      // virtual metaclasses - so every loop snapshots its length; CRuby's
++      // heap walk never yields those either.)
++      if (klass === nil || klass === undefined) {
++        var ms = Opal.all_modules, nms = ms.length;
++        for (var a = 0; a < nms; a++) {
++          var k0 = ms[a].deref();
++          if (k0 === undefined || k0.$$hidden_meta) continue;
++          objs.push(k0);
++          var ls0 = k0.$$live;
++          if (ls0) for (var b = 0; b < ls0.length; b++) {
++            var o0 = ls0[b].deref();
++            if (o0 !== undefined) objs.push(o0);
++          }
++        }
++      } else if (klass === Opal.Class) {
++        var ms2 = Opal.all_modules, n2 = ms2.length;
++        for (var d = 0; d < n2; d++) {
++          var k2 = ms2[d].deref();
++          if (k2 !== undefined && k2.$$is_class && !k2.$$hidden_meta) objs.push(k2);
++        }
++      } else if (klass === Opal.Module) {
++        var ms3 = Opal.all_modules, n3 = ms3.length;
++        for (var e = 0; e < n3; e++) {
++          var m3 = ms3[e].deref();
++          if (m3 !== undefined && !m3.$$hidden_meta) objs.push(m3);
++        }
++      } else if (klass.$$is_singleton) {
++        // (CRuby's walk for a singleton class answers the objects whose own
++        // (virtual) singleton chain reaches it: the class it is attached to,
++        // that class's descendants, and the singleton classes of instances
++        // of those. Opal.is_a models exactly that chain through
++        // get_singleton_class. The list length is snapshotted: is_a creates
++        // hidden virtual metaclasses as it walks, and CRuby does not yield
++        // those.)
++        var ms4 = Opal.all_modules;
++        var n0 = ms4.length;
++        for (var f = 0; f < n0; f++) {
++          var k4 = ms4[f].deref();
++          if (k4 !== undefined && !k4.$$hidden_meta && $is_a(k4, klass)) objs.push(k4);
++        }
++        var n1 = ms4.length;
++        for (var g = 0; g < n1; g++) {
++          var k5 = ms4[g].deref();
++          if (k5 === undefined) continue;
++          var ls5 = k5.$$live;
++          if (!ls5) continue;
++          for (var h = 0; h < ls5.length; h++) {
++            var o5 = ls5[h].deref();
++            if (o5 !== undefined && $is_a(o5, klass)) objs.push(o5);
++          }
++        }
++      } else {
++        collect(klass);
++      }
++      var count = 0;
++      for (var n = 0; n < objs.length; n++) {
++        count++;
++        $yield1(block, objs[n]);
++      }
++      return count;
++    }
++  end
++
+   class self::WeakMap
+     include ::Enumerable
+ 
++    %x{
++      // (JS WeakMaps are opaque, so iteration keeps its own insertion-ordered
++      // entry list. Object keys/values ride in WeakRefs: CRuby drops a
++      // WeakMap entry when the key or the value is collected, and the walks
++      // below sweep the dead entries away. Primitives cannot be WeakRef'd -
++      // Opal Strings are primitives, and values are often numbers - so they
++      // are stored plainly and never sweep out.)
++      function wm_is_prim(x) {
++        return typeof x !== "object" || x === null;
++      }
++      function wm_sweep(entries) {
++        for (let i = entries.length - 1; i >= 0; i--) {
++          const e = entries[i];
++          if ((e.kr && e.kr.deref() === undefined) ||
++              (e.vr && e.vr.deref() === undefined))
++            entries.splice(i, 1);
++        }
++      }
++      function wm_find(entries, key) {
++        for (let i = 0; i < entries.length; i++) {
++          const e = entries[i];
++          if (e.kr) {
++            const k = e.kr.deref();
++            if (k !== undefined && k === key) return e;
++          } else if (e.k === key) return e;
++        }
++        return undefined;
++      }
++      function wm_key(e) { return e.kr ? e.kr.deref() : e.k; }
++      function wm_val(e) { return e.vr ? e.vr.deref() : e.v; }
++    }
++
+     def initialize
+-      @weak_map = `new WeakMap()`
+-      @primitive_map = {}
++      @entries = `[]`
+     end
+ 
+     def [](p1)
+       %x{
+-        if (typeof p1 !== "function" && typeof p1 !== "object") return #{@primitive_map[p1]};
+-        return #{@weak_map}.get(p1);
++        var e = wm_find(#{ @entries }, p1);
++        return e === undefined ? nil : wm_val(e);
+       }
+     end
+ 
+     def []=(p1, p2)
+       %x{
+-        if (typeof p1 !== "function" && typeof p1 !== "object") return #{@primitive_map[p1] = p2};
+-        return #{@weak_map}.set(p1, p2);
++        var entries = #{ @entries };
++        var e = wm_find(entries, p1);
++        if (e === undefined) {
++          e = {};
++          if (wm_is_prim(p1)) e.k = p1; else e.kr = new WeakRef(p1);
++          if (wm_is_prim(p2)) e.v = p2; else e.vr = new WeakRef(p2);
++          entries.push(e);
++        } else {
++          // key matches (same primitive or same object): replace the value,
++          // keeping the key's storage shape
++          if (wm_is_prim(p2)) { e.v = p2; e.vr = undefined; }
++          else { e.vr = new WeakRef(p2); e.v = undefined; }
++        }
++        return p2;
+       }
+     end
+ 
+     def include?(p1)
+       %x{
+-        if (typeof p1 !== "function" && typeof p1 !== "object") return #{@primitive_map.key? p1};
+-        return #{@weak_map}.has(p1);
++        return wm_find(#{ @entries }, p1) !== undefined;
++      }
++    end
++
++    def delete(p1, &block)
++      %x{
++        var entries = #{ @entries };
++        var e = wm_find(entries, p1);
++        if (e !== undefined) {
++          entries.splice(entries.indexOf(e), 1);
++          return wm_val(e);
++        }
++        if (block !== nil && block !== undefined) return $yield1(block, p1);
++        return nil;
++      }
++    end
++
++    def each(&block)
++      %x{
++        var entries = #{ @entries };
++        wm_sweep(entries);
++        if (block === nil || block === undefined) {
++          // (CRuby's C each: no block answers self when empty and raises
++          // LocalJumpError once there is anything to yield)
++          if (entries.length === 0) return self;
++          $raise(Opal.LocalJumpError, 'no block given');
++        }
++        for (let i = 0; i < entries.length; i++)
++          $yield1(block, [wm_key(entries[i]), wm_val(entries[i])]);
++        return self;
++      }
++    end
++
++    def each_key(&block)
++      %x{
++        var entries = #{ @entries };
++        wm_sweep(entries);
++        if (block === nil || block === undefined) {
++          if (entries.length === 0) return self;
++          $raise(Opal.LocalJumpError, 'no block given');
++        }
++        for (let i = 0; i < entries.length; i++)
++          $yield1(block, wm_key(entries[i]));
++        return self;
++      }
++    end
++
++    def each_value(&block)
++      %x{
++        var entries = #{ @entries };
++        wm_sweep(entries);
++        if (block === nil || block === undefined) {
++          if (entries.length === 0) return self;
++          $raise(Opal.LocalJumpError, 'no block given');
++        }
++        for (let i = 0; i < entries.length; i++)
++          $yield1(block, wm_val(entries[i]));
++        return self;
++      }
++    end
++
++    def keys
++      %x{
++        var entries = #{ @entries };
++        wm_sweep(entries);
++        var out = [];
++        for (let i = 0; i < entries.length; i++) out.push(wm_key(entries[i]));
++        return out;
+       }
+     end
+ 
+-    %i[each each_key each_value each_pair keys values size length].each do |i|
+-      define_method i do |*|
+-        ::Kernel.raise ::NotImplementedError, "##{i} can't be implemented on top of JS interfaces"
+-      end
++    def values
++      %x{
++        var entries = #{ @entries };
++        wm_sweep(entries);
++        var out = [];
++        for (let i = 0; i < entries.length; i++) out.push(wm_val(entries[i]));
++        return out;
++      }
+     end
+ 
++    def size
++      %x{
++        var entries = #{ @entries };
++        wm_sweep(entries);
++        return entries.length;
++      }
++    end
++
++    # (CRuby's alias pairs: one method under two names, and Method#==
++    # compares the resolved body, so an alias keeps one body for both lookups)
++    alias length size
++    alias each_pair each
++
+     alias member? include?
+     alias key? include?
++
++    def inspect
++      %x{
++        var entries = #{ @entries };
++        wm_sweep(entries);
++        var pairs = [];
++        for (let i = 0; i < entries.length; i++) {
++          // (Opal.$inspect: the JS inspect function - Opal.inspect is the Ruby method)
++          pairs.push(Opal.$inspect(wm_key(entries[i])) + " => " + Opal.$inspect(wm_val(entries[i])));
++        }
++        var head = "#<ObjectSpace::WeakMap:0x" + #{__id__.to_s(16)};
++        return pairs.length ? head + ": " + pairs.join(", ") + ">" : head + ">";
++      }
++    end
+   end
+ end
+diff --git a/opal/corelib/pack_unpack/format_string_parser.rb b/opal/corelib/pack_unpack/format_string_parser.rb
+index 539b81a3b..97bffec4f 100644
+--- a/opal/corelib/pack_unpack/format_string_parser.rb
++++ b/opal/corelib/pack_unpack/format_string_parser.rb
+@@ -7,12 +7,14 @@ module ::PackUnpack
+       'C',
+       'S',
+       'L',
++      'I',
+       'Q',
+       'J',
+ 
+       'c',
+       's',
+       'l',
++      'i',
+       'q',
+       'j',
+ 
+@@ -21,6 +23,10 @@ module ::PackUnpack
+       'v',
+       'V',
+ 
++      // LEB128 (Ruby 4.1)
++      'R',
++      'r',
++
+       'U',
+       'w',
+ 
+@@ -62,17 +68,34 @@ module ::PackUnpack
+       '<'  // little endian
+     ];
+ 
+-    self.eachDirectiveAndCount = function(format, callback) {
++    // The byte width a '!' alignment modifier takes from a directive
++    // letter (Ruby 4.1's pack alignment: "x!i" pads to the i family's
++    // alignment). The l family answers its base width; the "l!" native
++    // size marker is a separate rule.
++    var alignWidths = {
++      'c': 1, 'C': 1,
++      's': 2, 'S': 2,
++      'i': 4, 'I': 4, 'l': 4, 'L': 4,
++      'q': 8, 'Q': 8, 'j': 8, 'J': 8,
++      'f': 4, 'F': 4, 'e': 4, 'E': 4,
++      'd': 8, 'D': 8, 'g': 8, 'G': 8
++    };
++
++    self.eachDirectiveAndCount = function(format, kind, callback) {
+       var currentDirective,
+           currentCount,
+           currentModifiers,
+-          countSpecified;
++          currentAlign,
++          countSpecified,
++          starSpecified;
+ 
+       function reset() {
+         currentDirective = null;
+         currentCount = 0;
+         currentModifiers = [];
++        currentAlign = null;
+         countSpecified = false;
++        starSpecified = false;
+       }
+ 
+       reset();
+@@ -89,49 +112,172 @@ module ::PackUnpack
+           #{::Kernel.raise ::ArgumentError, "'#{`currentModifiers[0]`}' allowed only after types sSiIlLqQjJ"}
+         }
+ 
+-        if (currentModifiers.indexOf('<') !== -1 && currentModifiers.indexOf('>') !== -1) {
++        // At most one endianness modifier: CRuby answers RangeError for
++        // '<>' and for '<<'/'>>' alike.
++        var bigEndian = false,
++            endiannessCount = 0;
++
++        for (var m = 0; m < currentModifiers.length; m++) {
++          if (currentModifiers[m] === '>' || currentModifiers[m] === '<') {
++            bigEndian = bigEndian || currentModifiers[m] === '>';
++            endiannessCount++;
++          }
++        }
++
++        if (endiannessCount > 1) {
+           #{::Kernel.raise ::RangeError, "Can't use both '<' and '>'"}
+         }
+ 
+         if (!countSpecified) {
+-          currentCount = 1;
++          // unpack '@' sits at byte zero unless told otherwise; pack '@'
++          // pads to one byte.
++          currentCount = kind === 'unpack' && currentDirective === '@' ? 0 : 1;
++        }
++
++        // '!' and '_' ask for the native size of the C type: on this
++        // platform only the long family differs from the base width
++        // (stdlib/rbconfig/sizeof declares long as 64 bit), so the marker
++        // widens l/L onto the q/Q keys and is a no-op for the other
++        // letters. Endianness composes with it: 'l!>' answers the 64-bit
++        // big-endian family (a single '<' needs no key, the engine reads
++        // little-endian by default).
++        var nativeMarker = currentModifiers.indexOf('!') !== -1 || currentModifiers.indexOf('_') !== -1;
++        var directive = currentDirective;
++
++        if (nativeMarker && (directive === 'l' || directive === 'L')) {
++          directive = directive === 'l' ? 'q' : 'Q';
+         }
+ 
+-        if (currentModifiers.indexOf('>') !== -1) {
+-          currentDirective = currentDirective + '>';
++        if (bigEndian) {
++          directive = directive + '>';
+         }
+ 
+-        callback(currentDirective, currentCount);
++        callback(directive, currentCount, currentAlign);
+ 
+         reset();
+       }
+ 
+-      for (var i = 0; i < format.length; i++) {
++      // The message spells the directive character and shows the whole
++      // format inspect-style, so a NUL byte between directives reads
++      // "unknown unpack directive '\x00' in 'q\0q'" as in CRuby.
++      function escapeForMessage(text) {
++        var out = '';
++
++        for (var i = 0; i < text.length; i++) {
++          var singleChar = text[i],
++              code = text.charCodeAt(i);
++
++          if (singleChar === '\\') out += '\\\\';
++          else if (code === 0) out += '\\0';
++          else if (code === 9) out += '\\t';
++          else if (code === 10) out += '\\n';
++          else if (code === 13) out += '\\r';
++          else if (code < 0x20 || code === 0x7f) out += '\\x' + code.toString(16).padStart(2, '0');
++          else if (singleChar === "'") out += "\\'";
++          else out += singleChar;
++        }
++
++        return out;
++      }
++
++      function messageChar(singleChar) {
++        var code = singleChar.charCodeAt(0);
++        if (code < 0x20 || code === 0x7f) return '\\x' + code.toString(16).padStart(2, '0');
++        return singleChar;
++      }
++
++      // CRuby scans the format as it executes it: spaces and '#'-comments
++      // sit between the directives, and every other character must *be* a
++      // directive (a NUL byte between directives answers "unknown ...
++      // directive '\0'", and the message shows the whole format string).
++      var i = 0, length = format.length;
++
++      while (i < length) {
+         var currentChar = format[i];
+ 
+-        if (directives.indexOf(currentChar) !== -1) {
+-          // Directive char always resets current state
+-          yieldAndReset();
+-          currentDirective = currentChar;
+-        } else if (currentDirective) {
+-          if (/\d/.test(currentChar)) {
++        if (currentChar === ' ' || (currentChar >= '\t' && currentChar <= '\r')) {
++          i++;
++          continue;
++        }
++
++        if (currentChar === '#') {
++          // a comment runs to the end of its line
++          while (i < length && format[i] !== '\n') i++;
++          continue;
++        }
++
++        if (directives.indexOf(currentChar) === -1 && !(currentChar === '^' && kind === 'unpack')) {
++          #{::Kernel.raise ::ArgumentError, "unknown #{`kind`} directive '#{`messageChar(currentChar)`}' in '#{`escapeForMessage(format)`}'"}
++        }
++
++        reset();
++        currentDirective = currentChar;
++
++        // The count and the modifiers follow the directive directly: the
++        // modifiers and the '*' count stop being legal once a count is
++        // specified, and digits stop at a '*' (CRuby then answers
++        // "unknown directive" for the character, as the format parser
++        // sees it at a directive position again).
++        while (++i < length) {
++          var nextChar = format[i];
++
++          // Ruby 4.1's alignment modifier: '!' after x or @ takes an
++          // alignment argument (a byte count, or a directive letter whose
++          // width it borrows) and ends the directive - anything after the
++          // alignment reads as a directive position again. Anywhere else
++          // '!' stays the old native-size marker, which the guard in
++          // yieldAndReset refuses outside the sSiIlLqQjJ family.
++          if (nextChar === '!' && (currentDirective === 'x' || currentDirective === '@') && countSpecified === false && currentModifiers.length === 0) {
++            i++;
++
++            if (i >= length) {
++              #{::Kernel.raise ::ArgumentError, 'missing alignment'};
++            }
++
++            var alignChar = format[i];
++
++            if (/\d/.test(alignChar)) {
++              // The digit scan leaves i on the character after the
++              // number - the next directive position (the outer loop
++              // never re-reads the character an inner break stopped on,
++              // so no i-- here unlike the count path).
++              currentAlign = 0;
++              while (i < length && /\d/.test(format[i])) {
++                currentAlign = currentAlign * 10 + parseInt(format[i], 10);
++                i++;
++              }
++              if (currentAlign === 0) {
++                #{::Kernel.raise ::RangeError, 'invalid alignment'};
++              }
++            } else if (alignWidths[alignChar] !== undefined) {
++              currentAlign = alignWidths[alignChar];
++              i++;
++            } else {
++              #{::Kernel.raise ::ArgumentError, "unknown alignment directive '#{`messageChar(alignChar)`}' in '#{`escapeForMessage(format)`}'"};
++            }
++
++            break;
++          }
++
++          if (/\d/.test(nextChar) && starSpecified === false) {
+             // Count can be represented as a sequence of digits
+-            currentCount = currentCount * 10 + parseInt(currentChar, 10);
++            currentCount = currentCount * 10 + parseInt(nextChar, 10);
+             countSpecified = true;
+-          } else if (currentChar === '*' && countSpecified === false) {
++          } else if (nextChar === '*' && countSpecified === false) {
+             // Count can be represented by a star character
+             currentCount = Infinity;
+             countSpecified = true;
+-          } else if (modifiers.indexOf(currentChar) !== -1 && countSpecified === false) {
++            starSpecified = true;
++          } else if (modifiers.indexOf(nextChar) !== -1 && countSpecified === false) {
+             // Directives can be specified only after directive and before count
+-            currentModifiers.push(currentChar);
++            currentModifiers.push(nextChar);
+           } else {
+-            yieldAndReset();
++            break;
+           }
+         }
+-      }
+ 
+-      yieldAndReset();
++        yieldAndReset();
++      }
+     }
+   }
+ end
+diff --git a/opal/corelib/pattern_matching.rb b/opal/corelib/pattern_matching.rb
+index dc5bda8ef..afab5500e 100644
+--- a/opal/corelib/pattern_matching.rb
++++ b/opal/corelib/pattern_matching.rb
+@@ -3,12 +3,45 @@ require 'corelib/pattern_matching/base'
+ # A "userland" implementation of pattern matching for Opal
+ 
+ class ::PatternMatching
++  class << self
++    # Why the last call didn't match (see #failure), for NoMatchingPatternError
++    attr_accessor :last_failure
++  end
++
+   def self.call(from, pattern)
+     pm = new(from, pattern)
++    ::PatternMatching.last_failure = nil
+     pm.match || (return nil)
+     pm.returns
+   end
+ 
++  # Raises NoMatchingPatternError for a value that didn't match: with the
++  # reason when there was a single pattern (`value => pattern`, case/in
++  # with one branch), as in CRuby, else with just the value.
++  def self.no_match(from, single = false)
++    message = from.inspect
++    if single
++      kind, *args = last_failure
++      case kind
++      when nil # the pattern matched, the guard didn't
++        message += ': guard clause does not return true'
++      when :eqq
++        message += ": #{args[0].inspect} === #{args[1].inspect} does not return true"
++      when :respond
++        message += ": #{args[0].inspect} does not respond to ##{args[1]}"
++      when :length
++        message += ": #{args[0].inspect} length mismatch (given #{args[0].length}, expected #{args[1]})"
++      when :find
++        message += ": #{args[0].inspect} does not match to find pattern"
++      when :rest
++        message += ": rest of #{args[0].inspect} is not empty"
++      when :key
++        ::Kernel.raise ::NoMatchingPatternKeyError.new("#{message}: key not found: #{args[0].inspect}", matchee: args[1], key: args[0])
++      end
++    end
++    ::Kernel.raise ::NoMatchingPatternError, message
++  end
++
+   def initialize(from, pattern)
+     @from, @pattern = from, pattern
+     @returns = []
+@@ -28,17 +61,17 @@ class ::PatternMatching
+         @returns << from
+         match(from, args[0])
+       when :lit # 3, 4, :a, (1..), ... (but also ^a)
+-        args[0] === from
++        args[0] === from || failure(:eqq, args[0], from)
+       when :any # a | b
+         args.any? { |arg| match(from, arg) }
+       when :all # Array(1) which works as Array & [1] (& doesn't exist though...)
+         args.all? { |arg| match(from, arg) }
+       when :array # [...]
+         fixed_size, array_size, array_match = *args
+-        return false unless from.respond_to? :deconstruct
++        return failure(:respond, from, :deconstruct) unless from.respond_to? :deconstruct
+         a = from.deconstruct
+-        return false if fixed_size && a.length != array_size
+-        return false if a.length < array_size
++        return failure(:length, a, array_size) if fixed_size && a.length != array_size
++        return failure(:length, a, "#{array_size}+") if a.length < array_size
+ 
+         skip_elems = 0
+         skip_rests = 0
+@@ -60,10 +93,10 @@ class ::PatternMatching
+         first, *find_match, last = *find_match
+         pattern_length = find_match.length
+ 
+-        return false unless from.respond_to? :deconstruct
++        return failure(:respond, from, :deconstruct) unless from.respond_to? :deconstruct
+         a = from.deconstruct
+         a_length = a.length
+-        return false if a_length < pattern_length
++        return failure(:length, a, "#{pattern_length}+") if a_length < pattern_length
+ 
+         # We will save the backup of returns, to be restored
+         # on each iteration to try again.
+@@ -78,7 +111,7 @@ class ::PatternMatching
+         # [A, B, c, d], [a, B, C, d], [a, b, C, D]
+         iterations = a_length - pattern_length + 1
+ 
+-        iterations.times.any? do |skip|
++        found = iterations.times.any? do |skip|
+           first_part = a[0, skip]
+           content = a[skip, pattern_length]
+           last_part = a[skip + pattern_length..-1]
+@@ -94,12 +127,13 @@ class ::PatternMatching
+ 
+           success
+         end
++        found || failure(:find, a)
+       when :hash # {...}
+         any_size, hash_match = *args
+ 
+         hash_match = hash_match.to_h
+ 
+-        return false unless from.respond_to? :deconstruct_keys
++        return failure(:respond, from, :deconstruct_keys) unless from.respond_to? :deconstruct_keys
+ 
+         if any_size && any_size != true # a => {a:, **other}
+           a = from.deconstruct_keys(nil) #          ^^^^^^^
+@@ -108,18 +142,27 @@ class ::PatternMatching
+         end
+ 
+         hash_match.all? do |k, v|
+-          return false unless a.key? k
++          return failure(:key, k, a) unless a.key? k
+           match(a[k], v)
+         end || (return false)
+ 
+         if any_size && any_size != true
+           match(a.except(*hash_match.keys), args[0])
+         elsif !any_size
+-          return false unless a.except(*hash_match.keys).empty?
++          rest = a.except(*hash_match.keys)
++          return failure(:rest, rest) unless rest.empty?
+         end
+ 
+         true
+       end
+     end
+   end
++
++  private
++
++  # Notes why the match failed (see .no_match); returns false.
++  def failure(*reason)
++    ::PatternMatching.last_failure = reason
++    false
++  end
+ end
+diff --git a/opal/corelib/pattern_matching/base.rb b/opal/corelib/pattern_matching/base.rb
+index a56c58ed0..eee163cbf 100644
+--- a/opal/corelib/pattern_matching/base.rb
++++ b/opal/corelib/pattern_matching/base.rb
+@@ -12,24 +12,19 @@ end
+ 
+ class ::Struct
+   alias deconstruct to_a
+-  # This function is specified in a very weird way...
+-  def deconstruct_keys(keys)
+-    return to_h if keys.nil?
+-    ::Kernel.raise ::TypeError, 'expected Array or nil' unless ::Array === keys
+-    return {} if keys.length > values.length
+-    out = {}
+-    keys.each do |key|
+-      should_break = case key
+-                     when ::Integer
+-                       values.length < key
+-                     when ::Symbol # Or String? Doesn't matter, we're in Opal.
+-                       !members.include?(key)
+-                     end
+-      break if should_break
+-      out[key] = self[key]
+-    end
+-    out
+-  end
++  # Struct#deconstruct_keys itself lives in corelib/struct.rb with the
++  # CRuby walk (pattern_matching/base.rb used to carry an approximation
++  # here, which loaded after corelib/struct.rb and overwrote it)
+ end
+ 
+ class ::NoMatchingPatternError < ::StandardError; end
++
++class ::NoMatchingPatternKeyError < ::NoMatchingPatternError
++  def initialize(message = nil, matchee: nil, key: nil)
++    @matchee = matchee
++    @key = key
++    super(message)
++  end
++
++  attr_reader :matchee, :key
++end
+diff --git a/opal/corelib/proc.rb b/opal/corelib/proc.rb
+index 1011cc70f..ad77b00b1 100644
+--- a/opal/corelib/proc.rb
++++ b/opal/corelib/proc.rb
+@@ -6,14 +6,65 @@ class ::Proc < `Function`
+   `Opal.prop(self.$$prototype, '$$is_proc', true)`
+   `Opal.prop(self.$$prototype, '$$is_lambda', false)`
+ 
+-  def self.new(&block)
++  def self.new(*args, &block)
+     unless block
+       ::Kernel.raise ::ArgumentError, 'tried to create a Proc object without a block'
+     end
+ 
+-    block
++    # the JS side reads the runtime registry for this class (Opal.Proc);
++    # a subclass calling .new takes the allocation path below
++    if `self === Opal.Proc`
++      `block.$$p = nil`
++      return block
++    end
++
++    # a Proc subclass: the instance must be a new callable of this class
++    # (CRuby allocates + initializes; the block is bound by .new itself -
++    # an initialize that does not 'super' still gets a callable instance),
++    # then initialize runs with the args and the block
++    %x{
++      var klass = self,
++          proc = $proc_copy(block, klass);
++      block.$$p = nil;
++      Opal.send(proc, 'initialize', args, block);
++      return proc;
++    }
+   end
+ 
++  # CRuby refuses to allocate a Proc: no allocator is defined (subclasses
++  # inherit that refusal).
++  def self.allocate
++    ::Kernel.raise ::TypeError, "allocator undefined for #{name}"
++  end
++
++  %x{
++    // one copy of a proc body: a wrapper delegating to the original block,
++    // stamped with the callable markers (lambda-ness, arity, parameters,
++    // scope and break/return tokens) and, for subclasses, with the class
++    // and the method-bearing prototype chain.
++    function $proc_copy(body, klass) {
++      var copy = function () {
++        return body.apply(this, arguments);
++      };
++      copy.$$original_proc = body;
++      copy.$$is_proc = true;
++      copy.$$is_lambda = !!body.$$is_lambda;
++      if (body.$$arity != null) { copy.$$arity = body.$$arity; }
++      if (body.$$parameters) { copy.$$parameters = body.$$parameters; }
++      if (body.$$source_location) { copy.$$source_location = body.$$source_location; }
++      if (body.$$s) { copy.$$s = body.$$s; }
++      if (body.$$brk) { copy.$$brk = body.$$brk; }
++      if (body.$$ret) { copy.$$ret = body.$$ret; }
++      // the wrapper takes 0 declared params; keep the body's arity visible
++      Object.defineProperty(copy, 'length', { value: body.length, configurable: true });
++      if (klass && klass !== Opal.Proc) {
++        copy.$$class = klass;
++        Object.setPrototypeOf(copy, klass.$$prototype);
++      }
++      return copy;
++    }
++  }
++
+   %x{
+     function $call_lambda(self, args) {
+       if (self.$$ret) {
+@@ -74,12 +125,89 @@ class ::Proc < `Function`
+     self
+   end
+ 
++  # Marks the proc as passing keywords on through a final *args hash (see
++  # Module#ruby2_keywords): the flag lives on the underlying body, shared
++  # through dup, and the shape check mirrors CRuby's warning for procs that
++  # take keywords, post arguments, or no splat. Opal's runtime keyword-flag
++  # semantics (the **kwsplat flag copy and the *splat copy-and-unflag) live
++  # in the call sites, independent of this marker.
++  def ruby2_keywords
++    body = `self.$$p == null || self.$$p === nil ? self : self.$$p`
++    params = `body.$$parameters`
++    if `params != undefined && !Opal.ruby2_keywords_shape(params)`
++      ::Kernel.warn "Skipping set of ruby2_keywords flag for proc (proc accepts keywords or post arguments or proc does not accept argument splat)"
++      return self
++    end
++    `body.$$is_ruby2_keywords = true`
++    self
++  end
++
+   def lambda?
+     # This method should tell the user if the proc tricks are unavailable,
+     # (see Proc#lambda? on ruby docs to find out more).
+     `!!self.$$is_lambda`
+   end
+ 
++  # Ruby 4.1: a copy of self that activates the given modules' refinements
++  # while its body runs (the method-missing seam Opal.refinement_lookup
++  # reaches them). A chained refined() keeps ONE wrapper over the original
++  # body with the accumulated modules, so the applied-last module wins;
++  # dup/clone keep the activation because they copy the wrapper, and a
++  # refined Proc cannot become a method body (the define_method guard).
++  # Symbol#to_proc/Method#to_proc procs have no Ruby block to refine (the
++  # $$refine_forbidden stamp those factories leave).
++  def refined(*mods)
++    if `self.$$refine_forbidden`
++      ::Kernel.raise ::ArgumentError, "can't apply refinements to a Proc without a Ruby block"
++    end
++    mods.each do |mod|
++      unless `mod.$$is_module && !mod.$$is_class`
++        ::Kernel.raise ::TypeError, "wrong argument type #{mod.class} (expected Module)"
++      end
++    end
++    %x{
++      if (mods.length === 0) return self;
++
++      var target = self.$$refined_target || self,
++          all = (self.$$refined_mods || []).concat(mods),
++          wrapper = function () {
++            Opal.refinement_stack.push(all);
++            try {
++              return target.apply(this, arguments);
++            } finally {
++              Opal.refinement_stack.pop();
++            }
++          };
++
++      wrapper.$$refined_mods = all;
++      wrapper.$$refined_target = target;
++      wrapper.$$is_proc = true;
++      wrapper.$$is_lambda = !!target.$$is_lambda;
++      // the call convention hands the block through the function's $$p
++      // slot: forward it to the body
++      Object.defineProperty(wrapper, '$$p', {
++        get: function () { return target.$$p; },
++        set: function (v) { target.$$p = v; },
++        configurable: true,
++      });
++      if (target.$$arity != null) { wrapper.$$arity = target.$$arity; }
++      if (target.$$parameters) { wrapper.$$parameters = target.$$parameters; }
++      if (target.$$source_location) { wrapper.$$source_location = target.$$source_location; }
++      if (target.$$s) { wrapper.$$s = target.$$s; }
++      if (target.$$brk) { wrapper.$$brk = target.$$brk; }
++      if (target.$$ret) { wrapper.$$ret = target.$$ret; }
++      // the wrapper takes 0 declared params; keep the body's arity visible
++      Object.defineProperty(wrapper, 'length', { value: target.length, configurable: true });
++      // deliberately NO $$original_proc: Proc#== answers the block identity,
++      // and a refined Proc is not equal to its source
++      if (target.$$class && target.$$class !== Opal.Proc) {
++        wrapper.$$class = target.$$class;
++        Object.setPrototypeOf(wrapper, target.$$class.$$prototype);
++      }
++      return wrapper;
++    }
++  end
++
+   def arity
+     %x{
+       if (self.$$is_curried) {
+@@ -110,7 +238,10 @@ class ::Proc < `Function`
+       if (self.$$is_curried) {
+         return #{[[:rest]]};
+       } else if (self.$$parameters) {
+-        if (lambda == null ? self.$$is_lambda : lambda) {
++        // an absent or nil lambda: reads the proc's own lambda-ness
++        // (Opal nil is a JS-truthy object, so === nil decides)
++        var is_lambda = (lambda === undefined || lambda === nil) ? self.$$is_lambda : lambda;
++        if (is_lambda) {
+           return self.$$parameters;
+         } else {
+           var result = [], i, length;
+@@ -120,7 +251,7 @@ class ::Proc < `Function`
+ 
+             if (parameter[0] === 'req') {
+               // required arguments always have name
+-              parameter = ['opt', parameter[1]];
++              parameter = parameter.length > 1 ? ['opt', parameter[1]] : ['opt'];
+             }
+ 
+             result.push(parameter);
+@@ -140,7 +271,7 @@ class ::Proc < `Function`
+         arity = self.length;
+       }
+       else {
+-        arity = #{::Opal.coerce_to!(arity, ::Integer, :to_int)};
++        arity = Opal.coerce_to_or_raise(arity, Opal.Integer, "to_int");
+         if (self.$$is_lambda && arity !== self.length) {
+           #{::Kernel.raise ::ArgumentError, "wrong number of arguments (#{`arity`} for #{`self.length`})"}
+         }
+@@ -160,8 +291,7 @@ class ::Proc < `Function`
+         }
+ 
+         result = function () {
+-          return curried.apply(null,
+-            args.concat($slice(arguments)));
++          return curried.apply(null, [...args, ...$slice(arguments)]);
+         }
+         result.$$is_lambda = self.$$is_lambda;
+         result.$$is_curried = true;
+@@ -175,23 +305,51 @@ class ::Proc < `Function`
+     }
+   end
+ 
+-  def dup
++  # CRuby's Proc#== is the *block* identity: dup/clone copies are equal to
++  # their original, two separate literals are not (the wrapper functions
++  # all delegate to the same original body, so compare through it).
++  def ==(other)
++    return false unless ::Proc === other
++
+     %x{
+-      var original_proc = self.$$original_proc || self,
+-          proc = function () {
+-            return original_proc.apply(this, arguments);
+-          };
++      return ((self.$$original_proc || self) ===
++              (other.$$original_proc || other));
++    }
++  end
+ 
+-      $each_ivar(self, function(prop) {
+-        proc[prop] = self[prop];
+-      });
++  alias eql? ==
+ 
+-      return proc;
+-    }
++  def dup
++    copy = `$proc_copy(self.$$original_proc || self, self.$$class)`
++    copy.copy_instance_variables(self)
++    copy.initialize_dup(self)
++    copy
+   end
+ 
++  def clone
++    copy = `$proc_copy(self.$$original_proc || self, self.$$class)`
++    copy.copy_instance_variables(self)
++    copy.copy_singleton_methods(self)
++    copy.initialize_clone(self)
++    copy.freeze if frozen?
++    copy
++  end
++
++  # CRuby 4 prints '#<Proc:0x<hex> file:line (lambda)>', with the Symbol
++  # procs' '(&:name)' marker glued to the address; BINARY tagged.
++  def to_s
++    desc = if (loc = source_location)
++      " #{loc[0]}:#{loc[1]}"
++    else
++      ''
++    end
++    tag = lambda? ? ' (lambda)' : ''
++    "#<Proc:0x#{__id__.to_s(16)}#{`self.$$desc || ''`}#{desc}#{tag}>".b
++  end
++
++  alias inspect to_s
++
+   alias === call
+-  alias clone dup
+   alias yield call
+   alias [] call
+ end
+diff --git a/opal/corelib/process/base.rb b/opal/corelib/process/base.rb
+index 22f1d278a..f41c9e46c 100644
+--- a/opal/corelib/process/base.rb
++++ b/opal/corelib/process/base.rb
+@@ -1,5 +1,22 @@
+-class ::Signal
+-  def self.trap(*)
++# backtick_javascript: true
++
++module ::Signal
++  def self.list
++    # Returns a list of signal names mapped to the corresponding underlying signal numbers.
++    `Opal.platform.process_sig_list`
++  end
++
++  def self.signame(signo)
++    # Convert signal number to signal name. Returns nil if the signo is an invalid signal number.
++    signo = `Opal.coerce_to_or_raise(#{signo}, Opal.Integer, "to_int")`
++    `Opal.platform.process_sig_list`.key(signo)
++  end
++
++  def self.trap(signal, command = nil, &block)
++    # Specifies the handling of signals. The first parameter is a signal name
++    # (a string such as “SIGALRM”, “SIGUSR1”, and so on) or a signal number.
++    # The command or block specifies code to be run when the signal is raised.
++    ::Kernel.trap(signal, command, &block)
+   end
+ end
+ 
+diff --git a/opal/corelib/process/gid.rb b/opal/corelib/process/gid.rb
+new file mode 100644
+index 000000000..28a8bd738
+--- /dev/null
++++ b/opal/corelib/process/gid.rb
+@@ -0,0 +1,57 @@
++require 'etc'
++
++module ::Process
++  module GID
++    def change_privilege(gid)
++      ::Process.gid = gid
++      ::Process.egid = gid
++    end
++    module_function :change_privilege
++
++    def eid
++      ::Process.egid
++    end
++    module_function :eid
++
++    def from_name(name)
++      Etc.getgrnam(name).gid
++    end
++    module_function :from_name
++
++    def grant_privilege(gid)
++      ::Process.egid = gid
++    end
++    module_function :grant_privilege
++
++    def re_exchange
++      gid = ::Process.gid
++      Process.gid = ::Process.egid
++      Process.egid = gid
++    end
++    module_function :re_exchange
++
++    def re_exchangeable?
++      true
++    end
++    module_function :re_exchangeable?
++
++    def rid
++      ::Process.gid
++    end
++    module_function :rid
++
++    def sid_available?
++      false
++    end
++
++    def switch(&block)
++      return re_exchange unless block_given?
++      begin
++        yield
++      ensure
++        re_exchange
++      end
++    end
++    module_function :switch
++  end
++end
+diff --git a/opal/corelib/process/sys.rb b/opal/corelib/process/sys.rb
+new file mode 100644
+index 000000000..7ae7d3600
+--- /dev/null
++++ b/opal/corelib/process/sys.rb
+@@ -0,0 +1,70 @@
++module ::Process
++  module Sys
++    def getegid
++      ::Process.egid
++    end
++    module_function :getegid
++
++    def geteuid
++      ::Process.euid
++    end
++    module_function :geteuid
++
++    def getgid
++      ::Process.gid
++    end
++    module_function :getgid
++
++    def getuid
++      ::Process.uid
++    end
++    module_function :getuid
++
++    alias issetugid __not_implemented__
++    module_function :issetugid
++
++    def setegid(gid)
++      ::Process.egid = gid
++      nil
++    end
++    module_function :setegid
++
++    def seteuid(uid)
++      ::Process.euid = uid
++      nil
++    end
++    module_function :seteuid
++
++    def setgid(gid)
++      ::Process.gid = gid
++      nil
++    end
++    module_function :setgid
++
++    def setregid(rid, eid)
++      setgid(rid) unless rid == -1
++      setegid(eid) unless eid == -1
++      nil
++    end
++    module_function :setregid
++
++    alias setresgid __not_implemented__
++    module_function :setresgid
++
++    alias setresuid __not_implemented__
++    module_function :setresuid
++
++    def setreuid(rid, eid)
++      setuid(rid) unless rid == -1
++      seteuid(eid) unless eid == -1
++      nil
++    end
++    module_function :setreuid
++
++    def setuid(uid)
++      ::Process.uid = uid
++      nil
++    end
++    module_function :setuid
++  end
++end
+diff --git a/opal/corelib/process/tms.rb b/opal/corelib/process/tms.rb
+new file mode 100644
+index 000000000..5ab144a25
+--- /dev/null
++++ b/opal/corelib/process/tms.rb
+@@ -0,0 +1,19 @@
++module Process
++  class Tms
++    # User CPU time
++    attr_accessor :utime
++
++    # System CPU time
++    attr_accessor :stime
++
++    # User CPU time of children
++    attr_accessor :cutime
++
++    # System CPU time of children
++    attr_accessor :cstime
++
++    def initialize(utime = 0.0, stime = 0.0, cutime = 0.0, cstime = 0.0)
++      @utime, @stime, @cutime, @cstime = utime, stime, cutime, cstime
++    end
++  end
++end
+diff --git a/opal/corelib/process/uid.rb b/opal/corelib/process/uid.rb
+new file mode 100644
+index 000000000..d195aec6a
+--- /dev/null
++++ b/opal/corelib/process/uid.rb
+@@ -0,0 +1,57 @@
++require 'etc'
++
++module ::Process
++  module UID
++    def change_privilege(uid)
++      ::Process.uid = uid
++      ::Process.euid = uid
++    end
++    module_function :change_privilege
++
++    def eid
++      ::Process.euid
++    end
++    module_function :eid
++
++    def from_name(name)
++      Etc.getpwnam(name).uid
++    end
++    module_function :from_name
++
++    def grant_privilege(id)
++      ::Process.euid = uid
++    end
++    module_function :grant_privilege
++
++    def re_exchange
++      uid = ::Process.uid
++      Process.uid = ::Process.euid
++      Process.euid = uid
++    end
++    module_function :re_exchange
++
++    def re_exchangeable?
++      true
++    end
++    module_function :re_exchangeable?
++
++    def rid
++      ::Process.uid
++    end
++    module_function :rid
++
++    def sid_available?
++      false
++    end
++
++    def switch(&block)
++      return re_exchange unless block_given?
++      begin
++        yield
++      ensure
++        re_exchange
++      end
++    end
++    module_function :switch
++  end
++end
+diff --git a/opal/corelib/random.rb b/opal/corelib/random.rb
+index 9ce61636b..474582afd 100644
+--- a/opal/corelib/random.rb
++++ b/opal/corelib/random.rb
+@@ -11,6 +11,12 @@ class ::Random
+     %x{
+       if (!$truthy(count)) count = 16;
+       if (typeof count !== "number") count = #{`count`.to_int};
++      // CRuby converts the count through NUM2LONG (random.c): outside the
++      // signed-long range - the LP64 model guard_platform states - the
++      // conversion raises BEFORE the allocation guard, so -2**64 answers
++      // RangeError while -2**63 still takes the ArgumentError arm (probed).
++      if (count >= 9223372036854775808 || count < -9223372036854775808)
++        #{::Kernel.raise ::RangeError, "bignum too big to convert into 'long'"};
+       if (count < 0) #{::Kernel.raise ::ArgumentError, 'negative string size (or size too big)'};
+       count = Math.floor(count);
+       return count;
+@@ -18,12 +24,12 @@ class ::Random
+   end
+ 
+   def initialize(seed = ::Random.new_seed)
+-    seed = ::Opal.coerce_to!(seed, ::Integer, :to_int)
++    seed = `Opal.coerce_to_or_raise(#{seed}, Opal.Integer, "to_int")`
+     @state = seed
+     reseed(seed)
+   end
+ 
+-  def reseed(seed)
++  def reseed(seed = ::Random.new_seed)
+     @seed = seed
+     `self.$rng = Opal.$$rand.reseed(seed)`
+   end
+@@ -37,7 +43,7 @@ class ::Random
+   end
+ 
+   def self.srand(n = ::Random.new_seed)
+-    n = ::Opal.coerce_to!(n, ::Integer, :to_int)
++    n = `Opal.coerce_to_or_raise(#{n}, Opal.Integer, "to_int")`
+ 
+     previous_seed = self::DEFAULT.seed
+     self::DEFAULT.reseed(n)
+@@ -45,6 +51,10 @@ class ::Random
+   end
+ 
+   def self.urandom(size)
++    # CRuby's urandom is core; ours rides the stdlib SecureRandom and its
++    # platform seam, so pull that in when nothing else has loaded it (a
++    # bare Random.urandom in a fresh program answers the bytes in CRuby).
++    require 'securerandom' unless defined?(::SecureRandom)
+     ::SecureRandom.bytes(size)
+   end
+ 
+diff --git a/opal/corelib/random/formatter.rb b/opal/corelib/random/formatter.rb
+index a033242e5..eba40bafc 100644
+--- a/opal/corelib/random/formatter.rb
++++ b/opal/corelib/random/formatter.rb
+@@ -1,6 +1,8 @@
+ # backtick_javascript: true
+ # use_strict: true
+ 
++require 'base64'
++
+ class ::Random
+   module self::Formatter
+     def hex(count = nil)
+@@ -24,7 +26,7 @@ class ::Random
+     end
+ 
+     def urlsafe_base64(count = nil, padding = false)
+-      ::Base64.urlsafe_encode64(random_bytes(count), padding).encode('US-ASCII')
++      ::Base64.urlsafe_encode64(random_bytes(count), padding: padding).encode('US-ASCII')
+     end
+ 
+     def uuid
+@@ -46,7 +48,66 @@ class ::Random
+         num <<= 8
+         num |= bs[i].ord
+       end
+-      num.abs / 0x7fffffff
++      # (the word must be masked: the raw 4 bytes answer up to 2**32-1 and
++      # dividing by 2**31 gave 1.0 or even 2.0 nearly half the time)
++      (num & 0x7fffffff) / 0x80000000
++    end
++
++    # CRuby's rand_range (random.c): the Range arm sends #- to the end,
++    # takes #to_int (or #to_float) on the length, draws an integer or a
++    # float, then adds the begin back at Ruby level - so a custom element
++    # class answers its own type (the rand_spec "supports custom object
++    # types" pin) and a Float length takes the continuous float path.
++    def random_range(limit)
++      min = limit.begin
++      max = limit.end
++      return nil if min.nil? || max.nil?
++      excl = limit.exclude_end?
++
++      vmax = max - min
++      vmax = vmax.to_int if !vmax.is_a?(Float) && vmax.respond_to?(:to_int)
++
++      v = nil
++      if vmax.is_a?(Integer)
++        m = vmax - (excl ? 1 : 0)
++        v = random_int_upto(m + 1) if m >= 0
++      elsif (f = vmax.is_a?(Float) ? vmax : (vmax.to_float if vmax.respond_to?(:to_float)))
++        if f.infinite?
++          # the CRuby infinite-range shape: scale the draw onto the
++          # begin..end mid-point
++          minf = Float(min) / 2.0
++          maxf = Float(max) / 2.0
++          mid = maxf + minf
++          f = maxf - minf
++          scale = 2
++        else
++          raise ArgumentError, 'invalid argument' if f.nan?
++          mid = 0.5
++          scale = 1
++        end
++        if f > 0
++          r = random_float
++          v = scale > 1 ? ((r - 0.5) * f) * scale + mid : r * f
++        elsif f == 0 && !excl
++          v = 0.0
++        end
++      end
++
++      return nil if v.nil?
++      if v.is_a?(Float)
++        # CRuby's T_FLOAT arm adds the two floats directly when the begin
++        # is a number (rb_check_to_float answers for primitives; a custom
++        # begin is only converted when it has #to_float), and only else
++        # sends #+ to the begin
++        return v + min if min.is_a?(Numeric)
++        return v + min.to_float if min.respond_to?(:to_float)
++      end
++      min + v
++    end
++
++    # Uniform integer in [0, n - 1] - CRuby's random_ulong_limited(n - 1).
++    def random_int_upto(n)
++      `var v = Math.floor(#{random_float} * n); return v < n ? v : n - 1`
+     end
+ 
+     def random_number(limit = undefined)
+@@ -56,32 +117,15 @@ class ::Random
+         }
+ 
+         function randomInt(max) {
+-          return Math.floor(randomFloat() * max);
++          var v = Math.floor(randomFloat() * max);
++          // (the product can round onto max itself - CRuby always answers
++          // strictly below the limit; max - 1 keeps that for every Integer
++          // Opal can represent)
++          return v < max ? v : max - 1;
+         }
+ 
+         function randomRange() {
+-          var min = limit.begin,
+-              max = limit.end;
+-
+-          if (min === nil || max === nil) {
+-            return nil;
+-          }
+-
+-          var length = max - min;
+-
+-          if (length < 0) {
+-            return nil;
+-          }
+-
+-          if (length === 0) {
+-            return min;
+-          }
+-
+-          if (max % 1 === 0 && min % 1 === 0 && !limit.excl) {
+-            length++;
+-          }
+-
+-          return randomInt(length) + min;
++          return #{self.random_range(limit)};
+         }
+ 
+         if (limit == null) {
+@@ -100,7 +144,7 @@ class ::Random
+             return randomFloat() * limit;
+           }
+         } else {
+-          limit = #{::Opal.coerce_to!(limit, ::Integer, :to_int)};
++          limit = Opal.coerce_to_or_raise(limit, Opal.Integer, "to_int");
+ 
+           if (limit <= 0) {
+             #{::Kernel.raise ::ArgumentError, "invalid argument - #{limit}"}
+diff --git a/opal/corelib/random/mersenne_twister.rb b/opal/corelib/random/mersenne_twister.rb
+index a4b2e603e..ce9f87714 100644
+--- a/opal/corelib/random/mersenne_twister.rb
++++ b/opal/corelib/random/mersenne_twister.rb
+@@ -1,3 +1,4 @@
++# helpers: platform
+ # backtick_javascript: true
+ # use_strict: true
+ 
+@@ -142,7 +143,19 @@ class ::Random
+   `var MAX_INT = Number.MAX_SAFE_INTEGER || Math.pow(2, 53) - 1`
+ 
+   self::MERSENNE_TWISTER_GENERATOR = `{
+-    new_seed: function() { return Math.round(Math.random() * MAX_INT); },
++    new_seed: function() {
++      // Seed from the platform CSPRNG seam across the full MAX_INT range
++      // (53 bits, uniform over 0..MAX_INT); Math.random only remains the
++      // fallback for a platform without the seam.
++      if ($platform.crypto_get_random_values) {
++        var b = new Uint8Array(7);
++        $platform.crypto_get_random_values(b);
++        var v = b[0] * 1099511627776 + b[1] * 4294967296 + b[2] * 16777216 +
++          b[3] * 65536 + b[4] * 256 + b[5];
++        return v * 32 + (b[6] & 31);
++      }
++      return Math.round(Math.random() * MAX_INT);
++    },
+     reseed: function(seed) { return mersenne_twister.init(seed); },
+     rand: function(mt) { return mersenne_twister.genrand_real(mt); }
+   }`
+diff --git a/opal/corelib/random/seedrandom.js.rb b/opal/corelib/random/seedrandom.js.rb
+index d9ca13c0d..8c6ddf2d0 100644
+--- a/opal/corelib/random/seedrandom.js.rb
++++ b/opal/corelib/random/seedrandom.js.rb
+@@ -1,23 +1,276 @@
++# helpers: platform
+ # backtick_javascript: true
+ # use_strict: true
+ 
+ class ::Random
+-  %x{
+-    var module = { exports: {} };
++  # autoseed() below has no other entropy source: a platform without this
++  # seam cannot be seeded, so fail at load rather than at first rand.
++  __not_implemented__ unless `$platform.crypto_get_random_values`
+ 
+-    /* eslint-disable */
++  %x{
+     /*
+-    seedrandom.min.js 2.4.1 (original source: https://github.com/davidbau/seedrandom/blob/2.4.1/seedrandom.min.js)
++    seedrandom 3.0.5 (source: https://github.com/davidbau/seedrandom,
++    the latest and final release, dated 2019-09-14).
+     How to update:
+-     . Chekout the latest release from GitHub: https://github.com/davidbau/seedrandom
+-     . Apply the following commits:
++     . Checkout the latest release from GitHub: https://github.com/davidbau/seedrandom
++     . Apply the following changes:
+      .. Check for hasOwnProperty in flatten(): https://github.com/iliabylich/seedrandom/commit/06a94f59ae3d3956c8b1a2488334cafab6744b04
+-     .. Add a module id for the RequireJS `define` method: https://github.com/Mogztter/seedrandom/commit/e047540c3d81f955cab9a01d17b8141d439fbd7d
++     .. autoseed() draws from $platform.crypto_get_random_values (bound
++        by the helpers comment), the runtime/platforms seam that gives
++        browsers WebCrypto and Node node:crypto, in place of upstream's
++        nodecrypto / window.crypto probing, and the class body guards on
++        that seam so a platform without it fails at load.
++     .. Replace the module/AMD install tail with the "$seedrandom_factory"
++        handoff (declared above, captured in the tail below): seedrandom
++        3.0.1 gated the Math.seedrandom install on the absence of a
++        CommonJS module, whether Opal's compiled scope sees one depends on
++        how the bundle is loaded, and the plain assignment to Math would
++        make Math enumerable-property-visible (iterable_props_spec).
++    */
++
++    /*
++    Copyright 2019 David Bau.
++
++    Permission is hereby granted, free of charge, to any person obtaining
++    a copy of this software and associated documentation files (the
++    "Software"), to deal in the Software without restriction, including
++    without limitation the rights to use, copy, modify, merge, publish,
++    distribute, sublicense, and/or sell copies of the Software, and to
++    permit persons to whom the Software is furnished to do so, subject to
++    the following conditions:
++
++    The above copyright notice and this permission notice shall be
++    included in all copies or substantial portions of the Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++    IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
++    CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
++    TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
++    SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
++
+     */
+-    !function(a,b){function c(c,j,k){var n=[];j=1==j?{entropy:!0}:j||{};var s=g(f(j.entropy?[c,i(a)]:null==c?h():c,3),n),t=new d(n),u=function(){for(var a=t.g(m),b=p,c=0;a<q;)a=(a+c)*l,b*=l,c=t.g(1);for(;a>=r;)a/=2,b/=2,c>>>=1;return(a+c)/b};return u.int32=function(){return 0|t.g(4)},u.quick=function(){return t.g(4)/4294967296},u.double=u,g(i(t.S),a),(j.pass||k||function(a,c,d,f){return f&&(f.S&&e(f,t),a.state=function(){return e(t,{})}),d?(b[o]=a,c):a})(u,s,"global"in j?j.global:this==b,j.state)}function d(a){var b,c=a.length,d=this,e=0,f=d.i=d.j=0,g=d.S=[];for(c||(a=[c++]);e<l;)g[e]=e++;for(e=0;e<l;e++)g[e]=g[f=s&f+a[e%c]+(b=g[e])],g[f]=b;(d.g=function(a){for(var b,c=0,e=d.i,f=d.j,g=d.S;a--;)b=g[e=s&e+1],c=c*l+g[s&(g[e]=g[f=s&f+b])+(g[f]=b)];return d.i=e,d.j=f,c})(l)}function e(a,b){return b.i=a.i,b.j=a.j,b.S=a.S.slice(),b}function f(a,b){var c,d=[],e=typeof a;if(b&&"object"==e)for(c in a)if(a.hasOwnProperty(c))try{d.push(f(a[c],b-1))}catch(a){}return d.length?d:"string"==e?a:a+"\0"}function g(a,b){for(var c,d=a+"",e=0;e<d.length;)b[s&e]=s&(c^=19*b[s&e])+d.charCodeAt(e++);return i(b)}function h(){try{if(j)return i(j.randomBytes(l));var b=new Uint8Array(l);return(k.crypto||k.msCrypto).getRandomValues(b),i(b)}catch(b){var c=k.navigator,d=c&&c.plugins;return[+new Date,k,d,k.screen,i(a)]}}function i(a){return String.fromCharCode.apply(0,a)}var j,k=this,l=256,m=6,n=52,o="random",p=b.pow(l,m),q=b.pow(2,n),r=2*q,s=l-1;if(b["seed"+o]=c,g(b.random(),a),"object"==typeof module&&module.exports){module.exports=c;try{j=require("crypto")}catch(a){}}else"function"==typeof define&&define.amd&&define('seekrandom',function(){return c})}([],Math);
+-    /* eslint-enable */
+-    var seedrandom = module.exports
+-    var $seed_generator = new Math.seedrandom('opal', { entropy: true })
++
++    var $seedrandom_factory;
++
++    (function (global, pool, math) {
++    //
++    // The following constants are related to IEEE 754 limits.
++    //
++
++    var width = 256,        // each RC4 output is 0 <= x < 256
++        chunks = 6,         // at least six RC4 outputs for each double
++        digits = 52,        // there are 52 significant digits in a double
++        rngname = 'random', // rngname: name for Math.random and Math.seedrandom
++        startdenom = math.pow(width, chunks),
++        significance = math.pow(2, digits),
++        overflow = significance * 2,
++        mask = width - 1;
++
++    //
++    // seedrandom()
++    // This is the seedrandom function described above.
++    //
++    function seedrandom(seed, options, callback) {
++      var key = [];
++      options = (options == true) ? { entropy: true } : (options || {});
++
++      // Flatten the seed string or build one from local entropy if needed.
++      var shortseed = mixkey(flatten(
++        options.entropy ? [seed, tostring(pool)] :
++        (seed == null) ? autoseed() : seed, 3), key);
++
++      // Use the seed to initialize an ARC4 generator.
++      var arc4 = new ARC4(key);
++
++      // This function returns a random double in [0, 1) that contains
++      // randomness in every bit of the mantissa of the IEEE 754 value.
++      var prng = function() {
++        var n = arc4.g(chunks),             // Start with a numerator n < 2 ^ 48
++            d = startdenom,                 //   and denominator d = 2 ^ 48.
++            x = 0;                          //   and no 'extra last byte'.
++        while (n < significance) {          // Fill up all significant digits by
++          n = (n + x) * width;              //   shifting numerator and
++          d *= width;                       //   denominator and generating a
++          x = arc4.g(1);                    //   new least-significant-byte.
++        }
++        while (n >= overflow) {             // To avoid rounding up, before adding
++          n /= 2;                           //   last byte, shift everything
++          d /= 2;                           //   right using integer math until
++          x >>>= 1;                         //   we have exactly the desired bits.
++        }
++        return (n + x) / d;                 // Form the number within [0, 1).
++      };
++
++      prng.int32 = function() { return arc4.g(4) | 0; }
++      prng.quick = function() { return arc4.g(4) / 0x100000000; }
++      prng.double = prng;
++
++      // Mix the randomness into accumulated entropy.
++      mixkey(tostring(arc4.S), pool);
++
++      // Calling convention: what to return as a function of prng, seed, is_math.
++      return (options.pass || callback ||
++          function(prng, seed, is_math_call, state) {
++            if (state) {
++              // Load the arc4 state from the given state if it has an S array.
++              if (state.S) { copy(state, arc4); }
++              // Only provide the .state method if requested via options.state.
++              prng.state = function() { return copy(arc4, {}); }
++            }
++
++            // If called as a method of Math (Math.seedrandom()), mutate
++            // Math.random because that is how seedrandom.js has worked since v1.0.
++            if (is_math_call) { math[rngname] = prng; return seed; }
++
++            // Otherwise, it is a newer calling convention, so return the
++            // prng directly.
++            else return prng;
++          })(
++      prng,
++      shortseed,
++      'global' in options ? options.global : (this == math),
++      options.state);
++    }
++
++    //
++    // ARC4
++    //
++    // An ARC4 implementation.  The constructor takes a key in the form of
++    // an array of at most (width) integers that should be 0 <= x < (width).
++    //
++    // The g(count) method returns a pseudorandom integer that concatenates
++    // the next (count) outputs from ARC4.  Its return value is a number x
++    // that is in the range 0 <= x < (width ^ count).
++    //
++    function ARC4(key) {
++      var t, keylen = key.length,
++          me = this, i = 0, j = me.i = me.j = 0, s = me.S = [];
++
++      // The empty key [] is treated as [0].
++      if (!keylen) { key = [keylen++]; }
++
++      // Set up S using the standard key scheduling algorithm.
++      while (i < width) {
++        s[i] = i++;
++      }
++      for (i = 0; i < width; i++) {
++        s[i] = s[j = mask & (j + key[i % keylen] + (t = s[i]))];
++        s[j] = t;
++      }
++
++      // The "g" method returns the next (count) outputs as one number.
++      (me.g = function(count) {
++        // Using instance members instead of closure state nearly doubles speed.
++        var t, r = 0,
++            i = me.i, j = me.j, s = me.S;
++        while (count--) {
++          t = s[i = mask & (i + 1)];
++          r = r * width + s[mask & ((s[i] = s[j = mask & (j + t)]) + (s[j] = t))];
++        }
++        me.i = i; me.j = j;
++        return r;
++        // For robust unpredictability, the function call below automatically
++        // discards an initial batch of values.  This is called RC4-drop[256].
++        // See http://google.com/search?q=rsa+fluhrer+response&btnI
++      })(width);
++    }
++
++    //
++    // copy()
++    // Copies internal state of ARC4 to or from a plain object.
++    //
++    function copy(f, t) {
++      t.i = f.i;
++      t.j = f.j;
++      t.S = f.S.slice();
++      return t;
++    };
++
++    //
++    // flatten()
++    // Converts an object tree to nested arrays of strings.
++    //
++    function flatten(obj, depth) {
++      var result = [], typ = (typeof obj), prop;
++      if (depth && typ == 'object') {
++        for (prop in obj) {
++          if (obj.hasOwnProperty(prop)) {
++            try { result.push(flatten(obj[prop], depth - 1)); } catch (e) {}
++          }
++        }
++      }
++      return (result.length ? result : typ == 'string' ? obj : obj + '\0');
++    }
++
++    //
++    // mixkey()
++    // Mixes a string seed into a key that is an array of integers, and
++    // returns a shortened string seed that is equivalent to the result key.
++    //
++    function mixkey(seed, key) {
++      var stringseed = seed + '', smear, j = 0;
++      while (j < stringseed.length) {
++        key[mask & j] =
++          mask & ((smear ^= key[mask & j] * 19) + stringseed.charCodeAt(j++));
++      }
++      return tostring(key);
++    }
++
++    //
++    // autoseed()
++    // Returns an object for autoseeding; the platform seam the file
++    // guards on above guarantees crypto_get_random_values is callable.
++    //
++    function autoseed() {
++      try {
++        var out = new Uint8Array(width);
++        $platform.crypto_get_random_values(out);
++        return tostring(out);
++      } catch (e) {
++        var browser = global.navigator,
++            plugins = browser && browser.plugins;
++        return [+new Date, global, plugins, global.screen, tostring(pool)];
++      }
++    }
++
++    //
++    // tostring()
++    // Converts an array of charcodes to a string
++    //
++    function tostring(a) {
++      return String.fromCharCode.apply(0, a);
++    }
++
++    //
++    // When seedrandom.js is loaded, we immediately mix a few bits
++    // from the built-in RNG into the entropy pool.  Because we do
++    // not want to interfere with deterministic PRNG state later,
++    // seedrandom will not call math.random on its own again after
++    // initialization.
++    //
++    mixkey(math.random(), pool);
++
++    // Hand the factory to the capture tail below. Upstream's module/AMD
++    // tail would branch on globals that may or may not exist in Opal's
++    // compiled scope, and installing Math.seedrandom as a plain property
++    // (upstream's plain-script form) makes Math itself iterable - see
++    // spec/opal/core/iterable_props_spec.rb.
++    $seedrandom_factory = seedrandom;
++
++
++    // End anonymous scope, and pass initial values.
++    })(
++      // global: `self` in browsers (including strict mode and web workers),
++      // otherwise `this` in Node and other environments
++      (typeof self !== 'undefined') ? self : this,
++      [],     // pool: entropy pool starts empty
++      Math    // math: package containing random, pow, and seedrandom
++    );
++
++    var seedrandom = $seedrandom_factory
++    var $seed_generator = new seedrandom('opal', { entropy: true })
+   }
+ 
+   self::SEEDRANDOM_GENERATOR = `{
+diff --git a/opal/corelib/range.rb b/opal/corelib/range.rb
+index f6d843d78..aabdcc55d 100644
+--- a/opal/corelib/range.rb
++++ b/opal/corelib/range.rb
+@@ -1,3 +1,4 @@
++# helpers: truthy, eqeq, eqeqeq, rb_gt, rb_lt, is_a, thrower, find_super, send2, coerce_to_or_raise, respond_to, raise, yield1
+ # backtick_javascript: true
+ # use_strict: true
+ 
+@@ -11,17 +12,30 @@ class ::Range
+   attr_reader :begin, :end
+ 
+   def initialize(first, last, exclude = false)
+-    ::Kernel.raise ::NameError, "'initialize' called twice" if @begin
+-    ::Kernel.raise ::ArgumentError, 'bad value for range' unless first <=> last || first.nil? || last.nil?
++    # CRuby range_initialize runs range_modify first: a frozen Range - and
++    # every Range becomes frozen at initialize unless the class is a subclass
++    # - refuses a second initialize with FrozenError
++    if `self.$$frozen`
++      ::Kernel.raise ::FrozenError, "can't modify frozen #{self.class}: #{self}"
++    end
++
++    # CRuby range_init: an incomparable pair raises, but a pair of Integers
++    # or a nil side never sends #<=> (a mock bound never sees a nil argument)
++    unless (`(first.$$is_number && last.$$is_number &&
++              Number.isSafeInteger(first) && Number.isSafeInteger(last))` ||
++            first.nil? || last.nil?)
++      ::Kernel.raise ::ArgumentError, 'bad value for range' unless first <=> last
++    end
+ 
+     @begin = first
+     @end   = last
+     @excl  = exclude
++
++    freeze if `self.$$class === #{::Range}` # range_init's CLASS_OF(range) == rb_cRange
+   end
+ 
+   def ===(value)
+-    return false if `value.$$is_range`
+-    cover? value
++    `value.$$is_range ? false : self['$cover?'](value)`
+   end
+ 
+   %x{
+@@ -31,8 +45,173 @@ class ::Range
+           self.begin === Infinity || self.end === -Infinity) return true;
+       return false;
+     }
++
++    // CRuby's Numeric cover for the range.c range_max walk branch: Floats
++    // and Integers are the JS numbers, Rational/Complex are Numeric objects
++    function is_numeric_bound(v) {
++      return v.$$is_number || $is_a(v, #{::Numeric});
++    }
++
++    // a value's class name spelled like CRuby's error messages do
++    function $range_value_name(v) {
++      if (v === nil) return 'NilClass';
++      if (v.$$is_number) return Number.isInteger(v) ? 'Integer' : 'Float';
++      if (v.$$is_string) return 'String';
++      var cls = v.$$class;
++      return cls && cls.$name ? String(cls.$name()) : 'Object';
++    }
++
++    // `a <=> b || 1`: an incomparable pair counts as "a after b"
++    function range_compare(a, b) {
++      let cmp = a['$<=>'](b);
++      return cmp === nil ? 1 : cmp;
++    }
++
++    // Range#first(n)/#last(n): CRuby's rb_check_arity over to_int, which
++    // also rejects a to_int that answers a non-Integer
++    function range_count_arg(n) {
++      var v = $coerce_to_or_raise(n, Opal.Integer, 'to_int');
++      if (!v.$$is_number) {
++        var name = $range_value_name(n);
++        $raise(Opal.TypeError, "can't convert " + name + ' to Integer (' +
++          name + '#to_int gives ' + $range_value_name(v) + ')');
++      }
++      return v;
++    }
++
++    // numeric.c ruby_float_step_size: the walk count, with the epsilon
++    // slack that folds fp-drifted last steps back into range
++    function float_step_size(beg, fin, unit, excl) {
++      var eps = Number.EPSILON, n, err, d;
++
++      if (unit === 0) return Infinity;
++      if (!isFinite(unit)) return unit > 0 ? (beg <= fin ? 1 : 0) : (beg >= fin ? 1 : 0);
++
++      n = (fin - beg) / unit;
++      err = (Math.abs(beg) + Math.abs(fin) + Math.abs(fin - beg)) / Math.abs(unit) * eps;
++      if (err > 0.5) err = 0.5;
++
++      if (excl) {
++        if (n <= 0) return 0;
++        if (n < 1) n = 0;
++        else n = Math.floor(n - err);
++        d = (n + 1) * unit + beg;
++        if (beg < fin) {
++          if (d < fin) n++;
++        }
++        else if (beg > fin) {
++          if (d > fin) n++;
++        }
++      }
++      else {
++        if (n < 0) return 0;
++        n = Math.floor(n + err);
++        d = (n + 1) * unit + beg;
++        if (beg < fin) {
++          if (d <= fin) n++;
++        }
++        else if (beg > fin) {
++          if (d >= fin) n++;
++        }
++      }
++      return n + 1;
++    }
+   }
+ 
++  # CRuby 4.1 Range#clamp: both endpoints move into the bounds; the two
++  # argument form is exactly the inclusive Range form (a nil bound is an
++  # infinity). When the clamped endpoints collapse, the answer is the
++  # inclusive (v..v) if both sides moved to one equal bound pair ((1..10)
++  # .clamp(3, 3) is (3..3)), and the empty (x...x) otherwise - naming the
++  # MIN bound when self sits below it ((1..10).clamp(20, 30) is (20...20)),
++  # when the bounds pinch self from both sides ((1..2).clamp(3, 3)), or
++  # when an end sits strictly under the min bound ((1..10).clamp(-10, 0)
++  # is (0...0)); self entirely above names the MAX bound ((20..30).clamp
++  # (1..10) is (10...10)), probed pair for pair on preview1. The end's
++  # exclusion flag is the ARGUMENT Range's when the answer's end value
++  # came from that end (an endless self included); when self's end is
++  # kept, self's flag holds - unless the argument's end coincides with it,
++  # where either Range's exclusion makes the answer exclusive ((1..10)
++  # .clamp(3...10) is (3...10) but (1..5).clamp(3...7) stays (3..5)).
++  # nil bounds and nil endpoints are the infinities: they never clamp and
++  # never compare. The answer is always a plain Range, never a subclass.
++  def clamp(min, max = undefined)
++    arg_excl = false
++    if `max === undefined`
++      unless min.respond_to?(:begin) && min.respond_to?(:end) && min.respond_to?(:exclude_end?)
++        ::Kernel.raise ::TypeError, "wrong argument type #{min.class} (expected Range)"
++      end
++      arg_excl = min.exclude_end?
++      # (min, max = min.begin, min.end) would re-read the just-written min;
++      # CRuby assigns pair by pair, so the second begin comes from the new min.
++      b, e = min.begin, min.end
++      min, max = b, e
++    end
++
++    unless min.nil? || max.nil?
++      cmp = min <=> max
++      if cmp.nil? || cmp > 0
++        raise ::ArgumentError, 'min argument must be less than or equal to max argument'
++      end
++    end
++
++    if min.nil?
++      nb = @begin
++    elsif self.begin.nil?
++      # beginless: -infinity is always below min, so min wins
++      nb = min
++    else
++      c = self.begin <=> min
++      if c.nil?
++        raise ::ArgumentError, "comparison of #{self.begin.class} with #{min.inspect} failed: comparator returned nil"
++      elsif c < 0
++        nb = min
++      else
++        nb = @begin
++      end
++    end
++
++    if max.nil?
++      ne = @end
++      end_from_arg = false
++    elsif self.end.nil?
++      # endless: +infinity is always above max, the value comes from the
++      # bound; probed (0...).clamp(0, 10) is (0..10)
++      ne = max
++      end_from_arg = true
++    else
++      c = self.end <=> max
++      if c.nil?
++        raise ::ArgumentError, "comparison of #{self.end.class} with #{max.inspect} failed: comparator returned nil"
++      elsif c > 0
++        ne = max
++        end_from_arg = true
++      else
++        ne = @end
++        end_from_arg = false
++      end
++    end
++
++    if nb == min && max != nil && ne == max && nb == ne
++      # both sides moved to one equal bound pair: the inclusive point
++      return ::Range.new(nb, ne, false)
++    end
++
++    # The empty (x...x) test is the spaceship compared, not its truthiness
++    # - Opal nil is JS-truthy and -1 is too. The gap opens at the bound the
++    # clamped begin came from, except when the end value sits at the max
++    # bound (self entirely above: (20..30).clamp(1..10) is (10...10)).
++    unless nb == ne
++      c = nb <=> ne
++      if c && c > 0
++        return (max != nil && ne == max) ? ::Range.new(max, max, true) : ::Range.new(min, min, true)
++      end
++    end
++
++    excl = end_from_arg ? arg_excl : (exclude_end? || (arg_excl && max != nil && ne == max))
++    ::Range.new(nb, ne, excl)
++  end
++
+   def count(&block)
+     if !block_given? && `is_infinite(self)`
+       return ::Float::INFINITY
+@@ -41,39 +220,65 @@ class ::Range
+   end
+ 
+   def to_a
+-    ::Kernel.raise ::TypeError, 'cannot convert endless range to an array' if `is_infinite(self)`
++    # CRuby range_to_a raises RangeError for an endless range; a beginless
++    # one falls through to the walk's TypeError ("can't iterate from
++    # NilClass")
++    ::Kernel.raise ::RangeError, 'cannot convert endless range to an array' if @end.nil?
+     super
+   end
+ 
+   def cover?(value)
+-    compare = ->(a, b) {
+-      a <=> b || 1
+-    }
++    %x{
++      let $begin = self.begin,
++          $end = self.end,
++          excl = self.excl;
+ 
+-    if `value.$$is_range`
+-      val_begin = value.begin
+-      val_end = value.end
+-      val_excl = value.exclude_end?
+-      if (@begin && val_begin.nil?) ||
+-         (@end && val_end.nil?) ||
+-         (val_begin && val_end && compare.call(val_begin, val_end).then { |c| val_excl ? c >= 0 : c > 0 }) ||
+-         (val_begin && !cover?(val_begin))
+-        return false
+-      end
++      if (value.$$is_range) {
++        let val_begin = value.$begin(),
++            val_end = value.$end(),
++            val_excl = value['$exclude_end?']();
+ 
+-      cmp = compare.call(@end, val_end)
+-      return cmp >= 0 if @excl == val_excl
+-      return cmp > 0 if @excl
+-      return true if cmp >= 0
++        if (($begin !== nil && val_begin === nil) ||
++            ($end !== nil && val_end === nil) ||
++            (val_begin !== nil && val_end !== nil &&
++              ($truthy(val_excl) ? range_compare(val_begin, val_end) >= 0 : range_compare(val_begin, val_end) > 0)) ||
++            (val_begin !== nil && !self['$cover?'](val_begin))) {
++          return false;
++        }
+ 
+-      val_max = value.max
+-      return !val_max.nil? && compare.call(val_max, @end) <= 0
+-    end
++        let cmp = range_compare($end, val_end);
++
++        if ($eqeq(excl, val_excl)) return cmp >= 0;
++        if ($truthy(excl)) return cmp > 0;
++        if (cmp >= 0) return true;
++
++        // self.end sits below val_end and val excludes its end: only a
++        // walkable val range has a known rightmost value to compare here
++        if (!(val_begin.$$is_number && val_end.$$is_number) &&
++            !(val_begin !== nil && (val_begin.$$is_string || $is_a(val_begin, #{::Numeric}) ||
++                                    $respond_to(val_begin, '$succ')))) {
++          return false;
++        }
++
++        let right;
++        if (val_begin.$$is_number && val_end.$$is_number) {
++          right = val_end % 1 === 0 ? val_end - 1 : val_end;
++        } else {
++          let last = nil;
++          value['$each'].$$p = function (v) { last = v; };
++          value['$each']();
++          right = last;
++        }
++
++        return $truthy(excl) ? range_compare(right, $end) < 0 : range_compare(right, $end) <= 0;
++      }
+ 
+-    return false if @begin && compare.call(@begin, value) > 0
+-    return true if @end.nil?
+-    end_cmp = compare.call(value, @end)
+-    @excl ? end_cmp < 0 : end_cmp <= 0
++      if ($begin !== nil && range_compare($begin, value) > 0) return false;
++      if ($end === nil) return true;
++
++      let end_cmp = range_compare(value, $end);
++      return $truthy(excl) ? end_cmp < 0 : end_cmp <= 0;
++    }
+   end
+ 
+   def each(&block)
+@@ -83,11 +288,15 @@ class ::Range
+       var i, limit;
+ 
+       if (#{@begin}.$$is_number && #{@end}.$$is_number) {
+-        if (#{@begin} % 1 !== 0 || #{@end} % 1 !== 0) {
++        if (#{@begin} % 1 !== 0) {
+           #{::Kernel.raise ::TypeError, "can't iterate from Float"}
+         }
+ 
+-        for (i = #{@begin}, limit = #{@end} + #{@excl ? 0 : 1}; i < limit; i++) {
++        // CRuby walks an Integer start up to a Float end; an Infinity end
++        // walks forever (floor(Infinity) + 1 is Infinity)
++        limit = #{@end} % 1 === 0 ? #{@end} + #{@excl ? 0 : 1} : Math.floor(#{@end}) + 1;
++
++        for (i = #{@begin}; i < limit; i++) {
+           block(i);
+         }
+ 
+@@ -118,207 +327,532 @@ class ::Range
+     self
+   end
+ 
++  def reverse_each(&block)
++    unless block_given?
++      return enum_for(:reverse_each) do
++        # CRuby >= 3.4 sizes the reverse walk only when it can start from
++        # the end, and the message names the end value's class
++        raise ::TypeError, "can't iterate from NilClass" if @end.nil?
++
++        if `self.end.$$is_number`
++          if @begin.nil?
++            next ::Float::INFINITY if `Number.isFinite(self.end) && self.end % 1 === 0`
++            raise ::TypeError, "can't iterate from Float"
++          end
++          unless `Number.isFinite(self.begin) && self.begin % 1 === 0`
++            name = `Number.isInteger(self.end) ? 'Integer' : 'Float'`
++            raise ::TypeError, "can't iterate from #{name}"
++          end
++          next size
++        end
++
++        size
++      end
++    end
++
++    if @end.nil?
++      ::Kernel.raise ::TypeError, "can't iterate from NilClass"
++    end
++
++    if @begin.nil?
++      unless @end.is_a?(::Integer)
++        ::Kernel.raise ::TypeError, "can't iterate from NilClass"
++      end
++      value = @end
++      loop do
++        yield(value)
++        value -= 1
++      end
++    end
++
++    if `#{@begin}.$$is_number && #{@end}.$$is_number`
++      # walk backwards from the last element the forward walk would yield
++      # (begin + whole steps, not the raw end when it is a Float)
++      k = @excl ? (`Math.ceil(self.end - self.begin) - 1`) : (`Math.floor(self.end - self.begin)`)
++      value = @begin + k
++      while @begin <= value
++        yield(value)
++        value -= 1
++      end
++    else
++      # non-numeric bounded ranges: the forward walk decides (and raises
++      # for uniterable elements like Time/Regexp), then replay it in reverse
++      to_a.reverse.each { |value| yield(value) }
++    end
++    self
++  end
++
+   def eql?(other)
+-    return false unless ::Range === other
++    %x{
++      if (!$is_a(other, #{::Range})) {
++        return false;
++      }
+ 
+-    @excl === other.exclude_end? &&
+-      @begin.eql?(other.begin) &&
+-      @end.eql?(other.end)
++      return $eqeqeq(self.excl, other.excl) &&
++        self.begin['$eql?'](other.begin) &&
++        self.end['$eql?'](other.end);
++    }
+   end
+ 
+   def exclude_end?
++    # left in Ruby: it compiles to `return self.excl`, so a JS body is the same code
+     @excl
+   end
+ 
+   def first(n = undefined)
+     ::Kernel.raise ::RangeError, 'cannot get the minimum of beginless range' if @begin.nil?
+     return @begin if `n == null`
++    n = `range_count_arg(n)`
++    ::Kernel.raise ::ArgumentError, 'negative array size (or size too big)' if n < 0
+     super
+   end
+ 
+   def include?(val)
+-    if `self.begin.$$is_number || self.end.$$is_number` ||
+-       @begin.is_a?(::Time) || @end.is_a?(::Time) ||
+-       ::Integer.try_convert(@begin) || ::Integer.try_convert(@end)
+-      return cover?(val)
+-    end
++    %x{
++      let $begin = self.begin,
++          $end = self.end;
+ 
+-    if `self.begin.$$is_string || self.end.$$is_string`
+-      if `self.begin.$$is_string && self.end.$$is_string`
+-        return @begin.upto(@end, @excl).any? { |s| s == val }
+-      elsif @begin.nil?
+-        cmp = val <=> @end
+-        return !cmp.nil? && (@excl ? cmp < 0 : cmp <= 0)
+-      elsif @end.nil?
+-        cmp = @begin <=> val
+-        return !cmp.nil? && cmp <= 0
+-      end
++      // String bounds walk the successor sequence (as String#upto does, but
++      // without the Enumerator and the Enumerable#any? on top of it),
++      // coercing the argument with to_str first
++      if ($begin.$$is_string && $end.$$is_string) {
++        if (!val.$$is_string && $respond_to(val, '$to_str')) {
++          val = $coerce_to_or_raise(val, Opal.String, 'to_str');
++        }
++
++        let $return = $thrower('return');
++
++        try {
++          $begin['$upto'].$$p = function $$include_str(s) {
++            if ($eqeq(s, val)) {
++              $return.$throw(true, false);
++            }
++          };
++
++          $begin['$upto']($end, self.excl);
++        } catch ($e) {
++          if ($e === $return) return $e.$v;
++          throw $e;
++        } finally {
++          $return.is_orphan = true;
++        }
++
++        return false;
++      }
++
++      // a Numeric or Time value is decided by comparison against the bounds;
++      // unbounded ends simply do not constrain
++      if ((val.$$is_number || $is_a(val, #{::Numeric}) || $is_a(val, #{::Time})) &&
++          ($begin === nil || $end === nil ||
++           $begin.$$is_number || $end.$$is_number ||
++           $is_a($begin, #{::Numeric}) || $is_a($end, #{::Numeric}) ||
++           $is_a($begin, #{::Time}) || $is_a($end, #{::Time}))) {
++        return self['$cover?'](val);
++      }
++
++      // bounds that answer to_int (mspec's SpecVersion among them) or are
++      // Times are decided by comparison too
++      if (($begin !== nil || $end !== nil) &&
++          ($begin === nil || $respond_to($begin, '$to_int') || $is_a($begin, #{::Time})) &&
++          ($end === nil || $respond_to($end, '$to_int') || $is_a($end, #{::Time}))) {
++        return self['$cover?'](val);
++      }
++
++      // beginless/endless ranges of any other element kind cannot be decided
++      if ($begin === nil || $end === nil) {
++        #{::Kernel.raise ::TypeError, 'cannot determine inclusion in beginless/endless ranges'};
++      }
++
++      // bounded: the successor walk decides when the elements are iterable
++      // and CRuby raises when they are not
++      if (!($begin.$$is_number || $begin.$$is_string || $is_a($begin, #{::Numeric}) ||
++            $respond_to($begin, '$succ'))) {
++        #{::Kernel.raise ::TypeError, "can't iterate from #{`self.begin`.class}"};
++      }
++
++      // super: Enumerable#include? walks with each
++      return $send2(self, $find_super(self, 'include?', self['$include?'], false, true), 'include?', [val], nil);
++    }
++  end
++
++  def overlap?(other)
++    unless `$is_a(other, #{::Range})`
++      # the message names the argument's type like CRuby's C check
++      name = if `other.$$is_number`
++               `Number.isInteger(other) ? 'Integer' : 'Float'`
++             else
++               other.class.name
++             end
++      ::Kernel.raise ::TypeError, "wrong argument type #{name} (expected Range)"
+     end
+ 
+-    # invoke Enumerable#include?
+-    super
++    %x{
++      let b1 = self.begin, e1 = self.end, x1 = self.excl,
++          b2 = other.$begin(), e2 = other.$end(), x2 = other['$exclude_end?']();
++
++      function is_empty(b, e, x) {
++        if (b === nil || e === nil) return false;
++        let c = range_compare(b, e);
++        return c > 0 || (c === 0 && $truthy(x));
++      }
++
++      if (is_empty(b1, e1, x1) || is_empty(b2, e2, x2)) return false;
++
++      if (e2 !== nil && b1 !== nil) {
++        let c = range_compare(e2, b1);
++        if (c < 0) return false;
++        if (c === 0 && $truthy(x2)) return false;
++      }
++
++      if (b2 !== nil && e1 !== nil) {
++        let c = range_compare(b2, e1);
++        if (c > 0) return false;
++        if (c === 0 && $truthy(x1)) return false;
++      }
++
++      return true;
++    }
+   end
+ 
+   def last(n = undefined)
+     ::Kernel.raise ::RangeError, 'cannot get the maximum of endless range' if @end.nil?
+     return @end if `n == null`
++    n = `range_count_arg(n)`
++    ::Kernel.raise ::ArgumentError, 'negative array size' if n < 0
+     to_a.last(n)
+   end
+ 
+-  # FIXME: currently hardcoded to assume range holds numerics
+-  def max
++  def max(n = undefined, &block)
++    if `n !== undefined`
++      n = `$coerce_to_or_raise(n, Opal.Integer, "to_int")`
++      ::Kernel.raise ::ArgumentError, 'negative argument' if n < 0
++      return [] if n == 0
++      ::Kernel.raise ::RangeError, 'cannot get the maximum of endless range' if @end.nil?
++
++      if block
++        ::Kernel.raise ::RangeError, 'cannot get the maximum of beginless range with custom comparison method' if @begin.nil?
++        return super(n, &block)
++      end
++
++      if `self.end.$$is_number && self.end % 1 === 0 && (self.begin === nil || (self.begin.$$is_number && self.begin % 1 === 0))`
++        top = @excl ? @end - 1 : @end
++        unless @begin.nil?
++          return [] if @begin > top
++          span = top - @begin + 1
++          n = span if span < n
++        end
++        return Array.new(n) { |i| top - i }
++      end
++
++      if `self.begin.$$is_string && self.end.$$is_string`
++        acc = []
++        @begin.upto(@end, @excl) do |str|
++          acc << str
++          acc.shift if `acc.length` > n
++        end
++        return acc.reverse
++      end
++
++      # Float/Time/Array boundaries: Enumerable#max over #each, which answers
++      # the TypeError CRuby raises for uniterable element classes
++      return super(n, &block)
++    end
++
+     if @end.nil?
+       ::Kernel.raise ::RangeError, 'cannot get the maximum of endless range'
+-    elsif block_given?
+-      super
+-    elsif !@begin.nil? && (@begin > @end ||
+-                           @excl && @begin == @end)
+-      nil
++    end
++
++    # CRuby walks the range (Enumerable#max over #each) whenever a block
++    # redefines the comparison, and when an exclusive range has no Numeric
++    # end to answer `end - 1` from (range.c range_max)
++    if block || (@excl && !`is_numeric_bound(self.end)`)
++      ::Kernel.raise ::RangeError, 'cannot get the maximum of beginless range with custom comparison method' if @begin.nil?
++      return super(&block)
++    end
++
++    cmp = @begin.nil? ? -1 : @begin <=> @end
++    return nil if cmp && cmp > 0
++
++    if @excl
++      # the end is Numeric here; only an Integer answers `end - 1`, and
++      # CRuby checks that before the c == 0 emptiness ((0.5...0.5).max
++      # answers the TypeError, not nil)
++      unless `self.end.$$is_number && self.end % 1 === 0`
++        ::Kernel.raise ::TypeError, 'cannot exclude non Integer end value'
++      end
++      return nil if cmp == 0
++      if `self.begin !== nil && !(self.begin.$$is_number && self.begin % 1 === 0)`
++        ::Kernel.raise ::TypeError, 'cannot exclude end value with non Integer begin value'
++      end
++      @end - 1
+     else
+-      `#{@excl} ? #{@end} - 1 : #{@end}`
++      @end
+     end
+   end
+ 
+-  def min
++  def min(n = undefined, &block)
++    if `n !== undefined`
++      n = `$coerce_to_or_raise(n, Opal.Integer, "to_int")`
++      ::Kernel.raise ::ArgumentError, 'negative argument' if n < 0
++      return [] if n == 0
++      ::Kernel.raise ::RangeError, 'cannot get the minimum of beginless range' if @begin.nil?
++
++      if block
++        ::Kernel.raise ::RangeError, 'cannot get the minimum of endless range with custom comparison method' if @end.nil?
++        return super(n, &block)
++      end
++
++      if `self.begin.$$is_number && self.begin % 1 === 0 && (self.end === nil || (self.end.$$is_number && self.end % 1 === 0))`
++        bottom = @begin
++        unless @end.nil?
++          top = @excl ? @end - 1 : @end
++          return [] if bottom > top
++          span = top - bottom + 1
++          n = span if span < n
++        end
++        return Array.new(n) { |i| bottom + i }
++      end
++
++      if `self.begin.$$is_string`
++        acc = []
++        if @end.nil?
++          str = @begin
++          while acc.length < n
++            acc << str
++            str = str.succ
++          end
++        else
++          @begin.upto(@end, @excl) do |str|
++            acc << str
++            break if acc.length >= n
++          end
++        end
++        return acc
++      end
++
++      if @end.nil?
++        ::Kernel.raise ::TypeError, "can't iterate from #{@begin.class}"
++      end
++      return super(n, &block)
++    end
++
+     if @begin.nil?
+       ::Kernel.raise ::RangeError, 'cannot get the minimum of beginless range'
+-    elsif block_given?
+-      super
+-    elsif !@end.nil? && (@begin > @end ||
+-                         @excl && @begin == @end)
++    end
++
++    if block
++      ::Kernel.raise ::RangeError, 'cannot get the minimum of endless range with custom comparison method' if @end.nil?
++      return super(&block)
++    end
++
++    cmp = @end.nil? ? -1 : @begin <=> @end
++
++    # an exclusive range with equal bounds is empty for any element class
++    if @excl && cmp == 0
+       nil
+     else
++      return nil if cmp && cmp > 0
+       @begin
+     end
+   end
+ 
++  def minmax(&block)
++    # range.c range_minmax: no n argument, a block is a plain Enumerable
++    # walk, and without one it is min and max each answering their own
++    # beginless/endless TypeErrors and RangeErrors
++    return super(&block) if block
++    [min, max]
++  end
++
+   def size
+     %x{
+       var b = this.begin, e = this.end;
+ 
+-      // If begin is Numeric
+-      if (#{::Numeric === `b`}) {
+-        // If end is Numeric
+-        if (#{::Numeric === `e`}) {
+-          // Calculating size based on whether range is exclusive or inclusive
+-          var size = #{`e` - `b`};
+-          if (size < 0) {
+-            return 0;
++      if (b !== nil && e !== nil) {
++        if (b.$$is_number && e.$$is_number) {
++          // Ruby >= 3.4 sizes ranges by walking them, so only an Integer
++          // start has an arithmetic size; a Float or Infinity start raises
++          if (!Number.isFinite(b) || b % 1 !== 0) {
++            $raise(Opal.TypeError, "can't iterate from Float");
+           }
+-          if (!this.excl) {
+-            size += 1;
++          if (e === Infinity) return Infinity;
++
++          var size = #{`e` - `b`};
++          if (!Number.isFinite(e) || e % 1 !== 0) {
++            // a Float end spans partially between the integers
++            if (size < 0) return 0;
++            return this.excl ? Math.ceil(size) : Math.floor(size + 1);
+           }
+-          return (#{::Float === `b`} || #{::Float === `e`}) ? Math.floor(size) : size;
+-        }
+-        // If end is nil
+-        else if (e === nil) {
+-          return Infinity;
++          if (size < 0) return 0;
++          return this.excl ? size : size + 1;
+         }
++
++        // non-Numeric bounds have no arithmetic size
++        return nil;
+       }
+-      // If begin is nil
+-      else if (b === nil) {
+-        // If end is Numeric
+-        if (#{::Numeric === `e`}) {
+-          return Infinity;
+-        }
++
++      if (b === nil) {
++        // beginless ranges (nil..nil included) cannot size the reverse walk
++        $raise(Opal.TypeError, "can't iterate from NilClass");
++      }
++
++      // endless: an Integer start walks forever, a succ-able start has an
++      // unknown size, anything else cannot start walking at all
++      if (b.$$is_number) {
++        if (Number.isFinite(b) && b % 1 === 0) return Infinity;
++        $raise(Opal.TypeError, "can't iterate from Float");
+       }
+ 
+-      // If neither begin nor end is Numeric
+-      return nil;
++      if ($respond_to(b, '$succ')) return nil;
++      $raise(Opal.TypeError, "can't iterate from " + $range_value_name(b));
+     }
+   end
+ 
+-  def step(n = undefined)
++
++  def step(n = undefined, &block)
+     %x{
+       function coerceStepSize() {
+         if (n == null) {
+           n = 1;
+         }
+         else if (!n.$$is_number) {
+-          n = #{::Opal.coerce_to!(n, ::Integer, :to_int)}
++          n = Opal.coerce_to_or_raise(n, Opal.Integer, "to_int");
+         }
+ 
+-        if (n < 0) {
+-          #{::Kernel.raise ::ArgumentError, "step can't be negative"}
+-        } else if (n === 0) {
++        // negative steps are allowed since Ruby 3.4 (0 still raises here)
++        if (n === 0) {
+           #{::Kernel.raise ::ArgumentError, "step can't be 0"}
+         }
+       }
+-
+-      function enumeratorSize() {
+-        if (!#{@begin.respond_to?(:succ)}) {
+-          return nil;
+-        }
+-
+-        if (#{@begin}.$$is_string && #{@end}.$$is_string) {
+-          return nil;
+-        }
+-
+-        if (n % 1 === 0) {
+-          return #{(size / n).ceil};
+-        } else {
+-          // n is a float
+-          var begin = self.begin, end = self.end,
+-              abs = Math.abs, floor = Math.floor,
+-              err = (abs(begin) + abs(end) + abs(end - begin)) / abs(n) * #{::Float::EPSILON},
+-              size;
+-
+-          if (err > 0.5) {
+-            err = 0.5;
+-          }
+-
+-          if (self.excl) {
+-            size = floor((end - begin) / n - err);
+-            if (size * n + begin < end) {
+-              size++;
+-            }
+-          } else {
+-            size = floor((end - begin) / n + err) + 1
+-          }
+-
+-          return size;
+-        }
+-      }
+     }
+ 
+     unless block_given?
++      if @begin.nil? &&
++         `!self.end.$$is_number || (n != null && !n.$$is_number)`
++        # Ruby >= 3.4: a beginless range needs numeric endpoints around it
++        ::Kernel.raise ::ArgumentError, '#step for non-numeric beginless ranges is meaningless'
++      end
++
+       if (@begin.is_a?(Numeric) || @begin.nil?) &&
+          (@end.is_a?(Numeric) || @end.nil?) &&
++         !(@begin.nil? && @end.nil?) &&
+          !(@begin.nil? && @end.nil?)
+ 
+         return ::Enumerator::ArithmeticSequence.new(self, n, :step)
+       else
+-        return enum_for(:step, n) do
+-          %x{
+-            coerceStepSize();
+-            return enumeratorSize();
+-          }
+-        end
++        # non-numeric ranges have no known enumerator size
++        return enum_for(:step, n) { nil }
+       end
+     end
+ 
+-    `coerceStepSize()`
+-
+-    if `self.begin.$$is_number && self.end.$$is_number`
+-      i = 0
+-      loop do
+-        current = @begin + i * n
+-        if @excl
+-          break if current >= @end
+-        elsif current > @end
+-          break
++    if `self.begin.$$is_number` && (`self.end.$$is_number` || @end.nil?)
++      if `n != null && !n.$$is_number`
++        # 3.4: a non-Numeric step on a numeric range iterates via
++        # value + step; Numeric#+ drives the #coerce protocol on the step
++        value = @begin
++        loop do
++          unless @end.nil?
++            break if @excl ? value >= @end : value > @end
++          end
++          yield(value)
++          nxt = value + n
++          break if nxt == value
++          value = nxt
+         end
+-        yield(current)
+-        i += 1
++      else
++        `coerceStepSize()`
++        %x{
++          // CRuby's ruby_float_step: the count comes from
++          // ruby_float_step_size (with its epsilon slack), and every value is
++          // the fresh product begin + i * step clamped at the end - never an
++          // accumulated sum
++          var b = self.begin,
++              u = n,
++              fin = self.end === nil ? (u < 0 ? -Infinity : Infinity) : self.end,
++              cnt, i, d;
++
++          if (u === 0) {
++            for (;;) $yield1(block, b);
++          }
++
++          cnt = float_step_size(b, fin, u, $truthy(self.excl));
++
++          if (!isFinite(u)) {
++            if (cnt) $yield1(block, b);
++          }
++          else {
++            for (i = 0; i < cnt; i++) {
++              d = i * u + b;
++              if (u >= 0 ? fin < d : d < fin) d = fin;
++              $yield1(block, d);
++            }
++          }
++        }
+       end
+     else
+-      %x{
+-        if (#{@begin}.$$is_string && #{@end}.$$is_string && n % 1 !== 0) {
+-          #{::Kernel.raise ::TypeError, 'no implicit conversion to float from string'}
++      if @begin.nil?
++        ::Kernel.raise ::ArgumentError, '#step iteration for beginless ranges is meaningless'
++      end
++
++      if `n != null && !n.$$is_number`
++        # Ruby >= 3.4: a non-numeric step iterates through value + step,
++        # with <=> deciding the direction of the walk (and whether the step
++        # moves in that direction at all)
++        endless = @end.nil?
++        dir = nil
++        unless endless
++          dir = @begin <=> @end
++          if dir.nil?
++            ::Kernel.raise ::TypeError, "comparison of #{@begin.class} with #{@end.class} failed"
++          end
++        end
++        value = @begin
++        first = true
++        loop do
++          cmp = nil
++          unless endless
++            cmp = value <=> @end
++            break if cmp.nil?
++            if dir && dir < 0
++              break if cmp > 0 || (@excl && cmp == 0)
++            elsif dir && dir > 0
++              break if cmp < 0 || (@excl && cmp == 0)
++            end
++          end
++          if first
++            first = false
++            nxt = @begin + n
++            scmp = @begin <=> nxt
++            return self if scmp.nil? || scmp == 0
++            if endless
++              dir = scmp
++            elsif dir != scmp && dir != 0
++              return self
++            end
++          end
++          yield(value)
++          break if !endless && cmp == 0 && !@excl
++          value = value + n
++        end
++      else
++        if `n == null` && !@begin.is_a?(Numeric) && !@begin.is_a?(String)
++          ::Kernel.raise ::ArgumentError, 'step is required for non-numeric ranges'
++        end
++        `if (n == null) n = 1`
++        # a zero step on a non-numeric range simply does not iterate
++        return self if n == 0
++        %x{
++          // fractional steps raise like CRuby does (the FIXNUM-only String
++          // walk rejects any Float); integral Float steps (2.0) are
++          // indistinguishable from Integer ones in JS numbers, so those
++          // specs are filtered
++          if (#{@begin}.$$is_string && (#{@end}.$$is_string || #{@end} === nil) && n % 1 !== 0) {
++            #{::Kernel.raise ::TypeError, 'no implicit conversion of Float into String'}
++          }
+         }
+-      }
+-      each_with_index do |value, idx|
+-        yield(value) if idx % n == 0
++        each_with_index do |value, idx|
++          yield(value) if idx % n == 0
++        end
+       end
+     end
+     self
+@@ -333,25 +867,192 @@ class ::Range
+   end
+ 
+   def bsearch(&block)
+-    return enum_for(:bsearch) unless block_given?
++    %x{
++      // CRuby range_bsearch dispatch: fixnum pairs walk an Integer grid, a
++      // Float on either side searches the double grid, #integer?-able pairs
++      // use the Ruby-operator walk, and a lone Integer side probes
++      // exponentially outward; anything else raises - even with no block
++      var beg = self.begin, end_ = self.end, excl = $truthy(self.excl),
++          satisfied = nil, smaller = false, hit;
+ 
+-    if `is_infinite(self) && (self.begin.$$is_number || self.end.$$is_number)`
+-      ::Kernel.raise ::NotImplementedError, "Can't #bsearch an infinite range"
+-    end
++      function is_safe_int(v) { return v.$$is_number && Number.isSafeInteger(v); }
++      function is_floaty(v) { return v.$$is_number && !(Number.isInteger(v) && Number.isFinite(v)); }
++      function is_int_p(v) {
++        if (v.$$is_number) return Number.isInteger(v) && Number.isFinite(v);
++        if ($respond_to(v, '$integer?')) return $truthy(v['$integer?']());
++        return false;
++      }
+ 
+-    unless `self.begin.$$is_number && self.end.$$is_number`
+-      ::Kernel.raise ::TypeError, "can't do binary search for #{@begin.class}"
+-    end
++      if (!((is_safe_int(beg) && is_safe_int(end_)) || is_floaty(beg) || is_floaty(end_) ||
++            (is_int_p(beg) && is_int_p(end_)) ||
++            (is_int_p(beg) && end_ === nil) || (beg === nil && is_int_p(end_)))) {
++        $raise(Opal.TypeError, "can't do binary search for " + $range_value_name(beg));
++      }
++
++      if (block === nil) return self['$enum_for']('bsearch');
++
++      // BSEARCH_CHECK: 0 answers the probed value, true/false pick the half,
++      // and any other Numeric compares itself against zero
++      function bsearch_check(val) {
++        var v = block(val);
++        if (v.$$is_number) {
++          if (v === 0) return true;
++          smaller = v < 0;
++        }
++        else if (v === true) { satisfied = val; smaller = true; }
++        else if (v === nil || v === false) { smaller = false; }
++        else if ($is_a(v, Opal.Numeric)) {
++          var c = v['$<=>'](0);
++          if (c === nil) {
++            $raise(Opal.ArgumentError, 'comparison of ' + $range_value_name(v) + ' with 0 failed');
++          }
++          if (c === 0) return true;
++          smaller = c < 0;
++        }
++        else {
++          $raise(Opal.TypeError, 'wrong argument type ' + $range_value_name(v) +
++            ' (must be numeric, true, false or nil)');
++        }
++        return false;
++      }
++
++      // the BSEARCH macro over a BigInt grid: half-open (low, high] with the
++      // inclusive/exclusive end adjustment
++      function bsearch_grid(low, high, conv) {
++        var mid, probe;
++        if (!excl) high += 1n;
++        low -= 1n;
++        while (low + 1n < high) {
++          mid = ((high < 0n) === (low < 0n)) ? low + (high - low) / 2n : (low + high) / 2n;
++          probe = conv(mid);
++          if (bsearch_check(probe)) return probe;
++          if (smaller) high = mid; else low = mid;
++        }
++        return nil;
++      }
+ 
+-    to_a.bsearch(&block)
++      // bsearch_integer_range: the same search through Ruby operators,
++      // running while low < (low + high) / 2 with Integer#div's floor
++      function bsearch_integer_range(rb, re, excl2) {
++        var low = rb['$-'](1), high = excl2 ? re : re['$+'](1), mid, c;
++        while (true) {
++          mid = high['$+'](low)['$div'](2);
++          c = low['$<=>'](mid);
++          if (c === nil) {
++            $raise(Opal.ArgumentError, 'comparison of ' + $range_value_name(low) +
++              ' with ' + $range_value_name(mid) + ' failed');
++          }
++          if (!(c < 0)) break;
++          if (bsearch_check(mid)) return mid;
++          if (smaller) high = mid; else low = mid;
++        }
++        return satisfied;
++      }
++
++      // Floats are searched as their 64-bit patterns made sign-magnitude
++      // integers: the double grid, adjacent doubles as neighbours
++      var buf = new DataView(new ArrayBuffer(8));
++      function dbl_as_i64(d) {
++        buf.setFloat64(0, Math.abs(d));
++        var bits = buf.getBigInt64(0);
++        return d < 0 ? -bits : bits;
++      }
++      function i64_as_dbl(i) {
++        if (i < 0n) { buf.setBigInt64(0, -i); return -buf.getFloat64(0); }
++        buf.setBigInt64(0, i);
++        return buf.getFloat64(0);
++      }
++
++      if (is_safe_int(beg) && is_safe_int(end_)) {
++        hit = bsearch_grid(BigInt(beg), BigInt(end_), function (m) { return Number(m); });
++        return hit === nil ? satisfied : hit;
++      }
++
++      if (is_floaty(beg) || is_floaty(end_)) {
++        hit = bsearch_grid(
++          dbl_as_i64(beg === nil ? -Infinity : beg),
++          dbl_as_i64(end_ === nil ? Infinity : end_),
++          i64_as_dbl);
++        return hit === nil ? satisfied : hit;
++      }
++
++      if (is_int_p(beg) && is_int_p(end_)) {
++        return bsearch_integer_range(beg, end_, excl);
++      }
++
++      if (is_int_p(beg) && end_ === nil) {
++        // endless: probe beg + 1, beg + 2, beg + 4, ... until the block goes
++        // true, then search the found interval inclusively. Past the safe
++        // integer horizon the doubling hands over to the double grid (an
++        // integral-valued Float begin, like -0.0, is a CRuby Float and
++        // takes its grid branch; JS cannot tell the two apart)
++        var diff = 1, m, h;
++        for (;;) {
++          m = beg['$+'](diff);
++          if (bsearch_check(m)) return m;
++          if (smaller) {
++            if (is_safe_int(beg) && is_safe_int(m)) {
++              h = bsearch_grid(BigInt(beg), BigInt(m), function (x) { return Number(x); });
++              return h === nil ? satisfied : h;
++            }
++            return bsearch_integer_range(beg, m, false);
++          }
++          if (m.$$is_number && !Number.isSafeInteger(m)) break;
++          diff = diff * 2;
++          beg = m;
++        }
++        hit = bsearch_grid(dbl_as_i64(m), dbl_as_i64(Infinity), i64_as_dbl);
++        return hit === nil ? satisfied : hit;
++      }
++
++      if (beg === nil && is_int_p(end_)) {
++        diff = -1;
++        for (;;) {
++          m = end_['$+'](diff);
++          if (bsearch_check(m)) return m;
++          if (!smaller) {
++            if (is_safe_int(m) && is_safe_int(end_)) {
++              h = bsearch_grid(BigInt(m), BigInt(end_), function (x) { return Number(x); });
++              return h === nil ? satisfied : h;
++            }
++            return bsearch_integer_range(m, end_, false);
++          }
++          if (m.$$is_number && !Number.isSafeInteger(m)) break;
++          diff = diff * 2;
++          end_ = m;
++        }
++        hit = bsearch_grid(dbl_as_i64(-Infinity), dbl_as_i64(m), i64_as_dbl);
++        return hit === nil ? satisfied : hit;
++      }
++
++      $raise(Opal.TypeError, "can't do binary search for " + $range_value_name(beg));
++    }
+   end
+ 
+   def to_s
+-    "#{@begin || ''}#{@excl ? '...' : '..'}#{@end || ''}"
++    %x{
++      let $begin = self.begin,
++          $end = self.end;
++
++      return ($begin === nil ? '' : $begin['$to_s']()) +
++        ($truthy(self.excl) ? '...' : '..') +
++        ($end === nil ? '' : $end['$to_s']());
++    }
+   end
+ 
+   def inspect
+-    "#{@begin && @begin.inspect}#{@excl ? '...' : '..'}#{@end && @end.inspect}"
++    %x{
++      let $begin = self.begin,
++          $end = self.end;
++
++      // CRuby range_format: a nil bound prints nothing unless BOTH bounds
++      // are nil, in which case each NilClass name shows ("nil..nil")
++      var both_nil = $begin === nil && $end === nil;
++
++      return ($begin === nil && !both_nil ? '' : $begin['$inspect']()) +
++        ($truthy(self.excl) ? '...' : '..') +
++        ($end === nil && !both_nil ? '' : $end['$inspect']());
++    }
+   end
+ 
+   def marshal_load(args)
+@@ -361,9 +1062,11 @@ class ::Range
+   end
+ 
+   def hash
++    # left in Ruby: a JS body measured the same, the cost is Array#hash
+     [::Range, @begin, @end, @excl].hash
+   end
+ 
+   alias == eql?
++  alias entries to_a
+   alias member? include?
+ end
+diff --git a/opal/corelib/rational.rb b/opal/corelib/rational.rb
+index 74327ceb1..d23acace9 100644
+--- a/opal/corelib/rational.rb
++++ b/opal/corelib/rational.rb
+@@ -40,7 +40,7 @@ class ::Rational < ::Numeric
+     end
+ 
+     if den.equal?(1) && !(::Integer === num)
+-      ::Opal.coerce_to!(num, ::Rational, :to_r)
++      `Opal.coerce_to_or_raise(num, Opal.Rational, "to_r")`
+     elsif ::Numeric === num && ::Numeric === den
+       num / den
+     else
+@@ -72,6 +72,18 @@ class ::Rational < ::Numeric
+ 
+     when ::Float
+       [other, to_f]
++
++    when ::Complex
++      # CRuby keeps Complex(5) coercing to Rational (zero imaginary part);
++      # a true Complex complexifies both sides.
++      if other.imaginary.zero?
++        [other.to_r, self]
++      else
++        [other, self.to_c]
++      end
++
++    else
++      ::Kernel.raise ::TypeError, "#{other.class} can't be coerced into #{self.class}"
+     end
+   end
+ 
+@@ -154,7 +166,15 @@ class ::Rational < ::Numeric
+       ::Kernel.Rational(num, den)
+ 
+     when ::Integer
+-      ::Kernel.Rational(@num * other, @den)
++      # The multiply overflows the JS double once a factor passes
++      # 2**53 (a CRuby Bignum): fall back to the Float answer CRuby's
++      # rb_mul returns then, or the Infinity ratio would recurse through
++      # Kernel.Rational's reduction forever.
++      if `!isFinite(#{@num} * other)`
++        to_f * other
++      else
++        ::Kernel.Rational(@num * other, @den)
++      end
+ 
+     when ::Float
+       to_f * other
+@@ -191,7 +211,21 @@ class ::Rational < ::Numeric
+     case other
+     when ::Integer
+       if self == 0 && other < 0
++        # CRuby raises ZeroDivisionError for an Integer exponent here, but
++        # it tells -1 from -1.0 and Opal cannot (-1.0 IS -1, an
++        # integer-valued Double dispatches as Integer): the same shape has
++        # to answer Infinity for the Rational(0) ** -1.0 pin, so CRuby's
++        # ZeroDivisionError answers stay in the float filter family.
+         ::Float::INFINITY
++      elsif (other >= 9223372036854775808 || other <= -9223372036854775808) && self != 0 && self != 1 && self != -1
++        # an exponent outside the Fixnum range (a CRuby "Bignum"): CRuby
++        # raises unless the base is 0 or ±1. Without this gate the
++        # arithmetic below descends into @num**other's Float conversion
++        # and recursed to a stack overflow. The -1 base's parity answer
++        # stays wrong for bignum_value(1) - 2**63+1 rounds to the even
++        # double 2**63 in the JS-number model (that name sits in the
++        # Bignum filter family).
++        ::Kernel.raise ::ArgumentError, 'exponent is too large'
+       elsif other > 0
+         ::Kernel.Rational(@num**other, @den**other)
+       elsif other < 0
+@@ -215,7 +249,11 @@ class ::Rational < ::Numeric
+       elsif self == 0 && other < 0
+         ::Kernel.raise ::ZeroDivisionError, 'divided by 0'
+       else
+-        to_f**other
++        # A fractional exponent answers a Float in CRuby. Going through
++        # to_f**other would send the Rational back into this method
++        # (Float#** coerces it right back here) - the exponent must be a
++        # Float for the arithmetic to end there.
++        to_f**other.to_f
+       end
+ 
+     else
+@@ -227,6 +265,10 @@ class ::Rational < ::Numeric
+     ::Kernel.Rational(@num.abs, @den.abs)
+   end
+ 
++  # CRuby's Rational#magnitude is an alias of the Rational#abs above, not the
++  # Numeric one (Numeric's alias would bind the wrong body here).
++  alias magnitude abs
++
+   def ceil(precision = 0)
+     if precision == 0
+       (-(-@num / @den)).ceil
+@@ -276,7 +318,11 @@ class ::Rational < ::Numeric
+       while (true) {
+         c = #{`a`.ceil};
+ 
+-        if (#{`c` <= `b`}) {
++        /* CRuby nurat_rationalize_internal breaks on f_lt_p(c, b): when
++           ceil(a) == b the closed interval's integer endpoint is NOT the
++           answer it picks - the recursion continues and a simpler pair
++           falls out of the final c * p1 + p0. */
++        if (#{`c` < `b`}) {
+           break;
+         }
+ 
+@@ -315,7 +361,9 @@ class ::Rational < ::Numeric
+   end
+ 
+   def to_f
+-    @num / @den
++    # fdiv, not /: Number#/ is floor division, which answered 0 for
++    # Rational(1, 4).to_f.
++    @num.fdiv(@den)
+   end
+ 
+   def to_i
+@@ -351,46 +399,36 @@ class ::Rational < ::Numeric
+     end
+   end
+ 
++  # String#to_r's conversion: Opal.kernel_to_r parses the exact-decimal
++  # number prefix as CRuby's String#to_r does (a binary Float round-trip
++  # here answers 3.33 as 1874623344892969/562949953421312, not 333/100).
+   def self.from_string(string)
+     %x{
+-      var str = string.trimLeft(),
+-          re = /^[+-]?[\d_]+(\.[\d_]+)?/,
+-          match = str.match(re),
+-          numerator, denominator;
+-
+-      function isFloat() {
+-        return re.test(str);
+-      }
++      var value = Opal.kernel_to_r(string);
+ 
+-      function cutFloat() {
+-        var match = str.match(re);
+-        var number = match[0];
+-        str = str.slice(number.length);
+-        return number.replace(/_/g, '');
+-      }
++      if (value !== null && value.$$kernel_zde)
++        #{::Kernel.raise ::ZeroDivisionError, 'divided by 0'}; // "1/0".to_r raises, as CRuby's
+ 
+-      if (isFloat()) {
+-        numerator = parseFloat(cutFloat());
+-
+-        if (str[0] === '/') {
+-          // rational real part
+-          str = str.slice(1);
+-
+-          if (isFloat()) {
+-            denominator = parseFloat(cutFloat());
+-            return #{::Kernel.Rational(`numerator`, `denominator`)};
+-          } else {
+-            return #{::Kernel.Rational(`numerator`, 1)};
+-          }
+-        } else {
+-          return #{::Kernel.Rational(`numerator`, 1)};
+-        }
+-      } else {
+-        return #{::Kernel.Rational(0, 1)};
+-      }
++      if (value === null) return #{::Kernel.Rational(0, 1)};
++      if (typeof value === 'number') return #{::Kernel.Rational(`value`)};
++      return value;
+     }
+   end
+ 
+   alias divide /
+   alias quo /
++
++  # the marshaling seam CRuby 4.0 has: Rational dumps as U: with a
++  # [numerator, denominator] payload
++  def marshal_dump
++    [numerator, denominator]
++  end
++
++  def marshal_load(payload)
++    initialize(payload[0], payload[1])
++  end
++
++  # CRuby's copy_over_check seam: Rational's marshal protocol methods are
++  # private on the class (Marshal reaches them through its own send)
++  private :marshal_dump, :marshal_load
+ end

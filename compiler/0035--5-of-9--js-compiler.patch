@@ -1,0 +1,3339 @@
+# opal-integration compiler/js-compiler - part 5 of 9
+# apply with: git apply --index <patch>
+
+diff --git a/lib/opal/compiler/nodes/scope.mjs b/lib/opal/compiler/nodes/scope.mjs
+new file mode 100644
+index 000000000..4ad56f561
+--- /dev/null
++++ b/lib/opal/compiler/nodes/scope.mjs
+@@ -0,0 +1,543 @@
++// Base class of nodes that open a new scope (file, class, module, def,
++// block, ...). Port of the former Ruby lib/opal/nodes/scope.rb.
++import { Base } from "./base.mjs";
++
++// Ruby's String#succ for the names used here: increments the rightmost
++// letter or digit, carrying into the characters to its left
++// ("a" -> "b", "z" -> "aa", "retry_9" -> "retry_10").
++function succ(str) {
++  const chars = str.split("");
++  let i = chars.length - 1;
++  while (i >= 0 && !/[a-z0-9]/i.test(chars[i])) i--;
++  if (i < 0) return str + "a";
++  for (;;) {
++    const c = chars[i];
++    if (c === "z" || c === "Z" || c === "9") {
++      chars[i] = c === "9" ? "0" : c === "z" ? "a" : "A";
++      let j = i - 1;
++      while (j >= 0 && !/[a-z0-9]/i.test(chars[j])) j--;
++      if (j < 0 || (/[0-9]/.test(c) !== /[0-9]/.test(chars[j]))) {
++        chars.splice(i, 0, c === "9" ? "1" : c === "z" ? "a" : "A");
++        return chars.join("");
++      }
++      i = j;
++    } else {
++      chars[i] = String.fromCharCode(c.charCodeAt(0) + 1);
++      return chars.join("");
++    }
++  }
++}
++
++// A helper temp of the top scope: "$send = Opal.send"
++const HELPER_TEMP = /^\$([a-z][a-zA-Z0-9_]*) = Opal\.\1$/;
++
++export class ScopeNode extends Base {
++  constructor(node, level, compiler) {
++    super(node, level, compiler);
++
++    // Every scope can have a parent scope
++    this.parent = null;
++    // The class or module name if this scope is a class scope
++    this.name = null;
++    // The given block name for a def scope
++    this.blockName = null;
++    this.scopeName = null;
++    this.mid = null;
++    // true if singleton def, false otherwise
++    this.defs = null;
++    this.catchReturn = false;
++    this.hasBreak = false;
++    this.hasRetry = false;
++    // Set when the compiled code refers to the scope's function identity
++    // ($$name.$$p, $$name.$$s, $$name.$$def), so the function expression
++    // must keep its name.
++    this.identityUsed = false;
++    this.rescueElseNode = null;
++    this.awaitEncountered = false;
++
++    this.locals = [];
++    this.temps = [];
++    this.args = [];
++    // Ruby-name -> JS-name map for keyword arguments renamed for
++    // JavaScript (def m(if:) compiles the slot as `if$`); the binding's
++    // string-eval bridge needs it. Lazily created.
++    this.kwargRenames = null;
++    // implicit parameters (it / _1.._9) of this scope: CRuby keeps them
++    // out of the frame's local table, so a Binding must not see them
++    this.hiddenLocals = null;
++    // Sets of the above for fast lookups (a method can have many locals)
++    this.known = new Set();
++    this.ivars = [];
++    this.gvars = [];
++    this.queue = [];
++    this.unique = "a";
++    this.whileStack = [];
++    this.identity = null;
++    // used by modules to know what methods to donate to includees
++    this.methods = [];
++    this.usesBlockFlag = false;
++    this.inEnsureFlag = false;
++    this.inResbodyFlag = false;
++    // used by classes to store all ivars used in direct def methods
++    this.protoIvars = [];
++    this.isLambdaFlag = false;
++    this.lambdaDefinition = false;
++  }
++
++  // The kind of scope: "top", "class", "module", "sclass", "def", "iter".
++  get scopeType() {
++    throw new Error("scopeType not implemented");
++  }
++
++  inScope(fn) {
++    this.indent(() => {
++      this.parent = this.compiler.scope;
++      this.compiler.scope = this;
++      fn(this);
++      this.compiler.scope = this.parent;
++    });
++  }
++
++  // Returns true if this scope is a class/module body scope
++  isClassScope() {
++    return this.scopeType === "class" || this.scopeType === "module";
++  }
++
++  // Returns true if this is strictly a class scope
++  isClass() {
++    return this.scopeType === "class";
++  }
++
++  // True if this is a module scope
++  isModule() {
++    return this.scopeType === "module";
++  }
++
++  isSclass() {
++    return this.scopeType === "sclass";
++  }
++
++  // Returns true if this is a top scope (main file body)
++  isTop() {
++    return this.scopeType === "top";
++  }
++
++  // True if a block/iter scope
++  isIter() {
++    return this.scopeType === "iter";
++  }
++
++  isDef() {
++    return this.scopeType === "def";
++  }
++
++  isLambda() {
++    return this.isIter() && this.isLambdaFlag;
++  }
++
++  markLambda() {
++    this.isLambdaFlag = true;
++  }
++
++  definesLambda(fn) {
++    this.lambdaDefinition = true;
++    fn();
++    this.lambdaDefinition = false;
++  }
++
++  isLambdaDefinition() {
++    return this.lambdaDefinition;
++  }
++
++  // Is this a normal def method directly inside a class? This is
++  // used for optimizing ivars as we can set them to nil in the
++  // class body
++  isDefInClass() {
++    return !this.defs && this.scopeType === "def" && this.parent?.isClass();
++  }
++
++  // Vars to use inside each scope
++  toVars() {
++    const f = (x) => this.fragment(x);
++
++    const vars = [];
++    // Coverage (transforms/coverage.mjs): CRuby reports one line event per
++    // move to a new line, counted afresh in every frame (a method body, a
++    // block call, a class body), so `x = 1; y = 2` is one count while a
++    // block on the same line still counts per call. $pl$ is that frame's
++    // last counted line; nodes/coverage.mjs compares against it.
++    if (this.compiler.isCoverage) vars.push(f("$pl$ = 0"), f(", "));
++    for (const t of this.temps) {
++      const m = t.charCodeAt(0) === 36 ? HELPER_TEMP.exec(t) : null;
++      const helper = m && m[1];
++      // toVars assembles a plain array, not the fragments array, so it takes a
++      // directive only when the dce* helper actually produced one.
++      if (helper && this.compiler.isDce) {
++        vars.push(this.dceDefBegin(helper, { placeholder: "" }));
++        vars.push(f(t), f(", "));
++        vars.push(this.dceDefEnd(helper));
++      } else {
++        vars.push(f(t), f(", "));
++      }
++    }
++
++    for (const l of this.locals) vars.push(f(`${l} = nil`), f(", "));
++
++    const iv = this.ivars.map((ivar) => `self${ivar} ??= nil;\n`);
++    const gv = this.gvars.map((gvar) => `$gvars${gvar} ??= nil;\n`);
++
++    if (this.isClass() && this.protoIvars.length > 0) {
++      vars.push(f("$proto = self.$$prototype"), f(", "));
++    }
++
++    if (vars.length > 0 && vars[vars.length - 1].code === ", ") vars.pop();
++
++    const indent = this.compiler.parserIndent;
++    const fragments = vars.length === 0 ? [] : [f("var "), ...vars, f(";\n")];
++    if (this.ivars.length > 0) fragments.push(f(`${indent}${iv.join(indent)}`));
++    if (this.gvars.length > 0) fragments.push(f(`${indent}${gv.join(indent)}`));
++
++    if (this.isClass() && this.protoIvars.length > 0) {
++      const pvars = this.protoIvars.map((i) => `$proto${i}`).join(" = ");
++      fragments.push(f(`\n${indent}${pvars} = nil;`));
++    }
++
++    return fragments;
++  }
++
++  addScopeIvar(ivar) {
++    if (this.isDefInClass()) {
++      this.parent.addProtoIvar(ivar);
++    } else if (!this.ivars.includes(ivar)) {
++      this.ivars.push(ivar);
++    }
++  }
++
++  addScopeGvar(gvar) {
++    if (!this.gvars.includes(gvar)) this.gvars.push(gvar);
++  }
++
++  addProtoIvar(ivar) {
++    if (!this.protoIvars.includes(ivar)) this.protoIvars.push(ivar);
++  }
++
++  addArg(arg) {
++    if (!this.args.includes(arg)) {
++      this.args.push(arg);
++      this.known.add(arg);
++    }
++    return arg;
++  }
++
++  hideFromBinding(name) {
++    (this.hiddenLocals ??= []).includes(name) || this.hiddenLocals.push(name);
++  }
++
++  // an inner scope's Binding must not see an enclosing block's implicit
++  // parameters either (CRuby's numbered param is in the outer frame but
++  // outside every local-variable view)
++  hiddenLocalsChain() {
++    const out = [];
++    let scope = this;
++    while (scope) {
++      for (const n of scope.hiddenLocals || []) if (!out.includes(n)) out.push(n);
++      scope = scope.parent;
++    }
++    return out;
++  }
++
++  addScopeLocal(local) {
++    if (this.hasLocal(local)) return;
++    this.locals.push(local);
++    this.known.add(local);
++  }
++
++  // Adds a local even if it is known (a shadowing block-local variable).
++  pushLocal(local) {
++    this.locals.push(local);
++    this.known.add(local);
++  }
++
++  hasLocal(local) {
++    if (this.known.has(local)) return true;
++    if (this.parent && this.scopeType === "iter") return this.parent.hasLocal(local);
++    return false;
++  }
++
++  scopeLocals() {
++    const locals = [...this.locals];
++    for (const a of this.args) if (!locals.includes(a)) locals.push(a);
++    // eval code also sees the caller's locals
++    if (this.isTop() && this.compiler.isEval) {
++      for (const v of this.compiler.scopeVariables) if (!locals.includes(v)) locals.push(v);
++    }
++    if (this.parent && this.scopeType === "iter") {
++      for (const l of this.parent.scopeLocals()) if (!locals.includes(l)) locals.push(l);
++    }
++    return locals.filter((i) => !String(i).startsWith("$"));
++  }
++
++  // The merged kwarg-rename map this scope's eval bridges need: the
++  // def scope's own renames, plus the parents' through an iter chain
++  // (a block inside def m(if:) evaluates the enclosing function scope).
++  kwargRenamesChain() {
++    let map = null;
++    if (this.parent && this.scopeType === "iter") {
++      map = this.parent.kwargRenamesChain();
++    }
++    if (this.kwargRenames) {
++      map = Object.assign({}, map || {}, this.kwargRenames);
++    }
++    return map;
++  }
++
++  addScopeTemp(tmp) {
++    if (this.hasTemp(tmp)) return;
++    this.temps.push(tmp);
++    this.tempSet().add(tmp);
++    this.known.add(tmp);
++  }
++
++  prependScopeTemp(tmp) {
++    if (this.hasTemp(tmp)) return;
++    this.temps.unshift(tmp);
++    this.tempSet().add(tmp);
++    this.known.add(tmp);
++  }
++
++  hasTemp(tmp) {
++    return this.tempSet().has(tmp);
++  }
++
++  tempSet() {
++    if (!this.tempsSet) this.tempsSet = new Set(this.temps);
++    return this.tempsSet;
++  }
++
++  newTemp() {
++    if (this.queue.length > 0) return this.queue.pop();
++
++    const tmp = this.nextTemp();
++    this.temps.push(tmp);
++    this.tempSet().add(tmp);
++    this.known.add(tmp);
++    return tmp;
++  }
++
++  nextTemp() {
++    let tmp;
++    for (;;) {
++      tmp = `$${this.unique}`;
++      this.unique = succ(this.unique);
++      if (!this.hasLocal(tmp)) break;
++    }
++    return tmp;
++  }
++
++  queueTemp(name) {
++    this.queue.push(name);
++  }
++
++  pushWhile() {
++    const info = {};
++    this.whileStack.push(info);
++    return info;
++  }
++
++  popWhile() {
++    this.whileStack.pop();
++  }
++
++  inWhileP() {
++    return this.whileStack.length > 0;
++  }
++
++  usesBlock() {
++    if (this.scopeType === "iter" && this.parent) {
++      this.parent.usesBlock();
++    } else {
++      this.usesBlockFlag = true;
++      this.identify();
++    }
++  }
++
++  identify(name = null) {
++    if (this.identity) return this.identity;
++
++    if (this.mid != null && this.isValidName(this.mid)) {
++      // There are some special utf8 chars that can be used as valid JS
++      // identifiers, some examples:
++      //
++      // utf8_pond = 'ⵌ'
++      // utf8_question = 'ʔ̣'
++      // utf8_exclamation 'ǃ'
++      //
++      // For now we're just using $$, to maintain compatibility with older IEs.
++      this.identity = `$$${this.mid}`;
++    } else {
++      // Parent scope is the defining module/class
++      if (name == null) {
++        name = [this.parent && (this.parent.name || this.parent.scopeName), this.mid]
++          .filter((i) => i != null)
++          .join("_");
++      }
++      this.identity = this.compiler.uniqueTemp(name);
++    }
++
++    return this.identity;
++  }
++
++  findParentDef() {
++    let scope = this;
++    while ((scope = scope.parent)) {
++      if (scope.isDef() || scope.isLambda()) return scope;
++    }
++    return null;
++  }
++
++  superChain() {
++    const chain = [];
++    let scope = this;
++    let defn = "null";
++    let mid = "null";
++
++    while (scope) {
++      if (scope.scopeType === "iter") {
++        scope.identityUsed = true;
++        chain.push(scope.identify());
++        if (scope.parent) scope = scope.parent;
++      } else if (scope.scopeType === "def") {
++        scope.identityUsed = true;
++        defn = scope.identify();
++        mid = `'${scope.mid}'`;
++        break;
++      } else {
++        break;
++      }
++    }
++
++    return [chain, defn, mid];
++  }
++
++  isUsesBlock() {
++    return this.usesBlockFlag;
++  }
++
++  hasRescueElse() {
++    return this.rescueElseNode != null;
++  }
++
++  inRescue(node, fn) {
++    if (!this.rescues) this.rescues = [];
++    this.rescues.push(node);
++    const result = fn();
++    this.rescues.pop();
++    return result;
++  }
++
++  currentRescue() {
++    return this.rescues[this.rescues.length - 1];
++  }
++
++  inResbody(fn) {
++    this.inResbodyFlag = true;
++    const result = fn();
++    this.inResbodyFlag = false;
++    return result;
++  }
++
++  isInResbody() {
++    return this.inResbodyFlag;
++  }
++
++  inEnsure(fn) {
++    this.inEnsureFlag = true;
++    const result = fn();
++    this.inEnsureFlag = false;
++    return result;
++  }
++
++  isInEnsure() {
++    return this.inEnsureFlag;
++  }
++
++  genRetryId() {
++    this.nextRetryId = this.nextRetryId ? succ(this.nextRetryId) : "retry_1";
++    return this.nextRetryId;
++  }
++
++  acceptsUsing() {
++    // IterNode of a special kind of Module.new {} is accepted...
++    // though we don't check for it that thoroughly.
++    return ["top", "module", "class", "iter"].includes(this.scopeType);
++  }
++
++  // Is a refinement active here (collectRefinementsTemps not empty)?
++  hasRefinements() {
++    for (let scope = this; scope; scope = scope.parent) if (scope.refinementsTempName) return true;
++    return false;
++  }
++
++  collectRefinementsTemps(temps = []) {
++    if (this.refinementsTempName) temps.push(this.refinementsTempName);
++    if (this.parent) return this.parent.collectRefinementsTemps(temps);
++    return temps;
++  }
++
++  newRefinementsTemp() {
++    const v = this.compiler.uniqueTemp("$refn");
++    this.addScopeLocal(v);
++    return v;
++  }
++
++  refinementsTemp() {
++    const prev = this.refinementsTempName;
++    const curr = this.newRefinementsTemp();
++    this.refinementsTempName = curr;
++    return [prev, curr];
++  }
++
++  // Returns 'self', but also ensures that the self variable is set
++  getSelf() {
++    this.defineSelf = true;
++    return "self";
++  }
++
++  // Returns '$nesting', but also ensures we compile the nesting chain
++  getNesting() {
++    this.defineNesting = true;
++    return "$nesting";
++  }
++
++  // Returns '$$', but also ensures we compile it
++  relativeAccess() {
++    this.defineRelativeAccess = this.defineNesting = true;
++    return "$$";
++  }
++
++  prepareBlock(blockName = null) {
++    const scopeName = this.scope.identity;
++    if (blockName) this.blockName = blockName;
++
++    this.identityUsed = true;
++
++    // `&nil` (Ruby 4.1): the slot is consumed (and refused) by the body's
++    // noblock guard, which runs before the body statements; a block here is
++    // always nil. Reading $$p in the var line would steal it from the guard.
++    if (this.noblock) {
++      this.addTemp(`${this.blockName} = nil`);
++      this.blockPrepared = true;
++      return;
++    }
++
++    // Method bodies get '$$p = nil' from Opal.defn, block bodies don't.
++    const isDef = this.mid != null;
++
++    this.addTemp(`${this.blockName} = ${scopeName}.$$p${isDef ? "" : " || nil"}`);
++
++    if (!this.blockPrepared) {
++      this.line(`${scopeName}.$$p = ${isDef ? "nil" : "null"};`);
++      this.blockPrepared = true;
++    }
++  }
++}
+diff --git a/lib/opal/compiler/nodes/super.mjs b/lib/opal/compiler/nodes/super.mjs
+new file mode 100644
+index 000000000..964189fd0
+--- /dev/null
++++ b/lib/opal/compiler/nodes/super.mjs
+@@ -0,0 +1,198 @@
++// super. Port of the former Ruby lib/opal/nodes/super.rb.
++//
++// SuperNode is `super(...)` with explicit arguments (s(:super)),
++// ForwardingSuperNode is a bare `super` passing the method's own
++// arguments (s(:zsuper)).
++import { CallNode, expandArguments, callBlock } from "./call.mjs";
++import { SEND } from "../closure.mjs";
++
++export class BaseSuperNode extends CallNode {
++  constructor(node, level, compiler) {
++    super(node, level, compiler);
++    this.iter = callBlock(node) || this.s("OpalJsTmp", { value: "null" });
++    this.arglist = expandArguments(node);
++    this.recvr = this.s("SelfNode");
++  }
++
++  compileUsingSend() {
++    // The same closure marker a plain call with a `break`-ing block gets:
++    // it lets a block turned into a Proc answer CRuby's LocalJumpError
++    // ("break from proc-closure") when it is called after the enclosing
++    // method frame is gone.
++    const hasBreak = this.iterHasBreak();
++    if (hasBreak) this.pushClosure(SEND);
++
++    this.helper("send2");
++
++    this.push("$send2(");
++    this.compileReceiver();
++    this.compileMethodBody();
++    this.compileMethodName();
++    this.compileArguments();
++    this.compileBlockPass();
++    this.push(")");
++
++    if (hasBreak) this.popClosure();
++  }
++
++  // Using super in a block inside a method is allowed, e.g.
++  // def a
++  //  { super }
++  // end
++  //
++  // This method finds returns a closest def (or lambda) scope
++  defScope() {
++    if (this.defScopeValue === undefined) {
++      this.defScopeValue = this.scope.isDef() ? this.scope : this.scope.findParentDef();
++    }
++    return this.defScopeValue;
++  }
++
++  definedCheckParam() {
++    return "false";
++  }
++
++  implicitArgumentsParam() {
++    return "false";
++  }
++
++  methodId() {
++    return String(this.defScope().mid);
++  }
++
++  defScopeIdentity() {
++    const defScope = this.defScope();
++    defScope.identityUsed = true;
++    return defScope.identify(defScope.mid);
++  }
++
++  allowStubs() {
++    return "true";
++  }
++
++  superMethodInvocation() {
++    this.helper("find_super");
++    return `$find_super(${this.scope.getSelf()}, '${this.methodId()}', ${this.defScopeIdentity()}, ${this.definedCheckParam()}, ${this.allowStubs()})`;
++  }
++
++  superBlockInvocation() {
++    this.helper("find_block_super");
++    const [chain, curDefn, mid] = this.scope.superChain();
++    const trys = chain.map((c) => `${c}.$$def`).join(" || ");
++    return `$find_block_super(${this.scope.getSelf()}, ${mid}, (${trys} || ${curDefn}), ${this.definedCheckParam()}, ${this.implicitArgumentsParam()})`;
++  }
++
++  compileMethodBody() {
++    this.push(", ");
++    if (this.scope.isDef()) {
++      this.push(this.superMethodInvocation());
++    } else if (this.scope.isIter()) {
++      this.push(this.superBlockInvocation());
++    } else {
++      throw new Error("super must be called from method body or block");
++    }
++  }
++
++  compileMethodName() {
++    if (this.scope.isDef()) {
++      this.push(`, '${this.methodId()}'`);
++    } else if (this.scope.isIter()) {
++      const [, , mid] = this.scope.superChain();
++      this.push(`, ${mid}`);
++    }
++  }
++}
++
++// defined?(super)
++export class DefinedSuperNode extends BaseSuperNode {
++  static {
++    this.handle("OpalDefinedSuper");
++  }
++
++  allowStubs() {
++    return "false";
++  }
++
++  definedCheckParam() {
++    return "true";
++  }
++
++  compile() {
++    this.compileReceiver();
++    this.compileMethodBody();
++
++    this.wrap("((", ') != null ? "super" : nil)');
++  }
++}
++
++// super with explicit args
++export class SuperNode extends BaseSuperNode {
++  static {
++    this.handle("SuperNode");
++  }
++
++  constructor(node, level, compiler) {
++    super(node, level, compiler);
++    if (this.scope.isDef()) this.scope.usesBlock();
++  }
++
++  compile() {
++    this.compileUsingSend();
++  }
++}
++
++// super with implicit args
++export class ZsuperNode extends SuperNode {
++  static {
++    this.handle("ForwardingSuperNode");
++  }
++
++  constructor(node, level, compiler) {
++    super(node, level, compiler);
++
++    // preserve a block if we have one already but otherwise, assume a block is coming from higher
++    // up the chain
++    if (this.iter.type !== "BlockNode") {
++      // Need to support passing block up even if it's not referenced in this method at all
++      this.scope.usesBlock();
++      this.iter = this.s("OpalJsTmp", { value: this.scope.blockName || "$yield" });
++    }
++  }
++
++  implicitArgumentsParam() {
++    return "true";
++  }
++
++  compile() {
++    if (this.defScope()) this.arglist = this.implicitArglist();
++    this.compileUsingSend();
++  }
++
++  implicitArglist() {
++    const args = [];
++    const kwargs = [];
++    const lvar = (name) => this.s("OpalLvar", { name });
++
++    for (const arg of this.defScope().originalArgs) {
++      switch (arg.argType) {
++        case "arg":
++        case "optarg":
++          args.push(lvar(arg.name));
++          break;
++        case "restarg":
++          args.push(this.s("SplatNode", { expression: arg.name ? lvar(arg.name) : this.s("OpalJsTmp", { value: "$rest_arg" }) }));
++          break;
++        case "kwarg":
++        case "kwoptarg":
++          kwargs.push(this.s("AssocNode", { key: this.s("SymbolNode", { unescaped: arg.argName }), value: lvar(arg.name) }));
++          break;
++        case "kwrestarg":
++          kwargs.push(this.s("AssocSplatNode", { value: arg.name ? lvar(arg.name) : this.s("OpalJsTmp", { value: "$kw_rest_arg" }) }));
++          break;
++      }
++    }
++
++    if (kwargs.length > 0) args.push(this.s("OpalHash", { elements: kwargs, kwmarked: true }));
++    return args;
++  }
++}
+diff --git a/lib/opal/compiler/nodes/top.mjs b/lib/opal/compiler/nodes/top.mjs
+new file mode 100644
+index 000000000..b4b0cf351
+--- /dev/null
++++ b/lib/opal/compiler/nodes/top.mjs
+@@ -0,0 +1,220 @@
++// Generates code for an entire file. Port of the former Ruby
++// lib/opal/nodes/top.rb.
++import { ScopeNode } from "./scope.mjs";
++import { JS_FUNCTION, TOP } from "../closure.mjs";
++import { VERSION } from "../version.mjs";
++import { rubyInspect } from "../helpers.mjs";
++
++export class TopNode extends ScopeNode {
++  static {
++    this.handle("OpalTop");
++  }
++
++  get scopeType() {
++    return "top";
++  }
++
++  // The file body: null, a single statement or a StatementsNode.
++  get body() {
++    const stmts = this.node.body.body;
++    if (stmts.length === 0) return null;
++    if (stmts.length === 1) return stmts[0];
++    return this.node.body;
++  }
++
++  compile() {
++    const compiler = this.compiler;
++    compiler.topScope = this;
++    if (this.node.dynamicCacheResult) compiler.dynamicCacheResult = true;
++
++    this.push(this.versionComment());
++
++    if (compiler.eofContent != null) this.helper("return_val");
++
++    const body = this.body;
++    if (!body || body.type === "NilNode") {
++      // A shortpath for empty (stub?) modules.
++      if (compiler.isRequirable || compiler.isEsm) {
++        this.unshift("Opal.return_val(Opal.nil); ");
++        this.definition();
++      } else {
++        // eval'd empty code answers plain nil like CRuby's eval(""), not a
++        // return_val wrapper the eval never unwraps.
++        this.unshift("Opal.nil; ");
++      }
++    } else {
++      this.inScope(() => {
++        // eval code: the caller's locals (scope_variables) are known
++        // variables of the enclosing JS scope, not declared again here
++        if (compiler.isEval) for (const v of compiler.scopeVariables) this.known.add(v);
++        if (compiler.isUseStrict) this.line('"use strict";');
++
++        // (a catcher of the top closure, for a top-level return inside a
++        // nested function, wraps the body, not this node's fragments)
++        this.pushClosure(JS_FUNCTION | TOP);
++        const ownFragments = this.fragments;
++        this.fragments = [this.stmt(compiler.returns(body))];
++        this.popClosure();
++        const bodyCode = this.fragments;
++        this.fragments = ownFragments;
++
++        if (compiler.isEval) {
++          // Kernel#eval/instance_eval keep the CALLER's cref (CRuby's eval
++          // is lexically scoped): with nesting_inherit the program declares
++          // no $nesting of its own and reads the caller's through the JS
++          // eval closure. The default rule (self-based) stays for the
++          // method bridges and module_eval/class_eval, where no caller
++          // nesting is reachable / the receiver is the cref.
++          if (this.defineNesting && !compiler.option("nesting_inherit"))
++            this.addTemp("$nesting = self.$$is_a_module ? [self] : [self.$$class]");
++        } else {
++          if (this.defineSelf) this.addTemp("self = Opal.top");
++          if (this.defineNesting) this.addTemp("$nesting = []");
++        }
++        if (this.defineRelativeAccess) this.addTemp("$$ = Opal.$r($nesting)");
++
++        this.addTemp("nil = Opal.nil");
++        if (this.defineAbsoluteConst) this.addTemp("$$$ = Opal.$$$");
++
++        // The `coverage` option: the file's hit-count array, registered when
++        // this function runs (transforms/coverage.mjs collected the lines).
++        // The registry keys the real path the source was read from
++        // (coverage_path), since `file` is the require name.
++        if (compiler.coverageData) {
++          const { total, lines } = compiler.coverageData;
++          const path = compiler.option("coverage_path") ?? compiler.file;
++          this.addTemp(`$cov$ = Opal.coverage_register(${rubyInspect(path)}, ${total}, [${lines.join(",")}])`);
++        }
++
++        this.addUsedHelpers();
++        this.line(this.scope.toVars());
++
++        this.compileMethodStubs();
++        this.compileIrbVars();
++        this.compileEndConstruct();
++
++        this.line(bodyCode);
++      });
++
++      this.opening();
++      this.definition();
++      this.closing();
++    }
++
++    if (compiler.isEnableFileSourceEmbed) this.addFileSourceEmbed();
++  }
++
++  get moduleName() {
++    return this.compiler.constructor.moduleName(this.compiler.file);
++  }
++
++  definition() {
++    const compiler = this.compiler;
++    if (compiler.isRequirable) {
++      this.unshift(`Opal.modules[${rubyInspect(this.moduleName)}] = `);
++    } else if (compiler.isEsm && !compiler.isNoExport && !compiler.isDirectory) {
++      this.unshift("export default ");
++    }
++
++    if (compiler.isDirectory) this.imports();
++  }
++
++  opening() {
++    const compiler = this.compiler;
++    const asyncPrefix = this.awaitEncountered ? "async " : "";
++
++    if (compiler.isRequirable) {
++      this.unshift(`${asyncPrefix}function(Opal) {`);
++    } else if (compiler.isEval || compiler.isIrb) {
++      this.unshift(`(${asyncPrefix}function(Opal, self) {`);
++    } else {
++      this.unshift(`Opal.queue(${asyncPrefix}function(Opal) {`);
++    }
++  }
++
++  closing() {
++    const compiler = this.compiler;
++    if (compiler.isRequirable) {
++      this.line("};\n");
++
++      if (compiler.isLoad) {
++        // Opal.load normalizes the path, so that we can't
++        // require absolute paths from CLI. For other cases
++        // we can expect the module names to be normalized
++        // already.
++        this.line(`Opal.queue(()=>{ Opal.load_normalized(${rubyInspect(this.moduleName)}) });`);
++      } else if (compiler.isRuntimeMode) {
++        this.line(`Opal.load_normalized(${rubyInspect(this.moduleName)});`);
++      }
++    } else if (compiler.isEval || compiler.isIrb) {
++      this.line("})(Opal, self);");
++    } else {
++      this.line("});\n");
++    }
++  }
++
++  // Generate import/require statements
++  imports() {
++    const compiler = this.compiler;
++    const imports = compiler.requires;
++
++    if (imports.length > 0) this.unshift("\n");
++
++    // Check how many directories we have to go up
++    const name = this.moduleName.startsWith("./") ? this.moduleName.slice(2) : this.moduleName;
++    const depth = (name.match(/\//g) || []).length;
++
++    for (let i = imports.length - 1; i >= 0; i--) {
++      const ref = depth === 0 ? "./" : "../".repeat(depth);
++      const mod = `${ref}${this.compiler.constructor.moduleName(imports[i])}.${compiler.isEsm ? "mjs" : "js"}`;
++
++      if (compiler.isEsm) {
++        this.unshift(`import ${rubyInspect(mod)};\n`);
++      } else {
++        this.unshift(`require(${rubyInspect(mod)});\n`);
++      }
++    }
++  }
++
++  // Returns '$$$', but also ensures that the '$$$' variable is set
++  absoluteConst() {
++    this.defineAbsoluteConst = true;
++    return "$$$";
++  }
++
++  compileIrbVars() {
++    if (this.compiler.isIrb) this.line("if (!Opal.irb_vars) { Opal.irb_vars = {}; }");
++  }
++
++  addUsedHelpers() {
++    const helpers = [...this.compiler.helpers];
++    for (let i = helpers.length - 1; i >= 0; i--) {
++      this.prependScopeTemp(`$${helpers[i]} = Opal.${helpers[i]}`);
++    }
++  }
++
++  compileMethodStubs() {
++    if (this.compiler.isMethodMissing) {
++      const stubs = [...this.compiler.methodCalls].join(",");
++      if (stubs !== "") this.line(`Opal.add_stubs('${stubs}');`);
++    }
++  }
++
++  // Any special __END__ content in code
++  compileEndConstruct() {
++    const content = this.compiler.eofContent;
++    if (content != null) {
++      this.line("var $__END__ = Opal.Object.$new();");
++      this.line(`$__END__.$read = $return_val(${rubyInspect(content)});`);
++    }
++  }
++
++  versionComment() {
++    return `/* Generated by Opal ${VERSION} */`;
++  }
++
++  addFileSourceEmbed() {
++    const { file, source } = this.compiler;
++    this.unshift(`Opal.file_sources[${JSON.stringify(file)}] = ${JSON.stringify(source)};\n`);
++  }
++}
+diff --git a/lib/opal/compiler/nodes/variables.mjs b/lib/opal/compiler/nodes/variables.mjs
+new file mode 100644
+index 000000000..171223646
+--- /dev/null
++++ b/lib/opal/compiler/nodes/variables.mjs
+@@ -0,0 +1,224 @@
++// Variables. Port of the former Ruby lib/opal/nodes/variables.rb.
++//
++// Local and instance variable names that clash with JS get a trailing `$`
++// (the JsReservedWords rewriter in the Ruby compiler).
++import { Base } from "./base.mjs";
++import { fixVarName, fixIvarName } from "../helpers.mjs";
++
++export class LocalVariableNode extends Base {
++  static {
++    this.handle("LocalVariableReadNode", "ItLocalVariableReadNode", "OpalLvar");
++  }
++
++  usingIrb() {
++    return this.compiler.isIrb && this.scope.isTop();
++  }
++
++  get varName() {
++    // compiler-internal temps ($ret_or_1, $mlhs_tmp1, ...) are used as is
++    if (this.type === "OpalLvar") return this.node.name;
++    // `it`, the implicit block parameter (Ruby 3.4)
++    if (this.type === "ItLocalVariableReadNode") return "it";
++    return fixVarName(this.node.name);
++  }
++
++  compile() {
++    if (!this.usingIrb()) return this.push(this.varName);
++
++    this.withTemp((tmp) => {
++      this.push(this.property(this.varName));
++      this.wrap(`((${tmp} = Opal.irb_vars`, `) == null ? nil : ${tmp})`);
++    });
++  }
++}
++
++export class LocalAssignNode extends Base {
++  static {
++    this.handle("LocalVariableWriteNode", "OpalLvasgn");
++  }
++
++  usingIrb() {
++    return this.compiler.isIrb && this.scope.isTop();
++  }
++
++  get varName() {
++    return this.type === "OpalLvasgn" ? this.node.name : fixVarName(this.node.name);
++  }
++
++  compile() {
++    const value = this.node.value;
++    if (this.usingIrb()) {
++      this.push(`Opal.irb_vars${this.property(this.varName)} = `);
++    } else {
++      this.addLocal(this.varName);
++      this.push(`${this.varName} = `);
++    }
++
++    this.push(this.expr(value));
++
++    if ((this.isRecv() || this.isExpr()) && value) this.wrap("(", ")");
++  }
++}
++
++// Declares a local without assigning it (s(:lvdeclare) in the Ruby compiler).
++export class LocalDeclareNode extends Base {
++  static {
++    this.handle("OpalLvdeclare");
++  }
++
++  compile() {
++    this.addLocal(this.node.name);
++  }
++}
++
++export class InstanceVariableNode extends Base {
++  static {
++    this.handle("InstanceVariableReadNode");
++  }
++
++  compile() {
++    const name = this.property(fixIvarName(this.node.name).slice(1));
++    this.addIvar(name);
++    this.push(`${this.scope.getSelf()}${name}`);
++  }
++}
++
++export class InstanceAssignNode extends Base {
++  static {
++    this.handle("InstanceVariableWriteNode");
++  }
++
++  compile() {
++    const value = this.node.value;
++    const name = this.property(fixIvarName(this.node.name).slice(1));
++    this.push(`${this.scope.getSelf()}${name} = `);
++    this.push(this.expr(value));
++
++    if ((this.isRecv() || this.isExpr()) && value) this.wrap("(", ")");
++  }
++}
++
++export class GlobalVariableNode extends Base {
++  static {
++    this.handle("GlobalVariableReadNode");
++  }
++
++  get varName() {
++    return this.node.name.slice(1);
++  }
++
++  compile() {
++    this.helper("gvars");
++
++    const name = this.property(this.varName);
++    this.addGvar(name);
++    this.push(`$gvars${name}`);
++  }
++}
++
++// back_ref can be:
++// $`
++// $'
++// $&
++// $+
++export class BackRefNode extends GlobalVariableNode {
++  static {
++    this.handle("BackReferenceReadNode");
++  }
++
++  compile() {
++    this.helper("gvars");
++
++    switch (this.varName) {
++      case "&":
++        this.withTemp((tmp) => this.push(`((${tmp} = $gvars['~']) === nil ? nil : ${tmp}['$[]'](0))`));
++        break;
++      case "'":
++        this.withTemp((tmp) => this.push(`((${tmp} = $gvars['~']) === nil ? nil : ${tmp}.$post_match())`));
++        break;
++      case "`":
++        this.withTemp((tmp) => this.push(`((${tmp} = $gvars['~']) === nil ? nil : ${tmp}.$pre_match())`));
++        break;
++      case "+":
++        this.helper("last_match_ref");
++        this.withTemp((tmp) => this.push(`((${tmp} = $gvars['~']) === nil ? nil : $last_match_ref(${tmp}))`));
++        break;
++      default:
++        throw new Error(`unsupported back reference ${this.node.name}`);
++    }
++  }
++}
++
++export class GlobalAssignNode extends Base {
++  static {
++    this.handle("GlobalVariableWriteNode");
++  }
++
++  compile() {
++    const value = this.node.value;
++    this.helper("gvars");
++
++    // $! is written by the exception machinery only; assigning it from
++    // Ruby raises, like CRuby's NameError (the value is still evaluated)
++    if (this.node.name === "$!") {
++      this.helper("raise");
++      if (value) {
++        this.push("(");
++        this.push(this.expr(value));
++        this.push(', $raise(Opal.NameError, "$! is a read-only variable"))');
++      } else {
++        this.push('$raise(Opal.NameError, "$! is a read-only variable")');
++      }
++      return;
++    }
++
++    const name = this.property(this.node.name.slice(1));
++    this.push(`$gvars${name} = `);
++    this.push(this.expr(value));
++
++    if ((this.isRecv() || this.isExpr()) && value) this.wrap("(", ")");
++  }
++}
++
++// $1
++export class NthrefNode extends Base {
++  static {
++    this.handle("NumberedReferenceReadNode");
++  }
++
++  compile() {
++    this.helper("gvars");
++
++    this.withTemp((tmp) => {
++      this.push(`((${tmp} = $gvars['~']) === nil ? nil : ${tmp}['$[]'](${this.node.number}))`);
++    });
++  }
++}
++
++export class ClassVariableNode extends Base {
++  static {
++    this.handle("ClassVariableReadNode");
++  }
++
++  compile() {
++    this.helper("class_variable_get");
++
++    // We should be tolerant of expressions like: def x; @@notexist; 0; end
++    // (NB: Shouldn't we actually optimize them out?)
++    const tolerant = this.isStmt();
++
++    this.push(`$class_variable_get(${this.classVariableOwner()}, '${this.node.name}', ${tolerant})`);
++  }
++}
++
++export class ClassVarAssignNode extends Base {
++  static {
++    this.handle("ClassVariableWriteNode");
++  }
++
++  compile() {
++    this.helper("class_variable_set");
++
++    this.push(`$class_variable_set(${this.classVariableOwner()}, '${this.node.name}', `, this.expr(this.node.value), ")");
++  }
++}
+diff --git a/lib/opal/compiler/nodes/while.mjs b/lib/opal/compiler/nodes/while.mjs
+new file mode 100644
+index 000000000..1727b14ed
+--- /dev/null
++++ b/lib/opal/compiler/nodes/while.mjs
+@@ -0,0 +1,112 @@
++// while/until loops, including the `begin ... end while` forms. Port of
++// lib/opal/nodes/while.rb.
++import { Base } from "./base.mjs";
++import { JS_FUNCTION, JS_LOOP, JS_LOOP_INSIDE, LOOP, LOOP_INSIDE, RETRY_CONTAINER } from "../closure.mjs";
++import { eachChild } from "../transforms/walk.mjs";
++import { bodyOf } from "../transforms/walk.mjs";
++
++function containsType(node, type) {
++  let found = false;
++  const visit = (child) => {
++    if (found) return;
++    if (child.type === type) found = true;
++    else eachChild(child, visit);
++  };
++  if (node) visit(node);
++  return found;
++}
++
++export class WhileNode extends Base {
++  static {
++    this.handle("WhileNode", "UntilNode");
++  }
++
++  get isUntil() {
++    return this.type === "UntilNode";
++  }
++
++  // `begin ... end while cond` runs the body before the first test
++  get isPost() {
++    return !!(this.node.flags && this.node.flags.includes("begin_modifier"));
++  }
++
++  compile() {
++    const test = this.node.predicate;
++    const body = bodyOf(this.node.statements);
++    const testCode = this.jsTruthy(test);
++
++    if (this.usesRedo()) this.redoVar = this.scope.newTemp();
++
++    this.compiler.inWhile(() => {
++      if (this.wrapInClosure()) this.whileLoop.closure = true;
++      this.whileLoop.redoVar = this.redoVar;
++
++      const hasRetry = containsType(body, "RetryNode");
++
++      this.inClosure(LOOP | JS_LOOP | (this.wrapInClosure() ? JS_FUNCTION : 0) | (hasRetry ? RETRY_CONTAINER : 0), () => {
++        this.inClosure(LOOP_INSIDE | JS_LOOP_INSIDE | (hasRetry ? RETRY_CONTAINER : 0), () => {
++          // Coverage (transforms/coverage.mjs): CRuby counts a loop body's
++          // lines afresh on every iteration - its per-frame last-line
++          // tracking restarts at the loop's own line - while the test line
++          // itself counts once, at the loop's entry (the enclosing list's
++          // hit). $pl$ (nodes/scope.mjs) is that tracking, so each
++          // iteration starts by moving it back to the loop's line, with no
++          // counter: `while i < 2` on its own line + a body line counts the
++          // body per iteration, and a body sharing the loop's line stays 1.
++          if (this.compiler.isCoverage) {
++            const loopLine = this.compiler.lineOf(this.node);
++            if (loopLine != null) this.line(this.fragment(`$pl$ = ${loopLine};`));
++          }
++          this.line(this.indent(() => this.stmt(body)));
++        });
++
++        if (this.usesRedo()) {
++          this.compileWhile(testCode, `${this.redoVar} = false;`);
++        } else {
++          this.compileWhile(testCode);
++        }
++      });
++    });
++
++    if (this.usesRedo()) this.scope.queueTemp(this.redoVar);
++
++    if (this.wrapInClosure()) {
++      if (this.scope.awaitEncountered) {
++        this.wrap("(await (async function() {", "; return nil; })())");
++      } else {
++        this.wrap("(function() {", "; return nil; })()");
++      }
++    }
++  }
++
++  compileWhile(testCode, redoCode = null) {
++    if (this.isPost) {
++      if (redoCode) this.unshift(redoCode);
++      this.unshift("do {");
++      this.line("} ", this.whileOpen(), testCode, this.whileClose());
++    } else {
++      if (redoCode) this.unshift(redoCode);
++      this.unshift(this.whileOpen(), testCode, this.whileClose());
++      if (redoCode) this.unshift(redoCode);
++      this.line("}");
++    }
++  }
++
++  whileOpen() {
++    const redoPart = this.usesRedo() ? `${this.redoVar} || ` : "";
++    return this.isUntil ? `while (${redoPart}!(` : `while (${redoPart}`;
++  }
++
++  whileClose() {
++    if (this.isPost) return this.isUntil ? "));" : ");";
++    return this.isUntil ? ")) {" : ") {";
++  }
++
++  usesRedo() {
++    return !!this.node.hasRedo;
++  }
++
++  wrapInClosure() {
++    return this.isExpr() || this.isRecv();
++  }
++}
+diff --git a/lib/opal/compiler/nodes/x_string.mjs b/lib/opal/compiler/nodes/x_string.mjs
+new file mode 100644
+index 000000000..b1d1f97d0
+--- /dev/null
++++ b/lib/opal/compiler/nodes/x_string.mjs
+@@ -0,0 +1,235 @@
++// Backtick and %x{} strings: verbatim JavaScript. Port of
++// lib/opal/nodes/x_string.rb.
++//
++// The Ruby compiler works on the parser gem's s(:xstr) children, where the
++// literal text is split into one part per source line and each part's raw
++// source (not its unescaped value) is emitted. xstrChildren() rebuilds that
++// list from Prism's XStringNode/InterpolatedXStringNode.
++import { Base } from "./base.mjs";
++import { Fragment } from "../fragment.mjs";
++import { openingOf, stringPieces } from "./literal.mjs";
++
++// Splits raw source text into lines, keeping the newlines.
++function splitLines(text, start) {
++  const out = [];
++  let offset = 0;
++  while (offset < text.length) {
++    const newline = text.indexOf("\n", offset);
++    const end = newline === -1 ? text.length : newline + 1;
++    out.push({ type: "OpalXstrPart", source: text.slice(offset, end), location: { start: start + offset, end: start + end } });
++    offset = end;
++  }
++  return out;
++}
++
++// The s(:xstr) children of an x-string node: OpalXstrPart for literal
++// text (with its raw `source`), otherwise the interpolated node.
++export function xstrChildren(node, source) {
++  const parts = node.type === "XStringNode" ? [node] : node.parts;
++  const children = [];
++  for (const part of parts) {
++    if (part.type === "XStringNode" || part.type === "StringNode") {
++      const loc = part.content_loc || part.location;
++      children.push(...splitLines(source.slice(loc.start, loc.end), loc.start));
++    } else if (part.type === "EmbeddedVariableNode") {
++      // ("#$&" was a s(:gvar))
++      const v = part.variable;
++      children.push(v.type === "BackReferenceReadNode" ? { ...v, type: "GlobalVariableReadNode" } : v);
++    } else {
++      children.push(part);
++    }
++  }
++  return children;
++}
++
++const isStr = (child) => child.type === "OpalXstrPart";
++
++// Check if there's only one child or if they're all part of
++// the same line (e.g. because of interpolations)
++function isSingleLine(children) {
++  return children.length === 1 || !children.some((c) => isStr(c) && c.source.endsWith("\n"));
++}
++
++// Will remove empty lines coming from cosmetic newlines in x-strings
++//
++//   # this will generate two additional empty
++//   # children before and after `foo()`
++//   %x{
++//     foo()
++//   }
++function stripEmptyChildren(children) {
++  children = [...children];
++  const emptyLine = (child) => child == null || (isStr(child) && child.source.trimEnd() === "");
++  while (children.length > 0 && emptyLine(children[0])) children.shift();
++  while (children.length > 0 && emptyLine(children[children.length - 1])) children.pop();
++  return children;
++}
++
++// A JS body that opens a *statement*, so `return <body>` would be a syntax
++// error (the throw/if/while shape cost a cycle: a one-content-line %x{} is
++// single-line to compileSingleLine, which prepends a return when the tail
++// position asks for a value). Such a body splices as a statement and its
++// value is dropped, exactly as a multiline x-string's does.
++const JS_STATEMENT_HEAD = /^(?:throw|if|for|while|do|switch|try|var|let|const|function|class|break|continue)\b/;
++
++// IfNode#simple? for x-strings.
++export function xstringIsSingleLine(node, source) {
++  // a returned x-string has a single s(:js_return) child
++  if (node.returning) return true;
++  return isSingleLine(stripEmptyChildren(xstrChildren(node, source)));
++}
++
++export class XStringNode extends Base {
++  static {
++    this.handle("XStringNode", "InterpolatedXStringNode");
++  }
++
++  get children() {
++    return xstrChildren(this.node, this.compiler.source);
++  }
++
++  compile() {
++    if (this.compiler.isBacktickJavascriptOrWarn()) {
++      this.compileJavascript();
++    } else {
++      this.compileSend();
++    }
++  }
++
++  compileSend() {
++    // The command string, piece by piece like a string literal: the
++    // parser's `unescaped` replaced every byte that isn't valid UTF-8
++    // with U+FFFD, so a \xC2 escape in a shell command must come from
++    // the raw source through stringPieces/pieceCode (a $str BINARY piece
++    // holding the byte as a character), or the child never sees it.
++    const opening = openingOf(this.compiler, this.node);
++    const parts = [];
++    const strings = this.node.type === "XStringNode" ? [this.node] : this.node.parts;
++    for (const part of strings) {
++      if (part.type === "XStringNode" || part.type === "StringNode") {
++        for (const piece of stringPieces(this.compiler, part, opening)) {
++          parts.push(this.s("OpalStrPiece", { piece, location: part.location }));
++        }
++      } else {
++        parts.push(part);
++      }
++    }
++    const call = this.s("OpalCall", {
++      receiver: null,
++      name: "`",
++      arguments: { type: "ArgumentsNode", location: this.node.location, arguments: [this.s("OpalDstr", { parts })] },
++      block: null,
++    });
++    this.push(this.process(call, this.level));
++  }
++
++  compileJavascript() {
++    this.shouldAddSemicolon = false;
++    this.returning = !!this.node.returning;
++    const children = this.children;
++    const stripped = stripEmptyChildren(children);
++
++    // With `xstring_source_maps` the body's own JavaScript maps to a mirror
++    // source of its own (source_map/xstring.mjs) instead of the Ruby lines.
++    this.xstrRegion = this.compiler.isXstringSourceMaps && children.length > 0
++      ? this.compiler.addXstrRegion(this.node, children)
++      : null;
++
++    if (isSingleLine(stripped)) {
++      // If it's a single line we'll try to:
++      //
++      // - strip empty lines
++      // - remove a trailing `;`
++      // - detect an embedded `return`
++      // - prepend a `return` when needed
++      // - append a `;` when needed
++      // - warn the user not to use the semicolon in single-line x-strings
++      this.compileSingleLine(stripped);
++    } else {
++      // Here we leave to the user the responsibility to add
++      // a return where it's due.
++      for (const child of children) this.compileChild(child);
++    }
++
++    if (this.isRecv()) this.wrap("(", ")");
++    if (this.shouldAddSemicolon) this.push(";");
++  }
++
++  compileChild(child) {
++    switch (child.type) {
++      case "OpalXstrPart": {
++        const value = child.source;
++        if (value.includes("self")) this.scope.getSelf();
++        this.push(new Fragment(value, this.scope, this.xstrMapNode(child)));
++        break;
++      }
++      case "EmbeddedStatementsNode":
++      case "GlobalVariableReadNode":
++      case "InstanceVariableReadNode":
++      case "NilNode":
++        this.push(this.expr(child));
++        break;
++      default:
++        throw new Error(`Unsupported xstr part: ${child.type}`);
++    }
++  }
++
++  compileSingleLine(children) {
++    let hasEmbeddedReturn = false;
++    let startsWithStatement = false;
++
++    let firstChild = children.shift();
++    const singleChild = children.length === 0;
++
++    if (!firstChild) firstChild = this.s("NilNode");
++
++    if (isStr(firstChild)) {
++      const firstValue = firstChild.source.trim();
++      hasEmbeddedReturn = /^return\b/m.test(firstValue);
++      startsWithStatement = JS_STATEMENT_HEAD.test(firstValue);
++    }
++
++    // A statement body cannot take the prepended return: `return throw x`
++    // and `return if (c) f()` are syntax errors, and the value of a
++    // statement is nothing to return.
++    if (this.returning && !hasEmbeddedReturn && !startsWithStatement) this.push("return ");
++
++    const lastChild = children.pop() || firstChild;
++    const lastValue = isStr(lastChild) ? this.extractLastValue(lastChild) : null;
++
++    if (!singleChild) {
++      // assuming there's an interpolation somewhere (type != str)
++      this.shouldAddSemicolon = false;
++      this.compileChild(firstChild);
++      for (const c of children) this.compileChild(c);
++    }
++
++    if (isStr(lastChild)) {
++      this.push(new Fragment(lastValue, this.scope, this.xstrMapNode(lastChild)));
++    } else {
++      this.compileChild(lastChild);
++    }
++  }
++
++  // The node an x-string part maps through: the Ruby part itself, or its
++  // region's mirror node when the body gets a mirror source.
++  xstrMapNode(part) {
++    return this.xstrRegion ? this.xstrRegion.partNode(part) : part;
++  }
++
++  // Will drop the trailing semicolon if all conditions are met
++  extractLastValue(lastChild) {
++    let lastValue = lastChild.source.trimEnd();
++
++    if (lastValue.includes("self")) this.scope.getSelf();
++
++    if ((this.returning || this.isExpr()) && lastValue.endsWith(";")) {
++      this.compiler.warning("Removed semicolon ending x-string expression, interpreted as unintentional", this.compiler.lineOf(lastChild));
++      lastValue = lastValue.slice(0, -1);
++    }
++
++    if (this.returning) this.shouldAddSemicolon = true;
++
++    return lastValue;
++  }
++}
+diff --git a/lib/opal/compiler/nodes/yield.mjs b/lib/opal/compiler/nodes/yield.mjs
+new file mode 100644
+index 000000000..b52acbd00
+--- /dev/null
++++ b/lib/opal/compiler/nodes/yield.mjs
+@@ -0,0 +1,64 @@
++// yield. Port of the former Ruby lib/opal/nodes/yield.rb.
++import { Base, callArguments } from "./base.mjs";
++import { isNilKwsplat } from "./call.mjs";
++
++export class YieldNode extends Base {
++  static {
++    this.handle("YieldNode", "OpalReturnableYield");
++  }
++
++  // The YieldNode (OpalReturnableYield wraps one that must be returned).
++  get yieldNode() {
++    return this.type === "OpalReturnableYield" ? this.node.yield : this.node;
++  }
++
++  compile() {
++    // Keyword-form arguments yield as keywords (CRuby): mark the trailing
++    // KeywordHashNode so the flagged factory runs and the block's kwargs
++    // slot can tell `yield k: 1` from a positional `yield({k: 1})`.
++    const children = callArguments(this.yieldNode).map(
++      (arg) => {
++        if (arg.type === "KeywordHashNode" && !arg.elements.every(isNilKwsplat)) return { ...arg, kwmarked: true };
++        // The splat here feeds a block, not a method call: it keeps the
++        // plain Opal.to_a (no ruby2_keywords copy-and-unflag at this seam).
++        if (arg.type === "SplatNode") return { type: "OpalYieldSplat", location: arg.location, expression: arg.expression };
++        return arg;
++      }
++    );
++    const yieldingScope = this.findYieldingScope();
++
++    yieldingScope.usesBlock();
++    if (!yieldingScope.blockName) yieldingScope.blockName = "$yield";
++
++    const blockName = yieldingScope.blockName;
++    const usesSplat = children.some((child) => child.type === "OpalYieldSplat");
++
++    if (!usesSplat && children.length === 1) {
++      this.push(this.expr(children[0]));
++      this.helper("yield1");
++      this.wrap(`$yield1(${blockName}, `, ")");
++    } else {
++      this.push(this.expr(this.s("OpalArglist", { args: children })));
++
++      this.helper("yieldX");
++      if (usesSplat) {
++        this.wrap(`$yieldX(${blockName}, `, ")");
++      } else {
++        this.wrap(`$yieldX(${blockName}, [`, "])");
++      }
++    }
++
++    // Created by Compiler#returns when a yield statement should return
++    // its value (it's last in a block etc).
++    if (this.type === "OpalReturnableYield") this.wrap("return ", ";");
++  }
++
++  findYieldingScope() {
++    let working = this.scope;
++    while (working) {
++      if (working.blockName || working.isDef()) break;
++      working = working.parent;
++    }
++    return working;
++  }
++}
+diff --git a/lib/opal/compiler/paths.mjs b/lib/opal/compiler/paths.mjs
+new file mode 100644
+index 000000000..4525bf304
+--- /dev/null
++++ b/lib/opal/compiler/paths.mjs
+@@ -0,0 +1,145 @@
++// Opal's own location and default load paths (lib/opal/paths.rb).
++//
++// "Where Opal is" has three answers, and a tool must ask rather than assume:
++//
++//  - the toolchain *imported* from a checkout (dev runs, specs): OPAL_ROOT,
++//    the root its own module URL names;
++//  - a bundle run *beside* a checkout (exe/drill inside the tree): the tree
++//    next to the running exe, so a probe or the test harness compiles the
++//    working tree - edits included, with no rebuild;
++//  - a lone bundle (an extension's vendor/ directory, a single-file
++//    executable): the Ruby and JavaScript sources the bundle embeds, unpacked
++//    once into the cache directory (see tasks/drill/bundle.mjs and
++//    tasks/opal_bundle/bundle.mjs).
++//
++// Only the first two are a *tree*: an exe bundle links its own toolchain, so
++// what it needs from disk is the load-path side (opal/, stdlib/, sometimes
++// lib/), and it must never resolve a path through OPAL_ROOT - js_linker
++// replaces import.meta.url at build time, so inside a bundle that constant
++// names the checkout of the machine that built it.
++import { fileURLToPath } from "node:url";
++import { dirname, join, resolve } from "node:path";
++import { existsSync, mkdirSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
++import { gunzipSync } from "node:zlib";
++import { homedir } from "node:os";
++
++// The root of the Opal checkout (Opal.gem_dir) this module was imported from.
++export const OPAL_ROOT = resolve(fileURLToPath(new URL(".", import.meta.url)), "..", "..", "..");
++
++// A directory Opal can load from: it carries both opal/ and stdlib/.
++export function looksLikeTree(dir) {
++  try {
++    return statSync(join(dir, "opal")).isDirectory() && statSync(join(dir, "stdlib")).isDirectory();
++  } catch {
++    return false;
++  }
++}
++
++let home; // undefined: not asked yet; null: no checkout for this process
++// The checkout this process should load from: the one beside the running exe
++// (found by walking up from argv[1]/execPath), else OPAL_ROOT when that really
++// is a tree, else null - the lone-bundle case, where payloadHome() answers.
++export function treeHome() {
++  if (home !== undefined) return home;
++  // execPath first: in a single-file executable it is the exe (argv[1] is the
++  // first program argument, and a user argument that happens to sit in some
++  // other checkout must not pick that tree). A node-launched bundle walks up
++  // from node's own directory, finds nothing, and answers from argv[1].
++  for (const start of [process.execPath, process.argv[1]]) {
++    if (!start) continue;
++    let dir = start;
++    for (let up = 0; up < 4; up++) {
++      dir = dirname(dir);
++      if (looksLikeTree(dir)) {
++        home = dir;
++        return home;
++      }
++    }
++  }
++  home = looksLikeTree(OPAL_ROOT) ? OPAL_ROOT : null;
++  return home;
++}
++
++// Relocatable mode: a bundle embeds Opal's sources as gzip'd JSON
++// (OPAL_PAYLOAD_SOURCES, with OPAL_PAYLOAD_SOURCES_KEY naming its content) and
++// this module unpacks them once into the cache directory. Sources, not
++// compiled JS: the Builder then sees the same .rb/.mjs files it sees in a
++// checkout - the autoloads, ERB templates and require trees keep their
++// build-time handling. The unpacked copy lives under a key of its own, so a
++// rebuilt bundle writes a fresh directory and an old one is stale by name, not
++// by surprise; two bundles whose payloads are identical share the directory.
++let payload; // undefined: not asked yet; null: this bundle embeds nothing
++export function payloadHome() {
++  if (payload !== undefined) return payload;
++  const packed = globalThis.OPAL_PAYLOAD_SOURCES ?? globalThis.OPAL_DRILL_SOURCES;
++  if (!packed) {
++    payload = null;
++    return payload;
++  }
++  const sources = JSON.parse(gunzipSync(Buffer.from(packed, "base64")).toString("utf8"));
++  const key = globalThis.OPAL_PAYLOAD_SOURCES_KEY || globalThis.OPAL_DRILL_SOURCES_KEY || "unknown";
++  const cacheDir = process.env.OPAL_CACHE_DIR || join(homedir(), ".cache");
++  const dir = join(cacheDir, "opal-payload", `sources-${key}`);
++  const marker = join(dir, ".complete");
++  if (!existsSync(marker)) {
++    for (const [name, source] of Object.entries(sources)) {
++      const out = join(dir, name);
++      mkdirSync(dirname(out), { recursive: true });
++      const tmp = `${out}.${process.pid}.tmp`;
++      writeFileSync(tmp, source);
++      renameSync(tmp, out);
++    }
++    writeFileSync(marker, "");
++  }
++  payload = dir;
++  return payload;
++}
++
++// The payload's load paths, in the Builder's order, for the trees the payload
++// really carries (a drill payload has opal/ and stdlib/, a compile bundle also
++// carries lib/). null when this process has no payload.
++export function payloadPaths() {
++  const dir = payloadHome();
++  if (!dir) return null;
++  return ["opal", "stdlib", "lib"].filter((sub) => existsSync(join(dir, sub))).map((sub) => join(dir, sub));
++}
++
++// The root the Builder's FileCache can digest the compiler from: the tree this
++// process loads from, or the unpacked payload. null means "no files on disk" -
++// a bundle must then stamp OPAL_COMPILER_KEY (tasks/ruby/bundle.mjs).
++export function compilerHome() {
++  return treeHome() ?? payloadHome();
++}
++
++// The root linked JavaScript modules are keyed by (processors.mjs keeps their
++// ids in Opal.$$esm_registry relative to it), so it has to be the directory
++// the .mjs files being linked were read from.
++export function linkRoot() {
++  return treeHome() ?? payloadHome() ?? OPAL_ROOT;
++}
++
++// The builder's load paths when the caller names none: Opal's own opal/ and
++// stdlib/ directories (the gem port lives in stdlib/), plus lib/ -
++// stdlib/opal-parser.rb and friends `require "opal/compiler/index.mjs"` by
++// name and find the toolchain there.
++export function defaultPaths() {
++  const tree = treeHome();
++  if (tree) return rootedAt(tree);
++  const payload = payloadPaths();
++  if (payload) return payload;
++  // Neither a tree nor a payload (a toolchain imported from somewhere odd, or
++  // a bundle that embeds nothing): the import-based root, as before the
++  // payload existed.
++  return rootedAt(OPAL_ROOT);
++}
++
++function rootedAt(root) {
++  return ["opal", "stdlib", "lib"].map((dir) => {
++    const path = resolve(root, dir);
++    try {
++      return realpathSync(path);
++    } catch {
++      return path;
++    }
++  });
++}
+diff --git a/lib/opal/compiler/source_map/file.mjs b/lib/opal/compiler/source_map/file.mjs
+new file mode 100644
+index 000000000..456abed16
+--- /dev/null
++++ b/lib/opal/compiler/source_map/file.mjs
+@@ -0,0 +1,292 @@
++// The source map of a single compiled file. Port of
++// stdlib/opal/source_map/file.rb and map.rb.
++//
++// Lines and columns of the original source come from the fragments' node
++// locations (UTF-16 offsets) via the source's line table; generated
++// columns are counted in UTF-16 code units, as source map consumers expect.
++import { base64Utf8 } from "./vlq.mjs";
++
++function lineStarts(source) {
++  const starts = [0];
++  for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) === 10) starts.push(i + 1);
++  return starts;
++}
++
++export class SourceMapFile {
++  // fragments: a list of fragments, or anything with a forEach over them.
++  constructor(fragments, file, source, generatedCode = null) {
++    this.fragments = fragments;
++    this.file = file;
++    this.source = source;
++    this.generatedCodeValue = generatedCode;
++    this.namesMap = new Map();
++    this.starts = lineStarts(source);
++    // x-string mirror sources this map has had to add, in the order their
++    // fragments appeared (xstring.mjs); the value is the index in `sources`.
++    this.mirrorSources = new Map();
++  }
++
++  get generatedCode() {
++    if (this.generatedCodeValue == null) {
++      let code = "";
++      this.fragments.forEach((fragment) => {
++        code += fragment.code;
++      });
++      this.generatedCodeValue = code;
++    }
++    return this.generatedCodeValue;
++  }
++
++  map({ sourceRoot = "" } = {}) {
++    this.build();
++    const mirrors = [...this.mirrorSources.keys()];
++    return {
++      version: 3,
++      sourceRoot,
++      sources: [this.file, ...mirrors.map((region) => region.name)],
++      sourcesContent: [this.source, ...mirrors.map((region) => region.content)],
++      names: this.names(),
++      mappings: this.mappings,
++    };
++  }
++
++  toJSON() {
++    return this.map();
++  }
++
++  toDataUriComment() {
++    const json = JSON.stringify(this.map());
++    return `//# sourceMappingURL=data:application/json;base64,${base64Utf8(json)}`;
++  }
++
++  names() {
++    this.build();
++    return [...this.namesMap.keys()];
++  }
++
++  // The index of an x-string region's mirror source in `sources` (0 is the
++  // compiled file itself); each region is registered on first use.
++  mirrorSourceIndex(region) {
++    let index = this.mirrorSources.get(region);
++    if (index === undefined) {
++      index = this.mirrorSources.size + 1;
++      this.mirrorSources.set(region, index);
++    }
++    return index;
++  }
++
++  // [line (1-based), column (0-based)] of a source offset
++  position(offset) {
++    const line = this.lineIndex(offset);
++    return [line + 1, offset - this.starts[line]];
++  }
++
++  // The 0-based line of a source offset.
++  lineIndex(offset) {
++    const starts = this.starts;
++    let low = 0;
++    let high = starts.length - 1;
++    while (low < high) {
++      const mid = (low + high + 1) >> 1;
++      if (starts[mid] <= offset) low = mid;
++      else high = mid - 1;
++    }
++    return low;
++  }
++
++  // The mappings and names, in one pass over the fragments: each line of
++  // generated code (split at "\n", and "\r\n" when the fragment's code
++  // has a "\r") gets a segment for each fragment piece with code on it,
++  // except for fragments skipped in source maps; their code still counts
++  // for the generated columns. Segments are relative to the previous one
++  // (the generated column to the previous one on the line), as VLQ.
++  build() {
++    if (this.mappingsValue !== undefined) return;
++
++    const lines = [];
++    let line = "";
++    let column = 0; // generated column on the line
++    let previousColumn = 0;
++    let previousLine = 0;
++    let previousOriginalColumn = 0;
++    let previousName = 0;
++    // the position and name of the last fragment's node and scope
++    let lastNode;
++    let lastScope;
++    let lastLocation;
++    let originalLine = 0;
++    let originalColumn = 0;
++    let sourceIndex = 0; // index into `sources` (0 is the compiled file)
++    let previousSourceIndex = 0;
++    let nameIndex = null;
++
++    const segment = (fragment) => {
++      if (fragment.line !== undefined || fragment.sourceMapName !== undefined || fragment.node !== lastNode || fragment.scope !== lastScope || fragment.location !== lastLocation) {
++        lastNode = fragment.node;
++        lastScope = fragment.scope;
++        lastLocation = fragment.location;
++        if (lastNode && lastNode.type === "OpalXstrBodyPart") {
++          // The JavaScript of an x-string body: the region's mirror source
++          // (source_map/xstring.mjs), not the Ruby line the body sits in.
++          sourceIndex = this.mirrorSourceIndex(lastNode.region);
++          [originalLine, originalColumn] = lastNode.region.position(lastNode.offset);
++        } else if (fragment.line !== undefined) {
++          // a fragment with an explicit position (JS files)
++          sourceIndex = 0;
++          originalLine = Math.max(0, fragment.line - 1);
++          originalColumn = fragment.column || 0;
++          lastNode = undefined; // (not cached)
++        } else if (lastLocation) {
++          const offset = lastLocation.start;
++          sourceIndex = 0;
++          originalLine = this.lineIndex(offset);
++          originalColumn = offset - this.starts[originalLine];
++        } else {
++          sourceIndex = 0;
++          originalLine = 0;
++          originalColumn = 0;
++        }
++        const name = sourceMapName(fragment);
++        if (name != null) {
++          const key = String(name);
++          nameIndex = this.namesMap.get(key);
++          if (nameIndex === undefined) {
++            nameIndex = this.namesMap.size;
++            this.namesMap.set(key, nameIndex);
++          }
++        } else {
++          nameIndex = null;
++        }
++        if (fragment.sourceMapName !== undefined) lastNode = undefined;
++      }
++
++      let code = encode1(column - previousColumn) + encode1(sourceIndex - previousSourceIndex) + encode1(originalLine - previousLine) + encode1(originalColumn - previousOriginalColumn);
++      if (nameIndex !== null) {
++        code += encode1(nameIndex - previousName);
++        previousName = nameIndex;
++      }
++      line = line === "" ? code : line + "," + code;
++      previousColumn = column;
++      previousSourceIndex = sourceIndex;
++      previousLine = originalLine;
++      previousOriginalColumn = originalColumn;
++    };
++
++    this.fragments.forEach((fragment) => {
++      const code = fragment.code;
++      if (code === "") return;
++      const skip = fragment.skipSourceMap && fragment.skipSourceMap();
++      let start = 0;
++      for (;;) {
++        const newline = code.indexOf("\n", start);
++        let end = newline === -1 ? code.length : newline;
++        if (newline !== -1 && end > start && code.charCodeAt(end - 1) === 13) end -= 1;
++        if (end > start) {
++          if (!skip) segment(fragment);
++          column += end - start;
++        }
++        if (newline === -1) break;
++        lines.push(line);
++        line = "";
++        column = 0;
++        previousColumn = 0;
++        start = newline + 1;
++      }
++    });
++    lines.push(line);
++    this.mappingsValue = lines.join(";");
++  }
++
++  get mappings() {
++    this.build();
++    return this.mappingsValue;
++  }
++}
++
++// The VLQ of one number (vlq.mjs's encode of [n]).
++const BASE64_DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++function encode1(n) {
++  let vlq = n < 0 ? (-n << 1) + 1 : n << 1;
++  if (vlq < 32 && vlq >= 0) return BASE64_DIGITS[vlq];
++  let result = "";
++  do {
++    let digit = vlq & 31;
++    vlq >>>= 5;
++    if (vlq > 0) digit |= 32;
++    result += BASE64_DIGITS[digit];
++  } while (vlq > 0);
++  return result;
++}
++
++// The name of the Ruby construct a fragment maps to
++// (Fragment#source_map_name).
++export function sourceMapName(fragment) {
++  if (fragment.sourceMapName !== undefined) return fragment.sourceMapName;
++  if (!fragment.node) return null;
++  return sourceMapNameFor(fragment, fragment.node);
++}
++
++function scopeName(fragment) {
++  return fragment.scope ? sourceMapNameFor(fragment, fragment.scope.node) : null;
++}
++
++function sourceMapNameFor(fragment, node) {
++  switch (node.type) {
++    case "OpalTop":
++      return { require: "<top (required)>", eval: "(eval)", main: "<main>" }[node.kind];
++    case "StatementsNode":
++    case "OpalBegin":
++    case "OpalKwbegin":
++    case "ParenthesesNode":
++    case "OpalJsReturn":
++      return scopeName(fragment);
++    case "BlockNode":
++    case "OpalLambdaIter": {
++      let scope = fragment.scope;
++      let iters = 1;
++      while (scope && scope.scopeType === "iter") {
++        iters += 1;
++        scope = scope.parent;
++      }
++      const level = iters > 1 ? ` (${iters} levels)` : "";
++      return `block${level} in ${scope ? sourceMapNameFor(fragment, scope.node) : ""}`;
++    }
++    case "SelfNode":
++      return "self";
++    case "ModuleNode":
++      return `<module:${sourceMapNameFor(fragment, node.constant_path)}>`;
++    case "ClassNode":
++      return `<class:${sourceMapNameFor(fragment, node.constant_path)}>`;
++    case "ConstantReadNode":
++      return node.name;
++    case "ConstantPathNode":
++      return node.parent ? `${sourceMapNameFor(fragment, node.parent)}::${node.name}` : node.name;
++    case "IntegerNode":
++      return node.value;
++    case "DefNode":
++    case "CallNode":
++    case "OpalCall":
++      return node.name;
++    case "LocalVariableReadNode":
++    case "LocalVariableWriteNode":
++    case "OpalLvar":
++    case "OpalLvasgn":
++    case "OpalLvdeclare":
++    case "InstanceVariableReadNode":
++    case "InstanceVariableWriteNode":
++    case "GlobalVariableReadNode":
++    case "GlobalVariableWriteNode":
++    case "ClassVariableReadNode":
++    case "ClassVariableWriteNode":
++    case "OpalArgNode":
++      return node.name;
++    case "StringNode":
++    case "XStringNode":
++    case "InterpolatedXStringNode":
++    case "OpalXstrPart":
++    case "OpalXstrBodyPart":
++      return scopeName(fragment);
++    default:
++      return null;
++  }
++}
+diff --git a/lib/opal/compiler/source_map/index.mjs b/lib/opal/compiler/source_map/index.mjs
+new file mode 100644
+index 000000000..23c9c9a86
+--- /dev/null
++++ b/lib/opal/compiler/source_map/index.mjs
+@@ -0,0 +1,35 @@
++// A source map made of the source maps of several files joined together.
++// Like stdlib/opal/source_map/index.rb (the Ruby library, at runtime).
++import { base64Utf8 } from "./vlq.mjs";
++export class SourceMapIndex {
++  constructor(sourceMaps, { join = null } = {}) {
++    this.sourceMaps = sourceMaps;
++    this.join = join;
++  }
++
++  map() {
++    let offsetLine = 0;
++    let offsetColumn = 0;
++    return {
++      version: 3,
++      sections: this.sourceMaps.map((sourceMap) => {
++        const section = { offset: { line: offsetLine, column: offsetColumn }, map: sourceMap.map() };
++        let generated = sourceMap.generatedCode;
++        if (this.join) generated += this.join;
++        const newLines = (generated.match(/\n/g) || []).length;
++        const lastLine = generated.slice(generated.lastIndexOf("\n") + 1);
++        offsetLine += newLines;
++        offsetColumn += lastLine.length;
++        return section;
++      }),
++    };
++  }
++
++  toJSON() {
++    return this.map();
++  }
++
++  toDataUriComment() {
++    return `//# sourceMappingURL=data:application/json;base64,${base64Utf8(JSON.stringify(this.map()))}`;
++  }
++}
+diff --git a/lib/opal/compiler/source_map/vlq.mjs b/lib/opal/compiler/source_map/vlq.mjs
+new file mode 100644
+index 000000000..e93cee76a
+--- /dev/null
++++ b/lib/opal/compiler/source_map/vlq.mjs
+@@ -0,0 +1,60 @@
++// Base64 VLQ encoding for source map mappings. Port of
++// stdlib/opal/source_map/vlq.rb.
++const VLQ_BASE_SHIFT = 5;
++const VLQ_BASE = 1 << VLQ_BASE_SHIFT;
++const VLQ_BASE_MASK = VLQ_BASE - 1;
++const VLQ_CONTINUATION_BIT = VLQ_BASE;
++
++const BASE64_DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++const BASE64_VALUES = new Map([...BASE64_DIGITS].map((c, i) => [c, i]));
++
++export function encode(ary) {
++  let result = "";
++  for (const n of ary) {
++    let vlq = n < 0 ? (-n << 1) + 1 : n << 1;
++    do {
++      let digit = vlq & VLQ_BASE_MASK;
++      vlq >>>= VLQ_BASE_SHIFT;
++      if (vlq > 0) digit |= VLQ_CONTINUATION_BIT;
++      result += BASE64_DIGITS[digit];
++    } while (vlq > 0);
++  }
++  return result;
++}
++
++export function decode(str) {
++  const result = [];
++  let i = 0;
++  while (i < str.length) {
++    let vlq = 0;
++    let shift = 0;
++    let continuation = true;
++    while (continuation) {
++      if (i >= str.length) throw new RangeError("unterminated VLQ value");
++      let digit = BASE64_VALUES.get(str[i++]);
++      if ((digit & VLQ_CONTINUATION_BIT) === 0) continuation = false;
++      digit &= VLQ_BASE_MASK;
++      vlq += digit * 2 ** shift;
++      shift += VLQ_BASE_SHIFT;
++    }
++    result.push(vlq & 1 ? -Math.floor(vlq / 2) : Math.floor(vlq / 2));
++  }
++  return result;
++}
++
++export function encodeMappings(ary) {
++  return ary.map((group) => group.map((segment) => encode(segment)).join(",")).join(";");
++}
++
++export function decodeMappings(str) {
++  return str.split(";").map((group) => (group === "" ? [] : group.split(",").map((segment) => decode(segment))));
++}
++
++// Base64 of a string's UTF-8 bytes, in Node.js and in browsers.
++export function base64Utf8(str) {
++  if (typeof Buffer !== "undefined") return Buffer.from(str, "utf8").toString("base64");
++  const bytes = new TextEncoder().encode(str);
++  let binary = "";
++  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
++  return btoa(binary);
++}
+diff --git a/lib/opal/compiler/source_map/xstring.mjs b/lib/opal/compiler/source_map/xstring.mjs
+new file mode 100644
+index 000000000..403b1418a
+--- /dev/null
++++ b/lib/opal/compiler/source_map/xstring.mjs
+@@ -0,0 +1,98 @@
++// Source-map "mirror" sources for x-strings (the `xstring_source_maps` option,
++// plan of record in VSDEBUG.md §5a(ii)).
++//
++// An x-string body is spliced verbatim into the generated JavaScript, so a map
++// of the Ruby file alone can only point the mappings inside a body at the
++// surrounding Ruby text: a stack frame in the body, or a breakpoint on the
++// JavaScript, lands on a line of Ruby. A mirror source gives each body its own
++// coordinate space: a pseudo file `<file>.x<N>.js` holding the body inside a
++// function shell, which every mapping of the body's own text points at. The
++// `#{}` interpolations keep mapping to the Ruby file, since their generated
++// code is compiled from Ruby.
++//
++// The mirror is also a real file in a directory build (Builder#writeDirectory
++// writes it beside the copied Ruby sources), so the editor can open the body as
++// JavaScript and read it while debugging.
++
++// The mirror's body starts after these lines (the comment and the `function`).
++const WRAPPER_LINES = 2;
++
++export function xstrMirrorName(file, index) {
++  return `${file}.x${index}.js`;
++}
++
++// Line starts of a string, as SourceMapFile keeps them for the Ruby source.
++function lineStarts(text) {
++  const starts = [0];
++  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) starts.push(i + 1);
++  return starts;
++}
++
++function lineOf(offset, starts) {
++  let low = 0;
++  let high = starts.length - 1;
++  while (low < high) {
++    const mid = (low + high + 1) >> 1;
++    if (starts[mid] <= offset) low = mid;
++    else high = mid - 1;
++  }
++  return low;
++}
++
++export class XstrRegion {
++  // file: the compiled file's name; index: the x-string's place in the file
++  // (in compile order); source: the Ruby source; node: the XStringNode or
++  // InterpolatedXStringNode; parts: the xstrChildren() list, whose OpalXstrPart
++  // entries are the literal JavaScript and whose other entries are the `#{}`
++  // (or `#@foo`) interpolations; rubyLine: the 1-based line the x-string starts
++  // on (the caller has the file's line table, this one only needs the body's).
++  constructor(file, index, source, node, parts, rubyLine = 0) {
++    this.file = file;
++    this.index = index;
++    this.node = node;
++
++    let start = null;
++    let end = null;
++    for (const part of parts) {
++      const location = part.location;
++      if (!location) continue;
++      if (start === null || location.start < start) start = location.start;
++      if (end === null || location.end > end) end = location.end;
++    }
++    // An x-string with no parts at all (`%x{}`) has no body to mirror.
++    this.bodyStart = start;
++    this.bodyEnd = end;
++    this.body = start === null ? "" : source.slice(start, end);
++    this.starts = lineStarts(this.body);
++    // 1-based line of the x-string in the Ruby source, for the header comment.
++    this.rubyLine = rubyLine || 0;
++  }
++
++  get isEmpty() { return this.bodyStart === null; }
++
++  // The map's source name (and, in a directory build, the file name).
++  get name() { return xstrMirrorName(this.file, this.index); }
++
++  // The body verbatim inside a function shell, so the mirror is a JavaScript
++  // program on its own: the shell lines carry no mapping, and the body keeps
++  // the columns it has in the generated code.
++  get content() {
++    if (this.contentValue === undefined) {
++      this.contentValue = `// Opal: the x-string #${this.index} of ${this.file}, at Ruby line ${this.rubyLine}\n` +
++        `function opal_xstr_${this.index}() {\n${this.body}\n}\n`;
++    }
++    return this.contentValue;
++  }
++
++  // [0-based line, 0-based column] in the mirror file of an offset into the body.
++  position(offset) {
++    const line = lineOf(offset, this.starts);
++    return [WRAPPER_LINES + line, offset - this.starts[line]];
++  }
++
++  // The node carried by a fragment of the body's literal JavaScript: the map
++  // builder turns it into a segment pointing at this region's mirror source.
++  partNode(part) {
++    return { type: "OpalXstrBodyPart", location: part.location, region: this, offset: part.location.start - this.bodyStart };
++  }
++}
+diff --git a/lib/opal/compiler/string_literal.mjs b/lib/opal/compiler/string_literal.mjs
+new file mode 100644
+index 000000000..b48d2964d
+--- /dev/null
++++ b/lib/opal/compiler/string_literal.mjs
+@@ -0,0 +1,254 @@
++// String literals at the byte level.
++//
++// The parser gives a string literal's value as a JS string, which cannot hold
++// bytes that aren't valid UTF-8 (they come back as U+FFFD), and it keeps
++// multi-line literals in one piece, while the parser gem split them into
++// one part per line. This module re-reads a literal's raw source text:
++// literalSegments() unescapes it into the exact bytes, one segment per
++// source line, and the inspect functions print byte strings the way
++// Ruby's String#inspect does.
++import { rubyInspect } from "./helpers.mjs";
++
++const CLOSING = { "(": ")", "[": "]", "{": "}", "<": ">" };
++
++// The kind of a literal from its opening delimiter: "double" (escapes),
++// "single" ('...' and %q), "words" (%w, %i), "raw" (<<'EOS') or null for
++// literals handled elsewhere (regexps, x-strings).
++export function literalKind(opening) {
++  if (!opening) return "double";
++  if (opening.startsWith("<<")) {
++    const rest = opening.replace(/^<<[~-]?/, "");
++    return rest.startsWith("'") ? "raw" : "double";
++  }
++  if (opening.startsWith("%")) {
++    const type = opening[1];
++    if (type === "q" || type === "s") return "single";
++    if (type === "w" || type === "i") return "words";
++    if (type === "r") return null;
++    if (type === "x") return "double";
++    return "double";
++  }
++  if (opening === "'" || opening === ":'") return "single";
++  return "double";
++}
++
++// The delimiters that can be escaped in a literal opened with `opening`.
++function delimiters(opening) {
++  if (!opening) return [];
++  const last = opening[opening.length - 1];
++  if (CLOSING[last]) return [last, CLOSING[last]];
++  return [last];
++}
++
++function utf8Bytes(str, out) {
++  for (const ch of str) {
++    const cp = ch.codePointAt(0);
++    if (cp < 0x80) out.push(cp);
++    else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
++    else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
++    else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
++  }
++  return out;
++}
++
++const SIMPLE = { n: 0x0a, t: 0x09, s: 0x20, r: 0x0d, a: 0x07, b: 0x08, e: 0x1b, f: 0x0c, v: 0x0b };
++
++// Reads the escape sequence starting after a backslash at text[i]; returns
++// [bytes, nextIndex]. `meta`/`control` modify a single-byte result.
++function readEscape(text, i) {
++  const c = text[i];
++  if (c === undefined) return [[0x5c], i];
++
++  if (SIMPLE[c] !== undefined) return [[SIMPLE[c]], i + 1];
++
++  if (c >= "0" && c <= "7") {
++    let j = i;
++    let value = 0;
++    while (j < text.length && j < i + 3 && text[j] >= "0" && text[j] <= "7") value = value * 8 + Number(text[j++]);
++    return [[value & 0xff], j];
++  }
++
++  if (c === "x") {
++    let j = i + 1;
++    let digits = "";
++    while (j < text.length && digits.length < 2 && /[0-9a-fA-F]/.test(text[j])) digits += text[j++];
++    if (digits === "") return [[0x78], i + 1];
++    return [[parseInt(digits, 16)], j];
++  }
++
++  if (c === "u") {
++    if (text[i + 1] === "{") {
++      const close = text.indexOf("}", i + 2);
++      const body = text.slice(i + 2, close === -1 ? text.length : close);
++      const bytes = [];
++      for (const hex of body.trim().split(/\s+/)) {
++        if (hex !== "") utf8Bytes(String.fromCodePoint(parseInt(hex, 16)), bytes);
++      }
++      return [bytes, close === -1 ? text.length : close + 1];
++    }
++    const hex = text.slice(i + 1, i + 5);
++    return [utf8Bytes(String.fromCodePoint(parseInt(hex, 16)), []), i + 5];
++  }
++
++  if (c === "c" || (c === "C" && text[i + 1] === "-")) {
++    let j = c === "c" ? i + 1 : i + 2;
++    let byte;
++    if (text[j] === "\\") {
++      const [bytes, next] = readEscape(text, j + 1);
++      byte = bytes[0];
++      j = next;
++    } else if (text[j] === "?") {
++      return [[0x7f], j + 1];
++    } else {
++      byte = text.codePointAt(j);
++      j += byte > 0xffff ? 2 : 1;
++    }
++    return [[byte & 0x9f], j];
++  }
++
++  if (c === "M" && text[i + 1] === "-") {
++    let j = i + 2;
++    let byte;
++    if (text[j] === "\\") {
++      const [bytes, next] = readEscape(text, j + 1);
++      byte = bytes[0];
++      j = next;
++    } else {
++      byte = text.codePointAt(j);
++      j += byte > 0xffff ? 2 : 1;
++    }
++    return [[(byte & 0xff) | 0x80], j];
++  }
++
++  // any other escaped character is the character itself
++  const cp = text.codePointAt(i);
++  return [utf8Bytes(String.fromCodePoint(cp), []), i + (cp > 0xffff ? 2 : 1)];
++}
++
++// Latin-1 bytes of a string (characters above U+00FF become "?"), for
++// sources in ISO-8859-1 or US-ASCII.
++export function latin1Bytes(str, out) {
++  for (let i = 0; i < str.length; i++) {
++    const code = str.charCodeAt(i);
++    out.push(code < 0x100 ? code : 0x3f);
++  }
++  return out;
++}
++
++// The bytes of a literal's raw source text, one segment per line as the
++// parser gem split it: a segment ends after each newline that is part of
++// the value (a backslash-newline continuation in a double-quoted literal
++// joins two lines without a split). charBytes encodes the source's own
++// characters (UTF-8 by default); escapes give their bytes.
++export function literalSegments(raw, kind, opening = null, charBytes = utf8Bytes) {
++  const segments = [];
++  let current = [];
++  const delims = delimiters(opening);
++  const endSegment = () => {
++    segments.push(current);
++    current = [];
++  };
++
++  for (let i = 0; i < raw.length;) {
++    const ch = raw[i];
++
++    if (ch === "\\" && kind !== "raw") {
++      const next = raw[i + 1];
++      if (kind === "double") {
++        if (next === "\n") {
++          i += 2;
++          continue;
++        }
++        const [bytes, j] = readEscape(raw, i + 1);
++        current.push(...bytes);
++        i = j;
++        continue;
++      }
++      // single-quoted and word lists: only \\, the delimiters (and
++      // whitespace in word lists) can be escaped
++      if (next === "\\" || delims.includes(next) || (kind === "words" && /\s/.test(next || ""))) {
++        charBytes(next, current);
++        i += 2;
++        if (next === "\n") endSegment();
++        continue;
++      }
++      current.push(0x5c);
++      i += 1;
++      continue;
++    }
++
++    const cp = raw.codePointAt(i);
++    const char = String.fromCodePoint(cp);
++    charBytes(char, current);
++    i += char.length;
++    if (char === "\n") endSegment();
++  }
++
++  if (current.length > 0 || segments.length === 0) endSegment();
++  return segments;
++}
++
++// Decodes bytes as UTF-8; returns null if they are not valid UTF-8.
++const decoder = new TextDecoder("utf-8", { fatal: true });
++export function decodeUtf8(bytes) {
++  try {
++    return decoder.decode(Uint8Array.from(bytes));
++  } catch {
++    return null;
++  }
++}
++
++const BYTE_ESCAPES = { 0x0a: "\\n", 0x09: "\\t", 0x0d: "\\r", 0x0c: "\\f", 0x0b: "\\v", 0x08: "\\b", 0x07: "\\a", 0x1b: "\\e", 0x22: '\\"', 0x5c: "\\\\" };
++
++function hexByte(b) {
++  return "\\x" + b.toString(16).toUpperCase().padStart(2, "0");
++}
++
++// String#inspect of a binary (ASCII-8BIT) or US-ASCII string.
++export function inspectBinary(bytes) {
++  let out = '"';
++  for (let i = 0; i < bytes.length; i++) {
++    const b = bytes[i];
++    if (BYTE_ESCAPES[b]) out += BYTE_ESCAPES[b];
++    else if (b === 0x23) {
++      const next = bytes[i + 1];
++      out += next === 0x7b || next === 0x24 || next === 0x40 ? "\\#" : "#";
++    } else if (b >= 0x20 && b < 0x7f) out += String.fromCharCode(b);
++    else out += hexByte(b);
++  }
++  return out + '"';
++}
++
++// Length of the valid UTF-8 sequence at bytes[i], or 0 if invalid.
++function utf8SequenceLength(bytes, i) {
++  const b = bytes[i];
++  let len;
++  if (b < 0x80) return 1;
++  if (b >= 0xc2 && b <= 0xdf) len = 2;
++  else if (b >= 0xe0 && b <= 0xef) len = 3;
++  else if (b >= 0xf0 && b <= 0xf4) len = 4;
++  else return 0;
++  if (i + len > bytes.length) return 0;
++  return decodeUtf8(bytes.slice(i, i + len)) === null ? 0 : len;
++}
++
++// String#inspect of a UTF-8 string with invalid bytes: valid characters as
++// usual, invalid bytes as \xHH.
++export function inspectBrokenUtf8(bytes) {
++  let out = '"';
++  for (let i = 0; i < bytes.length;) {
++    const len = utf8SequenceLength(bytes, i);
++    if (len === 0) {
++      out += hexByte(bytes[i]);
++      i += 1;
++    } else if (bytes[i] === 0x23) {
++      const next = bytes[i + 1];
++      out += next === 0x7b || next === 0x24 || next === 0x40 ? "\\#" : "#";
++      i += 1;
++    } else {
++      out += rubyInspect(decodeUtf8(bytes.slice(i, i + len))).slice(1, -1);
++      i += len;
++    }
++  }
++  return out + '"';
++}
+diff --git a/lib/opal/compiler/transforms/conditionals.mjs b/lib/opal/compiler/transforms/conditionals.mjs
+new file mode 100644
+index 000000000..af606cb8b
+--- /dev/null
++++ b/lib/opal/compiler/transforms/conditionals.mjs
+@@ -0,0 +1,187 @@
++// Conditionals (on OpalIf nodes, see normalize.mjs): drops branches decided
++// by RUBY_ENGINE/RUBY_PLATFORM checks (OpalEngineCheck rewriter) and turns
++// `case`, `&&` and `||` into OpalIf chains (ReturnableLogic rewriter).
++import { mapChildren, bodyOf } from "./walk.mjs";
++
++function opalIf(origin, test, trueBody, falseBody) {
++  return { type: "OpalIf", location: origin.location, test, trueBody, falseBody };
++}
++
++// An if built out of `&&`/`||` (and so out of an operator assignment) is a
++// value rather than a statement; IfNode keeps those a ternary even where
++// JavaScript would also accept a statement. See IfNode#ternaryBranches.
++function logicIf(origin, test, trueBody, falseBody) {
++  return { ...opalIf(origin, test, trueBody, falseBody), valueIf: true };
++}
++
++// Engine check must look like: RUBY_ENGINE/RUBY_PLATFORM ==/!= "string"
++function engineCheck(test) {
++  if (!test || test.type !== "CallNode" || test.block) return null;
++  const args = test.arguments ? test.arguments.arguments : [];
++  if (args.length !== 1) return null;
++
++  const recvr = test.receiver;
++  if (!recvr || (recvr.type !== "ConstantReadNode" && recvr.type !== "ConstantPathNode")) return null;
++  if (args[0].type !== "StringNode") return null;
++  if (test.name !== "==" && test.name !== "!=") return null;
++  if (recvr.name !== "RUBY_ENGINE" && recvr.name !== "RUBY_PLATFORM") return null;
++
++  return [test.name, args[0].unescaped];
++}
++
++export function opalEngineCheck(compiler, node) {
++  if (node.type === "OpalIf") {
++    const check = engineCheck(node.test);
++    if (check) {
++      const [method, value] = check;
++      const positive = (method === "==") !== (value !== "opal");
++      const body = positive ? node.trueBody : node.falseBody;
++      return opalEngineCheck(compiler, body || { type: "NilNode", location: node.location });
++    }
++  }
++  return mapChildren(node, (child) => opalEngineCheck(compiler, child));
++}
++
++const CONTROL_FLOW = new Set(["BreakNode", "NextNode", "RedoNode", "RetryNode", "ReturnNode"]);
++
++// case/&&/|| -> OpalIf. Values of `&&`/`||` that are used are kept in
++// $ret_or_N temps, numbered by nesting depth.
++export function returnableLogic(compiler, root) {
++  let counter = 0;
++  const nextTmp = () => `$ret_or_${++counter}`;
++  const freeTmp = () => counter--;
++
++  const s = (origin, type, props) => ({ type, location: origin.location, ...props });
++
++  function checkControlFlow(node) {
++    if (node && CONTROL_FLOW.has(node.type)) compiler.error("void value expression", compiler.lineOf(node));
++  }
++
++  function process(node) {
++    switch (node.type) {
++      case "OpalIf": {
++        checkControlFlow(node.test);
++        // The ifTest flag signifies that we don't care about the return value except if it's
++        // truthy or falsy. And those tests will be carried out by the respective $truthy helper calls.
++        if (node.test) node.test.ifTest = true;
++        return mapChildren(node, process);
++      }
++
++      case "CaseNode": {
++        const lhs = node.predicate;
++        const els = (node.else_clause && bodyOf(node.else_clause.statements)) || s(node, "NilNode", {});
++        const lhsTmp = lhs ? nextTmp() : null;
++        const out = buildIfFromWhen(node, lhs, lhsTmp, node.conditions, els);
++        if (lhs) freeTmp();
++        return out;
++      }
++
++      // `a || b` / `a or b`
++      case "OrNode": {
++        const { left: lhs, right: rhs } = node;
++        checkControlFlow(lhs);
++
++        if (node.ifTest) {
++          // Let's forward the ifTest to the lhs and rhs - since we don't care about the exact return
++          // value of our or, we neither do care about a return value of our lhs or rhs.
++          lhs.ifTest = rhs.ifTest = true;
++          return process(logicIf(node, lhs, s(node, "TrueNode", {}), rhs));
++        }
++        const lhsTmp = nextTmp();
++        const out = process(logicIf(node, s(node, "OpalLvasgn", { name: lhsTmp, value: lhs }), s(node, "OpalJsTmp", { value: lhsTmp }), rhs));
++        freeTmp();
++        return out;
++      }
++
++      // `a && b` / `a and b`
++      case "AndNode": {
++        const { left: lhs, right: rhs } = node;
++        checkControlFlow(lhs);
++
++        if (node.ifTest) {
++          lhs.ifTest = rhs.ifTest = true;
++          return process(logicIf(node, lhs, rhs, s(node, "FalseNode", {})));
++        }
++        const lhsTmp = nextTmp();
++        const out = process(logicIf(node, s(node, "OpalLvasgn", { name: lhsTmp, value: lhs }), rhs, s(node, "OpalJsTmp", { value: lhsTmp })));
++        freeTmp();
++        return out;
++      }
++
++      // Parentheses around a single node forward the ifTest flag.
++      case "ParenthesesNode": {
++        const body = node.body && node.body.type === "StatementsNode" ? node.body.body : [];
++        if (node.ifTest) {
++          // a coverage hit before the expression (transforms/coverage.mjs)
++          // must not hide it: the flag decides the temp-free test shape
++          const exprs = body.filter((child) => child.type !== "OpalCoverageHit");
++          if (exprs.length === 1) exprs[0].ifTest = true;
++        }
++        delete node.ifTest;
++        return mapChildren(node, process);
++      }
++
++      default:
++        return mapChildren(node, process);
++    }
++  }
++
++  function buildIfFromWhen(node, lhs, lhsTmp, whens, els) {
++    const [firstWhen, ...nextWhens] = whens;
++    const rule = buildRuleFromParts(node, lhs, lhsTmp, firstWhen.conditions);
++    const body = bodyOf(firstWhen.statements);
++
++    return opalIf(
++      firstWhen,
++      rule,
++      body && process(body),
++      nextWhens.length === 0 ? process(els) : buildIfFromWhen(null, null, lhsTmp, nextWhens, els)
++    );
++  }
++
++  function buildRuleFromParts(node, lhs, lhsTmp, parts) {
++    const origin = node || parts[0];
++    const lhsNode = node && lhsTmp
++      ? s(node, "OpalLvasgn", { name: lhsTmp, value: process(lhs) })
++      : s(origin, "OpalJsTmp", { value: lhsTmp });
++
++    const [firstPart, ...nextParts] = parts;
++
++    let subrule;
++    if (firstPart.type === "SplatNode") {
++      const splatOn = firstPart.expression;
++      const iterVal = nextTmp();
++      const block = s(firstPart, "CallNode", {
++        receiver: process(splatOn),
++        name: "any?",
++        arguments: null,
++        block: s(firstPart, "BlockNode", {
++          locals: [iterVal],
++          parameters: s(firstPart, "BlockParametersNode", {
++            parameters: s(firstPart, "ParametersNode", {
++              requireds: [s(firstPart, "RequiredParameterNode", { name: iterVal })],
++              optionals: [], rest: null, posts: [], keywords: [], keyword_rest: null, block: null,
++            }),
++            locals: [],
++          }),
++          body: buildRuleFromParts(null, null, lhsTmp, [s(firstPart, "OpalLvar", { name: iterVal })]),
++        }),
++      });
++      subrule = node && lhsTmp ? s(node, "OpalBegin", { body: [lhsNode, block] }) : block;
++    } else if (lhsTmp) {
++      subrule = s(firstPart, "CallNode", {
++        receiver: process(firstPart),
++        name: "===",
++        arguments: s(firstPart, "ArgumentsNode", { arguments: [lhsNode] }),
++        block: null,
++      });
++    } else {
++      subrule = process(firstPart);
++    }
++
++    if (nextParts.length === 0) return subrule;
++    return opalIf(origin, subrule, s(origin, "TrueNode", {}), buildRuleFromParts(null, null, lhsTmp, nextParts));
++  }
++
++  return process(root);
++}
+diff --git a/lib/opal/compiler/transforms/dot_js_syntax.mjs b/lib/opal/compiler/transforms/dot_js_syntax.mjs
+new file mode 100644
+index 000000000..1bd40a896
+--- /dev/null
++++ b/lib/opal/compiler/transforms/dot_js_syntax.mjs
+@@ -0,0 +1,27 @@
++// recv.JS.meth(args)  -> OpalJsCall:     recv.meth(args)
++// recv.JS[:prop]      -> OpalJsAttr:     recv[prop]
++// recv.JS[:prop] = v  -> OpalJsAttrAsgn: recv[prop] = v
++// Port of the former Ruby lib/opal/rewriters/dot_js_syntax.rb.
++import { mapChildren } from "./walk.mjs";
++
++const isJsReceiver = (recv) =>
++  recv && recv.type === "CallNode" && recv.name === "JS" && !recv.arguments && !recv.block;
++
++export function dotJsSyntax(compiler, node) {
++  if (node.type === "CallNode" && isJsReceiver(node.receiver)) {
++    const recv = node.receiver.receiver;
++    const args = node.arguments ? node.arguments.arguments : [];
++    const s = (type, props) => ({ type, location: node.location, ...props });
++
++    if (node.name === "[]") {
++      if (args.length !== 1) compiler.error(".JS[:property] syntax supports only one argument", compiler.lineOf(node));
++      node = s("OpalJsAttr", { recvr: recv, property: args[0] });
++    } else if (node.name === "[]=") {
++      if (args.length !== 2) compiler.error(".JS[:property]= syntax supports only two arguments", compiler.lineOf(node));
++      node = s("OpalJsAttrAsgn", { recvr: recv, property: args[0], value: args[1] });
++    } else {
++      node = { ...node, type: "OpalJsCall", receiver: recv };
++    }
++  }
++  return mapChildren(node, (child) => dotJsSyntax(compiler, child));
++}
+diff --git a/lib/opal/compiler/transforms/for_rewriter.mjs b/lib/opal/compiler/transforms/for_rewriter.mjs
+new file mode 100644
+index 000000000..3f8590520
+--- /dev/null
++++ b/lib/opal/compiler/transforms/for_rewriter.mjs
+@@ -0,0 +1,85 @@
++// for loops. Port of the former Ruby lib/opal/rewriters/for_rewriter.rb.
++//
++//   for i in 0..3; j = i + 1; end
++//
++// In Ruby the loop variable and all locals of the body stay visible after
++// the loop, so this becomes:
++//
++//   j = nil
++//   i = nil
++//   (0..3).each { |$for_tmp1| i = $for_tmp1; j = i + 1 }
++//
++// and multiple loop variables (for i, j in ...) use a multiple assignment.
++import { mapChildren, eachChild, bodyOf } from "./walk.mjs";
++import { prependToBody } from "../nodes/args.mjs";
++import { assignmentTo } from "../nodes/masgn.mjs";
++
++const LVASGN_TYPES = new Set([
++  "LocalVariableWriteNode", "LocalVariableTargetNode", "LocalVariableOperatorWriteNode",
++  "LocalVariableOrWriteNode", "LocalVariableAndWriteNode",
++]);
++
++// Names of all local variables assigned in a tree, in order
++// (LocalVariableAssigns). Block and lambda bodies are NOT walked: CRuby
++// starts a new local scope at every block, so a variable first assigned
++// inside one stays there. A nested `for` still leaks - its body belongs
++// to the enclosing scope, which is exactly the subtree this walks.
++const BLOCK_SCOPES = new Set(["BlockNode", "LambdaNode"]);
++
++function localVariableAssigns(node, out = new Set()) {
++  if (!node) return out;
++  if (BLOCK_SCOPES.has(node.type)) return out;
++  if (LVASGN_TYPES.has(node.type)) out.add(node.name);
++  eachChild(node, (child) => localVariableAssigns(child, out));
++  return out;
++}
++
++export function forRewriter(compiler, root) {
++  let counter = 0;
++
++  function process(node) {
++    if (node.type !== "ForNode") return mapChildren(node, process);
++
++    const s = (type, props) => ({ type, location: node.location, ...props });
++    const loopVariable = node.index;
++    const loopBody = bodyOf(node.statements);
++
++    // Declare local variables used in the loop and the loop body at the outer scope
++    // (two lists, so a name in both is declared twice, as in the Ruby compiler)
++    const names = [...localVariableAssigns(loopVariable), ...localVariableAssigns(loopBody)];
++    const outerAssignments = names.map((name) => s("OpalLvdeclare", { name }));
++
++    // Generate temporary loop variable
++    const tmp = `$for_tmp${++counter}`;
++    const getTmp = s("OpalJsTmp", { value: tmp });
++
++    // Assign the loop variables in the loop body
++    const assign = loopVariable.type === "MultiTargetNode"
++      ? s("MultiWriteNode", { lefts: loopVariable.lefts, rest: loopVariable.rest, rights: loopVariable.rights, value: getTmp })
++      : assignmentTo(loopVariable, getTmp);
++    const body = prependToBody(node, loopBody, [assign]);
++
++    // Transform the for-loop into each-loop with updated loop body
++    const each = s("CallNode", {
++      receiver: node.collection,
++      name: "each",
++      arguments: null,
++      flags: [],
++      block: s("BlockNode", {
++        locals: [tmp],
++        parameters: s("BlockParametersNode", {
++          parameters: s("ParametersNode", {
++            requireds: [s("RequiredParameterNode", { name: tmp })],
++            optionals: [], rest: null, posts: [], keywords: [], keyword_rest: null, block: null,
++          }),
++          locals: [],
++        }),
++        body: body && process(body),
++      }),
++    });
++
++    return s("OpalBegin", { body: [...outerAssignments, each] });
++  }
++
++  return process(root);
++}
+diff --git a/lib/opal/compiler/transforms/index.mjs b/lib/opal/compiler/transforms/index.mjs
+new file mode 100644
+index 000000000..5d6ece2bc
+--- /dev/null
++++ b/lib/opal/compiler/transforms/index.mjs
+@@ -0,0 +1,72 @@
++// AST passes that run between parsing and code generation, in the order
++// of the Ruby compiler's rewriters (lib/opal/rewriter.rb).
++import { prePostExecution } from "./pre_post_execution.mjs";
++import { normalize } from "./normalize.mjs";
++import { opalEngineCheck, returnableLogic } from "./conditionals.mjs";
++import { forRewriter } from "./for_rewriter.mjs";
++import { targetedPatches } from "./targeted_patches.mjs";
++import { dotJsSyntax } from "./dot_js_syntax.mjs";
++import { patternMatching } from "./pattern_matching.mjs";
++import { operatorAssignment } from "./operator_assignment.mjs";
++import { throwerFinder } from "./thrower_finder.mjs";
++import { rubyspecFilters } from "./rubyspec_filters.mjs";
++import { coverage } from "./coverage.mjs";
++import { eachChild } from "./walk.mjs";
++
++// What a pass needs to find in the parse tree to have anything to do (no
++// earlier pass creates these); passes without a trigger always run.
++const has = (...types) => (census) => types.some((t) => census.types.has(t));
++const OPERATOR_WRITES = ["LocalVariable", "InstanceVariable", "GlobalVariable", "ClassVariable", "Constant", "ConstantPath", "Call", "Index"]
++  .flatMap((prefix) => [`${prefix}OrWriteNode`, `${prefix}AndWriteNode`, `${prefix}OperatorWriteNode`]);
++
++const PASSES = [
++  // first, before every rewriter: Prism's own tree wraps every body in a
++  // StatementsNode (normalize's bodyOf unwraps single statements), and the
++  // later passes then keep the [OpalCoverageHit, statement] pairs inside the
++  // bodies they restructure. The pass no-ops unless the option is on.
++  [coverage, null],
++  [prePostExecution, has("PreExecutionNode", "PostExecutionNode")],
++  [normalize, null],
++  [opalEngineCheck, (census) => census.engineCheck],
++  [forRewriter, has("ForNode")],
++  [targetedPatches, (census) => census.targetedPatch],
++  [dotJsSyntax, (census) => census.jsCall],
++  [patternMatching, has("CaseMatchNode", "MatchPredicateNode", "MatchRequiredNode")],
++  [operatorAssignment, has(...OPERATOR_WRITES)],
++  [returnableLogic, null],
++  // (rescue-else: an ElseNode)
++  [throwerFinder, has("BreakNode", "RedoNode", "RetryNode", "ElseNode")],
++  [rubyspecFilters, null],
++];
++
++// The node types of a parse tree, and whether it has `.JS` calls,
++// RUBY_ENGINE/RUBY_PLATFORM checks and the patterns of targeted_patches.mjs
++// (a def ending in `x = ...; x`, an array literal of more than 32 elements).
++function takeCensus(root) {
++  const census = { types: new Set(), jsCall: false, engineCheck: false, targetedPatch: false };
++  const visit = (node) => {
++    census.types.add(node.type);
++    if (node.type === "CallNode" && node.name === "JS") census.jsCall = true;
++    else if ((node.type === "ConstantReadNode" || node.type === "ConstantPathNode") && (node.name === "RUBY_ENGINE" || node.name === "RUBY_PLATFORM")) census.engineCheck = true;
++    else if (node.type === "ArrayNode" && node.elements.length > 32) census.targetedPatch = true;
++    else if (node.type === "DefNode" && node.body?.type === "StatementsNode" && node.body.body.length >= 2) {
++      // Read in place: this runs for every def, and slice(-2) would allocate
++      // an array each time to pick two elements out of it.
++      const body = node.body.body;
++      const assignment = body[body.length - 2];
++      const ret = body[body.length - 1];
++      if (assignment.type === "LocalVariableWriteNode" && ret.type === "LocalVariableReadNode" && assignment.name === ret.name) census.targetedPatch = true;
++    }
++    eachChild(node, visit);
++  };
++  visit(root);
++  return census;
++}
++
++export function transform(compiler, ast) {
++  const census = takeCensus(ast);
++  for (const [pass, trigger] of PASSES) {
++    if (trigger === null || trigger(census)) ast = pass(compiler, ast);
++  }
++  return ast;
++}
+diff --git a/lib/opal/compiler/transforms/normalize.mjs b/lib/opal/compiler/transforms/normalize.mjs
+new file mode 100644
+index 000000000..091c5d1be
+--- /dev/null
++++ b/lib/opal/compiler/transforms/normalize.mjs
+@@ -0,0 +1,143 @@
++// Reshapes the Prism constructs whose code generation in the Ruby compiler
++// depends on the parser gem's tree shape:
++//
++// - IfNode/UnlessNode (with elsif, ternaries, modifiers) become OpalIf
++//   nodes: s(:if, test, true_body, false_body)
++// - BeginNode with rescue/else/ensure clauses, and the implicit ones of
++//   def/block/class bodies, become OpalEnsure > OpalRescue > OpalResbody,
++//   wrapped in OpalKwbegin for an explicit begin/end; a plain begin/end
++//   becomes OpalKwbegin. `a rescue b` becomes an OpalRescue.
++// - __FILE__ and __LINE__ become string and integer literals, __ENCODING__
++//   the constant Encoding::UTF_8
++import { mapChildren, bodyOf } from "./walk.mjs";
++import { sourceTextEncoding } from "../nodes/literal.mjs";
++
++// __ENCODING__ for the source encodings Opal has (others are UTF-8)
++const SOURCE_ENCODING_CONSTANTS = { "ASCII-8BIT": "ASCII_8BIT", "ISO-8859-1": "ISO_8859_1", "US-ASCII": "US_ASCII", "UTF-16LE": "UTF_16LE", "UTF-16BE": "UTF_16BE", "UTF-32LE": "UTF_32LE", "UTF-32BE": "UTF_32BE" };
++
++const s = (origin, type, props) => ({ type, location: origin.location, ...props });
++
++function elseBody(node) {
++  if (!node) return null;
++  if (node.type === "ElseNode") return bodyOf(node.statements);
++  return node; // elsif: a nested IfNode
++}
++
++// The assignment of a rescued exception (`rescue => target`) with $err as
++// its value.
++function rescueTarget(target) {
++  if (!target) return null;
++  const value = s(target, "OpalJsTmp", { value: "$err" });
++  switch (target.type) {
++    case "LocalVariableTargetNode":
++      return { ...target, type: "LocalVariableWriteNode", value };
++    case "InstanceVariableTargetNode":
++      return { ...target, type: "InstanceVariableWriteNode", value };
++    case "GlobalVariableTargetNode":
++      return { ...target, type: "GlobalVariableWriteNode", value };
++    case "ClassVariableTargetNode":
++      return { ...target, type: "ClassVariableWriteNode", value };
++    case "ConstantTargetNode":
++      return { ...target, type: "ConstantWriteNode", value };
++    case "ConstantPathTargetNode":
++      return s(target, "ConstantPathWriteNode", { target: { ...target, type: "ConstantPathNode" }, value });
++    case "CallTargetNode":
++      return s(target, "CallNode", {
++        receiver: target.receiver,
++        name: target.name,
++        arguments: s(target, "ArgumentsNode", { arguments: [value] }),
++        block: null,
++        flags: target.flags,
++      });
++    case "IndexTargetNode": {
++      const args = target.arguments ? target.arguments.arguments : [];
++      return s(target, "CallNode", {
++        receiver: target.receiver,
++        name: "[]=",
++        arguments: s(target, "ArgumentsNode", { arguments: [...args, value] }),
++        block: target.block,
++        flags: target.flags,
++      });
++    }
++    default:
++      throw new Error(`unsupported rescue target ${target.type}`);
++  }
++}
++
++function resbodies(clause) {
++  const out = [];
++  for (let r = clause; r; r = r.subsequent) {
++    const klasses = r.exceptions.length > 0 ? s(r, "ArrayNode", { elements: r.exceptions }) : null;
++    out.push(s(r, "OpalResbody", { klasses, lvar: rescueTarget(r.reference), body: bodyOf(r.statements) }));
++  }
++  return out;
++}
++
++// The parser gem's body for a BeginNode: s(:ensure)/s(:rescue) or the
++// plain statements.
++export function beginBody(node) {
++  let body = bodyOf(node.statements);
++  if (node.rescue_clause) {
++    body = s(node, "OpalRescue", {
++      body,
++      resbodies: resbodies(node.rescue_clause),
++      elseBody: node.else_clause ? bodyOf(node.else_clause.statements) : null,
++    });
++  }
++  if (node.ensure_clause) {
++    body = s(node, "OpalEnsure", { body, ensureBody: bodyOf(node.ensure_clause.statements) });
++  }
++  return body;
++}
++
++export function normalize(compiler, node) {
++  // a guard of a pattern (`in pattern if cond`) is an IfNode/UnlessNode
++  // around the pattern
++  if (node.type === "InNode" && (node.pattern.type === "IfNode" || node.pattern.type === "UnlessNode")) {
++    const guard = node.pattern;
++    node.pattern = s(guard, "OpalInGuard", {
++      kind: guard.type === "IfNode" ? "if" : "unless",
++      guard: guard.predicate,
++      pattern: guard.statements.body[0],
++    });
++  }
++
++  mapChildren(node, (child) => normalize(compiler, child));
++
++  switch (node.type) {
++    case "IfNode":
++      return s(node, "OpalIf", { test: node.predicate, trueBody: bodyOf(node.statements), falseBody: elseBody(node.subsequent) });
++    case "UnlessNode":
++      return s(node, "OpalIf", { test: node.predicate, trueBody: elseBody(node.else_clause), falseBody: bodyOf(node.statements) });
++    case "BeginNode": {
++      const hasClauses = node.rescue_clause || node.ensure_clause;
++      if (!node.begin_keyword_loc) {
++        // the implicit begin of a def/block/class body with rescue/ensure
++        return hasClauses ? beginBody(node) : bodyOf(node.statements);
++      }
++      if (hasClauses) return s(node, "OpalKwbegin", { body: [beginBody(node)] });
++      return s(node, "OpalKwbegin", { body: node.statements ? node.statements.body : [] });
++    }
++    // __FILE__ and __LINE__ are literals, as in the parser gem
++    case "SourceFileNode":
++      return s(node, "StringNode", { unescaped: compiler.file, flags: [], synthetic: true });
++    case "SourceLineNode":
++      return s(node, "IntegerNode", { value: compiler.lineOf(node), flags: [] });
++    // __ENCODING__ is Encoding::UTF_8
++    case "SourceEncodingNode": {
++      // the source's encoding (when Opal has it, else UTF-8)
++      const textEncoding = sourceTextEncoding(compiler);
++      const name = textEncoding ? textEncoding.name.replaceAll("-", "_") : SOURCE_ENCODING_CONSTANTS[compiler.envelope.encoding] || "UTF_8";
++      return s(node, "ConstantPathNode", { parent: s(node, "ConstantReadNode", { name: "Encoding" }), name });
++    }
++    case "RescueModifierNode":
++      return s(node, "OpalRescue", {
++        body: node.expression,
++        resbodies: [s(node, "OpalResbody", { klasses: null, lvar: null, body: node.rescue_expression })],
++        elseBody: null,
++        modifier: true,
++      });
++    default:
++      return node;
++  }
++}
+diff --git a/lib/opal/compiler/transforms/operator_assignment.mjs b/lib/opal/compiler/transforms/operator_assignment.mjs
+new file mode 100644
+index 000000000..8ef294547
+--- /dev/null
++++ b/lib/opal/compiler/transforms/operator_assignment.mjs
+@@ -0,0 +1,228 @@
++// Compound assignment: `lhs ||= rhs`, `lhs &&= rhs` and `lhs op= rhs` on
++// every kind of target. Port of the former Ruby lib/opal/rewriters/
++// logical_operator_assignment.rb and binary_operator_assignment.rb.
++//
++// Prism has a node type per target and operator (LocalVariableOrWriteNode,
++// CallOperatorWriteNode, IndexAndWriteNode, ...); they are rewritten into
++// plain reads, writes, calls and OrNode/AndNode (turned into conditionals
++// by the returnable logic pass that runs afterwards).
++import { mapChildren } from "./walk.mjs";
++
++const s = (origin, type, props) => ({ type, location: origin.location, ...props });
++
++// A separate copy of a subtree that appears twice in a rewrite (the Ruby
++// rewriters process each occurrence, so each gets its own temps).
++const copy = (node) => (node ? structuredClone(node) : node);
++
++const call = (origin, receiver, name, args) => s(origin, "CallNode", {
++  receiver,
++  name,
++  arguments: args.length > 0 ? s(origin, "ArgumentsNode", { arguments: args }) : null,
++  block: null,
++  flags: [],
++});
++
++// Target kinds: [kind, operator] for each Prism node type.
++const KINDS = {};
++for (const [prefix, kind] of [
++  ["LocalVariable", "lvar"], ["InstanceVariable", "ivar"], ["GlobalVariable", "gvar"],
++  ["ClassVariable", "cvar"], ["Constant", "const"], ["ConstantPath", "const_path"],
++  ["Call", "send"], ["Index", "index"],
++]) {
++  KINDS[`${prefix}OrWriteNode`] = [kind, "or"];
++  KINDS[`${prefix}AndWriteNode`] = [kind, "and"];
++  KINDS[`${prefix}OperatorWriteNode`] = [kind, "op"];
++}
++
++// Two reads of these node types are indistinguishable (a variable or
++// literal read), so they need no temp; calls, index reads and side-effect
++// expressions must be cached and evaluated once.
++const PURE_RECEIVER_TYPES = new Set([
++  "LocalVariableReadNode", "InstanceVariableReadNode", "GlobalVariableReadNode",
++  "ClassVariableReadNode", "ConstantReadNode", "NilNode", "TrueNode", "FalseNode",
++  "SelfNode",
++]);
++
++// Read and write nodes for variables and constants. `newTemp`/`prelude`
++// are used by the constant-path case: CRuby resolves the path's parent
++// (`Mod` in Mod::C ||= v) once, so a non-trivial parent is cached.
++function variableNodes(node, kind, newTemp, prelude) {
++  switch (kind) {
++    case "lvar":
++      return [s(node, "LocalVariableReadNode", { name: node.name, depth: node.depth }), (value) => s(node, "LocalVariableWriteNode", { name: node.name, depth: node.depth, value })];
++    case "ivar":
++      return [s(node, "InstanceVariableReadNode", { name: node.name }), (value) => s(node, "InstanceVariableWriteNode", { name: node.name, value })];
++    case "gvar":
++      return [s(node, "GlobalVariableReadNode", { name: node.name }), (value) => s(node, "GlobalVariableWriteNode", { name: node.name, value })];
++    case "cvar":
++      return [s(node, "ClassVariableReadNode", { name: node.name }), (value) => s(node, "ClassVariableWriteNode", { name: node.name, value })];
++    case "const":
++      return [s(node, "ConstantReadNode", { name: node.name }), (value) => s(node, "ConstantWriteNode", { name: node.name, value })];
++    case "const_path": {
++      const target = node.target;
++      if (target.type === "ConstantPathNode" && target.parent && !PURE_RECEIVER_TYPES.has(target.parent.type)) {
++        const tmp = newTemp();
++        prelude.push(s(node, "OpalLvasgn", { name: tmp, value: target.parent }));
++        const mkPath = () => s(node, "ConstantPathNode", { parent: s(node, "OpalJsTmp", { value: tmp }), name: target.name });
++        return [mkPath(), (value) => s(node, "ConstantPathWriteNode", { target: mkPath(), value })];
++      }
++      return [target, (value) => s(node, "ConstantPathWriteNode", { target: target, value })];
++    }
++  }
++  return null;
++}
++
++const isSafeNavigation = (node) => !!(node.flags && node.flags.includes("safe_navigation"));
++
++export function operatorAssignment(compiler, root) {
++  let logicalCounter = 0;
++  let binaryCounter = 0;
++
++  // The reader/writer method names and arguments of a call/index target.
++  function sendParts(node, kind) {
++    if (kind === "index") {
++      return { reader: "[]", writer: "[]=", args: node.arguments ? node.arguments.arguments : [] };
++    }
++    return { reader: node.read_name, writer: node.write_name, args: [] };
++  }
++
++  // Caches a complex receiver in a temp: MRI calls recvr in
++  // `recvr.meth ||= rhs` only once.
++  function cacheReceiver(node, recvr, newTemp) {
++    if (recvr && !PURE_RECEIVER_TYPES.has(recvr.type)) {
++      const tmp = newTemp();
++      return [s(node, "OpalLvasgn", { name: tmp, value: recvr }), s(node, "OpalJsTmp", { value: tmp })];
++    }
++    return [null, recvr];
++  }
++
++  // The CRuby evaluation order for `recv.args op= rhs` is: receiver, then
++  // the argument expressions, then the read, then rhs, then one write with
++  // the SAME receiver and arguments. Variable reads and literals are pure
++  // (two reads are indistinguishable), everything else - calls, index
++  // reads, constant lookups - must be cached into a temp so it runs once;
++  // a splatted argument is cached as an already-built array (its #to_a
++  // runs once at build, the write re-splats the array itself).
++  const PURE_ARG_TYPES = new Set([
++    "LocalVariableReadNode", "InstanceVariableReadNode", "GlobalVariableReadNode",
++    "ClassVariableReadNode", "NilNode", "TrueNode", "FalseNode", "StringNode",
++    "IntegerNode", "FloatNode", "SymbolNode", "RegularExpressionsNode",
++    "RegularExpressionNode", "SelfNode",
++  ]);
++
++  function cacheArgs(node, args, newTemp) {
++    const prelude = [];
++    const out = args.map((arg) => {
++      // keyword-hash and forwarding arguments carry call-site flags the
++      // temp would strip; leave them (their inner expressions re-evaluate,
++      // as they did before this pass existed)
++      if (arg.type === "KeywordHashNode" || arg.type === "ForwardingArgumentsNode") return arg;
++      const splat = arg.type === "SplatNode";
++      const inner = splat ? arg.expression : arg;
++      // a splat ALWAYS caches: the to_a/to_ary conversion is part of the
++      // single evaluation even when the expression itself is a pure read
++      if (!splat && PURE_ARG_TYPES.has(inner.type)) return arg;
++      const tmp = newTemp();
++      // a splat's expansion belongs to the single evaluation: build the
++      // Array once and re-splat the temp on both call sites
++      prelude.push(s(node, "OpalLvasgn", { name: tmp, value: splat ? s(node, "ArrayNode", { elements: [copy(arg)], flags: [] }) : copy(inner) }));
++      return splat ? s(node, "SplatNode", { expression: s(node, "OpalJsTmp", { value: tmp }) }) : s(node, "OpalJsTmp", { value: tmp });
++    });
++    return [prelude, out];
++  }
++
++  // lhs ||= rhs / lhs &&= rhs
++  function logical(node, kind, op) {
++    const rhs = node.value;
++    const rootType = op === "or" ? "OrNode" : "AndNode";
++    const newTemp = () => `$logical_op_recvr_tmp_${++logicalCounter}`;
++
++    if (kind === "send" || kind === "index") {
++      if (isSafeNavigation(node)) {
++        // recvr&.meth ||= rhs -> $tmp = recvr; $tmp.nil? ? nil : ($tmp.meth ||= rhs)
++        const tmp = newTemp();
++        const cache = s(node, "OpalLvasgn", { name: tmp, value: node.receiver });
++        const recvr = s(node, "OpalJsTmp", { value: tmp });
++        const isNil = call(node, recvr, "nil?", []);
++        const plain = logical({ ...node, receiver: recvr, flags: [] }, kind, op);
++        return s(node, "OpalBegin", { body: [cache, s(node, "OpalIf", { test: isNil, trueBody: s(node, "NilNode", {}), falseBody: plain })] });
++      }
++
++      const { reader, writer, args } = sendParts(node, kind);
++      const [cache, recvr] = cacheReceiver(node, node.receiver, newTemp);
++      const [argPrelude, argNodes] = cacheArgs(node, args, newTemp);
++      const callReader = call(node, recvr, reader, argNodes);
++      const callWriter = call(node, copy(recvr), writer, [...argNodes.map(copy), rhs]);
++      const getOrSet = s(node, rootType, { left: callReader, right: callWriter });
++      const prelude = cache ? [cache, ...argPrelude] : argPrelude;
++      return prelude.length ? s(node, "OpalBegin", { body: [...prelude, getOrSet] }) : getOrSet;
++    }
++
++    // MRI assigns only once the short circuit reaches the right-hand side, so
++    // the write belongs inside the Or/And node, as it already is for the
++    // call/index targets above: `LHS || (LHS = rhs)`. Wrapping the whole
++    // short circuit in the write (`LHS = (LHS || rhs)`) would assign in both
++    // branches and raise on a frozen object that already holds a value.
++    const prelude = [];
++    const [getNode, setNode] = variableNodes(node, kind, newTemp, prelude);
++    let condition = s(node, rootType, { left: getNode, right: setNode(rhs) });
++
++    if ((kind === "const" || kind === "const_path" || kind === "cvar") && op === "or") {
++      // defined?(LHS) ? (LHS || (LHS = rhs)) : (LHS = rhs)
++      const defined = s(node, "DefinedNode", { value: getNode });
++      condition = s(node, "OpalIf", { test: defined, trueBody: s(node, "OpalBegin", { body: [condition] }), falseBody: setNode(copy(rhs)) });
++    }
++    return prelude.length ? s(node, "OpalBegin", { body: [...prelude, condition] }) : condition;
++  }
++
++  // lhs op= rhs
++  function binary(node, kind) {
++    const rhs = node.value;
++    const operation = node.binary_operator;
++    const newTemp = () => `$binary_op_recvr_tmp_${++binaryCounter}`;
++
++    if (kind === "send" || kind === "index") {
++      if (isSafeNavigation(node)) {
++        const tmp = newTemp();
++        const cache = s(node, "OpalLvasgn", { name: tmp, value: node.receiver });
++        const recvr = s(node, "OpalJsTmp", { value: tmp });
++        const isNil = call(node, recvr, "nil?", []);
++        const plain = binary({ ...node, receiver: recvr, flags: [] }, kind);
++        return s(node, "OpalBegin", { body: [cache, s(node, "OpalIf", { test: isNil, trueBody: s(node, "NilNode", {}), falseBody: plain })] });
++      }
++
++      const { reader, writer, args } = sendParts(node, kind);
++      const [cache, recvr] = cacheReceiver(node, node.receiver, newTemp);
++      const [argPrelude, argNodes] = cacheArgs(node, args, newTemp);
++      const callReader = call(node, recvr, reader, argNodes);
++      const callOp = call(node, callReader, operation, [rhs]);
++      const callWriter = call(node, copy(recvr), writer, [...argNodes.map(copy), callOp]);
++      const prelude = cache ? [cache, ...argPrelude] : argPrelude;
++      return prelude.length ? s(node, "OpalBegin", { body: [...prelude, callWriter] }) : callWriter;
++    }
++
++    const prelude = [];
++    const [getNode, setNode] = variableNodes(node, kind, newTemp, prelude);
++    const opAssign = setNode(call(node, getNode, operation, [rhs]));
++    return prelude.length ? s(node, "OpalBegin", { body: [...prelude, opAssign] }) : opAssign;
++  }
++
++  // The logical pass runs over the whole tree before the binary one, as the
++  // two rewriters did.
++  function makePass(handles, rewrite) {
++    function process(node) {
++      // defined?(a ||= 1) is a static "assignment"
++      if (node.type === "DefinedNode" && KINDS[node.value?.type] && handles(KINDS[node.value.type][1])) {
++        return s(node, "OpalStr", { value: "assignment" });
++      }
++      const kind = KINDS[node.type];
++      if (kind && handles(kind[1])) return process(rewrite(node, kind[0], kind[1]));
++      return mapChildren(node, process);
++    }
++    return process;
++  }
++
++  root = makePass((op) => op === "or" || op === "and", logical)(root);
++  root = makePass((op) => op === "op", (node, kind) => binary(node, kind))(root);
++  return root;
++}

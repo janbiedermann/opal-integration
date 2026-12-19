@@ -1,0 +1,2599 @@
+# opal-integration corelib/core-classes - part 9 of 14
+# apply with: git apply --index <patch>
+
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index 661113a..8ceae8a 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -1,14 +1,57 @@
+-# helpers: coerce_to, respond_to, global_regexp, prop, opal32_init, opal32_add, transform_regexp, str
++# helpers: is_a, send, truthy, coerce_to, coerce_to_or_nil, coerce_to_or_raise, respond_to, global_regexp, prop, opal32_init, opal32_add, transform_regexp, str, raise
+ # backtick_javascript: true
+ 
+ # depends on:
+ # require 'corelib/comparable' # required by mini
+ # require 'corelib/regexp'     # required by mini
+ 
++### Performance considerations ###
++
++## .valueOf() ##
++
++# We use primitive JavaScript strings and String objects here, code is supposed to work with both of them equally.
++# But this is very challenging for JavaScript engines to optimize, because internally these are different types.
++# In such situation using .valueOf() on strings before calling a string operator or function ensures that the
++# JavaScript engine can rely on getting always the same type (a primitive string) and can optimize code much better.
++# In short in JavaScript with string1 and string2 being a primitive or Object:
++#   string1.valueOf() + string2.valueOf();
++# is faster than:
++#   string1 + string2;
++# YMMV depending on JavaScript engine.
++
++## String Ropes ##
++
++# Because strings are immutable in JavaScript the way to concatenate or modify strings is to create new strings.
++# Usually this would require a new allocation for each new string, which is rather expensive.
++# To optimize this situation and prevent frequent allocations JavaScript engines employ "string ropes" internally.
++# For example, when concatenating string3 = string1 + string2, instead of making string3 a new allocation, string3
++# may just be internally represented as string1 with a pointer to string2, essentially avoiding a new allocation.
++# There are certain conditions that must be met to use string ropes and there may be differences between engines.
++# In general, as a rule of thumb, when concatenating to a existing string:
++#   string = string + other_string;
++# creates a rope and is faster than:
++#   string += other_string;
++# which allocates a new string.
++# Also, if a string rope is used for IO or in the DOM or passed anywhere else outside the JavaScript engine it must
++# be serialized which may require a final allocation and copying of the individual rope strings into the final string.
++# Overall this is still more efficient than the otherwise required multiple smaller allocations and copies.
++# YMMV depending on JavaScript engine.
++
+ class ::String < `String`
+   include ::Comparable
+ 
+-  attr_reader :encoding, :internal_encoding # these 2 are set to defaults at the end of corelib/string/encoding.rb
++  # The encoding to be used for binary representation of the string.
++  # For literal strings that would be mostly UTF-8, for strings read from a file
++  # it would be the IO#external_encoding, for newly created strings the same as
++  # encoding below, mostly UTF-8 by default.
++  # This is set to the default encoding (UTF-8) at the end of corelib/string/encoding.rb
++  attr_reader :binary_encoding
++
++  # The encoding to be used for everything else.
++  # For literal strings that would be mostly UTF-8, for strings read from a file
++  # it would be the IO#internal_encoding.
++  # This is set to a default encoding (UTF-8) at the end of corelib/string/encoding.rb
++  attr_reader :encoding
+ 
+   %x{
+     const MAX_STR_LEN = Number.MAX_SAFE_INTEGER;
+@@ -17,10 +60,257 @@ class ::String < `String`
+ 
+     var string_id_map = new Map();
+ 
++    // Only a surrogate pair makes the JavaScript length differ from the number
++    // of characters, so testing for one is what makes it usable as the
++    // character length.
++    var surrogate_pair = new RegExp('[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]');
++
++    function has_surrogates(str) {
++      return surrogate_pair.test(str);
++    }
++
++    // The encoding of a string, ready to be shared by the strings built out of
++    // its pieces, or null when it is not an Encoding object yet.
++    function resolved_encoding(string) {
++      const encoding = string.encoding;
++      return encoding?.name && encoding.names ? encoding : null;
++    }
++
++    // Box a piece of a string with an encoding that is already resolved.
++    // Opal.str does the same with three calls and an encoding lookup.
++    function box_string(str, encoding) {
++      const boxed = new String(str);
++      boxed.encoding = encoding;
++      boxed.binary_encoding = encoding;
++      return boxed;
++    }
++
++    // The character data of a boxed String rewritten in place: the
++    // [[StringData]] slot of a String object cannot be rewritten (its index
++    // properties are non-writable), so an in-place buffer write keeps its
++    // characters here instead. This seam serves the out-parameter APIs that
++    // CRuby documents as rewriting a caller's String - IO#read's out_string,
++    // Array#pack's buffer, the StringIO backend - NOT String mutators: Opal
++    // Strings carry no mutable character API (corelib/unsupported.rb keeps
++    // the NotImplementedError stubs). A rewritten box must carry the slot
++    // from its first write: with a stale slot already present (an index
++    // written by outside JS) the primitive base and the slot would disagree.
++    function string_data(string) {
++      return typeof string === "string" ? string : (string.$$chars ?? string.valueOf());
++    }
++
++    function set_string_data(string, chars) {
++      if (string.$$chars !== undefined) {
++        string.$$chars = chars;
++      } else {
++        Opal.prop(string, '$$chars', chars);
++        // (the base value and the length/index views of the String object
++        // stay stale from here on: they are non-configurable and cannot be
++        // rewritten. Every corelib reader goes through valueOf, the note at
++        // the top of this file is what makes that hold)
++      }
++    }
++    // IO#read's out_string buffer writes through these too
++    Opal.string_data = string_data;
++    Opal.set_string_data = set_string_data;
++
++    // Every reader in corelib goes through valueOf (see the note at the top
++    // of this file), so the override gives the in-place buffer writes one
++    // visible place. Primitives reach here through the boxing of `this`: they
++    // carry no $$chars and answer themselves. (The native valueOf is
++    // captured and called for the unmutated case: `+this` inside valueOf
++    // would run ToPrimitive, which calls this very valueOf again on a
++    // boxed string, and the compiler emits `switch (x.valueOf())` for
++    // case/when, where the answer must be a primitive, not the object.)
++    const native_value_of = String.prototype.valueOf;
++    const native_to_string = String.prototype.toString;
++    $prop(#{self}.$$prototype, 'valueOf', function () {
++      return this.$$chars !== undefined ? this.$$chars : native_value_of.call(this);
++    });
++
++    // String.prototype.toString is the other base-value reader (String#==
++    // and many JS/Node paths call it); native toString reads the
++    // [[StringData]] slot directly rather than going through valueOf, so it
++    // needs the same redirect. (The natives are captured above, before the
++    // overrides: naming String.prototype.toString after an override would
++    // resolve to the override itself and recurse.)
++    $prop(#{self}.$$prototype, 'toString', function () {
++      return this.$$chars !== undefined ? this.$$chars : native_to_string.call(this);
++    });
++
++    // (String#<<, #concat and #clear are NotImplementedError stubs in
++    // corelib/unsupported.rb: Opal Strings carry no mutable character API.)
++
++    let UTF8_ENCODING; // the Encoding::UTF-8 object, taken on first use
++
++    // The Encoding::UTF-8 object, taken once. A plain JavaScript string is one,
++    // so its encoding is only re-boxed when the string has another one.
++    function utf8_encoding() {
++      return UTF8_ENCODING ??= #{::Encoding::UTF_8};
++    }
++
++    // The NUL bytes and the ASCII whitespace that String#strip removes.
++    function is_strippable(code) {
++      return code === 0 || (code >= 9 && code <= 13) || code === 32;
++    }
++
++    // The regular expressions that String#sub and String#gsub build from their
++    // string patterns. Escaping and compiling a pattern costs more than a Map
++    // lookup, so the last ones seen are kept.
++    const sub_pattern_regexps = new Map();
++    const gsub_pattern_regexps = new Map();
++
++    // String#split with a limit turns a literal separator into a Regexp to walk
++    // the matches, which means escaping and transpiling it. The same separator
++    // comes back again and again, so the result is kept like the two above.
++    const split_pattern_regexps = new Map();
++
++    function split_literal_regexp(literal) {
++      const key = literal.valueOf();
++      let regexp = split_pattern_regexps.get(key);
++      if (regexp === undefined) {
++        if (split_pattern_regexps.size > 128) split_pattern_regexps.clear();
++        const transformed = $transform_regexp(Opal.escape_regexp(literal), 'gmu');
++        regexp = new RegExp(transformed[0], transformed[1]);
++        split_pattern_regexps.set(key, regexp);
++      }
++      regexp.lastIndex = 0;
++      return regexp;
++    }
++
++    function regexp_for_pattern(pattern, global) {
++      const key = pattern.valueOf(), cache = global ? gsub_pattern_regexps : sub_pattern_regexps;
++      let regexp = cache.get(key);
++      if (regexp === undefined) {
++        if (cache.size > 128) cache.clear();
++        // d carries the group positions MatchData wants; the annotation
++        // below makes the regexp reader inspect and compare like CRuby's
++        // (the pattern string compiled to a Regexp, without the engine
++        // flags showing through)
++        const escaped = key.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
++        regexp = Opal.annotate_regexp(global
++          ? new RegExp(escaped, 'gmud')
++          : new RegExp(escaped, 'd'), null, '');
++        cache.set(key, regexp);
++      }
++      regexp.lastIndex = 0;
++      return regexp;
++    }
++
++    /* eslint-disable no-misleading-character-class */
++    // The characters String#dump escapes, the escape table shared by
++    // String#dump and String#inspect, and the # of a Ruby interpolation, which
++    // both escape too.
++    const dump_escapable = new RegExp("[\\\\\"\x00-\x1F\x7F-\xFF\u0600-\u0604\u070f\u17b4\u17b5\u200c-\u200f\u2028-\u202f\u2060-\u206f" +
++      String.fromCharCode(0xd800) + '-' + String.fromCharCode(0xdfff) + "\ufeff\ufff0-\uffff]", 'g');
++
++    const escape_meta = {
++      '\u0007': '\\a',
++      '\u001b': '\\e',
++      '\b': '\\b',
++      '\t': '\\t',
++      '\n': '\\n',
++      '\f': '\\f',
++      '\r': '\\r',
++      '\v': '\\v',
++      '"' : '\\"',
++      '\\': '\\\\'
++    };
++
++    const escape_interpolation = /\#[\$\@\{]/g;
++    /* eslint-enable no-misleading-character-class */
++
++    function hex_byte(code) {
++      return ('00' + code.toString(16).toUpperCase()).slice(-2);
++    }
++
++    function hex_escape(code) {
++      return '\\x' + hex_byte(code);
++    }
++
++    // The leading underscore, the sign and base prefix, and the separators of
++    // the numeric strings of String#to_i and String#oct.
++    const number_leading_underscore = /^\s*_/;
++    const number_prefix = /^(\s*[+-]?)(0[bodx]?)(.+)$/;
++    const number_prefix_i = /^(\s*[+-]?)(0[bodx]?)(.+)$/i;
++    const number_underscores = /_(?!_)/g;
++
++    // Whether the digits of an integer string of the given radix can start
++    // here: after the whitespace and the sign there must be a digit of that
++    // radix or an underscore.
++    function starts_with_a_number(string, radix) {
++      let at = 0, code;
++      while (at < string.length) {
++        code = string.charCodeAt(at);
++        if (code === 32 || (code >= 9 && code <= 13)) at++;
++        else break;
++      }
++      if (at < string.length) {
++        code = string.charCodeAt(at);
++        if (code === 0x2b || code === 0x2d) at++;
++      }
++      if (at === string.length) return false;
++      code = string.charCodeAt(at);
++      if (code === 0x5f) return true;
++      if (code >= 0x30 && code <= 0x39) return code - 0x30 < radix;
++      if (code >= 0x41 && code <= 0x5a) code += 0x20;
++      return radix > 10 && code >= 0x61 && code - 0x61 + 10 < radix;
++    }
++
++    // The whitespace of the default separator of String#split.
++    function is_whitespace(code) {
++      return code === 32 || code === 0xa0 || (code >= 9 && code <= 13);
++    }
++
++    // The pieces of a string between the runs of whitespace, which is what
++    // splitting it with the default separator regular expression gives.
++    function split_on_whitespace(string) {
++      const result = [];
++      let index = 0, length = string.length;
++      while (index < length && is_whitespace(string.charCodeAt(index))) index++;
++      let start = index;
++      while (index < length) {
++        if (is_whitespace(string.charCodeAt(index))) {
++          result.push(string.slice(start, index));
++          while (index < length && is_whitespace(string.charCodeAt(index))) index++;
++          start = index;
++        } else {
++          index++;
++        }
++      }
++      result.push(string.slice(start));
++      return result;
++    }
++
++    // The pieces of a string between the matches of a global regular
++    // expression, which is what String#split returns. It gives up with null for
++    // the cases split treats differently: a match of zero length, and capture
++    // groups, whose values split returns as pieces too.
++    function split_by_matches(string, regexp) {
++      const result = [];
++      let start = 0, match;
++      regexp.lastIndex = 0;
++      while ((match = regexp.exec(string)) !== null) {
++        if (match[0].length === 0 || match.length > 1) {
++          regexp.lastIndex = 0;
++          return null;
++        }
++        result.push(string.slice(start, match.index));
++        start = match.index + match[0].length;
++      }
++      result.push(string.slice(start));
++      return result;
++    }
++
+     function first_char(str) {
+       return String.fromCodePoint(str.codePointAt(0));
+     }
+ 
++    // The characters that make a Regexp source more than the literal text it
++    // is, so that String#match? can tell when a String pattern is a plain
++    // substring test.
++    const REGEXP_METACHARS = /[\^$.|?*+(){}\[\]\\]/;
++
+     // UTF-16 aware find_index_of, args:
+     //   str: string
+     //   search: the string to search for in str
+@@ -32,7 +322,7 @@ class ::String < `String`
+       for (const c of str) {
+         if (col.length > 0) {
+           for (const e of col) {
+-            if (e.l < l) { e.search += c; e.l++; }
++            if (e.l < l) { e.search = e.search + c; e.l++; }
+             if (e.l === l) {
+               if (e.search == search) { if (last) idx = e.index; else return e.index; }
+               e.search = null;
+@@ -53,21 +343,25 @@ class ::String < `String`
+       return idx;
+     }
+ 
++    // Whether a UTF-16 index starts a character instead of its second unit.
++    function starts_a_character(string, index) {
++      const code = string.charCodeAt(index);
++      return code < 0xDC00 || code > 0xDFFF;
++    }
++
+     // multi byte character aware find_byte_index_of, args:
+     //   str: string
+     //   search: the string to search for in str
+     //   search_l: is optional, if given must be search.$length(), do NOT use search.length
+     //   last: boolean, optional too, if true returns the last index otherwise the first
+     function find_byte_index_of(str, search, search_l, offset, last) {
+-      let search_f;
+-      if (search.length === 0 || search.length === 1) search_f = search;
+-      else search_f = first_char(search);
++      let search_f = (search.length === 0 || search.length === 1) ? search : first_char(search);
+       let i = 0, col = [], l = 0, idx = -1, hit_boundary = (offset === 0) ? true : false;
+       if (last) l = search_l || search.$length();
+       for (const c of str) {
+         if (col.length > 0) {
+           for (const e of col) {
+-            if (e.l < l) { e.search += c; e.l++; }
++            if (e.l < l) { e.search = e.search + c; e.l++; }
+             if (e.l === l) {
+               if (e.search == search) { if (last) idx = e.index; else return e.index; }
+               e.search = null;
+@@ -122,7 +416,7 @@ class ::String < `String`
+           padstr_l = p_l === 1 ? p_l : padstr.$length();
+ 
+       while (result_l < width) {
+-        result += padstr;
++        result = result + padstr;
+         result_l += padstr_l;
+       }
+ 
+@@ -145,11 +439,16 @@ class ::String < `String`
+       return false;
+     }
+ 
++    // (both valueOf first: a boxed mutable String carries stale native
++    // length/index views; see the contract at the top of this file. Callers
++    // that already unwrapped answer themselves.)
+     function starts_with(str, prefix) {
++      if (typeof str !== 'string') str = str.valueOf();
+       return (str.length >= prefix.length && !ends_with_high_surrogate(prefix) && str.startsWith(prefix));
+     }
+ 
+     function ends_with(str, suffix) {
++      if (typeof str !== 'string') str = str.valueOf();
+       return (str.length >= suffix.length && !starts_with_low_surrogate(suffix) && str.endsWith(suffix));
+     }
+ 
+@@ -165,7 +464,44 @@ class ::String < `String`
+       return GRAPHEME_SEGMENTER;
+     }
+ 
++    // The characters that continue the grapheme cluster before them: the marks
++    // and the format characters (which include the prepend ones), the joiners
++    // of Hangul jamo and of regional indicators, the pictographs joining with a
++    // zero width joiner, and the few characters Intl.Segmenter segments like
++    // marks without being a mark, a format character or a pictograph. A string
++    // holding none of them has one grapheme cluster per character.
++    /* eslint-disable-next-line no-misleading-character-class */
++    const CLUSTER_JOINING = /[\p{M}\p{Nl}\p{Cf}\u0D4E\u0E33\u0EB3\uFF9E-\uFF9F\u1100-\u11FF\u{11000}-\u{11FFF}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}\uA960-\uA97C\uD7B0-\uD7FF]|\p{Extended_Pictographic}/u;
++
++    // The grapheme clusters of a string, as plain JavaScript strings.
++    function grapheme_clusters_of(string) {
++      if (string.isWellFormed() && !CLUSTER_JOINING.test(string)) {
++        // One cluster per character, with the CR LF pair kept together.
++        const length = string.length, result = new Array(length);
++        let i = 0, count = 0;
++        while (i < length) {
++          let end = i + 1;
++          const code = string.charCodeAt(i);
++          if (code >= 0xD800 && code <= 0xDBFF) end++;
++          else if (code === 13 && string.charCodeAt(end) === 10) end++;
++          result[count++] = string.slice(i, end);
++          i = end;
++        }
++        return count === length ? result : result.slice(0, count);
++      }
++      const result = [];
++      for (const cluster of grapheme_segmenter().segment(string)) result[result.length] = cluster.segment;
++      return result;
++    }
++
+     function char_class_from_char_sets(sets) {
++      // Escape the characters of a generated character class. Only the few
++      // characters that are special inside a class need a backslash, and doing
++      // it here keeps Regexp.escape, a Ruby method, out of the hot path.
++      function escape_char_class(chars) {
++        return chars.replace(/[\\^\-\]]/g, '\\$&');
++      }
++
+       function explode_sequences_in_character_set(set_s) {
+         var result = [],
+             i, len = set_s.length,
+@@ -217,7 +553,7 @@ class ::String < `String`
+           neg_intersection = [];
+ 
+       for (i = 0, len = sets.length; i < len; i++) {
+-        set = $coerce_to(sets[i], #{::String}, 'to_str');
++        set = $coerce_to(sets[i], Opal.String, 'to_str').valueOf();
+         set_s = [];
+         for (const c of set) {
+           let cd = c.codePointAt(0);
+@@ -245,16 +581,43 @@ class ::String < `String`
+       }
+ 
+       if (pos_intersection.length > 0) {
+-        return '[' + #{::Regexp.escape(`pos_intersection.join('')`)} + ']';
++        return '[' + escape_char_class(pos_intersection.join('')) + ']';
+       }
+ 
+       if (neg_intersection.length > 0) {
+-        return '[^' + #{::Regexp.escape(`neg_intersection.join('')`)} + ']';
++        return '[^' + escape_char_class(neg_intersection.join('')) + ']';
+       }
+ 
+       return null;
+     }
+ 
++    // Ruby 4.0: String#strip and friends take character selectors like
++    // String#delete's sets, and remove the matching leading and trailing
++    // characters.
++    function strip_with_selectors(self, sets, leading, trailing) {
++      // CRuby first checks every selector's encoding against the receiver
++      // and refuses an incompatible one.
++      for (let i = 0, length = sets.length; i < length; i++) {
++        sets[i] = $coerce_to(sets[i], Opal.String, 'to_str');
++        if (self.encoding !== sets[i].encoding &&
++            #{::Encoding}['$compatible?'](self, sets[i]) === nil) {
++          let message = 'incompatible character encodings: ' +
++            self.encoding.name + ' and ' + sets[i].encoding.name;
++          #{::Kernel.raise ::Encoding::CompatibilityError, `message`};
++        }
++      }
++
++      let char_class = char_class_from_char_sets(sets);
++      if (char_class === null) return self;
++
++      const string = self.valueOf();
++      if (leading && trailing)
++        return box_string(string.replace(new RegExp('^(?:' + char_class + ')+|(?:' + char_class + ')+$', 'gu'), ''), self.encoding);
++      if (leading)
++        return box_string(string.replace(new RegExp('^(?:' + char_class + ')+', 'gu'), ''), self.encoding);
++      return box_string(string.replace(new RegExp('(?:' + char_class + ')+$', 'gu'), ''), self.encoding);
++    }
++
+     function slice_by_string(string, index, length) {
+       if (length != null) #{::Kernel.raise ::TypeError};
+       if (find_index_of(string, index) === -1) return nil;
+@@ -269,7 +632,7 @@ class ::String < `String`
+       }
+       #{$~ = ::MatchData.new(`index`, `match`)}
+       if (length == null) return match[0];
+-      length = $coerce_to(length, #{::Integer}, 'to_int');
++      length = $coerce_to(length, Opal.Integer, 'to_int');
+       if (length < 0 && -length < match.length) {
+         return match[length += match.length];
+       }
+@@ -318,7 +681,7 @@ class ::String < `String`
+       // walk the string
+       let i = 0, result = '';
+       for (const c of string) {
+-        result += c;
++        result = result + c;
+         i++;
+         if (i === length) break;
+       }
+@@ -342,7 +705,7 @@ class ::String < `String`
+           i++; result_l++;
+         } else if (i > index) {
+           if (result_l < length || length < 0) {
+-            result += c;
++            result = result + c;
+             i++; result_l++;
+           } else if (length > 0 && result_l >= length) break;
+         }
+@@ -361,7 +724,7 @@ class ::String < `String`
+     }
+ 
+     function slice(string, index, length) {
+-      if (index.$$is_string) return slice_by_string(string, index, length);
++      if (index.$$is_string) return slice_by_string(string, index.valueOf(), length);
+       if (index.$$is_regexp) return slice_by_regexp(string, index, length);
+ 
+       if (index.$$is_range) {
+@@ -375,8 +738,8 @@ class ::String < `String`
+         // or its a possibly negative index, because the exact string length is not known,
+         // or Infinity, with Infinity indicating 'walk to end of string'.
+         const range = index;
+-        const r_end = range.end === nil ? Infinity : $coerce_to(range.end, #{::Integer}, 'to_int');
+-        index = range.begin === nil ? 0 : $coerce_to(range.begin, #{::Integer}, 'to_int');
++        const r_end = range.end === nil ? Infinity : $coerce_to(range.end, Opal.Integer, 'to_int');
++        index = range.begin === nil ? 0 : $coerce_to(range.begin, Opal.Integer, 'to_int');
+ 
+         if (((index > 0 && r_end > 0) || (index < 0 && r_end < 0)) && index > r_end) {
+           length = 0;
+@@ -393,8 +756,8 @@ class ::String < `String`
+           }
+         }
+       } else {
+-        index = $coerce_to(index, #{::Integer}, 'to_int');
+-        if (length != null) length = $coerce_to(length, #{::Integer}, 'to_int');
++        index = $coerce_to(index, Opal.Integer, 'to_int');
++        if (length != null) length = $coerce_to(length, Opal.Integer, 'to_int');
+         if (length < 0) return nil;
+       }
+ 
+@@ -411,2015 +774,38 @@ class ::String < `String`
+       if (obj === true || obj === false) #{raise TypeError, "no implicit conversion of #{`obj`} into String"};
+     }
+ 
+-    function case_options_have_ascii(options, allow_fold) {
+-      let ascii = false, fold = false;
+-      if (options.length > 0) {
+-        for(const option of options) {
+-          if (option == "ascii") ascii = true;
+-          else if (options == "fold") fold = true;
+-          else #{raise ArgumentError, "unknown option :#{`option`}"}
+-        }
+-        if (!allow_fold) {
+-          if (fold && ascii) #{raise ArgumentError, 'too many options'};
+-          if (fold) #{raise ArgumentError, ':fold not allowed'};
+-        }
+-      }
+-      return ascii;
+-    }
+-  }
+-
+-  # Force strict mode to suppress autoboxing of `this`
+-  %x{
+-    (function() {
+-      'use strict';
+-      #{
+-        def __id__
+-          %x{
+-            if (typeof self === 'object') {
+-              return #{super}
+-            }
+-            if (string_id_map.has(self)) {
+-              return string_id_map.get(self);
+-            }
+-            var id = Opal.uid();
+-            string_id_map.set(self, id);
+-            return id;
+-          }
+-        end
+-
+-        def hash
+-          %x{
+-            var hash = $opal32_init(), i, length = self.length;
+-            hash = $opal32_add(hash, 0x5);
+-            hash = $opal32_add(hash, length);
+-            for (i = 0; i < length; i++) {
+-              hash = $opal32_add(hash, self.charCodeAt(i));
+-            }
+-            return hash;
+-          }
+-        end
+-      }
+-    })();
+-  }
+-
+-  def self.try_convert(what)
+-    ::Opal.coerce_to?(what, ::String, :to_str)
+-  end
+-
+-  def self.new(*args)
+-    %x{
+-      var str = args[0] || "";
+-      var opts = args[args.length-1];
+-      str = $coerce_to(str, #{::String}, 'to_str');
+-      if (self.$$constructor === String) {
+-        str = $str(str);
+-      } else {
+-        str = new self.$$constructor(str);
+-      }
+-      if (opts && opts.$$is_hash) {
+-        if (opts.has('encoding')) str = str.$force_encoding(opts.get('encoding'));
+-      }
+-      if (!str.$initialize.$$pristine) #{`str`.initialize(*args)};
+-      return str;
+-    }
+-  end
+-
+-  # Our initialize method does nothing, the string value setup is being
+-  # done by String.new. Therefore not all kinds of subclassing will work.
+-  # As a rule of thumb, when subclassing String, either make sure to override
+-  # .new or make sure that the first argument given to a constructor is
+-  # a string we want our subclass-string to hold.
+-  def initialize(str = undefined, encoding: nil, capacity: nil)
+-  end
+-
+-  def %(data)
+-    if ::Array === data
+-      format(self, *data)
+-    else
+-      format(self, data)
+-    end
+-  end
+-
+-  def *(count)
+-    %x{
+-      count = $coerce_to(count, #{::Integer}, 'to_int');
+-
+-      if (count < 0) {
+-        #{::Kernel.raise ::ArgumentError, 'negative argument'}
+-      }
+-
+-      if (count === 0) {
+-        return '';
+-      }
+-
+-      var result = '',
+-          string = self.toString();
+-
+-      // All credit for the bit-twiddling magic code below goes to Mozilla
+-      // polyfill implementation of String.prototype.repeat() posted here:
+-      // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/repeat
+-
+-      if (string.length * count >= MAX_STR_LEN) {
+-        #{::Kernel.raise ::RangeError, 'multiply count must not overflow maximum string size'}
+-      }
+-
+-      for (;;) {
+-        if ((count & 1) === 1) {
+-          result += string;
+-        }
+-        count >>>= 1;
+-        if (count === 0) {
+-          break;
+-        }
+-        string += string;
+-      }
+-
+-      return result;
+-    }
+-  end
+-
+-  def +(other)
+-    other = `$coerce_to(#{other}, #{::String}, 'to_str')`
+-    %x{
+-      if (other.length === 0 && self.$$class === Opal.String) return self;
+-      if (self.length === 0 && other.$$class === Opal.String) return other;
+-      var out = self + other;
+-      if (self.encoding === out.encoding && other.encoding === out.encoding) return out;
+-      if (self.encoding.name === "UTF-8" || other.encoding.name === "UTF-8") return out;
+-      return Opal.str(out, self.encoding);
+-    }
+-  end
+-
+-  def +@
+-    frozen? ? dup : self
+-  end
+-
+-  def -@
+-    %x{
+-      if (typeof self === 'string' || self.$$frozen) return self;
+-      if (self.encoding.name == 'UTF-8' && self.internal_encoding.name == 'UTF-8') return self.toString();
+-      return self.$dup().$freeze();
+-    }
+-  end
+-
+-  # << - not supported, mutates string
+-
+-  def <=>(other)
+-    if other.respond_to? :to_str
+-      other = other.to_str.to_s
+-
+-      `self > other ? 1 : (self < other ? -1 : 0)`
+-    else
+-      %x{
+-        var cmp = #{other <=> self};
+-
+-        if (cmp === nil) {
+-          return nil;
+-        }
+-        else {
+-          return cmp > 0 ? -1 : (cmp < 0 ? 1 : 0);
+-        }
+-      }
+-    end
+-  end
+-
+-  def ==(other)
+-    %x{
+-      if (other.$$is_string) {
+-        return self.toString() === other.toString();
+-      }
+-      if ($respond_to(other, '$to_str')) {
+-        return #{other == self};
+-      }
+-      return false;
+-    }
+-  end
+-
+-  alias === ==
+-
+-  def =~(other)
+-    %x{
+-      if (other.$$is_string) {
+-        #{::Kernel.raise ::TypeError, 'type mismatch: String given'};
+-      }
+-
+-      return #{other =~ self};
+-    }
+-  end
+-
+-  def [](index, length = undefined)
+-    result = `slice(self, index, length)`
+-    if result
+-      %x{
+-        if (self.encoding === Opal.Encoding?.UTF_8) return result;
+-        return $str(result, self.encoding);
+-      }
+-    end
+-    nil
+-  end
+-
+-  # []= - not supported, mutates string
+-  # append_as_bytes - not supported, mutates string
+-
+-  def ascii_only?
+-    # non-ASCII-compatible encoding must return false
+-    %x{
+-      if (!self.encoding?.ascii) return false;
+-      return /^[\x00-\x7F]*$/.test(self);
+-    }
+-  end
+-
+-  def b
+-    `$str(self, 'binary')`
+-  end
+-
+-  def byteindex(search, offset = 0)
+-    %x{
+-      let index, match, regex;
+-
+-      if (offset == nil || offset == null) {
+-        offset = 0;
+-      } else {
+-        offset = $coerce_to(offset, #{::Integer}, 'to_int');
+-        if (offset < 0) {
+-          offset += self.$bytesize();
+-          if (offset < 0) return nil;
+-        }
+-      }
+-
+-      raise_if_not_stringish(search);
+-
+-      if (search.$$is_regexp) {
+-        let str, b_size;
+-        if (offset > 0) {
+-          // because we cannot do binary RegExp, we byteslice self from offset
+-          // then exec the regexp on the remaining string, getting the
+-          // char index, and then measure the bytesize until the char index
+-          b_size = self.$bytesize();
+-          if (offset > b_size) return nil;
+-          str = self.$byteslice(offset, b_size - offset);
+-        }
+-        else str = self;
+-        regex = $global_regexp(search);
+-        match = regex.exec(str);
+-        if (match === null) {
+-          #{$~ = nil};
+-          return nil;
+-        }
+-        #{$~ = ::MatchData.new(`regex`, `match`)};
+-        index = match.index;
+-        if (index === 0) return offset;
+-        return offset + #{internal_encoding.bytesize(`str`, `index - 1`)};
+-      }
+-      search = $coerce_to(search, #{::String}, 'to_str');
+-      index = find_byte_index_of(self, search, search.$length(), offset, false);
+-      if (index === -1) return nil;
+-      return index;
+-    }
+-  end
+-
+-  def byterindex(search, offset = undefined)
+-    %x{
+-      let index, match, regex, _m;
+-
+-      if (offset == undefined) {
+-        offset = self.$bytesize();
+-      } else {
+-        offset = $coerce_to(offset, #{::Integer}, 'to_int');
+-        if (offset < 0) {
+-          offset += self.$bytesize();
+-          if (offset < 0) return nil;
+-        }
+-      }
+-
+-      raise_if_not_stringish(search);
+-
+-      if (search.$$is_regexp) {
+-        let br_idx, b_length = self.$bytesize();
+-        if (offset < b_length)
+-          br_idx = self.$byteslice(0, offset + 1).length - 1;
+-        match = null;
+-        regex = $global_regexp(search);
+-        while (true) {
+-          _m = regex.exec(self);
+-          if (_m === null || _m.index > br_idx) break;
+-          match = _m;
+-          regex.lastIndex = match.index + 1;
+-        }
+-        if (match === null) {
+-          #{$~ = nil}
+-          return nil;
+-        }
+-        #{$~ = ::MatchData.new `regex`, `match`};
+-        index = match.index;
+-        if (index === 0) return 0;
+-        return #{internal_encoding.bytesize(`self`, `index - 1`)};
+-      }
+-      search = $coerce_to(search, #{::String}, 'to_str');
+-      index = find_byte_index_of(self, search, search.$length(), offset, true);
+-      if (index === -1) return nil;
+-      return index;
+-    }
+-  end
+-
+-  def bytes(&block)
+-    res = each_byte.to_a
+-    return res unless block_given?
+-    res.each(&block)
+-    self
+-  end
+-
+-  def bytesize
+-    internal_encoding.bytesize(self, `self.length`)
+-  end
+-
+-  def byteslice(index, length = undefined)
+-    %x{
+-      if (index.$$is_range) {
+-        if (length) #{raise TypeError, 'length not allowed if range is given'};
+-        // This part sets index and length, basically converting self[2..3] range
+-        // to self[2, 1] index + length and letting the range get handled by the
+-        // index + length code below.
+-        const range = index;
+-        const r_end = index.end === nil ? Infinity : $coerce_to(range.end, #{::Integer}, 'to_int');
+-        index = range.begin === nil ? 0 : $coerce_to(range.begin, #{::Integer}, 'to_int');
+-
+-        if (((index > 0 && r_end > 0) || (index < 0 && r_end <0)) && index > r_end) {
+-          length = 0;
+-        } else if (index === r_end) {
+-          length = range.excl ? 0 : 1;
+-        } else {
+-          const e = range.excl ? 0 : 1;
+-          if ((!range.excl && r_end === -1) || r_end === Infinity) length = Infinity;
+-          else if (index == 0 || (index > 0 && r_end < 0)) length = r_end === Infinity ? Infinity : (r_end + e);
+-          else if (index < 0 && r_end >= 0) length = 0;
+-          else if ((index < 0 && r_end < 0) || (index > 0 && r_end > 0)) {
+-            length = r_end === Infinity ? Infinity : (r_end - index + e);
+-            if (length < 0) length = 0;
+-          }
+-        }
+-      } else {
+-        index = $coerce_to(index, #{::Integer}, 'to_int');
+-        if (length != null) length = $coerce_to(length, #{::Integer}, 'to_int');
+-        if (length < 0) return nil;
+-        if (length == null || length === nil) {
+-          if (self.length === 0) return nil; // no match possible
+-          length = 1;
+-        }
+-      }
+-      if (index > MAX_STR_LEN) #{raise RangeError, 'index too large'};
+-      if (length !== Infinity && length > MAX_STR_LEN) #{raise RangeError, 'length too large'};
+-    }
+-    result = internal_encoding.byteslice(self, index, length)
+-    if result
+-      %x{
+-        if (self.encoding === Opal.Encoding?.UTF_8) return result;
+-        return $str(result, self.encoding);
+-      }
+-    end
+-    result
+-  end
+-
+-  # bytesplice - not supported, mutates string
+-
+-  def capitalize(*options)
+-    %x{
+-      if (self.length === 0) return '';
+-      let first = first_char(self);
+-      if (case_options_have_ascii(options) && first.codePointAt(0) > 127) return self;
+-      let first_upper = first.toUpperCase();
+-      if (first_upper.length > first.length && first_upper.codePointAt(0) < 128) {
+-        first_upper = first_upper[0] + first_upper[1].toLowerCase();
+-      }
+-      let capz = first_upper + self.substring(first.length).toLowerCase();
+-      return $str(capz, self.encoding);
+-    }
+-  end
+-
+-  # capitalize! - not supported, mutates string
+-
+-  def casecmp(other)
+-    return nil unless other.respond_to?(:to_str)
+-    other = `$coerce_to(other, #{::String}, 'to_str')`.to_s
+-    downcase(:ascii) <=> other.downcase(:ascii)
+-  end
+-
+-  def casecmp?(other)
+-    return nil unless other.respond_to?(:to_str)
+-    other = `$coerce_to(other, #{::String}, 'to_str')`.to_s
+-    c = downcase(:fold) <=> other.downcase(:fold)
+-    return true if c == 0
+-    return nil if c.nil?
+-    false
+-  end
+-
+-  def center(width, padstr = ' ')
+-    width  = `$coerce_to(#{width}, #{::Integer}, 'to_int')`
+-    padstr = `$coerce_to(#{padstr}, #{::String}, 'to_str')`.to_s
+-
+-    ::Kernel.raise ::ArgumentError, 'zero width padding' if padstr.empty?
+-
+-    l = length
+-
+-    return self if width <= l
+-
+-    %x{
+-      return $str(padding(padstr, Math.floor((width + l) / 2) - l) +
+-                  self +
+-                  padding(padstr, Math.ceil((width + l) / 2) - l),
+-                  self.encoding);
+-    }
+-  end
+-
+-  def chars(&block)
+-    return each_char(&block) if block_given?
+-    # cannot use the shortcut [...self] here,
+-    # because encoding must be set on each char
+-    each_char.to_a
+-  end
+-
+-  def chomp(separator = $/)
+-    return self if `separator === nil || self.length === 0`
+-
+-    separator = ::Opal.coerce_to!(separator, ::String, :to_str).to_s
+-
+-    %x{
+-      var result;
+-
+-      if (separator === "\n") {
+-        result = self.replace(/\r?\n?$/, '');
+-      }
+-      else if (separator.length === 0) {
+-        result = self.replace(/(\r?\n)+$/, '');
+-      }
+-      else if (self.length >= separator.length &&
+-               !starts_with_low_surrogate(separator) &&
+-               !ends_with_high_surrogate(separator)) {
+-
+-        // compare tail with separator
+-        if (self.substring(self.length - separator.length) === separator) {
+-          result = self.substring(0, self.length - separator.length);
+-        }
+-      }
+-
+-      if (result != null) {
+-        return $str(result, self.encoding);
+-      }
+-    }
+-
+-    self
+-  end
+-
+-  # chomp! - not supported, mutates string
+-
+-  def chop
+-    %x{
+-      var length = self.length, result;
+-
+-      if (length <= 1) {
+-        result = "";
+-      } else if (self.charAt(length - 1) === "\n" && self.charAt(length - 2) === "\r") {
+-        result = self.substring(0, length - 2);
+-      } else {
+-        let cut = self.codePointAt(length - 2) > 0xFFFF ? 2 : 1;
+-        result = self.substring(0, length - cut);
+-      }
+-      return $str(result, self.encoding);
+-    }
+-  end
+-
+-  # chop! - not supported, mutates string
+-
+-  def chr
+-    %x{
+-      let result = self.length > 0 ? first_char(self) : '';
+-      return $str(result, self.encoding);
+-    }
+-  end
+-
+-  # clear - not supported, mutates string
+-
+-  def clone(freeze: nil)
+-    unless freeze.nil? || freeze == true || freeze == false
+-      raise ArgumentError, "unexpected value for freeze: #{freeze.class}"
+-    end
+-
+-    copy = `$str(self)`
+-    copy.copy_singleton_methods(self)
+-    copy.initialize_clone(self, freeze: freeze)
+-
+-    if freeze == true
+-      `if (!copy.$$frozen) copy.$$frozen = true;`
+-    elsif freeze.nil?
+-      `if (self.$$frozen) copy.$$frozen = true;`
+-    end
+-
+-    copy
+-  end
+-
+-  def codepoints(&block)
+-    # If a block is given, which is a deprecated form, works the same as each_codepoint.
+-    return each_codepoint(&block) if block_given?
+-
+-    each_codepoint.to_a
+-  end
+-
+-  # concat - not supported, mutates string
+-
+-  def count(*sets)
+-    %x{
+-      if (sets.length === 0) {
+-        #{::Kernel.raise ::ArgumentError, 'ArgumentError: wrong number of arguments (0 for 1+)'}
+-      }
+-      let char_class = char_class_from_char_sets(sets);
+-      if (char_class === null) return 0;
+-
+-      let pattern_flags = $transform_regexp(char_class, 'gu');
+-      return self.$length() - self.replace(new RegExp(pattern_flags[0], pattern_flags[1]), '').$length();
+-    }
+-  end
+-
+-  # crypt - not implemented, crypt(3) missing
+-  # dedup - not implemented
+-
+-  def delete(*sets)
+-    %x{
+-      if (sets.length === 0) {
+-        #{::Kernel.raise ::ArgumentError, 'ArgumentError: wrong number of arguments (0 for 1+)'}
+-      }
+-      let char_class = char_class_from_char_sets(sets);
+-      if (char_class === null) return self;
+-
+-      let pattern_flags = $transform_regexp(char_class, 'gu');
+-      return $str(self.replace(new RegExp(pattern_flags[0], pattern_flags[1]), ''), self.encoding);
+-    }
+-  end
+-
+-  # delete! - not supported, mutates string
+-
+-  def delete_prefix(prefix)
+-    %x{
+-      if (!prefix.$$is_string) {
+-        prefix = $coerce_to(prefix, #{::String}, 'to_str');
+-      }
+-      if (starts_with(self, prefix)) {
+-        return $str(self.slice(prefix.length), self.encoding);
+-      }
+-      return self;
+-    }
+-  end
+-
+-  # delete_prefix! - not supported, mutates string
+-
+-  def delete_suffix(suffix)
+-    %x{
+-      if (!suffix.$$is_string) {
+-        suffix = $coerce_to(suffix, #{::String}, 'to_str');
+-      }
+-      if (ends_with(self, suffix)) {
+-        return $str(self.slice(0, self.length - suffix.length), self.encoding);
+-      }
+-      return self;
+-    }
+-  end
+-
+-  # delete_suffix! - not supported, mutates string
+-
+-  def downcase(*options)
+-    %x{
+-      let str = self;
+-
+-      if (options.length > 0){
+-        if (case_options_have_ascii(options, true)) {
+-          str = str.replace(/[A-Z]+/g, (match)=>{ return match.toLowerCase(); });
+-        } else if (options.includes('fold')) {
+-          str = str.toUpperCase(); // ß -> SS
+-          str = str.toLowerCase(); // SS -> ss
+-        }
+-      } else {
+-        str = str.toLowerCase();
+-      }
+-      return $str(str, self.encoding);
+-    }
+-  end
+-
+-  # downcase! - not supported, mutates string
+-
+-  def dump
+-    %x{
+-      /* eslint-disable no-misleading-character-class */
+-      let e = "[\\\\\"\x00-\x1F\x7F-\xFF\u0600-\u0604\u070f\u17b4\u17b5\u200c-\u200f\u2028-\u202f\u2060-\u206f" +
+-              String.fromCharCode(0xd800) + '-' + String.fromCharCode(0xdfff) + "\ufeff\ufff0-\uffff]",
+-          escapable = new RegExp(e, 'g'),
+-          meta = {
+-            '\u0007': '\\a',
+-            '\u001b': '\\e',
+-            '\b': '\\b',
+-            '\t': '\\t',
+-            '\n': '\\n',
+-            '\f': '\\f',
+-            '\r': '\\r',
+-            '\v': '\\v',
+-            '"' : '\\"',
+-            '\\': '\\\\'
+-          },
+-          prev_chr = '',
+-          is_utf8 = (self.encoding == Opal.Encoding.UTF_8),
+-          escaped = self.replace(escapable, function (chr) {
+-            if (meta[chr]) return meta[chr];
+-            const char_code = chr.charCodeAt(0);
+-            if ((!is_utf8 && char_code <= 0xff) || (is_utf8 && char_code < 0x80)) {
+-              return '\\x' + ('00' + char_code.toString(16).toUpperCase()).slice(-2);
+-            } else if (char_code >= 0xD800 && char_code <= 0xDBFF) {
+-              prev_chr = chr;
+-              return '';
+-            } else if (char_code >= 0xDC00 && char_code <= 0xDFFF) {
+-              return '\\u{' + (prev_chr + chr).codePointAt(0).toString(16).toUpperCase() + '}';
+-            } else {
+-              return '\\u' + ('0000' + char_code.toString(16).toUpperCase()).slice(-4);
+-            }
+-          });
+-      return $str('"' + escaped.replace(/\#[\$\@\{]/g, '\\$&') + '"', self.encoding);
+-      /* eslint-enable no-misleading-character-class */
+-    }
+-  end
+-
+-  def dup
+-    copy = `$str(self)`
+-    copy.initialize_dup(self)
+-    copy
+-  end
+-
+-  def each_byte(&block)
+-    return enum_for(:each_byte) { bytesize } unless block_given?
+-    internal_encoding.each_byte(self, &block)
+-    self
+-  end
+-
+-  def each_char(&block)
+-    return enum_for(:each_char) { size } unless block_given?
+-    %x{
+-      for (let c of self) {
+-        c = $str(c, self.encoding);
+-        c.encoding = self.encoding;
+-        #{yield `c`};
+-      }
+-    }
+-    self
+-  end
+-
+-  def each_codepoint(&block)
+-    return enum_for(:each_codepoint) { length } unless block_given?
+-    raise ArgumentError, 'string has invalid encoding' unless valid_encoding?
+-    `for (const c of self) #{yield `c.codePointAt(0)`}`
+-    self
+-  end
+-
+-  def each_grapheme_cluster(&block)
+-    return enum_for(:each_grapheme_cluster) { length } unless block_given?
+-    clusters = `grapheme_segmenter().segment(self)`
+-    `for (const cluster of clusters) #{yield `$str(cluster.segment, self.encoding)`}`
+-    self
+-  end
+-
+-  def each_line(separator = $/, chomp: false, &block)
+-    return enum_for :each_line, separator, chomp: chomp unless block_given?
+-
+-    %x{
+-      if (separator === nil) {
+-        Opal.yield1(block, self);
+-
+-        return self;
+-      }
+-
+-      separator = $coerce_to(separator, #{::String}, 'to_str');
+-
+-      var a, i, n, length, chomped, trailing, splitted, value;
+-
+-      if (separator.length === 0) {
+-        for (a = self.split(/((?:\r?\n){2})(?:(?:\r?\n)*)/), i = 0, n = a.length; i < n; i += 2) {
+-          if (a[i] || a[i + 1]) {
+-            value = (a[i] || "") + (a[i + 1] || "");
+-            if (chomp) {
+-              value = #{`value`.chomp("\n")};
+-            }
+-            Opal.yield1(block, $str(value, self.encoding));
+-          }
+-        }
+-
+-        return self;
+-      }
+-
+-      chomped  = #{chomp(separator)};
+-      trailing = self.length != chomped.length;
+-
+-      if (starts_with_low_surrogate(separator) || ends_with_high_surrogate(separator)) {
+-        splitted = [chomped];
+-      } else {
+-        splitted = chomped.split(separator);
+-      }
+-
+-      for (i = 0, length = splitted.length; i < length; i++) {
+-        value = splitted[i];
+-        if (i < length - 1 || trailing) {
+-          value += separator;
+-        }
+-        if (chomp) {
+-          value = #{`value`.chomp(separator)};
+-        }
+-        Opal.yield1(block, $str(value, self.encoding));
+-      }
+-    }
+-
+-    self
+-  end
+-
+-  def empty?
+-    `self.length === 0`
+-  end
+-
+-  def encode(encoding)
+-    `Opal.str(self, encoding)`
+-  end
+-
+-  # encode! - not supported, mutates string
+-  # encoding - read only accessor, see above
+-
+-  def end_with?(*suffixes)
+-    %x{
+-      for (let i = 0, length = suffixes.length; i < length; i++) {
+-        let suffix = $coerce_to(suffixes[i], #{::String}, 'to_str').$to_s();
+-        if (ends_with(self, suffix)) return true;
+-      }
+-    }
+-
+-    false
+-  end
+-
+-  alias eql? ==
+-  alias equal? ===
+-
+-  def force_encoding(encoding)
+-    `if (encoding === self.encoding) return self;`
+-    unless encoding.is_a?(::Encoding)
+-      %x{
+-        encoding = #{::Opal.coerce_to!(encoding, ::String, :to_str)};
+-        encoding = #{::Encoding.find(encoding)};
+-        if (encoding === self.encoding) return self;
+-      }
+-    end
+-    `Opal.set_encoding(self, encoding.name)`
+-  end
+-
+-  def getbyte(idx)
+-    idx = ::Opal.coerce_to!(idx, ::Integer, :to_int)
+-
+-    return bytes[idx] if idx < 0
+-
+-    i = 0
+-    each_byte do |b|
+-      return b if i == idx
+-      i += 1
+-    end
+-    nil
+-  end
+-
+-  def grapheme_clusters(&block)
+-    return each_grapheme_cluster(&block) if block_given?
+-
+-    each_grapheme_cluster.to_a
+-  end
+-
+-  def gsub(pattern, replacement = undefined, &block)
+-    %x{
+-      if (replacement === undefined && block === nil) {
+-        return #{enum_for :gsub, pattern};
+-      }
+-
+-      var result = '', match_data = nil, index = 0, match, _replacement;
+-
+-      if (pattern.$$is_regexp) {
+-        pattern = $global_regexp(pattern);
+-      } else {
+-        pattern = $coerce_to(pattern, #{::String}, 'to_str');
+-        pattern = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gmu');
+-      }
+-
+-      var lastIndex;
+-      while (true) {
+-        match = pattern.exec(self);
+-
+-        if (match === null) {
+-          #{$~ = nil}
+-          result += self.slice(index);
+-          break;
+-        }
+-
+-        match_data = #{::MatchData.new `pattern`, `match`};
+-
+-        if (replacement === undefined) {
+-          lastIndex = pattern.lastIndex;
+-          _replacement = block(match[0]);
+-          pattern.lastIndex = lastIndex; // save and restore lastIndex
+-        }
+-        else if (replacement.$$is_hash) {
+-          _replacement = #{`replacement`[`match[0]`].to_s};
+-        }
+-        else {
+-          if (!replacement.$$is_string) {
+-            replacement = $coerce_to(replacement, #{::String}, 'to_str');
+-          }
+-          _replacement = replacement.replace(/([\\]+)([0-9+&`'])/g, function (original, slashes, command) {
+-            if (slashes.length % 2 === 0) {
+-              return original;
+-            }
+-            switch (command) {
+-            case "+":
+-              for (var i = match.length - 1; i > 0; i--) {
+-                if (match[i] !== undefined) {
+-                  return slashes.slice(1) + match[i];
+-                }
+-              }
+-              return '';
+-            case "&": return slashes.slice(1) + match[0];
+-            case "`": return slashes.slice(1) + self.slice(0, match.index);
+-            case "'": return slashes.slice(1) + self.slice(match.index + match[0].length);
+-            default:  return slashes.slice(1) + (match[command] || '');
+-            }
+-          }).replace(/\\\\/g, '\\');
+-        }
+-
+-        if (pattern.lastIndex === match.index) {
+-          result += (self.slice(index, match.index) + _replacement + (self[match.index] || ""));
+-          pattern.lastIndex += 1;
+-        }
+-        else {
+-          result += (self.slice(index, match.index) + _replacement)
+-        }
+-        index = pattern.lastIndex;
+-      }
+-
+-      #{$~ = `match_data`}
+-      return result;
+-    }
+-  end
+-
+-  # gsub! - not supported, mutates string
+-
+-  def hex
+-    to_i 16
+-  end
+-
+-  def include?(other)
+-    %x{
+-      if (!other.$$is_string) {
+-        other = $coerce_to(other, #{::String}, 'to_str');
+-      }
+-      if (other.length === 0) return true;
+-      return find_index_of(self, other) !== -1;
+-    }
+-  end
+-
+-  def index(search, offset = undefined)
+-    %x{
+-      let index;
+-
+-      if (offset === undefined) offset = 0;
+-      else offset = $coerce_to(offset, #{::Integer}, 'to_int');
+-
+-      if (search.$$is_regexp) {
+-        let regex = $global_regexp(search);
+-        if (offset < 0) {
+-          offset += self.$length();
+-          if (offset < 0) return nil;
+-        }
+-        while (true) {
+-          let match = regex.exec(self);
+-          if (match === null) {
+-            #{$~ = nil};
+-            return nil;
+-          }
+-          if (match.index >= offset) {
+-            #{$~ = ::MatchData.new(`regex`, `match`)}
+-            return match.index;
+-          }
+-          regex.lastIndex = match.index + 1;
+-        }
+-      } else {
+-        search = $coerce_to(search, #{::String}, 'to_str');
+-        if (search.length === 0) {
+-          let l = self.$length();
+-          if (offset > l) return nil;
+-          if (offset < 0) {
+-            offset += l;
+-            if (offset < 0) return nil;
+-          }
+-          return offset;
+-        } else {
+-          let str = self;
+-          if (offset < 0) {
+-            offset += self.$length();
+-            if (offset < 0) return nil;
+-          }
+-          if (offset > 0) {
+-            str = self["$[]"](offset, Infinity);
+-            if (str.length === 0 || str === nil) return nil;
+-          }
+-          index = find_index_of(str, search);
+-          if (index === -1) return nil;
+-          return index + offset;
+-        }
+-      }
+-
+-      return nil;
+-    }
+-  end
+-
+-  def initialize_copy(other)
+-    %x{
+-      self.encoding = other.encoding;
+-      self.internal_encoding = other.internal_encoding;
+-    }
+-  end
+-
+-  # insert - not supported, mutates string
+-
+-  def inspect
+-    %x{
+-      /* eslint-disable no-misleading-character-class */
+-      let escapable = /[\\\"\x00-\x1f\x7F-\xFF\u0600-\u0604\u070f\u17b4\u17b5\u200c-\u200f\u2028-\u202f\u2060-\u206f\ufeff\ufff0-\uffff]/g,
+-          meta = {
+-            '\u0007': '\\a',
+-            '\u001b': '\\e',
+-            '\b': '\\b',
+-            '\t': '\\t',
+-            '\n': '\\n',
+-            '\f': '\\f',
+-            '\r': '\\r',
+-            '\v': '\\v',
+-            '"' : '\\"',
+-            '\\': '\\\\'
+-          },
+-          char_code,
+-          is_binary = self.encoding["$binary?"]() || self.internal_encoding["$binary?"](),
+-          external_is_utf8 = Opal.Encoding.default_external == Opal.Encoding.UTF_8,
+-          escaped = self.replace(escapable, function (chr) {
+-            if (meta[chr]) return meta[chr];
+-            char_code = chr.charCodeAt(0);
+-            if (is_binary && char_code <= 0xff) {
+-              return '\\x' + ('00' + char_code.toString(16).toUpperCase()).slice(-2);
+-            } else if (external_is_utf8 && char_code >= 0xA0 && char_code <= 0xff) {
+-              return chr;
+-            } else {
+-              return '\\u' + ('0000' + char_code.toString(16).toUpperCase()).slice(-4);
+-            }
+-          });
+-      return '"' + escaped.replace(/\#[\$\@\{]/g, '\\$&') + '"';
+-      /* eslint-enable no-misleading-character-class */
+-    }
+-  end
+-
+-  def intern
+-    # specs expect the exception to have the invalid character: "(invalid symbol in encoding UTF-8 :"\xC3")"
+-    #   raise EncodingError, "invalid symbol in encoding #{encoding.name}" unless valid_encoding?
+-    #   return `self.toString().$force_encoding(Opal.Encoding.US_ASCII)` if ascii_only?
+-    # but lets keep things fast until we have real Symbols
+-    `self.toString()` # .$force_encoding(self.encoding)
+-  end
+-
+-  def length
+-    %x{
+-      let length = 0;
+-      for (let _c of self) { length++; }
+-      return length;
+-    }
+-  end
+-
+-  def lines(separator = $/, chomp: false, &block)
+-    e = each_line(separator, chomp: chomp, &block)
+-    block ? self : e.to_a
+-  end
+-
+-  def ljust(width, padstr = ' ')
+-    width  = `$coerce_to(#{width}, #{::Integer}, 'to_int')`
+-    padstr = `$coerce_to(#{padstr}, #{::String}, 'to_str')`.to_s
+-
+-    if padstr.empty?
+-      ::Kernel.raise ::ArgumentError, 'zero width padding'
+-    end
+-
+-    l = size
+-
+-    return self if width <= l
+-
+-    `$str(self + padding(padstr, width - l), self.encoding)`
+-  end
+-
+-  def lstrip
+-    `self.replace(/^[\x00\x09\x0a-\x0d\x20]*/, '')`
+-  end
+-
+-  # lstrip! - not supported, mutates string
+-
+-  def match(pattern, pos = undefined, &block)
+-    if String === pattern || pattern.respond_to?(:to_str)
+-      pattern = ::Regexp.new(pattern.to_str)
+-    end
+-
+-    unless ::Regexp === pattern
+-      ::Kernel.raise ::TypeError, "wrong argument type #{pattern.class} (expected Regexp)"
+-    end
+-
+-    pattern.match(self, pos, &block)
+-  end
+-
+-  def match?(pattern, pos = undefined)
+-    if String === pattern || pattern.respond_to?(:to_str)
+-      pattern = ::Regexp.new(pattern.to_str)
+-    end
+-
+-    unless ::Regexp === pattern
+-      ::Kernel.raise ::TypeError, "wrong argument type #{pattern.class} (expected Regexp)"
+-    end
+-
+-    pattern.match?(self, pos)
+-  end
+-
+-  def next
+-    %x{
+-      let i = self.length;
+-      if (i === 0) return '';
+-
+-      let result = self,
+-          first_alphanum_char_index = self.search(/[a-zA-Z0-9]/),
+-          carry = false,
+-          code = null,
+-          prior_code;
+-      while (i--) {
+-        code = self.codePointAt(i);
+-        if (code >= 0xDC00 && code <= 0xDFFF) continue; // low surrogate, get the full code at next iteration
+-        if ((code >= 48 && code <= 57) ||
+-          (code >= 65 && code <= 90) ||
+-          (code >= 97 && code <= 122)) {
+-          switch (code) {
+-          case 57:
+-            carry = true;
+-            code = 48;
+-            break;
+-          case 90:
+-            carry = true;
+-            code = 65;
+-            break;
+-          case 122:
+-            carry = true;
+-            code = 97;
+-            break;
+-          default:
+-            carry = false;
+-            code += 1;
+-          }
+-        } else {
+-          if (first_alphanum_char_index === -1) {
+-            if (code === 255 || code === 0x10FFFF) {
+-              carry = true;
+-              code = 0;
+-            } else {
+-              carry = false;
+-              if (code === 0xD7FF) code = 0xE000;
+-              else code += 1;
+-            }
+-          } else {
+-            carry = true;
+-          }
+-        }
+-        result = result.slice(0, i) + String.fromCodePoint(code) + result.slice(i + 1);
+-        if (carry && (i === 0 || i === first_alphanum_char_index)) {
+-          switch (code) {
+-          case 65:
+-            break;
+-          case 97:
+-            break;
+-          default:
+-            code += 1;
+-          }
+-          if (i === 0) {
+-            result = String.fromCodePoint(code) + result;
+-          } else {
+-            result = result.slice(0, i) + String.fromCodePoint(code) + result.slice(i);
+-          }
+-          carry = false;
+-        }
+-        if (!carry) break;
+-      }
+-      return $str(result, self.encoding);
+-    }
+-  end
+-
+-  # next! - not supported, mutates string
+-
+-  def oct
+-    %x{
+-      var result,
+-          string = self,
+-          radix = 8;
+-
+-      if (/^\s*_/.test(string)) {
+-        return 0;
+-      }
+-
+-      string = string.replace(/^(\s*[+-]?)(0[bodx]?)(.+)$/i, function (original, head, flag, tail) {
+-        switch (tail.charAt(0)) {
+-        case '+':
+-        case '-':
+-          return original;
+-        case '0':
+-          if (tail.charAt(1) === 'x' && flag === '0x') {
+-            return original;
+-          }
+-        }
+-        switch (flag) {
+-        case '0b':
+-          radix = 2;
+-          break;
+-        case '0':
+-        case '0o':
+-          radix = 8;
+-          break;
+-        case '0d':
+-          radix = 10;
+-          break;
+-        case '0x':
+-          radix = 16;
+-          break;
+-        }
+-        return head + tail;
+-      });
+-
+-      result = parseInt(string.replace(/_(?!_)/g, ''), radix);
+-      return isNaN(result) ? 0 : result;
+-    }
+-  end
+-
+-  def ord
+-    `self.codePointAt(0)`
+-  end
+-
+-  def partition(sep)
+-    %x{
+-      var i, m;
+-
+-      if (sep.$$is_regexp) {
+-        m = sep.exec(self);
+-        if (m === null) {
+-          i = -1;
+-        } else {
+-          #{::MatchData.new `sep`, `m`};
+-          sep = m[0];
+-          i = m.index;
+-        }
+-      } else {
+-        sep = $coerce_to(sep, #{::String}, 'to_str');
+-        if (starts_with_low_surrogate(sep) || ends_with_high_surrogate(sep)) i = -1;
+-        else i = self.indexOf(sep);
+-      }
+-
+-      if (i === -1) return [self, $str('', sep.encoding), $str('', self.encoding)];
+-
+-      return [
+-        $str(self.slice(0, i), self.encoding),
+-        $str(self.slice(i, i + sep.length), sep.encoding),
+-        $str(self.slice(i + sep.length), self.encoding)
+-      ];
+-    }
+-  end
+-
+-  # prepend - not supported, mutates string
+-  # replace - not supported, mutates string
+-
+-  def reverse
+-    %x{
+-      let res = '';
+-      for (const c of self) { res = c + res; }
+-      return $str(res, self.encoding);
+-    }
+-  end
+-
+-  # reverse! - not supported, mutates string
+-
+-  def rindex(search, offset = undefined)
+-    %x{
+-      let index, m, r, _m;
+-
+-      if (offset === undefined) {
+-        offset = Infinity; // to avoid calling #size here, to call it only when necessary later on
+-      } else {
+-        offset = $coerce_to(offset, #{::Integer}, 'to_int');
+-        if (offset < 0) {
+-          offset += self.$length();
+-          if (offset < 0) return nil;
+-        }
+-      }
+-
+-      if (search.$$is_regexp) {
+-        if (offset === Infinity) offset = self.$length();
+-        m = null;
+-        r = $global_regexp(search);
+-        while (true) {
+-          _m = r.exec(self);
+-          if (_m === null || _m.index > offset) break;
+-          m = _m;
+-          r.lastIndex = m.index + 1;
+-        }
+-        if (m === null) {
+-          #{$~ = nil}
+-          return nil;
+-        } else {
+-          #{::MatchData.new `r`, `m`};
+-          return m.index;
+-        }
+-      } else {
+-        search = $coerce_to(search, #{::String}, 'to_str');
+-        if (search.length === 0) {
+-          let str_l = self.$length();
+-          if (offset > str_l) index = str_l;
+-          else index = offset;
+-        } else {
+-          let str = self,
+-              search_l = search.$length();
+-          if (offset !== Infinity && offset + search_l < self.$length()) {
+-            str = self["$[]"](0, offset + search_l);
+-          }
+-          index = find_index_of(str, search, search_l, true);
+-        }
+-      }
+-
+-      return index === -1 ? nil : index;
+-    }
+-  end
+-
+-  def rjust(width, padstr = ' ')
+-    width  = `$coerce_to(#{width}, #{::Integer}, 'to_int')`
+-    padstr = `$coerce_to(#{padstr}, #{::String}, 'to_str')`.to_s
+-
+-    if padstr.empty?
+-      ::Kernel.raise ::ArgumentError, 'zero width padding'
+-    end
+-
+-    l = size
+-
+-    return self if width <= l
+-
+-    `$str(padding(padstr, width - l) + self, self.encoding)`
+-  end
+-
+-  def rpartition(sep)
+-    %x{
+-      var i, m, r, _m;
+-
+-      if (sep.$$is_regexp) {
+-        m = null;
+-        r = $global_regexp(sep);
+-
+-        while (true) {
+-          _m = r.exec(self);
+-          if (_m === null) {
+-            break;
+-          }
+-          m = _m;
+-          r.lastIndex = m.index + 1;
+-        }
+-
+-        if (m === null) {
+-          i = -1;
+-        } else {
+-          #{::MatchData.new `r`, `m`};
+-          sep = m[0];
+-          i = m.index;
+-        }
+-
+-      } else {
+-        sep = $coerce_to(sep, #{::String}, 'to_str');
+-        if (starts_with_low_surrogate(sep) || ends_with_high_surrogate(sep)) i = -1;
+-        else i = self.lastIndexOf(sep);
+-      }
+-
+-      if (i === -1) return [$str('', self.encoding), $str('', sep.encoding), self];
+-
+-      return [
+-        $str(self.slice(0, i), self.encoding),
+-        $str(self.slice(i, i + sep.length), sep.encoding),
+-        $str(self.slice(i + sep.length), self.encoding)
+-      ];
+-    }
+-  end
+-
+-  def rstrip
+-    `$str(self.replace(/[\x00\x09\x0a-\x0d\x20]*$/, ''), self.encoding)`
+-  end
+-
+-  # rstrip! - not supported, mutates string
+-
+-  def scan(pattern, no_matchdata: false, &block)
+-    %x{
+-      var result = [],
+-          match_data = nil,
+-          match, match_o, captures;
+-
+-      if (pattern.$$is_regexp) {
+-        pattern = $global_regexp(pattern);
+-      } else {
+-        pattern = $coerce_to(pattern, #{::String}, 'to_str');
+-        pattern = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gmu');
+-      }
+-
+-      while ((match = pattern.exec(self)) != null) {
+-        match_data = #{::MatchData.new `pattern`, `match`, no_matchdata: no_matchdata};
+-        if (match.length === 1) {
+-          match_o = $str(match[0], self.encoding);
+-          if (block === nil) result.push(match_o);
+-          else Opal.yield1(block, match_o);
+-        } else {
+-          captures = #{`match_data`.captures.map { |c| c ? `$str(c, self.encoding)` : c }};
+-          if (block === nil) result.push(captures);
+-          else Opal.yield1(block, captures);
+-        }
+-        if (pattern.lastIndex === match.index) {
+-          pattern.lastIndex += 1;
+-        }
+-      }
+-
+-      if (!no_matchdata) #{$~ = `match_data`};
+-
+-      return (block !== nil ? self : result);
+-    }
+-  end
+-
+-  def scrub(replacement_string = nil, &block)
+-    if replacement_string.is_a?(String)
+-      raise ArgumentError, 'replacement string has invalid encoding' unless replacement_string.valid_encoding?
+-      replacement_string = `replacement_string.toString()`
+-    elsif !replacement_string.nil?
+-      raise TypeError, 'replacement must be a String'
+-    end
+-
+-    encoding.scrub(self, replacement_string)
+-  end
+-
+-  # scrub! - not supported, mutates string
+-  # setbyte - not supported, mutates string
+-  # shellescape - defined in stdlib/shellescape
+-  # shellsplit - defined in stdlib/shellescape
+-
+-  # We redefine this method on String, as kernel.rb is in strict mode
+-  # so that things like Boolean don't get boxed. For String though -
+-  # we either need to box it to define properties on it, or run it in
+-  # non-strict mode. This is a mess and we need to come back to it
+-  # at a later time.
+-  def singleton_class
+-    `Opal.get_singleton_class(self)`
+-  end
+-
+-  alias size length
+-
+-  alias slice []
+-
+-  # slice! - not supported, mutates string
+-
+-  def split(pattern = undefined, limit = undefined, &block)
+-    %x{
+-      if (self.length === 0) return (block && block !== nil) ? self : [];
+-
+-      if (limit === undefined) {
+-        limit = 0;
+-      } else {
+-        limit = #{::Opal.coerce_to!(limit, ::Integer, :to_int)};
+-        if (limit === 1) {
+-          if (block && block !== nil) {
+-            #{yield self};
+-            return self;
+-          }
+-          return [self]
+-        }
+-        if (limit > MAX_STR_LEN) #{raise RangeError, 'limit too large'};
+-      }
+-
+-      if (pattern === undefined || pattern === nil) {
+-        pattern = #{$; || ' '};
+-      }
+-
+-      var result,
+-          string = self.toString(),
+-          index = 0,
+-          match,
+-          match_count = 0,
+-          valid_result_length = 0,
+-          i, max;
+-
+-      if (pattern.$$is_regexp) {
+-        pattern = $global_regexp(pattern);
+-      } else {
+-        pattern = $coerce_to(pattern, #{::String}, 'to_str');
+-
+-        if (!pattern["$valid_encoding?"]()) #{raise ArgumentError, 'pattern has invalid encoding'};
+-        if (pattern === ' ') {
+-          pattern = /[\f\n\r\t\v\u0020\u00a0]+/gmu;
+-          string = string.replace(/^[\f\n\r\t\v\u0020\u00a0]+/u, '');
+-          if (string.length === 0) return [];
+-        } else if (pattern.length > 0 && (starts_with_low_surrogate(pattern) || ends_with_high_surrogate(pattern))) {
+-          result = [string];
+-        }
+-      }
+-
+-      if (!result) {
+-        result = (pattern.length === 0) ? [...string] : string.split(pattern);
+-
+-        if (!(result.length === 1 && result[0] === string)) {
+-          while ((i = result.indexOf(undefined)) !== -1) {
+-            result.splice(i, 1);
+-          }
+-
+-          if (limit === 0) {
+-            while (result[result.length - 1] === '') {
+-              result.pop();
+-            }
+-          } else {
+-            if (!pattern.$$is_regexp) {
+-              pattern = Opal.escape_regexp(pattern);
+-              let pattern_flags = $transform_regexp(pattern, 'gmu');
+-              pattern = new RegExp(pattern_flags[0], pattern_flags[1]);
+-            }
+-
+-            match = pattern.exec(string);
+-
+-            if (limit < 0) {
+-              if (match !== null && match[0] === '' && pattern.source.indexOf('(?=') === -1) {
+-                for (i = 0, max = match.length; i < max; i++) {
+-                  result.push('');
+-                }
+-              }
+-            } else  if (match !== null && match[0] === '') {
+-              valid_result_length = (match.length - 1) * (limit - 1) + limit
+-              result.splice(valid_result_length - 1, result.length - 1, result.slice(valid_result_length - 1).join(''));
+-            } else if (limit < result.length) {
+-              while (match !== null) {
+-                match_count++;
+-                index = pattern.lastIndex;
+-                valid_result_length += match.length
+-                if (match_count + 1 === limit) {
+-                  break;
+-                }
+-                match = pattern.exec(string);
+-              }
+-              result.splice(valid_result_length, result.length - 1, string.slice(index));
+-            }
+-          }
+-        }
+-      }
+-      result = result.map((substr) => $str(substr, self.encoding));
+-      if (block && block !== nil) {
+-        for (const substr of result) {#{yield `substr`}}
+-        return self;
+-      }
+-      return result;
+-    }
+-  end
+-
+-  def squeeze(*sets)
+-    %x{
+-      if (sets.length === 0) {
+-        return $str(self.replace(/(.)\1+/g, '$1'), self.encoding);
+-      }
+-      var char_class = char_class_from_char_sets(sets);
+-      if (char_class === null) {
+-        return self;
+-      }
+-      let pattern_flags = $transform_regexp('(' + char_class + ')\\1+', 'gu');
+-      return $str(self.replace(new RegExp(pattern_flags[0], pattern_flags[1]), '$1'), self.encoding);
+-    }
+-  end
+-
+-  # squeeze! - not supported, mutates string
+-
+-  def start_with?(*prefixes)
+-    %x{
+-      for (var i = 0, length = prefixes.length; i < length; i++) {
+-        if (prefixes[i].$$is_regexp) {
+-          var regexp = prefixes[i];
+-          var match = regexp.exec(self);
+-
+-          if (match != null && match.index === 0) {
+-            #{$~ = ::MatchData.new(`regexp`, `match`)};
+-            return true;
+-          } else {
+-            #{$~ = nil}
+-          }
+-        } else {
+-          let prefix = $coerce_to(prefixes[i], #{::String}, 'to_str').$to_s();
+-          // this is correct behavior since ruby 3.3
+-          // specs work when RUBY_VERSION is set to at least 3.3
+-          if (starts_with(self, prefix) || prefix.length === 0) return true;
+-        }
+-      }
+-
+-      return false;
+-    }
+-  end
+-
+-  def strip
+-    `$str(self.replace(/^[\x00\x09\x0a-\x0d\x20]*|[\x00\x09\x0a-\x0d\x20]*$/g, ''), self.encoding)`
+-  end
+-
+-  # strip! - not supported, mutates string
+-
+-  def sub(pattern, replacement = undefined, &block)
+-    %x{
+-      if (!pattern.$$is_regexp) {
+-        pattern = $coerce_to(pattern, #{::String}, 'to_str');
+-        pattern = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'));
+-      }
+-
+-      var result, match = pattern.exec(self);
+-
+-      if (match === null) {
+-        #{$~ = nil}
+-        result = self.toString();
+-      } else {
+-        #{::MatchData.new `pattern`, `match`}
+-
+-        if (replacement === undefined) {
+-
+-          if (block === nil) {
+-            #{::Kernel.raise ::ArgumentError, 'wrong number of arguments (1 for 2)'}
+-          }
+-          result = self.slice(0, match.index) + block(match[0]) + self.slice(match.index + match[0].length);
+-
+-        } else if (replacement.$$is_hash) {
+-
+-          result = self.slice(0, match.index) + #{`replacement`[`match[0]`].to_s} + self.slice(match.index + match[0].length);
+-
+-        } else {
+-
+-          replacement = $coerce_to(replacement, #{::String}, 'to_str');
+-
+-          replacement = replacement.replace(/([\\]+)([0-9+&`'])/g, function (original, slashes, command) {
+-            if (slashes.length % 2 === 0) {
+-              return original;
+-            }
+-            switch (command) {
+-            case "+":
+-              for (var i = match.length - 1; i > 0; i--) {
+-                if (match[i] !== undefined) {
+-                  return slashes.slice(1) + match[i];
+-                }
+-              }
+-              return '';
+-            case "&": return slashes.slice(1) + match[0];
+-            case "`": return slashes.slice(1) + self.slice(0, match.index);
+-            case "'": return slashes.slice(1) + self.slice(match.index + match[0].length);
+-            default:  return slashes.slice(1) + (match[command] || '');
+-            }
+-          }).replace(/\\\\/g, '\\');
+-
+-          result = self.slice(0, match.index) + replacement + self.slice(match.index + match[0].length);
+-        }
+-      }
+-
+-      return result;
+-    }
+-  end
+-
+-  # sub! - not supported, mutates string
+-
+-  alias succ next
+-
+-  # succ! - not supported, mutates string
+-
+-  def sum(n = 16)
+-    %x{
+-      n = $coerce_to(n, #{::Integer}, 'to_int');
+-
+-      var result = 0,
+-          length = self.length,
+-          i = 0;
+-
+-      for (; i < length; i++) {
+-        result += self.charCodeAt(i);
+-      }
+-
+-      if (n <= 0) {
+-        return result;
+-      }
+-
+-      return result & (Math.pow(2, n) - 1);
+-    }
+-  end
+-
+-  def swapcase(*options)
+-    %x{
+-      if (case_options_have_ascii(options)) {
+-        return self.replace(/([a-z]+)|([A-Z]+)/g, function($0,$1,$2) {
+-          return $1 ? $0.toUpperCase() : $0.toLowerCase();
+-        });
+-      }
+-      let str = "", cu;
+-      for (const c of self) {
+-          cu = c.toUpperCase();
+-          str += (cu == c) ? c.toLowerCase() : cu;
+-      }
+-      return $str(str, self.encoding);
+-    }
+-  end
+-
+-  # swapcase! - not supported, mutates string
+-
+-  # to_c - defined in corelib/complex
+-
+-  def to_f
+-    %x{
+-      if (self.charAt(0) === '_') {
+-        return 0;
+-      }
+-
+-      var result = parseFloat(self.replace(/_/g, ''));
+-
+-      if (isNaN(result) || result == Infinity || result == -Infinity) {
+-        return 0;
+-      }
+-      else {
+-        return result;
+-      }
+-    }
+-  end
+-
+-  def to_i(base = 10)
+-    %x{
+-      let result,
+-          string = self.toLowerCase(),
+-          radix = $coerce_to(base, #{::Integer}, 'to_int');
+-
+-      if (radix === 1 || radix < 0 || radix > 36) {
+-        #{::Kernel.raise ::ArgumentError, "invalid radix #{`radix`}"}
+-      }
+-
+-      if (/^\s*_/.test(string)) {
+-        return 0;
+-      }
+-
+-      string = string.replace(/^(\s*[+-]?)(0[bodx]?)(.+)$/, function (original, head, flag, tail) {
+-        switch (tail.charAt(0)) {
+-        case '+':
+-        case '-':
+-          return original;
+-        case '0':
+-          if (tail.charAt(1) === 'x' && flag === '0x' && (radix === 0 || radix === 16)) {
+-            return original;
+-          }
+-        }
+-        switch (flag) {
+-        case '0b':
+-          if (radix === 0 || radix === 2) {
+-            radix = 2;
+-            return head + tail;
+-          }
+-          break;
+-        case '0':
+-        case '0o':
+-          if (radix === 0 || radix === 8) {
+-            radix = 8;
+-            return head + tail;
+-          }
+-          break;
+-        case '0d':
+-          if (radix === 0 || radix === 10) {
+-            radix = 10;
+-            return head + tail;
+-          }
+-          break;
+-        case '0x':
+-          if (radix === 0 || radix === 16) {
+-            radix = 16;
+-            return head + tail;
+-          }
+-          break;
+-        }
+-        return original
+-      });
+-
+-      result = parseInt(string.replace(/_(?!_)/g, ''), radix);
+-      return isNaN(result) ? 0 : result;
+-    }
+-  end
+-
+-  def to_proc
+-    method_name = `self.valueOf()`
+-    jsid = `Opal.jsid(method_name)`
+-
+-    proc = ::Kernel.proc do |*args, &block|
+-      %x{
+-        if (args.length === 0) {
+-          #{::Kernel.raise ::ArgumentError, 'no receiver given'}
+-        }
+-
+-        var recv = args[0];
+-
+-        if (recv == null) recv = nil;
+-
+-        var body = recv[jsid];
+-
+-        if (!body) {
+-          body = recv.$method_missing;
+-          args[0] = #{method_name};
+-        } else {
+-          args = args.slice(1);
+-        }
+-
+-        if (typeof block === 'function') {
+-          body.$$p = block;
+-        }
+-
+-        if (args.length === 0) {
+-          return body.call(recv);
+-        } else {
+-          return body.apply(recv, args);
+-        }
+-      }
+-    end
+-
+-    `proc.$$source_location = nil`
+-
+-    proc
+-  end
+-
+-  # to_r - defined in corelib/rational/base
+-
+-  def to_s
+-    `self.toString()`
+-  end
+-
+-  alias to_str to_s
+-
+-  alias to_sym intern
+-
+-  %x{
+-    function expand_chars(chars) {
+-      let length = chars.length,
+-          expanded = [],
+-          ch, last_ch, start, end,
+-          c, i = 0, in_range;
+-      for (; i < length; i++) {
+-        ch = chars[i];
+-        if (last_ch == null) {
+-          last_ch = ch;
+-          expanded.push(ch);
+-        }
+-        else if (ch == '-' && !in_range) {
+-          if (i > 0 && i < length - 1) {
+-            in_range = true;
+-          } else {
+-            expanded.push('-');
+-          }
+-        }
+-        else if (in_range) {
+-          start = last_ch.codePointAt(0);
+-          end = ch.codePointAt(0);
+-          if (start > end) {
+-            #{::Kernel.raise ::ArgumentError, "invalid range \"#{`String.fromCodePoint(start)`}-#{`String.fromCodePoint(end)`}\" in string transliteration"}
+-          } else if (start !== end) {
+-            for (c = start + 1; c < end; c++) {
+-              expanded.push(String.fromCodePoint(c));
+-            }
+-            expanded.push(ch);
+-          }
+-          in_range = null;
+-          last_ch = null;
+-        } else {
+-          expanded.push(ch);
+-        }
+-      }
+-      return expanded;
+-    }
+-
+-    function common_tr(self, from, to, is_tr_s) {
+-      from = $coerce_to(from, #{::String}, 'to_str').$to_s();
+-      to = $coerce_to(to, #{::String}, 'to_str').$to_s();
+-
+-      if (from.length == 0) return self;
+-
+-      var i, in_range, c, ch, start, end, length;
+-      var subs = {};
+-      var from_chars = [...from];
+-      var from_length = from_chars.length;
+-      var to_chars = [...to];
+-      var to_length = to_chars.length;
+-
+-      var inverse = false;
+-      var global_sub = null;
+-      if (from_chars[0] == '^' && from_chars.length > 1) {
+-        inverse = true;
+-        from_chars.shift();
+-        global_sub = to_chars[to_length - 1]
+-        from_length -= 1;
+-      }
+-
+-      from_chars = expand_chars(from_chars);
+-      from_length = from_chars.length;
+-
+-      if (inverse) {
+-        for (i = 0; i < from_length; i++) {
+-          subs[from_chars[i]] = true;
+-        }
+-      } else {
+-        if (to_length > 0) {
+-          to_chars = expand_chars(to_chars);
+-          to_length = to_chars.length;
+-        }
+-
+-        var length_diff = from_length - to_length;
+-        if (length_diff > 0) {
+-          var pad_char = (to_length > 0 ? to_chars[to_length - 1] : '');
+-          for (i = 0; i < length_diff; i++) {
+-            to_chars.push(pad_char);
+-          }
+-        }
+-
+-        for (i = 0; i < from_length; i++) {
+-          subs[from_chars[i]] = to_chars[i];
+-        }
+-      }
+-
+-      let new_str = '',
+-          sub;
+-
+-      if (is_tr_s) {
+-        var last_substitute = null
+-        for (const ch of self) {
+-          sub = subs[ch]
+-          if (inverse) {
+-            if (sub == null) {
+-              if (last_substitute == null) {
+-                new_str += global_sub;
+-                last_substitute = true;
+-              }
+-            } else {
+-              new_str += ch;
+-              last_substitute = null;
+-            }
+-          } else {
+-            if (sub != null) {
+-              if (last_substitute == null || last_substitute !== sub) {
+-                new_str += sub;
+-                last_substitute = sub;
+-              }
+-            } else {
+-              new_str += ch;
+-              last_substitute = null;
+-            }
+-          }
+-        }
+-      } else {
+-        for (const ch of self) {
+-          sub = subs[ch];
+-          if (inverse) {
+-            new_str += (sub == null ? global_sub : ch);
+-          } else {
+-            new_str += (sub != null ? sub : ch);
+-          }
+-        }
+-      }
+-      return new_str;
+-    }
+-  }
+-
+-  def tr(from, to)
+-    `common_tr(self, from, to, false)`
+-  end
+-
+-  # tr! - not supported, mutates string
+-
+-  def tr_s(from, to)
+-    `common_tr(self, from, to, true)`
+-  end
+-
+-  # tr_s! - not supported, mutates string
+-
+-  # def undump
+-  #  # TODO
+-  # end
+-
+-  def unicode_normalize(form = :nfc)
+-    ::Kernel.raise ::ArgumentError, "Invalid normalization form #{form}" unless %i[nfc nfd nfkc nfkd].include?(form)
+-    `self.normalize(#{form.upcase})`
+-  end
+-
+-  # unicode_normalize! - not supported, mutates string
+-
+-  def unicode_normalized?(form = :nfc)
+-    unicode_normalize(form) == self
+-  end
+-
+-  def unpack(format)
+-    ::Kernel.raise "To use String#unpack, you must first require 'corelib/string/unpack'."
+-  end
+-
+-  def unpack1(format)
+-    ::Kernel.raise "To use String#unpack1, you must first require 'corelib/string/unpack'."
+-  end
+-
+-  def upcase(*options)
+-    %x{
+-      let result;
+-      if (case_options_have_ascii(options)) {
+-        result = self.replace(/[a-z]+/g, (match)=>{ return match.toUpperCase(); });
+-      } else {
+-        result = self.toUpperCase();
+-      }
+-      return $str(result, self.encoding)
+-    }
+-  end
+-
+-  # upcase! -not supported, mutates string
+-
+-  def upto(stop, excl = false, &block)
+-    return enum_for :upto, stop, excl unless block_given?
+-    %x{
+-      var a, b, s = self.toString();
+-
+-      stop = $coerce_to(stop, #{::String}, 'to_str');
+-
+-      let str_l = self.$length(),
+-          stop_l = stop.$length();
+-
+-      if (str_l === 1 && stop_l === 1) {
+-
+-        a = self.codePointAt(0);
+-        b = stop.codePointAt(0);
+-        if (b >= 0xD800 && b <= 0xDFFF) b = 0; // exclude surrogate range for b
+-
+-        while (a <= b) {
+-          if (excl && a === b) break;
+-
+-          block(String.fromCodePoint(a));
+-
+-          a += 1;
+-          if (a >= 0xD800 && a <= 0xDFFF) a = 0xE000; // exclude surrogate range
+-        }
+-
+-      } else if (parseInt(s, 10).toString() === s && parseInt(stop, 10).toString() === stop) {
+-
+-        a = parseInt(s, 10);
+-        b = parseInt(stop, 10);
+-
+-        while (a <= b) {
+-          if (excl && a === b) break;
+-
+-          block(a.toString());
+-
+-          a += 1;
+-        }
+-      } else {
+-        let s_l;
+-        while (str_l <= stop_l && s <= stop) {
+-          if (excl && s == stop) break;
+-
+-          block(s);
+-
+-          s_l = s.length;
+-          s = s.$next();
+-          if (s.length !== s_l) str_l = s.$length();
+-        }
+-
+-      }
+-      return self;
+-    }
+-  end
+-
+-  def valid_encoding?
+-    encoding.valid_encoding?(self)
+-  end
+-
+-  def instance_variables
+-    []
+-  end
+-
+-  def self._load(*args)
+-    new(*args)
+-  end
+-
+-  def freeze
+-    %x{
+-      if (typeof self === 'string') { return self; }
+-      $prop(self, "$$frozen", true);
+-      return self;
+-    }
+-  end
+-
+-  def frozen?
+-    `typeof self === 'string' || self.$$frozen === true`
+-  end
+-
+-  alias object_id __id__
+-
+-  ::Opal.pristine self, :initialize
+-end
+-
+-Symbol = String
++    // The options of the case methods as a mask: 1 for :ascii, 2 for :fold, 4
++    // for :turkic and 8 for :lithuanian. Only downcase takes :fold, and the
++    // only pair of options Ruby accepts is :turkic with :lithuanian.
++    function case_options(options, allow_fold) {
++      let found = 0, count = 0;
++      for (const option of options) {
++        const bit = option === 'ascii' ? 1 : option === 'fold' ? 2
++          : option === 'turkic' ? 4 : option === 'lithuanian' ? 8 : 0;
++        if (!bit) #{raise ArgumentError, 'invalid option'};
++        if (count === 1) {
++          if (found & 3) #{raise ArgumentError, 'too many options'};
++          if (found + bit !== 12) #{raise ArgumentError, 'invalid second option'};
++        } else if (count > 1) #{raise ArgumentError, 'too many options'}
++        found |= bit;
++        count++;
++      }
++      if (found === 2 && !allow_fold) #{raise ArgumentError, 'option :fold only allowed for downcasing'};
++      return found;
++    }
++
++    // The byte-offset model of String#bytesplice and String#append_as_bytes.
++    // Encodings outside the UTF families count one byte per JavaScript unit
++    // (Opal keeps single-byte tagged strings one character per byte), UTF-8
++    // walks the code points, UTF-16 counts its units and UTF-32 four bytes
++    // per character.
++    function opal_enc_kind(encoding) {
++      const name = encoding && encoding.$name ? encoding.$name() : null;
++      if (name === 'UTF-8') return 'utf8';
++      if (name === 'UTF-16LE' || name === 'UTF-16BE') return 'utf16';
++      if (name === 'UTF-32LE' || name === 'UTF-32BE') return 'utf32';
++      return 'bytes';
++    }
++
++    function opal_enc_size(kind, code_point) {
++      if (kind === 'bytes') return 1;

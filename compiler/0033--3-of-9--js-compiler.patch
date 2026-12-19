@@ -1,0 +1,2777 @@
+# opal-integration compiler/js-compiler - part 3 of 9
+# apply with: git apply --index <patch>
+
+diff --git a/lib/opal/compiler/nodes/args.mjs b/lib/opal/compiler/nodes/args.mjs
+new file mode 100644
+index 000000000..ef6609f4b
+--- /dev/null
++++ b/lib/opal/compiler/nodes/args.mjs
+@@ -0,0 +1,666 @@
++// Method and block parameters. Port of the argument rewriters
++// (lib/opal/rewriters/{forward_args,js_reserved_words,deduplicate_arg_name,
++// dump_args,mlhs_args,inline_args,arguments}.rb) and of the argument nodes
++// in lib/opal/nodes/args/*.rb.
++//
++// argList() turns Prism parameters into the parser gem's s(:args) children
++// (as plain descriptors: {argType, name, argName, value, children}), with
++// anonymous parameters named like the ForwardArgs rewriter did, names fixed
++// for JS (argName keeps the Ruby name) and duplicates renamed.
++// planArgs() then splits them into the inline JS parameters and the
++// statements that initialize the rest at the start of the body.
++import { Base } from "./base.mjs";
++import { fixVarName, rubyInspect } from "../helpers.mjs";
++
++const s = (origin, type, props) => ({ type, location: origin.location, ...props });
++
++function descriptor(param, argType, name, extra = {}) {
++  return { argType, name, argName: name, location: param.location, ...extra };
++}
++
++// MultiTargetNode in a parameter list -> mlhs descriptor
++function mlhsDescriptor(node) {
++  const children = [];
++  for (const left of node.lefts) children.push(paramDescriptor(left));
++  if (node.rest && node.rest.type === "SplatNode") {
++    const target = node.rest.expression;
++    children.push(descriptor(node.rest, "restarg", target ? target.name : null));
++  }
++  for (const right of node.rights) children.push(paramDescriptor(right));
++  return { argType: "mlhs", location: node.location, children };
++}
++
++function paramDescriptor(param) {
++  switch (param.type) {
++    case "RequiredParameterNode":
++      return descriptor(param, "arg", param.name);
++    case "MultiTargetNode":
++      return mlhsDescriptor(param);
++    default:
++      throw new Error(`unsupported parameter ${param.type}`);
++  }
++}
++
++// The s(:args) children of a def/block/lambda's parameters.
++export function argList(parameters) {
++  const list = [];
++  if (!parameters) return list;
++
++  if (parameters.type === "NumberedParametersNode") {
++    for (let i = 1; i <= parameters.maximum; i++) list.push(descriptor(parameters, "arg", `_${i}`, { implicitParam: true }));
++    return finish(list);
++  }
++  if (parameters.type === "ItParametersNode") {
++    // CRuby reports the implicit it parameter without a name
++    const implicit = descriptor(parameters, "arg", "it", { implicitParam: true });
++    implicit.hidden = true;
++    list.push(implicit);
++    return finish(list);
++  }
++
++  let params = parameters;
++  let shadows = [];
++  if (parameters.type === "BlockParametersNode") {
++    params = parameters.parameters;
++    shadows = parameters.locals || [];
++  }
++
++  if (params) {
++    for (const p of params.requireds) list.push(paramDescriptor(p));
++    for (const p of params.optionals) list.push(descriptor(p, "optarg", p.name, { value: p.value }));
++    if (params.rest && params.rest.type === "RestParameterNode") list.push(descriptor(params.rest, "restarg", params.rest.name));
++    for (const p of params.posts) list.push(paramDescriptor(p));
++    for (const p of params.keywords) {
++      if (p.type === "RequiredKeywordParameterNode") list.push(descriptor(p, "kwarg", p.name));
++      else list.push(descriptor(p, "kwoptarg", p.name, { value: p.value }));
++    }
++    const kwrest = params.keyword_rest;
++    let forwarding = false;
++    if (kwrest) {
++      if (kwrest.type === "KeywordRestParameterNode") list.push(descriptor(kwrest, "kwrestarg", kwrest.name));
++      else if (kwrest.type === "NoKeywordsParameterNode") list.push({ argType: "kwnilarg", location: kwrest.location });
++      else if (kwrest.type === "ForwardingParameterNode") forwarding = true;
++    }
++    if (params.block) {
++      // `&nil` (Ruby 4.1): the method accepts no block at all.
++      if (params.block.type === "NoBlockParameterNode") list.push({ argType: "noblock", location: params.block.location });
++      else list.push(descriptor(params.block, "blockarg", params.block.name));
++    }
++    if (forwarding) {
++      // def m(...): ForwardArgs adds *$fwd_rest and &$fwd_block; the
++      // parameters metadata also shows the implicit ** (CRuby's three)
++      const forwardRest = descriptor(kwrest, "restarg", "$fwd_rest");
++      forwardRest.fwdAll = true;
++      list.push(forwardRest);
++      list.push(descriptor(kwrest, "blockarg", "$fwd_block"));
++    }
++  }
++
++  for (const shadow of shadows) list.push(descriptor(shadow, "shadowarg", shadow.name));
++
++  return finish(list);
++}
++
++// Names anonymous parameters, fixes names for JS and deduplicates them.
++function finish(list) {
++  const counts = new Map();
++  const fix = (arg) => {
++    if (arg.argType === "mlhs") {
++      arg.children.forEach(fix);
++      return;
++    }
++    if (arg.argType === "kwnilarg" || arg.argType === "noblock") return;
++
++    // ForwardArgs: anonymous *, ** and & are named for forwarding
++    if (arg.name == null) {
++      if (arg.argType === "restarg") arg.name = "$fwd_rest";
++      else if (arg.argType === "kwrestarg") arg.name = "$fwd_kwrest";
++      else if (arg.argType === "blockarg") arg.name = "$fwd_block";
++    }
++    if (arg.name == null) return;
++
++    // JsReservedWords: argName keeps the Ruby name
++    arg.argName = arg.name;
++    arg.name = fixVarName(arg.name);
++
++    // DeduplicateArgName: def m(_, _) -> function(_, _$2)
++    if (["arg", "restarg", "kwarg", "kwrestarg", "blockarg", "optarg", "kwoptarg"].includes(arg.argType)) {
++      const count = (counts.get(arg.name) || 0) + 1;
++      counts.set(arg.name, count);
++      if (count > 1) arg.name = `${arg.name}_$${count}`;
++    }
++  };
++  list.forEach(fix);
++  return list;
++}
++
++// An empty argument list (shared by methods and blocks without parameters)
++const NO_ARGS = Object.freeze([]);
++
++// The parser gem's argument kinds sorted into groups
++// (Opal::Rewriters::Arguments).
++export class Arguments {
++  // The Arguments of a list, shared for an empty list.
++  static of(args) {
++    return args.length === 0 ? NO_ARGUMENTS : new Arguments(args);
++  }
++
++  constructor(args) {
++    this.args = [];
++    this.optargs = [];
++    this.restarg = null;
++    this.postargs = [];
++    this.kwargs = [];
++    this.kwoptargs = [];
++    this.kwrestarg = null;
++    this.kwnilarg = false;
++    this.noblock = false;
++    this.shadowargs = [];
++    this.blockarg = null;
++
++    for (const arg of args) {
++      switch (arg.argType) {
++        case "arg":
++        case "mlhs":
++          (this.restarg || this.optargs.length > 0 ? this.postargs : this.args).push(arg);
++          break;
++        case "optarg":
++          this.optargs.push(arg);
++          break;
++        case "restarg":
++          this.restarg = arg;
++          break;
++        case "kwarg":
++          this.kwargs.push(arg);
++          break;
++        case "kwoptarg":
++          this.kwoptargs.push(arg);
++          break;
++        case "kwnilarg":
++          this.kwnilarg = true;
++          break;
++        case "noblock":
++          this.noblock = true;
++          break;
++        case "kwrestarg":
++          this.kwrestarg = arg;
++          break;
++        case "shadowarg":
++          this.shadowargs.push(arg);
++          break;
++        case "blockarg":
++          this.blockarg = arg;
++          break;
++        default:
++          throw new Error(`Unsupported arg type ${arg.argType}`);
++      }
++    }
++  }
++
++  hasPostArgs() {
++    return this.restarg != null || this.postargs.length > 0 || (this.hasAnyKwargs() && !this.canInlineKwargs());
++  }
++
++  hasAnyKwargs() {
++    return this.kwargs.length > 0 || this.kwoptargs.length > 0 || this.kwrestarg != null;
++  }
++
++  canInlineKwargs() {
++    return this.optargs.length === 0 && this.restarg == null && this.postargs.length === 0;
++  }
++}
++
++// (frozen, with its lists)
++const NO_ARGUMENTS = Object.freeze(new Arguments(NO_ARGS));
++for (const value of Object.values(NO_ARGUMENTS)) if (Array.isArray(value)) Object.freeze(value);
++
++// The mlhs of a parameter as a multiple assignment target (MlhsRewriter).
++function mlhsTargets(origin, mlhs) {
++  const lefts = [];
++  let rest = null;
++  const rights = [];
++  for (const child of mlhs.children) {
++    if (child.argType === "restarg") {
++      const expression = child.name ? s(child, "LocalVariableTargetNode", { name: child.name, internal: true }) : null;
++      rest = s(child, "SplatNode", { expression });
++    } else {
++      const target = child.argType === "mlhs"
++        ? mlhsTargets(child, child)
++        : s(child, "LocalVariableTargetNode", { name: child.name, internal: true });
++      (rest ? rights : lefts).push(target);
++    }
++  }
++  return s(origin, "MultiTargetNode", { lefts, rest, rights });
++}
++
++// Splits arguments into the inline JS parameters and the statements that
++// initialize the others: { inline, initialization, args }. `args` are the
++// arguments after mlhs parameters were replaced by $mlhs_tmpN temps.
++// type is "def", "defs" or "iter".
++export function planArgs(origin, originalArgs, type) {
++  if (originalArgs.length === 0) return { inline: [], initialization: NO_ARGS, mlhsInit: NO_ARGS, args: originalArgs };
++
++  // MlhsArgs: def m((a, b)) -> def m($mlhs_tmp1); (a, b) = $mlhs_tmp1
++  let counter = 0;
++  const mlhsInit = [];
++  const args = originalArgs.map((arg) => {
++    if (arg.argType !== "mlhs") return arg;
++    const varName = `$mlhs_tmp${++counter}`;
++    const multi = mlhsTargets(arg, arg);
++    mlhsInit.push(s(arg, "MultiWriteNode", {
++      lefts: multi.lefts,
++      rest: multi.rest,
++      rights: multi.rights,
++      value: s(arg, "OpalLvar", { name: varName }),
++    }));
++    return { argType: "arg", name: varName, argName: varName, location: arg.location };
++  });
++
++  // InlineArgs
++  const a = Arguments.of(args);
++  const inline = [];
++  const initialization = [];
++  const argsToKeep = a.postargs.length;
++  const node = (arg, type, props = {}) => s(arg, type, { name: arg.name, argName: arg.argName, ...(arg.implicitParam ? { implicitParam: true } : {}), ...props });
++
++  if (a.blockarg) initialization.push(node(a.blockarg, "OpalExtractBlockarg"));
++  for (const arg of a.shadowargs) initialization.push(node(arg, "OpalInitializeShadowarg"));
++
++  for (const arg of a.args) {
++    // block args are not required, so we need to tell compiler that
++    // required args must be initialized with nil-s
++    if (type === "iter") initialization.push(node(arg, "OpalInitializeIterArg"));
++    inline.push(node(arg, "OpalArgNode"));
++  }
++
++  // A lone rest arg (no post, optional or extracted kwargs) can slice
++  // arguments directly instead of going through $post_args.
++  const restOnly = a.restarg != null && a.postargs.length === 0 && a.optargs.length === 0 && !a.hasAnyKwargs();
++
++  if (a.hasPostArgs() && !restOnly) initialization.push(s(origin, "OpalPreparePostArgs", { offset: a.args.length }));
++
++  if (a.hasAnyKwargs()) {
++    if (a.canInlineKwargs()) {
++      inline.push(s(origin, "OpalArgNode", { name: "$kwargs", argName: "$kwargs" }));
++    } else {
++      initialization.push(s(origin, "OpalExtractKwargs", { soft: type === "iter" }));
++      inline.push(s(origin, "OpalFakeArg"));
++    }
++    // Blocks (iter) must tolerate a positional argument landing in the kwargs
++    // slot: CRuby never treats plain positional values as keywords, and the
++    // block dispatch helpers apply argument lists positionally, so the slot
++    // can receive junk the body must ignore rather than reject.
++    initialization.push(s(origin, "OpalEnsureKwargsAreKwargs", { soft: type === "iter" }));
++    // Required keywords raise one CRuby-shaped error for ALL missing names
++    // before any individual kwarg is read ('missing keyword: :a' for one,
++    // 'missing keywords: :a, :b' for more, in definition order).
++    if (a.kwargs.length > 0) {
++      initialization.push(s(origin, "OpalCheckRequiredKwargs", { names: a.kwargs.map((arg) => arg.argName) }));
++    }
++  }
++
++  const hasPostArgs = a.hasPostArgs();
++  for (const arg of a.optargs) {
++    if (hasPostArgs) {
++      // optional post argument like 'def m(opt = 1, a)'
++      initialization.push(node(arg, "OpalExtractPostOptarg", { defaultValue: arg.value, argsToKeep }));
++      inline.push(s(arg, "OpalFakeArg"));
++    } else {
++      // optional inline argument like 'def m(a, opt = 1)'
++      inline.push(node(arg, "OpalArgNode"));
++      initialization.push(node(arg, "OpalExtractOptarg", { defaultValue: arg.value }));
++    }
++  }
++
++  if (a.restarg) {
++    initialization.push(node(a.restarg, "OpalExtractRestarg", { argsToKeep, offset: restOnly ? a.args.length : null }));
++    inline.push(s(a.restarg, "OpalFakeArg"));
++  }
++
++  // post arguments must be extracted with an offset
++  for (const arg of a.postargs) {
++    initialization.push(node(arg, "OpalExtractPostArg"));
++    inline.push(s(arg, "OpalFakeArg"));
++  }
++
++  for (const arg of a.kwargs) initialization.push(node(arg, "OpalExtractKwarg"));
++  for (const arg of a.kwoptargs) initialization.push(node(arg, "OpalExtractKwoptarg", { defaultValue: arg.value }));
++  if (a.kwrestarg) initialization.push(node(a.kwrestarg, "OpalExtractKwrestarg"));
++
++  return { inline, initialization, mlhsInit, args };
++}
++
++// The statements of a body (null, a single node or a begin) with the given
++// statements in front (Rewriters::Base#prepend_to_body).
++export function prependToBody(origin, body, stmts) {
++  const all = [...stmts, ...stmtsOf(body)];
++  if (all.length === 0) return null;
++  if (all.length === 1) return all[0];
++  return s(origin, "OpalBegin", { body: all });
++}
++
++function stmtsOf(node) {
++  if (!node) return [];
++  if (node.type === "StatementsNode" || node.type === "OpalBegin" || node.type === "OpalKwbegin") return node.body;
++  if (node.type === "ParenthesesNode") return node.body ? node.body.body : [];
++  return [node];
++}
++
++// The default value of an optional argument: `def m(a = a)` refers to the
++// argument itself, which is nil (Ruby 3.4).
++function defaultValue(node) {
++  const value = node.defaultValue;
++  if (value && value.type === "LocalVariableReadNode" && value.name === node.argName) {
++    return { type: "NilNode", location: value.location };
++  }
++  return value;
++}
++
++// Is the optional argument's default value the magic `undefined`?
++function isUndefinedDefault(value) {
++  return value?.type === "CallNode" && value.name === "undefined" && !value.receiver && !value.arguments && !value.block;
++}
++
++// The inline JS parameters, joined with commas.
++export class ArgsNode extends Base {
++  static {
++    this.handle("OpalArgs");
++  }
++
++  compile() {
++    this.node.args.forEach((arg, idx) => {
++      if (idx !== 0) this.push(", ");
++      this.push(this.process(arg));
++    });
++  }
++}
++
++// A single inline required argument: def m(a); end
++export class ArgNode extends Base {
++  static {
++    this.handle("OpalArgNode");
++  }
++
++  compile() {
++    this.scope.addArg(this.node.name);
++    // an implicit parameter (it / _1.._9) is invisible to Binding's
++    // local_variable_* API (CRuby keeps it out of the local table)
++    if (this.node.implicitParam) this.scope.hideFromBinding(this.node.name);
++    this.push(this.node.name);
++  }
++}
++
++// An argument that gets initialized later in the function body:
++// def m(a = 1, b); end
++//              ^
++export class FakeArgNode extends Base {
++  static {
++    this.handle("OpalFakeArg");
++  }
++
++  compile() {
++    const name = this.scope.nextTemp();
++    this.scope.addArg(name);
++    this.push(name);
++  }
++}
++
++// def m(&block); end
++export class ExtractBlockarg extends Base {
++  static {
++    this.handle("OpalExtractBlockarg");
++  }
++
++  compile() {
++    this.scope.usesBlock();
++    this.scope.addArg(this.node.name);
++    this.scope.prepareBlock(this.node.name);
++  }
++}
++
++// proc { |;a| }
++export class InitializeShadowarg extends Base {
++  static {
++    this.handle("OpalInitializeShadowarg");
++  }
++
++  compile() {
++    const name = this.node.name;
++    this.scope.pushLocal(name);
++    this.scope.addArg(name);
++    this.push(`${name} = nil`);
++  }
++}
++
++// Procs don't have arity checking and code like
++//   proc { |a| }.call
++// must return nil
++export class InitializeIterarg extends Base {
++  static {
++    this.handle("OpalInitializeIterArg");
++  }
++
++  compile() {
++    const name = this.node.name;
++    this.push(`${name} ??= nil`);
++  }
++}
++
++// def m(a, opt = 1); end
++export class ExtractOptargNode extends Base {
++  static {
++    this.handle("OpalExtractOptarg");
++  }
++
++  compile() {
++    const { name } = this.node;
++    if (isUndefinedDefault(this.node.defaultValue)) return;
++    this.push(`${name} ??= `, this.expr(defaultValue(this.node)));
++  }
++}
++
++export class PreparePostArgs extends Base {
++  static {
++    this.handle("OpalPreparePostArgs");
++  }
++
++  compile() {
++    this.addTemp("$post_args");
++    this.helper("slice");
++    const offset = this.node.offset;
++    this.push(offset === 0 ? "$post_args = $slice(arguments)" : `$post_args = $slice(arguments, ${offset})`);
++  }
++}
++
++// When kwargs cannot be inlined: def m(a = 1, kw:); end
++export class ExtractKwargs extends Base {
++  static {
++    this.handle("OpalExtractKwargs");
++  }
++
++  compile() {
++    this.addTemp("$kwargs");
++    if (this.node.soft) {
++      this.helper("extract_kwargs_soft");
++      this.push("$kwargs = $extract_kwargs_soft($post_args)");
++    } else {
++      this.helper("extract_kwargs");
++      this.push("$kwargs = $extract_kwargs($post_args)");
++    }
++  }
++}
++
++export class EnsureKwargsAreKwargs extends Base {
++  static {
++    this.handle("OpalEnsureKwargsAreKwargs");
++  }
++
++  compile() {
++    if (this.node.soft) {
++      this.helper("ensure_kwargs_soft");
++      this.push("$kwargs = $ensure_kwargs_soft($kwargs)");
++    } else {
++      this.helper("ensure_kwargs");
++      this.push("$kwargs = $ensure_kwargs($kwargs)");
++    }
++  }
++}
++
++// The required-keyword presence check (CRuby names every missing keyword,
++// singular or plural, with the colon-prefixed spelling).
++export class CheckRequiredKwargs extends Base {
++  static {
++    this.handle("OpalCheckRequiredKwargs");
++  }
++
++  compile() {
++    this.helper("check_kwargs");
++    this.push("$check_kwargs($kwargs, [", this.node.names.map(rubyInspect).join(", "), "])");
++  }
++}
++
++// def m(a: 1); end with `a` required
++export class ExtractKwarg extends Base {
++  static {
++    this.handle("OpalExtractKwarg");
++  }
++
++  compile() {
++    const { name, argName } = this.node;
++    this.scope.usedKwargs.push(argName);
++    if (name !== argName) (this.scope.kwargRenames ??= {})[argName] = name;
++    this.addTemp(name);
++    this.helper("get_kwarg");
++    this.push(`${name} = $get_kwarg($kwargs, ${rubyInspect(argName)})`);
++  }
++}
++
++export class ExtractKwoptarg extends Base {
++  static {
++    this.handle("OpalExtractKwoptarg");
++  }
++
++  compile() {
++    const { name, argName } = this.node;
++    this.helper("hash_get");
++    this.scope.usedKwargs.push(argName);
++    if (name !== argName) (this.scope.kwargRenames ??= {})[argName] = name;
++    this.addTemp(name);
++
++    this.line(`${name} = $hash_get($kwargs, ${rubyInspect(argName)});`);
++
++    if (isUndefinedDefault(this.node.defaultValue)) return;
++
++    this.push(`${name} ??= `, this.expr(defaultValue(this.node)));
++  }
++}
++
++export class ExtractKwrestarg extends Base {
++  static {
++    this.handle("OpalExtractKwrestarg");
++  }
++
++  compile() {
++    const name = this.node.name || "$kw_rest_arg";
++    this.addTemp(name);
++    this.helper("kwrestargs");
++    const used = this.scope.usedKwargs.map((arg) => `'${arg}': true`).join(",");
++    this.push(`${name} = $kwrestargs($kwargs, {${used}})`);
++  }
++}
++
++export class ExtractPostArg extends Base {
++  static {
++    this.handle("OpalExtractPostArg");
++  }
++
++  compile() {
++    const name = this.node.name;
++    this.addTemp(name);
++    this.line(`${name} = $post_args.shift();`);
++    this.push(`${name} ??= nil`);
++  }
++}
++
++export class ExtractPostOptarg extends Base {
++  static {
++    this.handle("OpalExtractPostOptarg");
++  }
++
++  compile() {
++    const { name, argsToKeep } = this.node;
++    this.addTemp(name);
++    this.line(`if ($post_args.length > ${argsToKeep}) ${name} = $post_args.shift();`);
++    if (isUndefinedDefault(this.node.defaultValue)) return;
++    this.push(`${name} ??= `, this.expr(defaultValue(this.node)));
++  }
++}
++
++export class ExtractRestarg extends Base {
++  static {
++    this.handle("OpalExtractRestarg");
++  }
++
++  compile() {
++    const name = this.node.name || "$rest_arg";
++    const { argsToKeep, offset } = this.node;
++    this.addTemp(name);
++    if (offset != null) {
++      // restOnly: no $post_args to copy, slice the arguments directly
++      this.helper("slice");
++      this.push(offset === 0 ? `${name} = $slice(arguments)` : `${name} = $slice(arguments, ${offset})`);
++    } else if (argsToKeep === 0) {
++      // no post-args, we are free to grab everything
++      this.push(`${name} = $post_args`);
++    } else {
++      this.push(`${name} = $post_args.splice(0, $post_args.length - ${argsToKeep})`);
++    }
++  }
++}
++
++// $$parameters for arity checks (Args::Parameters). Anonymous *, ** and &
++// carry the compiler's internal $fwd_* names; CRuby names them :*, :** and
++// :& in the parameters list, and def m(...) reports the implicit ** too.
++export function parametersCode(args) {
++  const parts = [];
++  for (const arg of args) {
++    switch (arg.argType) {
++      case "arg":
++        parts.push(arg.hidden ? "['req']" : `['req', '${arg.argName}']`);
++        break;
++      case "mlhs":
++        parts.push("['req']");
++        break;
++      case "optarg":
++        parts.push(`['opt', '${arg.argName}']`);
++        break;
++      case "restarg":
++        if (arg.argName === "$fwd_rest") {
++          if (arg.fwdAll) parts.push("['rest', '*']", "['keyrest', '**']");
++          else parts.push("['rest', '*']");
++        } else parts.push(arg.argName ? `['rest', '${arg.argName}']` : "['rest']");
++        break;
++      case "kwarg":
++        parts.push(`['keyreq', '${arg.argName}']`);
++        break;
++      case "kwoptarg":
++        parts.push(`['key', '${arg.argName}']`);
++        break;
++      case "kwrestarg":
++        if (arg.argName === "$fwd_kwrest") parts.push("['keyrest', '**']");
++        else parts.push(arg.argName ? `['keyrest', '${arg.argName}']` : "['keyrest']");
++        break;
++      case "blockarg":
++        if (arg.argName === "$fwd_block") parts.push("['block', '&']");
++        else parts.push(`['block', '${arg.argName}']`);
++        break;
++      case "kwnilarg":
++        parts.push("['nokey']");
++        break;
++      case "noblock":
++        parts.push("['noblock']");
++        break;
++    }
++  }
++  return `[${parts.join(", ")}]`;
++}
+diff --git a/lib/opal/compiler/nodes/base.mjs b/lib/opal/compiler/nodes/base.mjs
+new file mode 100644
+index 000000000..c9855b36d
+--- /dev/null
++++ b/lib/opal/compiler/nodes/base.mjs
+@@ -0,0 +1,499 @@
++// Base class of all code generators. Port of the former Ruby
++// lib/opal/nodes/base.rb and lib/opal/nodes/helpers.rb, operating on the parser's
++// (Prism) nodes.
++import { Fragment, Directive } from "../fragment.mjs";
++import { ClosureSupport } from "../closure.mjs";
++import { property, isValidName, midToJsid } from "../helpers.mjs";
++
++export const handlers = new Map();
++
++// Comparison operators whose results on literal receivers need no
++// $truthy() wrapping (Compiler::COMPARE).
++const COMPARE = new Set(["<", ">", "<=", ">="]);
++
++export class Base {
++  // Registers the class as the code generator for the given node types.
++  static handle(...types) {
++    for (const type of types) handlers.set(type, this);
++  }
++
++  static truthyOptimize() {
++    return false;
++  }
++
++  constructor(node, level, compiler) {
++    this.node = node;
++    this.type = node.type;
++    this.level = level;
++    this.compiler = compiler;
++    if (!compiler.topScope) compiler.topScope = this;
++  }
++
++  compileToFragments() {
++    if (this.fragments) return this.fragments;
++    this.fragments = [];
++    this.compile();
++    return this.fragments;
++  }
++
++  compile() {
++    throw new Error(`compile not implemented for ${this.type}`);
++  }
++
++  push(...strs) {
++    const fragments = this.fragments;
++    for (let i = 0; i < strs.length; i++) {
++      const str = strs[i];
++      fragments.push(typeof str === "string" ? new Fragment(str, this.scope, this.node) : str);
++    }
++  }
++
++  unshift(...strs) {
++    for (let i = 0; i < strs.length; i++) {
++      if (typeof strs[i] === "string") strs[i] = new Fragment(strs[i], this.scope, this.node);
++    }
++    this.fragments.unshift(...strs);
++  }
++
++  wrap(pre, post) {
++    this.unshift(pre);
++    this.push(post);
++  }
++
++  fragment(str, options) {
++    // without a location ({ loc: false }) the fragment is skipped in
++    // source maps
++    return new Fragment(str, this.scope, options !== undefined && !options.loc ? false : this.node);
++  }
++
++  // "'::'" for the top-level scope of a ::Const path (s(:cbase)).
++  cbaseFragment(constantPath) {
++    const location = constantPath.delimiter_loc || constantPath.location;
++    return new Fragment("'::'", this.scope, { type: "OpalCbase", location });
++  }
++
++  error(msg) {
++    this.compiler.error(msg, this.compiler.lineOf(this.node));
++  }
++
++  get scope() {
++    return this.compiler.scope;
++  }
++
++  get topScope() {
++    return this.compiler.topScope;
++  }
++
++  // Builds a compiler-internal node carrying this node's location.
++  s(type, props = {}) {
++    return { type, location: this.node.location, ...props };
++  }
++
++  isExpr() {
++    return this.level === "expr";
++  }
++
++  isRecv() {
++    return this.level === "recv";
++  }
++
++  isStmt() {
++    return this.level === "stmt";
++  }
++
++  process(node, level = "expr") {
++    return this.compiler.process(node, level);
++  }
++
++  expr(node) {
++    return this.compiler.process(node, "expr");
++  }
++
++  recv(node) {
++    return this.compiler.process(node, "recv");
++  }
++
++  stmt(node) {
++    return this.compiler.process(node, "stmt");
++  }
++
++  exprOrNil(node) {
++    return node ? this.expr(node) : "nil";
++  }
++
++  addLocal(name) {
++    this.scope.addScopeLocal(name);
++  }
++
++  addIvar(name) {
++    this.scope.addScopeIvar(name);
++  }
++
++  addGvar(name) {
++    this.scope.addScopeGvar(name);
++  }
++
++  addTemp(temp) {
++    this.scope.addScopeTemp(temp);
++  }
++
++  // The compiled file's name, in a file-level temp (one string literal per
++  // file, not one per site): the class/module keyword nodes and the constant
++  // assignments pass it with the line for the runtime's constant-location
++  // registry (CRuby's "previous definition of X was here" TypeError line).
++  fileLocVar() {
++    const top = this.topScope;
++    if (top._fileLocVar == null) {
++      top.addScopeTemp(`$lf$ = ${JSON.stringify(this.compiler.file || "(file)")}`);
++      top._fileLocVar = "$lf$";
++    }
++    return top._fileLocVar;
++  }
++
++  helper(name) {
++    // A fast path, not the mechanism: push drops the null dceUse returns when
++    // DCE is off. It pays because this runs on every helper use, and without
++    // it the { type: "*" } literal is built before the guard is reached.
++    if (this.compiler.isDce) this.push(this.dceUse(name, { type: "*" }));
++    this.compiler.helper(name);
++  }
++
++  withTemp(fn) {
++    return this.compiler.withTemp(fn);
++  }
++
++  inWhile() {
++    return this.compiler.inWhileP();
++  }
++
++  get whileLoop() {
++    return this.compiler.whileLoop;
++  }
++
++  hasRescueElse() {
++    return this.scope.hasRescueElse();
++  }
++
++  inEnsure(fn) {
++    return this.scope.inEnsure(fn);
++  }
++
++  isInEnsure() {
++    return this.scope.isInEnsure();
++  }
++
++  inResbody(fn) {
++    return this.scope.inResbody(fn);
++  }
++
++  isInResbody() {
++    return this.scope.isInResbody();
++  }
++
++  inRescue(node, fn) {
++    return this.scope.inRescue(node, fn);
++  }
++
++  classVariableOwnerNestingLevel() {
++    let cvarScope = this.scope;
++    let nestingLevel = 0;
++
++    while (cvarScope && !cvarScope.isClassScope()) {
++      // Needs only `class << self`, `module`, and `class`
++      // can increase nesting, but `class` & `module` are
++      // covered by `isClassScope`.
++      if (cvarScope.isSclass()) nestingLevel += 1;
++      cvarScope = cvarScope.parent;
++    }
++
++    return nestingLevel;
++  }
++
++  classVariableOwner() {
++    if (this.scope) return `${this.scope.getNesting()}[${this.classVariableOwnerNestingLevel()}]`;
++    return "Opal.Object";
++  }
++
++  sourceLocation() {
++    let file = this.compiler.file;
++    if (file.startsWith("corelib/")) file = `<internal:${file}>`;
++    if (file.endsWith(".js")) file = `<js:${file}>`;
++    // CRuby's stamps are the string the file was loaded by; Opal loads
++    // every file by its requirable name, so that is what a stamp carries
++    // (and __FILE__ agrees with it). CRuby's require_relative'd fixture
++    // files load by absolute path, so realpath-based expectations there
++    // stay filtered.
++    return `['${file}', ${this.compiler.lineOf(this.node)}]`;
++  }
++
++  // Post-processor directives (DCE). With DCE off they return null rather than
++  // a placeholder, and push/unshift drop the null, so the fragments array of a
++  // compile that DCE will not read holds no Directive at all. Sites that build
++  // their own array (Scope#toVars) have to test the result.
++  postProcessorDirective(name, params) {
++    return new Directive(name, params);
++  }
++
++  dceDefBegin(name, { placeholder = null, type = "method" } = {}) {
++    placeholder = placeholder == null ? "nil" : placeholder;
++    if (placeholder !== "") placeholder += " ";
++    return this.postProcessorDirective("dce_def_begin", { name, placeholder, type });
++  }
++
++  dceDefEnd(name, { type = "method" } = {}) {
++    return this.postProcessorDirective("dce_def_end", { name, type });
++  }
++
++  dceUse(name, { type = "method", force = false } = {}) {
++    return this.postProcessorDirective("dce_use", { name, type, force });
++  }
++
++  // lib/opal/nodes/helpers.rb
++
++  property(name) {
++    return property(name);
++  }
++
++  isValidName(name) {
++    return isValidName(name);
++  }
++
++  midToJsid(mid) {
++    return midToJsid(mid);
++  }
++
++  indent(fn) {
++    return this.compiler.indent(fn);
++  }
++
++  get currentIndent() {
++    return this.compiler.parserIndent;
++  }
++
++  line(...strs) {
++    this.push(this.fragment(`\n${this.currentIndent}`, { loc: false }));
++    this.push(...strs);
++  }
++
++  emptyLine() {
++    this.push(this.fragment("\n", { loc: false }));
++  }
++
++  jsTruthy(node) {
++    const optimized = this.jsTruthyOptimize(node);
++    if (optimized) return optimized;
++
++    this.helper("truthy");
++    return [this.fragment("$truthy("), this.expr(node), this.fragment(")")];
++  }
++
++  jsTruthyOptimize(node) {
++    switch (node.type) {
++      case "CallNode": {
++        // (a safe-navigation call was a s(:csend), which is not optimized)
++        if (node.flags && node.flags.includes("safe_navigation")) return null;
++        const { receiver, name: mid } = node;
++        const args = callArguments(node);
++        const handler = receiver && handlers.get(receiver.type);
++
++        // Only operator calls on the truthyOptimize node classes should be optimized.
++        // Monkey patch method calls might return 'self'/aka a bridged instance and need
++        // the nil check - see discussion at https://github.com/opal/opal/pull/1097
++        const allowOptimizationOnType = COMPARE.has(mid) && handler && handler.truthyOptimize(receiver);
++
++        if (allowOptimizationOnType || (mid === "block_given?" && !node.block)) {
++          return this.expr(node);
++        } else if (args.length === 1 && !node.block) {
++          const helperFor = { "==": "eqeq", "===": "eqeqeq", "!=": "neqeq" }[mid];
++          if (helperFor) {
++            this.helper(helperFor);
++            this.compiler.recordMethodCall(mid);
++            return [this.fragment(`$${helperFor}(`), this.expr(receiver), this.fragment(", "), this.expr(args[0]), this.fragment(")")];
++          }
++        } else if (args.length === 0 && mid === "!" && receiver && !node.block) {
++          this.helper("not");
++          this.compiler.recordMethodCall(mid);
++          return [this.fragment("$not("), this.expr(receiver), this.fragment(")")];
++        }
++        return null;
++      }
++      case "XStringNode": {
++        // Backtick JS used as a Ruby condition: unwrap $truthy() when the
++        // snippet is statically a boolean expression. The parentheses keep
++        // the negated form (`unless`) correct.
++        const text = node.unescaped;
++        if (typeof text === "string" && !text.includes("\n") && isJsBooleanExpression(text)) {
++          return [this.fragment("("), this.expr(node), this.fragment(")")];
++        }
++        return null;
++      }
++      case "ParenthesesNode": {
++        const stmts = statementsOf(node.body);
++        if (stmts.length === 1) return this.jsTruthyOptimize(stmts[0]);
++        return null;
++      }
++      case "OpalIf": {
++        // Ensure we recurse the jsTruthy call on the false body of the
++        // if expression. This transforms an expression like:
++        //   $truthy($truthy(a) || b)
++        // into:
++        //   $truthy(a) || $truthy(b)
++        if (node.trueBody && node.trueBody.type === "TrueNode") {
++          node.doJsTruthyOnFalseBody = true;
++          return this.expr(node);
++        } else if (node.falseBody && node.falseBody.type === "FalseNode") {
++          node.doJsTruthyOnTrueBody = true;
++          return this.expr(node);
++        }
++        return null;
++      }
++      default:
++        return null;
++    }
++  }
++}
++
++Object.assign(Base.prototype, ClosureSupport);
++
++// The positional arguments of a call (block arguments excluded).
++export function callArguments(node) {
++  return node.arguments ? node.arguments.arguments : [];
++}
++
++// The statements of a body node: a StatementsNode's body, [] for null, or
++// [node] for anything else.
++export function statementsOf(node) {
++  if (!node) return [];
++  if (node.type === "StatementsNode") return node.body;
++  return [node];
++}
++
++// --- Static classification of backtick JS conditions -----------------------
++//
++// jsTruthyOptimize() drops the $truthy() wrapper around a single-line
++// x-string only when the snippet is certainly a JS boolean expression. The
++// scan is deliberately conservative: template literals, comments, multiple
++// statements, ternaries and anything unparsable count as "not a boolean".
++
++const TWO_CHAR_OPS = new Set(["==", "!=", "<=", ">=", "&&", "||", "??", "?.", "=>", "++", "--",
++  "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "**", ">>"]);
++const SINGLE_OPS = new Set(["+", "-", "*", "/", "%", "<", ">", "=", "!", "&", "|", "^", "~", "?", ":", ",", "."]);
++const COMPARISONS = new Set(["===", "!==", "==", "!=", "<=", ">=", "<", ">"]);
++
++function skipString(text, start) {
++  const quote = text[start];
++  for (let i = start + 1; i < text.length; i++) {
++    if (text[i] === "\\") { i++; continue; }
++    if (text[i] === quote) return i + 1;
++  }
++  return -1;
++}
++
++function skipRegex(text, start) {
++  let inClass = false;
++  for (let i = start + 1; i < text.length; i++) {
++    const ch = text[i];
++    if (ch === "\\") { i++; continue; }
++    if (ch === "[") inClass = true;
++    else if (ch === "]") inClass = false;
++    else if (ch === "/" && !inClass) {
++      while (i + 1 < text.length && /[a-z]/.test(text[i + 1])) i++;
++      return i + 1;
++    }
++  }
++  return -1;
++}
++
++// The operators at parenthesis depth 0, with the member name recorded for
++// `.`. Null when the text is not a single JS expression.
++function topLevelOperators(text) {
++  const ops = [];
++  let i = 0, depth = 0, prev = null;
++
++  while (i < text.length) {
++    const ch = text[i];
++    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") { i++; continue; }
++    if (ch === '"' || ch === "'") {
++      const end = skipString(text, i);
++      if (end < 0) return null;
++      i = end; prev = "v"; continue;
++    }
++    if (ch === "`" || (ch === "/" && text[i + 1] === "/")) return null;
++    if (ch === "/" && (prev === null || prev === "o")) {
++      const end = skipRegex(text, i);
++      if (end < 0) return null;
++      i = end; prev = "v"; continue;
++    }
++    if (ch === "(" || ch === "[" || ch === "{") { depth++; i++; prev = "o"; continue; }
++    if (ch === ")" || ch === "]" || ch === "}") { depth--; i++; prev = "v"; continue; }
++    if (ch === ";") return null;
++
++    const three = text.slice(i, i + 3);
++    const two = text.slice(i, i + 2);
++    let op = null, len = 0;
++    if (three === "===" || three === "!==" || three === "??=" || three === "&&=" || three === "||=") { op = three; len = 3; }
++    else if (TWO_CHAR_OPS.has(two)) { op = two; len = 2; }
++    else if (SINGLE_OPS.has(ch)) { op = ch; len = 1; }
++    else if (/[A-Za-z_$]/.test(ch)) {
++      const word = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(text.slice(i))[0];
++      if (depth === 0 && (word === "instanceof" || word === "in")) ops.push({ op: word, at: i, len: word.length });
++      i += word.length; prev = "v"; continue;
++    } else { i++; prev = "v"; continue; }
++
++    if (depth === 0) {
++      let name = null;
++      if (op === ".") {
++        const m = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(text.slice(i + 1));
++        if (m) name = m[0];
++      }
++      ops.push({ op, at: i, len, name });
++    }
++    i += len; prev = "o";
++  }
++
++  return depth === 0 ? ops : null;
++}
++
++// True when the `(` at openIndex closes at the very end of the text.
++function closesAtEnd(text, openIndex) {
++  let depth = 0;
++  for (let i = openIndex; i < text.length; i++) {
++    const ch = text[i];
++    if (ch === '"' || ch === "'") { i = skipString(text, i) - 1; if (i < 0) return false; continue; }
++    if (ch === "(") depth++;
++    else if (ch === ")") {
++      depth--;
++      if (depth === 0) return text.slice(i + 1).trim() === "";
++    }
++  }
++  return false;
++}
++
++export function isJsBooleanExpression(text) {
++  text = text.trim();
++  const ops = topLevelOperators(text);
++  if (!ops) return false;
++
++  for (const sep of ["||", "&&"]) {
++    const found = ops.find((o) => o.op === sep);
++    if (found) {
++      return isJsBooleanExpression(text.slice(0, found.at)) &&
++        isJsBooleanExpression(text.slice(found.at + found.len));
++    }
++  }
++
++  if (ops.some((o) => o.op === "?")) return false;
++  if (ops.some((o) => COMPARISONS.has(o.op) || o.op === "instanceof" || o.op === "in")) return true;
++  if (ops.length > 0 && ops[0].op === "!" && ops[0].at === 0) return true;
++
++  if (text.trimEnd().endsWith(")")) {
++    for (const o of ops) {
++      if (o.op === "." && o.name === "test") {
++        const open = text.slice(o.at + o.len + 1).indexOf("(");
++        if (open >= 0 && closesAtEnd(text, o.at + o.len + 1 + open)) return true;
++      }
++    }
++  }
++
++  return false;
++}
+diff --git a/lib/opal/compiler/nodes/begin.mjs b/lib/opal/compiler/nodes/begin.mjs
+new file mode 100644
+index 000000000..ae97fe99a
+--- /dev/null
++++ b/lib/opal/compiler/nodes/begin.mjs
+@@ -0,0 +1,159 @@
++// Statement sequences. Port of BeginNode from lib/opal/nodes/definitions.rb.
++//
++// The parser gem used a bare node for single-statement bodies and
++// s(:begin, ...) for multiple statements, parentheses and `#{...}`; in
++// Prism these are StatementsNode, ParenthesesNode, EmbeddedStatementsNode
++// and BeginNode (begin/end without rescue or ensure).
++import { Base, statementsOf } from "./base.mjs";
++
++// IfNode joins While/Until/OpalJsReturn: a bare or modifier `if` compiles to
++// a JavaScript if statement, no comma operand; it reaches a value begin
++// through `ensure` bodies, and under the `coverage` option when a hit turns
++// a single-statement body into a list.
++const COMPLEX_CHILDREN = new Set(["WhileNode", "UntilNode", "IfNode", "OpalJsReturn"]);
++
++// A backtick JS block splices verbatim, so it has no expression form a
++// begin's value paths could inline: several lines are several statements
++// (this reads the source span, not xstringIsSingleLine - that answers true
++// for a multiline block that contains a `return`, yet corelib/comparable's
++// normalize splice still splices all of its statement lines), and one line
++// can open a JavaScript *statement* (corelib/array's inspect guard:
++// `if (pushed) inspect_stack.pop()`). Such a child takes the IIFE path that
++// closes itself, and as the last child it also skips the `returns` wrap
++// (returnedChildren). A single-line expression body (the common `foo.bar()`)
++// stays a simple comma operand.
++// (Backticks that mean a Ruby send - Kernel#` - stay expression children;
++// see isSimpleChildren's javascript flag.)
++const isSplicedJavascriptBlock = (node, compiler) => {
++  if (node.type !== "XStringNode" && node.type !== "InterpolatedXStringNode") return false;
++  if (compiler.lineAt(node.location.start) !== compiler.lineAt(node.location.end)) return true;
++  const part = node.type === "XStringNode" ? node : node.parts[0];
++  return part?.type === "XStringNode" && JS_STATEMENT_START.test(part.content ?? part.unescaped ?? "");
++};
++
++// JavaScript keywords that open a statement: spliced into an expression
++// position (a comma chain, a `return` prefix) they are syntax errors. An
++// expression body (even `x = 1`, or a leading `return` that
++// compileSingleLine keeps/parenthesizes) is fine.
++const JS_STATEMENT_START = /^\s*(?:(?:if|for|while|do|try|switch|const|let|class|function)\b|var(?!\s*[\w$]+\s*[=,;]))/;
++
++export class BeginNode extends Base {
++  static {
++    this.handle("OpalBegin");
++  }
++
++  get children() {
++    return this.node.body;
++  }
++
++  compile() {
++    const children = this.children;
++    if (children.length === 0) return this.push("nil");
++
++    if (this.isStmt()) {
++      this.compileChildren(children, this.level);
++    } else if (this.isSimpleChildren()) {
++      this.compileInlineChildren(children, this.level);
++      if (children.length > 1) this.wrap("(", ")");
++    } else if (children.length === 1) {
++      this.compileInlineChildren(this.returnedChildren(), this.level);
++    } else {
++      this.inClosure(undefined, () => {
++        this.compileChildren(this.returnedChildren(), this.level);
++      });
++
++      if (this.scope.parent && this.scope.parent.awaitEncountered) {
++        this.wrap("(await (async function() {", "})())");
++      } else {
++        this.wrap("(function() {", "})()");
++      }
++    }
++  }
++
++  returnedChildren() {
++    if (!this.returnedChildrenValue) {
++      const children = this.children;
++      if (children.length === 0) {
++        this.returnedChildrenValue = [this.s("NilNode")];
++      } else {
++        // A spliced x-string tail gets no `returns` wrap: its JavaScript has
++        // no expression form - a multiline one ignores `returning` and
++        // splices as its statement lines, and compileSingleLine would
++        // prepend `return` to a single-line statement body; both are
++        // syntax errors as an operand. Such a begin closes itself through
++        // the IIFE path (isSimpleChildren), and the block's own trailing
++        // `return`, when it has one, still reaches the caller through it.
++        const last = children[children.length - 1];
++        const splicedTail = this.compiler.isBacktickJavascript !== false && isSplicedJavascriptBlock(last, this.compiler);
++        if (splicedTail) {
++          this.returnedChildrenValue = children;
++        } else {
++          let tail = this.compiler.returns(last);
++          // A while/until tail of a multi-child value begin (the IIFE path)
++          // closes over its own break values: compiled as an expression it
++          // is `(function () { while ... }; return nil; })()`, and
++          // returns() leaves it unchanged, so the begin must return it or
++          // the break value dies with that closure. As the single child the
++          // begin *is* the operand and the closure carries the value.
++          if (children.length > 1 && (tail.type === "WhileNode" || tail.type === "UntilNode")) {
++            tail = this.s("OpalJsReturn", { value: tail });
++          }
++          this.returnedChildrenValue = [...children.slice(0, -1), tail];
++        }
++      }
++    }
++    return this.returnedChildrenValue;
++  }
++
++  compileChildren(children, level) {
++    for (const child of children) {
++      this.line(this.process(child, level), this.fragment(";", { loc: false }));
++    }
++  }
++
++  isSimpleChildren() {
++    // A multi-line x-string is only a statement sequence when the backticks
++    // mean JavaScript; as a Ruby send (`Kernel#`) it stays an expression.
++    const javascript = this.compiler.isBacktickJavascript !== false;
++    return !this.children.some((child) => COMPLEX_CHILDREN.has(child.type) ||
++      (javascript && isSplicedJavascriptBlock(child, this.compiler)));
++  }
++
++  compileInlineChildren(children, level) {
++    const processed = children.map((child) => this.process(child, level)).filter((f) => !isEmpty(f));
++    processed.forEach((child, idx) => {
++      if (idx !== 0) this.push(this.fragment(", ", { loc: false }));
++      this.push(child);
++    });
++  }
++}
++
++// A StatementsNode with a single statement is that statement; with more it
++// is a begin.
++export class StatementsNode extends BeginNode {
++  static {
++    this.handle("StatementsNode");
++  }
++
++  compileToFragments() {
++    if (this.node.body.length === 1) return this.process(this.node.body[0], this.level);
++    return super.compileToFragments();
++  }
++}
++
++// (a; b) and begin; a; b; end
++export class ParenthesesNode extends BeginNode {
++  static {
++    this.handle("ParenthesesNode", "EmbeddedStatementsNode");
++  }
++
++  get children() {
++    if (this.type === "EmbeddedStatementsNode") return statementsOf(this.node.statements);
++    return statementsOf(this.node.body);
++  }
++}
++
++// An empty array of fragments (e.g. a declaration that generates no code).
++function isEmpty(fragments) {
++  return Array.isArray(fragments) && fragments.length === 0;
++}
+diff --git a/lib/opal/compiler/nodes/call.mjs b/lib/opal/compiler/nodes/call.mjs
+new file mode 100644
+index 000000000..e52e53fc9
+--- /dev/null
++++ b/lib/opal/compiler/nodes/call.mjs
+@@ -0,0 +1,603 @@
++// Method calls. Port of the former Ruby lib/opal/nodes/call.rb and
++// lib/opal/nodes/arglist.rb.
++//
++// A Prism CallNode carries the receiver, the method name, the positional
++// arguments (ArgumentsNode) and the block (BlockNode, or BlockArgumentNode
++// for `&blk`). Keyword arguments arrive as a KeywordHashNode, which is
++// compiled like a hash, as the Ruby compiler did.
++import { Base, callArguments } from "./base.mjs";
++import { SEND } from "../closure.mjs";
++
++// Operators that get optimized by compiler
++const OPERATORS = { "+": "plus", "-": "minus", "*": "times", "/": "divide", "<": "lt", "<=": "le", ">": "gt", ">=": "ge" };
++
++export const SPECIALS = new Map();
++
++// Registers a special handler for calls of `name`. The handler runs as a
++// method of the call node and receives the default compilation as a
++// function; handlers registered later wrap earlier ones.
++export function addSpecial(name, handler) {
++  if (!SPECIALS.has(name)) SPECIALS.set(name, []);
++  SPECIALS.get(name).push(handler);
++}
++
++// The argument nodes of a call as the Ruby compiler saw them: anonymous
++// splats and `...` expand to the forwarding temps.
++export function expandArguments(node) {
++  const out = [];
++  for (let arg of callArguments(node)) {
++    // `**nil` passes no keywords (Ruby 3.4)
++    if (arg.type === "KeywordHashNode") {
++      arg = withoutNilKwsplat(arg);
++      // A literal `**{}` splats nothing (CRuby counts it as no arguments)
++      if (arg.elements.length === 1 && arg.elements[0].type === "AssocSplatNode" &&
++          arg.elements[0].value?.type === "HashNode" && arg.elements[0].value.elements.length === 0) continue;
++      if (arg.elements.length === 0) continue;
++      // Mark the keyword form so a `**nil` def or block can tell `m(a: 1)`
++      // from the positional `m({a: 1})` (the Hash factory flags the result)
++      arg = { ...arg, kwmarked: true };
++    }
++    switch (arg.type) {
++      case "SplatNode":
++        out.push(arg.expression ? arg : { ...arg, expression: { type: "OpalLvar", name: "$fwd_rest", location: arg.location } });
++        break;
++      case "ForwardingArgumentsNode":
++        out.push({ type: "SplatNode", location: arg.location, expression: { type: "OpalLvar", name: "$fwd_rest", location: arg.location } });
++        break;
++      default:
++        out.push(arg);
++    }
++  }
++  return out;
++}
++
++export const isNilKwsplat = (e) => e.type === "AssocSplatNode" && e.value?.type === "NilNode";
++
++// A hash without its `**nil` elements.
++export function withoutNilKwsplat(hash) {
++  if (!hash.elements.some(isNilKwsplat)) return hash;
++  return { ...hash, elements: hash.elements.filter((e) => !isNilKwsplat(e)) };
++}
++
++// The block of a call: a BlockNode, a BlockArgumentNode, or the implied
++// `&$fwd_block` of `...`.
++export function callBlock(node) {
++  if (node.block) {
++    if (node.block.type === "BlockArgumentNode" && !node.block.expression) {
++      return { ...node.block, expression: { type: "OpalLvar", name: "$fwd_block", location: node.block.location } };
++    }
++    return node.block;
++  }
++  const args = callArguments(node);
++  const last = args[args.length - 1];
++  if (last && last.type === "ForwardingArgumentsNode") {
++    return { type: "BlockArgumentNode", location: last.location, expression: { type: "OpalLvar", name: "$fwd_block", location: last.location } };
++  }
++  return null;
++}
++
++export class CallNode extends Base {
++  static {
++    this.handle("CallNode", "OpalCall");
++  }
++
++  constructor(node, level, compiler) {
++    super(node, level, compiler);
++    this.recvr = node.receiver;
++    this.meth = node.name;
++    this.iter = callBlock(node);
++    this.arglist = expandArguments(node);
++  }
++
++  compile() {
++    // handle some methods specially
++    // some special methods need to skip compilation, so we pass the default as a block
++    // (plain calls take the direct path, which keeps the JS stack shallow
++    // for long call chains)
++    if (SPECIALS.has(this.meth)) {
++      this.handleSpecial(() => this.compileCall());
++    } else {
++      this.compileCall();
++    }
++  }
++
++  compileCall() {
++    this.compiler.recordMethodCall(this.meth);
++
++    if (this.isCsend() || this.callIsWriterThatNeedsHandling()) {
++      this.withWrapper(() => this.compileCallBody());
++    } else {
++      this.compileCallBody();
++    }
++  }
++
++  compileCallBody() {
++    if (this.usingEval()) {
++      // if trying to access an lvar in eval or irb mode
++      this.compileEvalVar();
++    } else if (this.usingIrb()) {
++      // if trying to access an lvar in irb mode
++      this.compileIrbVar();
++    } else {
++      this.defaultCompile();
++    }
++  }
++
++  iterHasBreak() {
++    return !!(this.iter && this.iter.hasBreak);
++  }
++
++  // Opal has a runtime helper 'Opal.send_method_name' that assigns
++  // provided block to a '$$p' property of the method body
++  // and invokes a method using 'apply'.
++  //
++  // We have to compile a method call using this 'Opal.send_method_name' when a method:
++  // 1. takes a splat
++  // 2. takes a block
++  //
++  // Arguments that contain splat must be handled in a different way.
++  //
++  // When a method takes a block we have to calculate all arguments
++  // **before** assigning '$$p' property (that stores a passed block)
++  // to a method body. This is some kind of protection from method calls
++  // like 'a(a {}) { 1 }'.
++  invokeUsingSend() {
++    return !!(this.iter || this.isSplat() || this.callIsWriterThatNeedsHandling());
++  }
++
++  invokeUsingRefinement() {
++    return this.scope.scope.hasRefinements();
++  }
++
++  // Is it a conditional send, ie. `foo&.bar`?
++  isCsend() {
++    return !!(this.node.flags && this.node.flags.includes("safe_navigation"));
++  }
++
++  defaultCompile() {
++    const autoAwait = this.isAutoAwait();
++    if (autoAwait) {
++      this.push("(await ");
++      this.scope.awaitEncountered = true;
++    }
++
++    if (this.iterHasBreak()) this.pushClosure(SEND);
++    if (this.invokeUsingRefinement()) {
++      this.compileUsingRefinedSend();
++    } else if (this.invokeUsingSend()) {
++      this.compileUsingSend();
++    } else {
++      this.compileSimpleCallChain();
++    }
++    if (this.iterHasBreak()) this.popClosure();
++
++    if (autoAwait) this.push(")");
++  }
++
++  // Compiles method call using `Opal.send`
++  //
++  //   a.b(c, &block)
++  //   Opal.send(a, 'b', [c], block)
++  compileUsingSend() {
++    this.helper("send");
++
++    if (this.compiler.isDce) this.push(this.dceUse(this.meth));
++
++    this.push("$send(");
++    this.compileReceiver();
++    this.compileMethodName();
++    this.compileArguments();
++    this.compileBlockPass();
++    this.push(")");
++  }
++
++  // Compiles method call using `Opal.refined_send`
++  //
++  //   a.b(c, &block)
++  //   Opal.refined_send(a, 'b', [c], block, [[Opal.MyRefinements]])
++  compileUsingRefinedSend() {
++    this.helper("refined_send");
++
++    if (this.compiler.isDce) this.push(this.dceUse(this.meth));
++
++    this.push("$refined_send(");
++    this.compileRefinements();
++    this.compileReceiver();
++    this.compileMethodName();
++    this.compileArguments();
++    this.compileBlockPass();
++    this.push(")");
++  }
++
++  compileReceiver() {
++    this.push(this.conditionalRecvr || this.recv(this.receiverNode()));
++  }
++
++  compileMethodName() {
++    this.push(`, '${this.meth}'`);
++  }
++
++  compileArguments(skipComma = false) {
++    if (!skipComma) this.push(", ");
++
++    if (this.withWriterTemp) {
++      this.push(this.withWriterTemp);
++    } else if (this.isSplat()) {
++      this.push(this.expr(this.arglistNode()));
++    } else if (this.arglist.length === 0) {
++      this.push("[]");
++    } else {
++      this.push("[", this.expr(this.arglistNode()), "]");
++    }
++  }
++
++  compileBlockPass() {
++    if (this.iter) this.push(", ", this.expr(this.iter));
++  }
++
++  compileRefinements() {
++    const refinements = this.scope.collectRefinementsTemps().map((i) => this.s("OpalJsTmp", { value: i }));
++    this.push(this.expr(this.s("ArrayNode", { elements: refinements })), ", ");
++  }
++
++  compileSimpleCallChain() {
++    this.push(this.conditionalRecvr || this.compiler.process(this.receiverNode(), "recv"));
++    if (this.compiler.isDce) this.push(this.dceUse(this.meth));
++    this.push(this.methodJsid(), "(", this.expr(this.arglistNode()), ")");
++  }
++
++  isSplat() {
++    return this.arglist.some((a) => a.type === "SplatNode");
++  }
++
++  receiverNode() {
++    return this.recvr || this.s("SelfNode");
++  }
++
++  arglistNode() {
++    return this.s("OpalArglist", { args: this.arglist });
++  }
++
++  methodJsid() {
++    return this.midToJsid(this.meth);
++  }
++
++  // Used to generate the code to use this node as an ivar var reference
++  compileIrbVar() {
++    this.withTemp((tmp) => {
++      const lvar = this.meth;
++      const call = this.s("OpalCall", { receiver: this.s("SelfNode"), name: lvar, arguments: null, block: null });
++      const ref = `(typeof ${lvar} !== 'undefined') ? ${lvar} : `;
++      this.push(`((${tmp} = Opal.irb_vars.${lvar}) == null ? `, ref, this.expr(call), ` : ${tmp})`);
++    });
++  }
++
++  compileEvalVar() {
++    this.push(this.meth);
++  }
++
++  // a variable reference in irb mode in top scope might be a var ref,
++  // or it might be a method call
++  usingIrb() {
++    return this.compiler.isIrb && this.scope.isTop() && this.isVariableLike();
++  }
++
++  usingEval() {
++    // Only a bare, receiver-less call name can be a caller local: Process.pid
++    // must stay a send even when the caller has a local named pid. Any scope
++    // of the eval'd program sees the caller's locals, blocks included - CRuby
++    // closes eval over the caller's frame, and for-loops rewrite their body
++    // into a block whose targets read those locals.
++    return this.compiler.isEval && this.isVariableLike() &&
++      this.compiler.scopeVariables.includes(this.meth);
++  }
++
++  isVariableLike() {
++    return this.arglist.length === 0 && !this.recvr && !this.iter;
++  }
++
++  isAutoAwait() {
++    const awaitedSet = this.compiler.asyncAwait;
++    return !!(awaitedSet && awaitedSet !== true && awaitedSet.test(this.meth));
++  }
++
++  // Handle "special" method calls, e.g. require(). If no special
++  // handler applies the call is compiled by `compileDefault`.
++  handleSpecial(compileDefault) {
++    const specials = SPECIALS.get(this.meth);
++    if (!specials) return compileDefault();
++
++    let current = compileDefault;
++    for (let i = specials.length - 1; i >= 0; i--) {
++      const handler = specials[i];
++      const previous = current;
++      current = () => handler.call(this, previous);
++    }
++    return current();
++  }
++
++  isPushNesting() {
++    const recv = this.recvr;
++    // only receiver and method, and no receiver or receiver is Module
++    return this.arglist.length === 0 && !this.iter &&
++      (!recv || (recv.type === "ConstantReadNode" && recv.name === "Module") ||
++        (recv.type === "ConstantPathNode" && recv.name === "Module"));
++  }
++
++  withWrapper(fn) {
++    if (this.isCsend() && !this.conditionalRecvr) {
++      this.handleConditionalSend(() => this.withWrapper(fn));
++    } else if (this.callIsWriterThatNeedsHandling()) {
++      this.handleWriter(fn);
++    } else {
++      fn();
++    }
++  }
++
++  callIsWriterThatNeedsHandling() {
++    return (this.isExpr() || this.isRecv()) && this.meth.endsWith("=") && (/^\w+=$/.test(this.meth) || this.meth === "[]=");
++  }
++
++  // Handle safe-operator calls: foo&.bar / foo&.bar ||= baz / ...
++  handleConditionalSend(fn) {
++    // temporary variable that stores method receiver
++    const receiverTemp = this.scope.newTemp();
++    this.push(`${receiverTemp} = `, this.expr(this.receiverNode()));
++
++    // execute the node only if the receiver isn't nil
++    this.push(`, (${receiverTemp} === nil || ${receiverTemp} == null) ? nil : `);
++    this.conditionalRecvr = receiverTemp;
++    fn();
++    this.wrap("(", ")");
++  }
++
++  handleWriter(fn) {
++    this.withTemp((temp) => {
++      this.push(`(${temp} = `);
++      this.compileArguments(true);
++      this.push(", ");
++      this.withWriterTemp = temp;
++      fn();
++      this.withWriterTemp = false;
++      this.push(", ");
++      this.push(`${temp}[${temp}.length - 1])`);
++    });
++  }
++}
++
++for (const [operator, name] of Object.entries(OPERATORS)) {
++  addSpecial(operator, function (compileDefault) {
++    if (this.invokeUsingRefinement()) {
++      compileDefault();
++    } else if (this.compiler.isInlineOperators) {
++      this.compiler.recordMethodCall(operator);
++      this.helper(`rb_${name}`);
++      const lhs = this.expr(this.recvr);
++      const rhs = this.expr(this.arglistNode());
++
++      this.push(this.fragment(`$rb_${name}(`));
++      this.push(lhs);
++      this.push(this.fragment(", "));
++      this.push(rhs);
++      this.push(this.fragment(")"));
++    } else {
++      compileDefault();
++    }
++  });
++}
++
++addSpecial("block_given?", function () {
++  this.push(this.compiler.handleBlockGivenCall(this.node));
++});
++
++// Refinements support
++addSpecial("using", function (compileDefault) {
++  if (this.scope.acceptsUsing() && this.arglist.length === 1) {
++    const arg = this.arglist[0];
++    const [prev, curr] = this.scope.refinementsTemp();
++    // Ruby 4.1: a Proc called with refinements (Proc#refined) refuses
++    // `using` in its body - CRuby's "Module#using is not permitted in a
++    // proc with refinements". The refined-proc activation rides the
++    // runtime Opal.refinement_stack, so the guard reads it (an ordinary
++    // block never holds one).
++    let inIter = false;
++    for (let scope = this.scope; scope; scope = scope.parent) {
++      if (scope.scopeType === "iter") { inIter = true; break; }
++    }
++    const guard = inIter
++      ? '(Opal.refinement_stack.length && Opal.$raise(Opal.RuntimeError, ' +
++        '"Module#using is not permitted in a proc with refinements"), '
++      : '(';
++    if (prev) {
++      this.push(`${guard}${curr} = ${prev}.slice(), ${curr}.push(`, this.expr(arg), `), ${this.scope.getSelf()})`);
++    } else {
++      this.push(`${guard}${curr} = [`, this.expr(arg), `], ${this.scope.getSelf()})`);
++    }
++  } else {
++    compileDefault();
++  }
++});
++
++addSpecial("debugger", function () {
++  this.push(this.fragment("debugger"));
++});
++
++// CRuby's Module#const_set and Module#autoload record their call site as
++// the constant's (or the autoload entry's) location, which
++// Module#const_source_location answers: the trailing optional args carry
++// the file temp and line, which the corelib defs accept. Only plain
++// two-positional calls get the stamp - a splat, block-pass or keyword
++// tail keeps the call's shape untouched.
++export function stampConstantSite(node) {
++  if (node.arglist.length === 2 && !node.iter &&
++      !node.arglist.some((a) => a.type === "SplatNode" || a.type === "BlockArgumentNode" ||
++        a.type === "KeywordHashNode" || a.type === "KeywordSplatNode" ||
++        a.type === "ForwardingArgumentsNode")) {
++    node.arglist = [...node.arglist,
++      node.s("OpalJsTmp", { value: node.fileLocVar() }),
++      node.s("OpalJsTmp", { value: String(node.compiler.lineOf(node.node)) })];
++  }
++}
++
++addSpecial("const_set", function (compileDefault) {
++  stampConstantSite(this);
++  compileDefault();
++});
++
++addSpecial("lambda", function (compileDefault) {
++  const block = this.node.block;
++  if (!this.recvr && block && block.type === "BlockArgumentNode" && block.expression) {
++    // CRuby 3.x: lambda(&obj) answers the very proc when the conversion
++    // lands on a lambda, and the literal-block ArgumentError otherwise -
++    // only the compiler can tell a &-conversion from a literal block.
++    // helper() only declares the $lambda_amp binding; the call is spelled.
++    this.helper("lambda_amp");
++    this.push("$lambda_amp(", this.expr(block.expression), ")");
++    return;
++  }
++  this.scope.definesLambda(() => compileDefault());
++});
++
++addSpecial("__await__", function (compileDefault) {
++  if (this.compiler.asyncAwait) {
++    this.push(this.fragment("(await ("));
++    this.push(this.process(this.recvr));
++    this.push(this.fragment("))"));
++    this.scope.awaitEncountered = true;
++  } else {
++    compileDefault();
++  }
++});
++
++// Argument lists: plain arguments are joined with commas; splats turn the
++// list into an array built with concat().
++export class ArglistNode extends Base {
++  static {
++    this.handle("OpalArglist");
++  }
++
++  compile() {
++    let code = [];
++    let work = [];
++
++    for (const current of this.node.args) {
++      const splat = current.type === "SplatNode" || current.type === "OpalYieldSplat";
++      const arg = this.expr(current);
++
++      if (splat) {
++        if (work.length === 0) {
++          if (code.length === 0) {
++            code.push(arg);
++          } else {
++            code.push(this.fragment(".concat("), arg, this.fragment(")"));
++          }
++        } else {
++          if (code.length === 0) {
++            code.push(this.fragment("["), work, this.fragment("]"));
++          } else {
++            code.push(this.fragment(".concat(["), work, this.fragment("])"));
++          }
++          code.push(this.fragment(".concat("), arg, this.fragment(")"));
++        }
++        work = [];
++      } else {
++        if (work.length > 0) work.push(this.fragment(", "));
++        work.push(arg);
++      }
++    }
++
++    if (work.length > 0) {
++      if (code.length === 0) {
++        code = work;
++      } else {
++        code.push(this.fragment(".concat(["), work, this.fragment("])"));
++      }
++    }
++
++    this.push(...code);
++  }
++}
++
++export class SplatNode extends Base {
++  static {
++    this.handle("SplatNode");
++  }
++
++  compile() {
++    const value = this.node.expression;
++    if (value && value.type === "ArrayNode" && value.elements.length === 0) {
++      this.push("[]");
++    } else {
++      // The ruby2_keywords crossing: a flagged trailing Hash is copied and
++      // unflagged as it leaves one call through the splat (Opal.to_a_r2k).
++      this.helper("to_a_r2k");
++      this.push("$to_a_r2k(", this.recv(value), ")");
++    }
++  }
++}
++
++// The *splat of a `yield` crosses no method boundary: the flagged Hash is
++// handed to the block as-is (the block's own kwargs binding decides), so
++// this one keeps the plain Opal.to_a while call sites get $to_a_r2k.
++export class YieldSplatNode extends Base {
++  static {
++    this.handle("OpalYieldSplat");
++  }
++
++  compile() {
++    const value = this.node.expression;
++    if (value && value.type === "ArrayNode" && value.elements.length === 0) {
++      this.push("[]");
++    } else {
++      this.helper("to_a");
++      this.push("$to_a(", this.recv(value), ")");
++    }
++  }
++}
++
++// &blk is compiled as blk.to_proc, validated by Opal.to_proc_check
++export class BlockPassNode extends Base {
++  static {
++    this.handle("BlockArgumentNode");
++  }
++
++  compile() {
++    const value = this.node.expression;
++    // Not a bare blk.to_proc: CRuby validates the conversion, answering
++    // "no implicit conversion of X into Proc" when the object has no
++    // to_proc and "can't convert X into Proc (X#to_proc gives Y)" when it
++    // answers something else. The receiver is held in a temp so it is
++    // evaluated once, and the to_proc send keeps the compiler's normal
++    // dispatch (refinements must reach it).
++    this.helper("to_proc_check");
++    const temp = this.scope.newTemp();
++    const call = this.s("OpalCall", {
++      receiver: this.s("OpalJsTmp", { value: temp }),
++      name: "to_proc",
++      arguments: null,
++      block: null,
++    });
++    this.push("(", temp, " = ", this.expr(value), ", $to_proc_check(", temp, ", ", this.expr(call), "))");
++  }
++}
++
++export class JSTempNode extends Base {
++  static {
++    this.handle("OpalJsTmp");
++  }
++
++  compile() {
++    this.push(String(this.node.value));
++  }
++}
++
++export class JSReturnNode extends Base {
++  static {
++    this.handle("OpalJsReturn");
++  }
++
++  compile() {
++    this.push("return ");
++    this.push(this.expr(this.node.value));
++  }
++}
+diff --git a/lib/opal/compiler/nodes/call_specials.mjs b/lib/opal/compiler/nodes/call_specials.mjs
+new file mode 100644
+index 000000000..295db1545
+--- /dev/null
++++ b/lib/opal/compiler/nodes/call_specials.mjs
+@@ -0,0 +1,505 @@
++// Calls compiled specially. Port of the former Ruby
++// lib/opal/nodes/call/reflection.rb, eval.rb, require.rb and dce.rb.
++import { addSpecial, stampConstantSite } from "./call.mjs";
++import { rubyInspect, inspectStringArray, cleanpath } from "../helpers.mjs";
++
++const isSelfOrNil = (node) => !node || node.type === "SelfNode";
++const isSym = (node) => node.type === "SymbolNode";
++
++function dirname(path) {
++  const slash = path.lastIndexOf("/");
++  if (slash === -1) return ".";
++  return slash === 0 ? "/" : path.slice(0, slash);
++}
++
++// reflection.rb
++
++// CRuby reads these off the running method frame, so Opal keeps one in
++// `Opal.current_method`: reflective defs stamp it (def.mjs), the define_method
++// wrapper stamps it (Module#define_method), and an alias wrapper hands the
++// call-site name over in `Opal.pending_method`. Unset answers nil, which is
++// CRuby's answer outside a method.
++const currentMethodRead = "(Opal.current_method === undefined ? nil : Opal.current_method)";
++
++for (const name of ["__callee__", "__method__"]) {
++  addSpecial(name, function () {
++    if (name === "__method__") {
++      // The lexically enclosing definition answers at compile time when one
++      // encloses here (CRuby's definition-site name: an alias keeps it); the
++      // walk stops at a class/body boundary where no method frame encloses.
++      let scope = this.scope;
++      while (scope && !scope.isDef() && !scope.isClassScope() && !scope.isSclass() && !scope.isTop()) {
++        scope = scope.parent;
++      }
++      if (scope && scope.isDef()) {
++        this.push(this.fragment(rubyInspect(String(scope.mid))));
++        return;
++      }
++    }
++    this.push(this.fragment(currentMethodRead));
++  });
++}
++
++addSpecial("__dir__", function () {
++  // CRuby reads the frame's real file at run time (f_current_dirname +
++  // rb_current_realfilepath), so the expansion happens in Opal.dir_of_file:
++  // a loaded file takes its realpath, an eval program keeps the filename
++  // as given (nil for the marker spellings).
++  this.push(`Opal.dir_of_file(${rubyInspect(this.compiler.file)}, ${this.compiler.isEval ? "false" : "true"})`);
++});
++
++addSpecial("__OPAL_COMPILER_CONFIG__", function () {
++  // the flags the eval bridges must carry into a nested compile: arity_check
++  // (CRuby's shape of the argument errors) and enable_source_location (so a
++  // def inside eval answers source_location like one compiled normally)
++  this.push(this.fragment(`(new Map([['arity_check', ${this.compiler.isArityCheck}], ` +
++    `['enable_source_location', ${this.compiler.isEnableSourceLocation}]]))`));
++});
++
++for (const name of ["nesting", "constants"]) {
++  addSpecial(name, function (compileDefault) {
++    const pushNesting = this.isPushNesting();
++    if (pushNesting) this.push(`(Opal.Module.$$nesting = ${this.scope.getNesting()}, `);
++    compileDefault();
++    if (pushNesting) this.push(")");
++  });
++}
++
++addSpecial("local_variables", function (compileDefault) {
++  if (!isSelfOrNil(this.recvr)) return compileDefault();
++  this.push(inspectStringArray(this.scope.scopeLocals().map(String)));
++});
++
++// eval.rb
++
++addSpecial("eval", function (compileDefault) {
++  // Catch the return throw coming from eval; "orphan" means the chain has no
++  // lambda-style frame, and the eval'd program raises LocalJumpError itself
++  const evalReturn = this.thrower("eval_return");
++
++  if (this.arglist.length !== 1 || !isSelfOrNil(this.recvr)) return compileDefault();
++
++  this.helper("compile");
++
++  this.scope.getNesting();
++  const temp = this.scope.newTemp();
++  // eval: coverage records a file-less eval the way CRuby does: a shape
++  // entry keyed by this call site, its lines uncounted (coverage_eval_opts)
++  const cov = this.scope.newTemp();
++  const covLine = this.compiler.lineOf(this.node) ?? this.compiler.lineNumber;
++  const scopeVariables = inspectStringArray(this.scope.scopeLocals().map(String));
++  this.push(`(${temp} = `, this.expr(this.arglistNode()));
++  this.push(`, ${cov} = Opal.coverage_eval_opts(${temp}, null, null, ` +
++    `${rubyInspect(this.compiler.file)}, ${covLine})`);
++  // the caller's lexical nesting is reachable through the direct JS eval:
++  // CRuby's eval keeps the cref (a class defined in eval lands where the
++  // eval was written, not under self's class)
++  this.scope.getNesting();
++  // CRuby keeps the visibility toggles per frame: eval inherits the caller's
++  // state (a module_function set before it reaches the eval'd def) but a
++  // toggle set inside the eval never escapes to the caller (the module_function
++  // toggle specs pin both directions). Save before, restore after the eval.
++  const self = this.scope.getSelf();
++  const [visP, visM, visR, visRes] = [0, 1, 2, 3].map(() => this.scope.newTemp());
++  this.push(`, ${visP} = ${self}.$$private_toggle, ${visM} = ${self}.$$module_function, ` +
++    `${visR} = ${self}.$$protected_toggle`);
++  this.push(`, typeof Opal.compile === 'function' ? (${visRes} = eval($compile(${cov} ? ${cov}.source : ${temp}`);
++  this.push(", {scope_variables: ", scopeVariables);
++  // CRuby names a file-less eval "(eval at FILE:LINE)" after the call site;
++  // nesting an eval inside one nests the name.
++  this.push(`, arity_check: ${this.compiler.isArityCheck}, file: "(eval at " + `, rubyInspect(this.compiler.file), ` + ":" + ${covLine} + ")", eval: true, ` +
++    `${evalReturn === "orphan" ? "eval_return_orphan: true, " : ""}nesting_inherit: true})) `);
++  this.push(`, (${self}.$$private_toggle = ${visP}, ${self}.$$module_function = ${visM}, ` +
++    `${self}.$$protected_toggle = ${visR}, ${visRes})) : `);
++  this.push(`${this.scope.getSelf()}.$eval(${temp}))`);
++});
++
++// obj.instance_eval(string [, file [, line]]) and mod.module_eval/
++// class_eval(string ...): like eval, the code is compiled at runtime and
++// run with a direct JS eval in this scope, so it sees and assigns the
++// caller's local variables; an inner function makes the receiver its self.
++// Other arguments (and calls this can't see, e.g. through send) go to the
++// methods in corelib.
++for (const name of ["instance_eval", "module_eval", "class_eval"]) {
++  addSpecial(name, function (compileDefault) {
++    const args = this.arglist;
++    if (this.iter || args.length < 1 || args.length > 3 || args.some((a) => a.type === "SplatNode" || a.type === "BlockArgumentNode" || a.type === "KeywordHashNode")) {
++      return compileDefault();
++    }
++
++    this.helper("compile");
++    this.scope.getNesting();
++    const recv = this.scope.newTemp();
++    const temps = args.map(() => this.scope.newTemp());
++    const scopeVariables = inspectStringArray(this.scope.scopeLocals().map(String));
++    const moduleCheck = name === "instance_eval" ? "" : ` && ${recv}.$$is_a_module`;
++
++    this.push(`(${recv} = `, this.recvr ? this.recv(this.recvr) : this.scope.getSelf());
++    args.forEach((arg, i) => this.push(`, ${temps[i]} = `, this.expr(arg)));
++    // The eval: coverage mode measures the string too (opal/runtime/
++    // coverage.js's coverage_eval_opts); off at runtime the compile passes
++    // through unchanged. The key names this call site for a file-less eval.
++    const cov = this.scope.newTemp();
++    const covLine = this.compiler.lineOf(this.node) ?? this.compiler.lineNumber;
++    this.push(`, ${cov} = Opal.coverage_eval_opts(${temps[0]}, ${temps[1] || "null"}, ` +
++      `${temps[2] || "null"}, ${rubyInspect(this.compiler.file)}, ${covLine})`);
++    this.push(`, (typeof Opal.compile === 'function' && ${temps[0]}.$$is_string${moduleCheck}`);
++    if (temps[1]) this.push(` && ${temps[1]}.$$is_string`);
++    // module_eval/class_eval bodies are fresh scopes in CRuby: the enclosing
++    // body's visibility toggles never reach in, and one set inside never
++    // reaches out. instance_eval needs none of this: its defs are singleton
++    // methods, which no toggle marks.
++    const vis = name !== "instance_eval";
++    this.push(`) ? (function(self) { `);
++    if (vis) {
++      this.push(`var $visP = self.$$private_toggle, $visM = self.$$module_function, ` +
++        `$visR = self.$$protected_toggle; ` +
++        `self.$$private_toggle = self.$$module_function = self.$$protected_toggle = false; ` +
++        `try { return eval($compile(${cov} ? ${cov}.source : ${temps[0]}, `);
++    } else {
++      this.push(`return eval($compile(${cov} ? ${cov}.source : ${temps[0]}, `);
++    }
++    this.push(`{scope_variables: ${scopeVariables}`);
++    // like eval, a file-less eval names its code "(eval at FILE:LINE)" after
++    // this call site (CRuby's default location for these forms)
++    const anonFile = `"(eval at " + ${rubyInspect(this.compiler.file)} + ":" + ${covLine} + ")"`;
++    // Only the receiver-less Kernel#eval keeps the caller's nesting: these
++    // forms take the receiver as cref (the compiled program's self-based
++    // rule), which is what the BasicObject#instance_eval constant-lookup
++    // pins read ("looks in the receiver class next").
++    this.push(`, arity_check: ${this.compiler.isArityCheck}, file: ${temps[1] || anonFile}, eval: true, ` +
++      `...(${cov} || {})}))`);
++    if (vis) {
++      this.push(` } finally { ` +
++        `self.$$private_toggle = $visP, self.$$module_function = $visM, ` +
++        `self.$$protected_toggle = $visR; }`);
++    }
++    this.push(` })(${recv}) : `);
++    this.helper("send");
++    this.push(`$send(${recv}, '${name}', [${temps.join(", ")}]))`);
++  });
++}
++
++addSpecial("binding", function (compileDefault) {
++  if (this.recvr) return compileDefault();
++
++  this.scope.getNesting();
++  this.push("Opal.Binding.$new(");
++  this.push("  function($code) {");
++  this.push("    return eval($code);");
++  this.push("  },");
++  this.push("  ", inspectStringArray(this.scope.scopeLocals().map(String)), ",");
++  this.push("  ", this.scope.getSelf(), ",");
++  this.push("  ", this.sourceLocation(), ",");
++  // this scope's own implicit parameters (it/_1.._9): Binding#implicit_parameters
++  // must not see a parent scope's ones, and the merged scopeLocals chain cannot
++  // tell them apart at run time
++  this.push("  ", inspectStringArray(
++    [...this.scope.locals, ...this.scope.args].filter((l) => /^(?:it|_[1-9])$/.test(String(l))).map(String)));
++  // names this scope's (or an enclosing block's) implicit parameters own:
++  // Binding#local_variables must not list them and local_variable_get/
++  // set/defined? reject numbered ones (CRuby keeps them off the local table)
++  this.push(", ", inspectStringArray(this.scope.hiddenLocalsChain().map(String)));
++  // a def whose kwargs carry JavaScript-reserved names (def m(if:)) must
++  // tell the binding's eval bridge which JS slot each Ruby name reads
++  const renames = this.scope.kwargRenamesChain();
++  if (renames) this.push(", ", JSON.stringify(renames));
++  this.push(")");
++});
++
++// require.rb
++
++// Resolves the path of a require from its argument node, as far as it can
++// be known at compile time.
++class DependencyResolver {
++  constructor(compiler, node, missingDynamicRequire = null) {
++    this.compiler = compiler;
++    this.node = node;
++    this.missingDynamicRequire = missingDynamicRequire || compiler.dynamicRequireSeverity;
++  }
++
++  resolve() {
++    return this.handlePart(this.node);
++  }
++
++  handlePart(node, missingDynamicRequire = this.missingDynamicRequire) {
++    if (node) {
++      switch (node.type) {
++        case "StringNode":
++          return node.unescaped;
++        case "OpalStr":
++          return node.value;
++        case "InterpolatedStringNode": {
++          const parts = node.parts.map((i) => this.handlePart(i));
++          return parts.join("");
++        }
++        case "EmbeddedStatementsNode":
++        case "ParenthesesNode": {
++          const holder = node.type === "EmbeddedStatementsNode" ? node.statements : node.body;
++          const stmts = holder && holder.type === "StatementsNode" ? holder.body : [];
++          if (stmts.length === 1) return this.handlePart(stmts[0]);
++          break;
++        }
++        case "CallNode": {
++          const recv = node.receiver;
++          const meth = node.name;
++          const args = node.arguments ? node.arguments.arguments : [];
++          const parts = args.map((s) => this.handlePart(s, "ignore"));
++
++          if (parts.includes(null) || parts.includes(undefined)) return null;
++
++          if (recv && (recv.type === "ConstantReadNode" || recv.type === "ConstantPathNode") && recv.name === "File") {
++            switch (meth) {
++              case "expand_path":
++                return this.expandPath(...parts);
++              case "join":
++                return this.expandPath(parts.join("/"));
++              case "dirname":
++                return this.expandPath(parts[0].split("/").slice(0, -1).join("/"));
++            }
++          } else if (meth === "__dir__") {
++            return dirname(this.compiler.constructor.moduleName(this.compiler.file));
++          }
++          break;
++        }
++      }
++    }
++
++    const line = this.compiler.lineOf(this.node);
++    if (missingDynamicRequire === "error") {
++      this.compiler.error("Cannot handle dynamic require", line);
++    } else if (missingDynamicRequire === "warning") {
++      this.compiler.warning("Cannot handle dynamic require", line);
++    }
++    return null;
++  }
++
++  expandPath(path, base = "") {
++    const out = [];
++    for (const part of `${base}/${path}`.split("/")) {
++      if (part === "") {
++        // we had '//', so ignore
++      } else if (part === "..") {
++        out.pop();
++      } else {
++        out.push(part);
++      }
++    }
++    return out.join("/");
++  }
++}
++
++// The path of a require from its argument node, or null.
++export function resolveRequire(compiler, node, missingDynamicRequire = null) {
++  return new DependencyResolver(compiler, node, missingDynamicRequire).resolve();
++}
++
++addSpecial("require", function (compileDefault) {
++  const str = new DependencyResolver(this.compiler, this.arglist[0]).resolve();
++  if (str != null) this.compiler.trackRequire(str);
++  compileDefault();
++});
++
++addSpecial("require_relative", function () {
++  const arg = this.arglist[0];
++  const file = this.compiler.file;
++  if (arg && arg.type === "StringNode") {
++    this.compiler.trackRequire(cleanpath(arg.unescaped.startsWith("/") ? arg.unescaped : `${dirname(file)}/${arg.unescaped}`));
++  }
++  this.push(this.fragment(`${this.scope.getSelf()}.$require(${rubyInspect(file)}+ '/../' + `));
++  this.push(this.process(this.arglistNode()));
++  this.push(this.fragment(")"));
++});
++
++addSpecial("autoload", function (compileDefault) {
++  const args = this.arglist;
++  if (args.length === 2 && isSym(args[0])) {
++    const str = new DependencyResolver(this.compiler, args[1], "ignore").resolve();
++    if (str == null) {
++      this.compiler.warning(`File for autoload of constant '${args[0].unescaped}' could not be bundled!`);
++    } else {
++      this.compiler.trackRequire(str);
++      this.compiler.autoloads.push(str);
++    }
++  }
++  compileDefault();
++});
++
++addSpecial("require_tree", function (compileDefault) {
++  const [firstArg, ...rest] = this.arglist;
++  if (firstArg && firstArg.type === "StringNode") {
++    const relativePath = firstArg.unescaped;
++    this.compiler.requiredTrees.push(relativePath);
++
++    const fullPath = cleanpath(relativePath.startsWith("/") ? relativePath : `${dirname(this.compiler.file)}/${relativePath}`);
++    this.arglist = [{ ...firstArg, unescaped: fullPath }, ...rest];
++  }
++  compileDefault();
++});
++
++// dce.rb: additional awareness for the dead code eliminator
++
++function dceMatcher(methods) {
++  if (methods.length === 0) return null;
++  if (methods.length === 1) return methods[0];
++  return methods;
++}
++
++function dceSymbolArgumentsMatcher(node, transform = (m) => m) {
++  if (!node.arglist.every(isSym)) return [null, null];
++  const methods = transform(node.arglist.map((c) => c.unescaped));
++  const matcher = dceMatcher(methods);
++  const placeholder = node.isStmt() ? null : JSON.stringify(methods);
++  return [matcher, placeholder];
++}
++
++function dceAttr(transform) {
++  return function (compileDefault) {
++    if (this.compiler.isDce) {
++      const [matcher, placeholder] = dceSymbolArgumentsMatcher(this, transform);
++      if (matcher) this.push(this.dceDefBegin(matcher, { placeholder }));
++      compileDefault();
++      if (matcher) this.push(this.dceDefEnd(matcher));
++    } else {
++      compileDefault();
++    }
++  };
++}
++
++addSpecial("attr_reader", dceAttr());
++addSpecial("attr_writer", dceAttr((ary) => ary.map((i) => `${i}=`)));
++addSpecial("attr_accessor", dceAttr((ary) => ary.flatMap((i) => [i, `${i}=`])));
++
++addSpecial("alias_method", function (compileDefault) {
++  if (this.arglist.every(isSym) && this.arglist.length === 2) {
++    const [newFunc, oldFunc] = this.arglist.map((c) => c.unescaped);
++    const placeholder = this.isStmt() ? null : JSON.stringify(newFunc);
++
++    if (this.compiler.isDce) {
++      this.push(this.dceDefBegin(newFunc, { placeholder }));
++      this.push(this.dceUse(oldFunc));
++      compileDefault();
++      this.push(this.dceDefEnd(newFunc));
++    } else {
++      compileDefault();
++    }
++  } else {
++    compileDefault();
++  }
++});
++
++function dceMakeConstantDefinition(node, compileDefault, name) {
++  if (name != null) {
++    node.push(node.dceDefBegin(name, { placeholder: "false", type: "const" }));
++    compileDefault();
++    node.push(node.dceDefEnd(name, { type: "const" }));
++  } else {
++    compileDefault();
++  }
++}
++
++// In const mode, calls like: `::Rational === string` can be
++// marked as definition.
++// This is to allow stripping of such calls if there's no
++// class to begin with.
++addSpecial("===", function (compileDefault) {
++  const recv = this.recvr;
++  const isConst = recv && (recv.type === "ConstantReadNode" || recv.type === "ConstantPathNode");
++  if (this.compiler.isDce) dceMakeConstantDefinition(this, compileDefault, isConst ? recv.name : null);
++  else compileDefault();
++});
++
++addSpecial("autoload", function (compileDefault) {
++  const first = this.arglist[0];
++  if (this.compiler.isDce) dceMakeConstantDefinition(this, compileDefault, first && isSym(first) ? first.unescaped : null);
++  else compileDefault();
++});
++
++// Registered after the autoload specials above (later registrations run
++// innermost, closest to compileDefault) so the dependency tracker and the
++// DCE still see the plain 2-argument call before the call-site stamp is
++// appended.
++addSpecial("autoload", function (compileDefault) {
++  stampConstantSite(this);
++  compileDefault();
++});
++
++// Ruby 4.1's Module#autoload_relative: CRuby resolves the file argument
++// against rb_current_realfilepath, the REAL path of the calling frame's
++// file. Compiled code has no runtime frame path, so the call site stamps
++// its own file as the trailing positional argument: the Builder/loader's
++// absolute_path when it has one (that is what CRuby's realfilepath
++// answers), otherwise the requirable name (what __FILE__ carries - an
++// eval'd string with an explicit file context gets that string at
++// compile time, exactly CRuby's passing rule). The "(eval" name a
++// file-less string compile carries reads at run time as "no file
++// context" and answers the LoadError CRuby raises for eval. No build
++//-time tracking: the resolved path only exists at run time, and the
++// node loader's rooted fallback reads it from disk.
++addSpecial("autoload_relative", function (compileDefault) {
++  if (this.arglist.length === 2 && !this.node.iter &&
++      !this.arglist.some((a) => a.type === "SplatNode" || a.type === "BlockArgumentNode" ||
++        a.type === "KeywordHashNode" || a.type === "KeywordSplatNode" ||
++        a.type === "ForwardingArgumentsNode")) {
++    const ctx = this.compiler.option("absolute_path") ?? this.compiler.file;
++    this.arglist = [...this.arglist, this.s("OpalJsTmp", { value: rubyInspect(String(ctx ?? "")) })];
++  }
++  compileDefault();
++});
++
++// CRuby's Kernel#autoload/#autoload? (rb_f_autoload) ignore the receiver
++// entirely and run against the cref: the lexical nesting at the call site
++// (the method's defining class inside a def body, Object at the top
++// level) - bare, self-qualified and Kernel-qualified forms alike. The
++// compiler knows the nesting here exactly as it does for a bare constant
++// read. Where the lexical nesting is empty, CRuby's cref is still the one
++// captured at definition time, and Opal's definition slots carry exactly
++// that: a def body's $$owner (the defining module) or a block's $$s (its
++// captured self) - a def inside a Class.new block runs against that block's
++// definee (the "inside a Class.new method body" spec), while instance_eval
++// swaps only self, never a block's or def's captured cref (probed:
++// obj.instance_eval { autoload :X } registers on Object, and a def written
++// in a module body registers on the module, matching rb_f_autoload's
++// "defining class = cref" rule - the "called from included module's method"
++// specs). Other receivers still dispatch at run time: a Module object takes
++// Module#autoload (the receiver-honoring public form), and a non-Module
++// receiver falls to the Kernel bridge's Object redirect.
++function crefAutoloadRecv(node) {
++  if (isSelfOrNil(node.recvr)) return true;
++  const r = node.recvr;
++  if (r.type === "ConstantReadNode") return r.name === "Kernel";
++  // ::Kernel.autoload (toplevel-qualified)
++  return r.type === "ConstantPathNode" && r.name === "Kernel" && r.parent == null;
++}
++
++// Which fallback the empty nesting needs, see above. Inside a def body
++// the definee captured at definition time rides two slots: $$s on the
++// method self (a def written in a block - Class.new captures its definee
++// there), and the enclosing class/module body's self (a def written in a
++// module body, whose body function passes that self). Above a def the
++// search stops at the first non-def scope: a def written directly in a
++// class/module body takes that body, a def written in a block takes the
++// block's captured definee with its runtime class as the fall-back.
++function crefAutoloadFallback(scope) {
++  for (let s = scope; s; s = s.parent) {
++    const t = s.scopeType;
++    if (t === "def") {
++      const self = s.getSelf();
++      const p = s.parent;
++      if (p && (p.scopeType === "class" || p.scopeType === "module")) return p.getSelf();
++      return `(${self}.$$s ?? (${self}.$$is_a_module ? ${self} : ${self}.$class()))`;
++    }
++    if (t === "iter") return `${s.getSelf()}.$$s ?? Opal.Object`;
++    if (t !== "rescue" && t !== "case" && t !== "when") break;
++  }
++  return "Opal.Object";
++}
++
++for (const meth of ["autoload", "autoload?", "autoload_relative"]) {
++  addSpecial(meth, function (compileDefault) {
++    if (!crefAutoloadRecv(this) || this.node.block) return compileDefault();
++    const fallback = crefAutoloadFallback(this.scope);
++    this.scope.getNesting();
++    this.push(`($nesting[0] ?? ${fallback})`, `['$${meth}'](`, this.expr(this.arglistNode()), ")");
++  });
++}
+diff --git a/lib/opal/compiler/nodes/collections.mjs b/lib/opal/compiler/nodes/collections.mjs
+new file mode 100644
+index 000000000..53a64acf6
+--- /dev/null
++++ b/lib/opal/compiler/nodes/collections.mjs
+@@ -0,0 +1,170 @@
++// Array and hash literals. Port of the former Ruby lib/opal/nodes/array.rb and
++// lib/opal/nodes/hash.rb.
++import { Base } from "./base.mjs";
++import { rubyInspect } from "../helpers.mjs";
++import { withoutNilKwsplat } from "./call.mjs";
++import { isPlainStringLiteral } from "./literal.mjs";
++
++export class ArrayNode extends Base {
++  static {
++    this.handle("ArrayNode");
++  }
++
++  compile() {
++    const children = this.node.elements;
++    if (children.length === 0) return this.push("[]");
++
++    let code = [];
++    let work = [];
++
++    for (const child of children) {
++      const splat = child.type === "SplatNode";
++      const part = this.expr(child);
++
++      if (splat) {
++        if (work.length === 0) {
++          if (code.length === 0) {
++            code.push(this.fragment("[].concat("), part, this.fragment(")"));
++          } else {
++            code.push(this.fragment(".concat("), part, this.fragment(")"));
++          }
++        } else {
++          if (code.length === 0) {
++            code.push(this.fragment("["), work, this.fragment("]"));
++          } else {
++            code.push(this.fragment(".concat(["), work, this.fragment("])"));
++          }
++          code.push(this.fragment(".concat("), part, this.fragment(")"));
++        }
++        work = [];
++      } else {
++        if (work.length > 0) work.push(this.fragment(", "));
++        work.push(part);
++      }
++    }
++
++    if (work.length > 0) {
++      const join = [this.fragment("["), work, this.fragment("]")];
++      if (code.length === 0) {
++        code = join;
++      } else {
++        code.push([this.fragment(".concat("), join, this.fragment(")")]);
++      }
++    }
++
++    this.push(code);
++  }
++}
++
++const SIMPLE_KEY_TYPES = new Set(["SymbolNode", "IntegerNode"]);
++
++// Hash literals and keyword arguments (KeywordHashNode). Elements are
++// AssocNode (key => value) and AssocSplatNode (**hash).
++export class HashNode extends Base {
++  static {
++    this.handle("HashNode", "KeywordHashNode", "OpalHash");
++  }
++
++  get elements() {
++    return withoutNilKwsplat(this.node).elements;
++  }
++
++  compile() {
++    if (this.elements.some((e) => e.type === "AssocSplatNode")) {
++      this.compileMerge();
++      // A keyword-form argument with kwsplats: flag the merged result.
++      if (this.node.kwmarked) {
++        this.helper("mark_kwargs");
++        this.wrap("$mark_kwargs(", ")");
++      }
++    } else {
++      this.compileHash();
++    }
++  }
++
++  // Compiles hashes containing kwsplats inside.
++  // hash like { **{ nested: 1 }, a: 1, **{ nested: 2} }
++  // should be compiled to
++  // { nested: 1}.merge(a: 1).merge(nested: 2)
++  // Each kwsplat overrides previosly defined keys
++  // Hash k/v pairs override previously defined kwsplat values
++  compileMerge() {
++    const result = [];
++    let seq = [];
++
++    for (const child of this.elements) {
++      if (child.type === "AssocSplatNode") {
++        if (seq.length > 0) result.push(this.expr(this.s("OpalHash", { elements: seq })));
++        result.push(this.expr(child));
++        seq = [];
++      } else {
++        seq.push(child);
++      }
++    }
++    if (seq.length > 0) result.push(this.expr(this.s("OpalHash", { elements: seq })));
++
++    result.forEach((fragment, idx) => {
++      if (idx === 0) this.push(fragment);
++      else this.push(".$merge(", fragment, ")");
++    });
++  }
++
++  // Compiles a hash without kwsplats
++  // with simple or complex keys.
++  compileHash() {
++    const elements = this.elements;
++    elements.forEach((pair, idx) => {
++      const { key, value } = pair;
++      if (idx !== 0) this.push(", ");
++      if (key.type === "SymbolNode" || isPlainStringLiteral(this.compiler, key)) {
++        this.push(rubyInspect(key.unescaped), ", ", this.expr(value));
++      } else {
++        this.push(this.expr(key), ", ", this.expr(value));
++      }
++    });
++
++    if (elements.length === 0) {
++      this.push("(new Map())");
++    } else if (elements.every((pair) => SIMPLE_KEY_TYPES.has(pair.key.type) || isPlainStringLiteral(this.compiler, pair.key))) {
++      if (this.node.kwmarked) {
++        this.helper("hash_new_kw");
++        this.wrap("$hash_new_kw(", ")");
++      } else {
++        this.helper("hash_new");
++        this.wrap("$hash_new(", ")");
++      }
++    } else {
++      if (this.node.kwmarked) {
++        this.helper("hash_new2_kw");
++        this.wrap("$hash_new2_kw(", ")");
++      } else {
++        this.helper("hash_new2");
++        this.wrap("$hash_new2(", ")");
++      }
++    }
++  }
++}
++
++// **hash
++export class KwSplatNode extends Base {
++  static {
++    this.handle("AssocSplatNode");
++  }
++
++  compile() {
++    const value = this.node.value || this.s("OpalLvar", { name: "$fwd_kwrest" });
++    this.helper("kwsplat");
++    this.push("$kwsplat(", this.expr(value), ")");
++  }
++}
++
++// The value of a shorthand hash pair, e.g. `x` in `{x:}`.
++export class ImplicitNode extends Base {
++  static {
++    this.handle("ImplicitNode");
++  }
++
++  compileToFragments() {
++    return this.process(this.node.value, this.level);
++  }
++}
+diff --git a/lib/opal/compiler/nodes/constants.mjs b/lib/opal/compiler/nodes/constants.mjs
+new file mode 100644
+index 000000000..53796911c
+--- /dev/null
++++ b/lib/opal/compiler/nodes/constants.mjs
+@@ -0,0 +1,102 @@
++// Constants. Port of the former Ruby lib/opal/nodes/constants.rb.
++//
++// In Prism a bare constant is a ConstantReadNode, `A::B` a ConstantPathNode
++// with a parent and `::B` a ConstantPathNode without one (s(:cbase)).
++import { Base } from "./base.mjs";
++
++const OPTIMIZED_ACCESS_CONSTS = new Set(["BasicObject", "Object", "Module", "Class", "Kernel", "NilClass"]);
++
++export class ConstNode extends Base {
++  static {
++    this.handle("ConstantReadNode", "ConstantPathNode");
++  }
++
++  get name() {
++    return this.node.name;
++  }
++
++  // null for a bare constant, "cbase" for ::Const, or the parent node.
++  get constScope() {
++    if (this.type === "ConstantReadNode") return null;
++    return this.node.parent || "cbase";
++  }
++
++  compile() {
++    const { name, constScope } = this;
++    if (this.compiler.isDce) this.push(this.dceUse(name, { type: "const" }));
++
++    if (this.isMagicalDataConst()) {
++      this.push("$__END__");
++    } else if (constScope === "cbase" && OPTIMIZED_ACCESS_CONSTS.has(name)) {
++      // For a certain case of calls like `::Opal.coerce_to?` we can
++      // optimize the calls. We can be sure they are defined from the
++      // beginning.
++      this.helper(name);
++      this.push(`$${name}`);
++    } else if (constScope === "cbase" && name === "Opal") {
++      this.push("Opal");
++    } else if (constScope === "cbase") {
++      this.push(`${this.topScope.absoluteConst()}('${name}')`);
++    } else if (constScope) {
++      this.push(`${this.topScope.absoluteConst()}(`, this.recv(constScope), `, '${name}')`);
++    } else {
++      this.push(`${this.scope.relativeAccess()}('${name}')`);
++    }
++  }
++
++  // Ruby has a magical const DATA
++  // that should be processed in a different way:
++  // 1. When current file contains __END__ in the end of the file
++  //    DATA const should be resolved to the string located after __END__
++  // 2. When current file doesn't have __END__ section
++  //    DATA const should be resolved to a regular ::DATA constant
++  isMagicalDataConst() {
++    return this.constScope === null && this.name === "DATA" && this.compiler.eofContent != null;
++  }
++}
++
++export class ConstAssignNode extends Base {
++  static {
++    this.handle("ConstantWriteNode", "ConstantPathWriteNode");
++  }
++
++  compile() {
++    const node = this.node;
++    let name;
++    let base = null;
++    if (this.type === "ConstantWriteNode") {
++      name = node.name;
++    } else {
++      name = node.target.name;
++      base = node.target.parent || this.cbaseFragment(node.target);
++    }
++    const value = node.value;
++    const chained = value.type === "ConstantWriteNode" || value.type === "ConstantPathWriteNode";
++
++    this.helper("const_set");
++
++    // Constant definitions like: Separator = SEPARATOR = "/"
++    // can be unwittingly removed.
++    if (!chained && this.compiler.isDce) this.push(this.dceDefBegin(name, { type: "const" }));
++    // The file temp and line the runtime registry keeps for CRuby's
++    // "previous definition of X was here" TypeError line
++    const loc = `, ${this.fileLocVar()}, ${this.compiler.lineOf(node)}`;
++    if (base) {
++      this.push("$const_set(", base.type ? this.expr(base) : base, `, '${name}', `, this.expr(value), loc, ")");
++    } else {
++      this.push(`$const_set(${this.scope.getNesting()}[0], '${name}', `, this.expr(value), loc, ")");
++    }
++    if (!chained && this.compiler.isDce) this.push(this.dceDefEnd(name, { type: "const" }));
++  }
++}
++
++// A constant write under a `# shareable_constant_value:` magic comment
++export class ShareableConstantNode extends Base {
++  static {
++    this.handle("ShareableConstantNode");
++  }
++
++  compileToFragments() {
++    return this.process(this.node.write, this.level);
++  }
++}
+diff --git a/lib/opal/compiler/nodes/coverage.mjs b/lib/opal/compiler/nodes/coverage.mjs
+new file mode 100644
+index 000000000..73d90df8d
+--- /dev/null
++++ b/lib/opal/compiler/nodes/coverage.mjs
+@@ -0,0 +1,22 @@
++// Emits the per-line counter hits injected by transforms/coverage.mjs (the
++// `coverage` compiler option). $cov$ is the file's hit-count array, a scope
++// temp of the file function (nodes/top.mjs), and the registry is
++// opal/runtime/coverage.js.
++//
++// CRuby reports one line event per move to a new line - `x = 1; y = 2` is a
++// single count, `while i < 2; i += 1; end` another - but the tracking is per
++// frame: a method body, a block call and a class body count their first
++// line again. $pl$ (nodes/scope.mjs) is this frame's last counted line, so
++// the counter only moves when the line does.
++import { Base } from "./base.mjs";
++
++export class CoverageHitNode extends Base {
++  static {
++    this.handle("OpalCoverageHit");
++  }
++
++  compile() {
++    const line = this.node.line;
++    this.push(this.fragment(`$pl$ !== ${line} ? ($cov$[${line}]++, $pl$ = ${line}) : 0`));
++  }
++}

@@ -1,0 +1,4651 @@
+# opal-integration gems/ruby-gems-port - part 7 of 8
+# apply with: git apply --index <patch>
+
+diff --git a/stdlib/rubygems/uninstaller.rb b/stdlib/rubygems/uninstaller.rb
+new file mode 100644
+index 000000000..0469e9e48
+--- /dev/null
++++ b/stdlib/rubygems/uninstaller.rb
+@@ -0,0 +1,425 @@
++# frozen_string_literal: true
++
++#--
++# Copyright 2006 by Chad Fowler, Rich Kilmer, Jim Weirich and others.
++# All rights reserved.
++# See LICENSE.txt for permissions.
++#++
++
++require "fileutils"
++require_relative "../rubygems"
++require_relative "dependency_list"
++require_relative "user_interaction"
++
++##
++# An Uninstaller.
++#
++# The uninstaller fires pre and post uninstall hooks.  Hooks can be added
++# either through a rubygems_plugin.rb file in an installed gem or via a
++# rubygems/defaults/#{RUBY_ENGINE}.rb or rubygems/defaults/operating_system.rb
++# file.  See Gem.pre_uninstall and Gem.post_uninstall for details.
++#
++# Opal: it removes no plugin wrappers (plugins are out of scope, GEMS.md §1)
++# and no rdoc, and the default-gem paths of upstream stay inert because Opal
++# has no default gems.
++
++class Gem::Uninstaller
++  include Gem::UserInteraction
++
++  ##
++  # The directory a gem's executables will be installed into
++
++  attr_reader :bin_dir
++
++  ##
++  # The gem repository the gem will be uninstalled from
++
++  attr_reader :gem_home
++
++  ##
++  # The Gem::Specification for the gem being uninstalled, only set during
++  # #uninstall_gem
++
++  attr_reader :spec
++
++  ##
++  # Constructs an uninstaller that will uninstall gem named +gem+.
++  # +options+ is a Hash with the following keys:
++  #
++  # :version:: Version requirement for the gem to uninstall. If not specified,
++  #            uses Gem::Requirement.default.
++  # :install_dir:: The directory where the gem is installed. If not specified,
++  #                uses Gem.dir.
++  # :executables:: Whether executables should be removed without confirmation or not. If nil, asks the user explicitly.
++  # :all:: If more than one version matches the requirement, whether to forcefully remove all matching versions or ask the user to select specific matching versions that should be removed.
++  # :ignore:: Ignore broken dependency checks when uninstalling.
++  # :bin_dir:: Directory containing executables to remove. If not specified,
++  #            uses Gem.bindir.
++  # :format_executable:: In order to find executables to be removed, format executable names using Gem::Installer.exec_format.
++  # :abort_on_dependent:: Directly abort uninstallation if dependencies would be broken, rather than asking the user for confirmation.
++  # :check_dev:: When checking if uninstalling gem would leave broken dependencies around, also consider development dependencies.
++  # :force:: Set both :all and :ignore to true for forced uninstallation.
++  # :user_install:: Uninstall from user gem directory instead of system directory.
++
++  def initialize(gem, options = {})
++    @gem                = gem
++    @version            = options[:version] || Gem::Requirement.default
++    @install_dir        = options[:install_dir]
++    gem_home            = @install_dir || Gem.dir
++    @gem_home           = File.exist?(gem_home) ? File.realpath(gem_home) : gem_home
++    @user_dir           = File.exist?(Gem.user_dir) ? File.realpath(Gem.user_dir) : Gem.user_dir
++    @force_executables  = options[:executables]
++    @force_all          = options[:all]
++    @force_ignore       = options[:ignore]
++    @bin_dir            = options[:bin_dir]
++    @format_executable  = options[:format_executable]
++    @abort_on_dependent = options[:abort_on_dependent]
++    @check_dev = options[:check_dev]
++
++    if options[:force]
++      @force_all = true
++      @force_ignore = true
++    end
++
++    # only add user directory if install_dir is not set
++    @user_install = false
++    @user_install = options[:user_install] unless @install_dir
++
++    # Optimization: populated during #uninstall
++    @default_specs_matching_uninstall_params = []
++  end
++
++  ##
++  # Performs the uninstall of the gem.  This removes the spec, the Gem
++  # directory, and the cached .gem file.
++
++  def uninstall
++    dependency = Gem::Dependency.new @gem, @version
++
++    list = []
++
++    specification_record.stubs.each do |spec|
++      next unless dependency.matches_spec? spec
++
++      list << spec
++    end
++
++    if list.empty?
++      raise Gem::InstallError, "gem #{@gem.inspect} is not installed"
++    end
++
++    default_specs, list = list.partition(&:default_gem?)
++    warn_cannot_uninstall_default_gems(default_specs - list)
++    @default_specs_matching_uninstall_params = default_specs.map(&:to_spec)
++
++    list, other_repo_specs = list.partition do |spec|
++      @gem_home == spec.base_dir ||
++        (@user_install && spec.base_dir == @user_dir)
++    end
++
++    list.sort!
++
++    if list.empty?
++      return unless other_repo_specs.any?
++
++      other_repos = other_repo_specs.map(&:base_dir).uniq
++
++      message = ["#{@gem} is not installed in GEM_HOME, try:"]
++      message.concat other_repos.map {|repo|
++        "\tgem uninstall -i #{repo} #{@gem}"
++      }
++
++      raise Gem::InstallError, message.join("\n")
++    elsif @force_all
++      remove_all list
++
++    elsif list.size > 1
++      gem_names = list.map(&:full_name_with_location)
++      gem_names << "All versions"
++
++      say
++      _, index = choose_from_list "Select gem to uninstall:", gem_names
++
++      if index == list.size
++        remove_all list
++      elsif index && index >= 0 && index < list.size
++        uninstall_gem list[index]
++      else
++        say "Error: must enter a number [1-#{list.size + 1}]"
++      end
++    else
++      uninstall_gem list.first
++    end
++  end
++
++  ##
++  # Uninstalls gem +spec+
++
++  def uninstall_gem(stub)
++    spec = stub.to_spec
++
++    @spec = spec
++
++    unless dependencies_ok? spec
++      if abort_on_dependent? || !ask_if_ok(spec)
++        raise Gem::DependencyRemovalException,
++          "Uninstallation aborted due to dependent gem(s)"
++      end
++    end
++
++    Gem.pre_uninstall_hooks.each do |hook|
++      hook.call self
++    end
++
++    remove_executables @spec
++    remove @spec
++
++    specification_record.remove_spec(stub)
++
++    Gem.post_uninstall_hooks.each do |hook|
++      hook.call self
++    end
++
++    @spec = nil
++  end
++
++  ##
++  # Removes installed executables and batch files (windows only) for +spec+.
++
++  def remove_executables(spec)
++    return if spec.executables.empty? || default_spec_matches?(spec)
++
++    executables = spec.executables.clone
++
++    # Leave any executables created by other installed versions
++    # of this gem installed.
++
++    list = Gem::Specification.find_all do |s|
++      s.name == spec.name && s.version != spec.version
++    end
++
++    list.each do |s|
++      s.executables.each do |exe_name|
++        executables.delete exe_name
++      end
++    end
++
++    return if executables.empty?
++
++    executables = executables.map {|exec| formatted_program_filename exec }
++
++    remove = if @force_executables.nil?
++      ask_yes_no("Remove executables:\n" \
++                 "\t#{executables.join ", "}\n\n" \
++                 "in addition to the gem?",
++        true)
++    else
++      @force_executables
++    end
++
++    if remove
++      bin_dir = @bin_dir || Gem.bindir(spec.base_dir)
++
++      raise Gem::FilePermissionError, bin_dir unless File.writable? bin_dir
++
++      executables.each do |exe_name|
++        say "Removing #{exe_name}"
++
++        exe_file = File.join bin_dir, exe_name
++
++        safe_delete { FileUtils.rm exe_file }
++        safe_delete { FileUtils.rm "#{exe_file}.bat" }
++      end
++    else
++      say "Executables and scripts will remain installed."
++    end
++  end
++
++  ##
++  # Removes all gems in +list+.
++  #
++  # NOTE: removes uninstalled gems from +list+.
++
++  def remove_all(list)
++    list.each {|spec| uninstall_gem spec }
++  end
++
++  ##
++  # spec:: the spec of the gem to be uninstalled
++
++  def remove(spec)
++    unless path_ok?(@gem_home, spec) ||
++           (@user_install && path_ok?(@user_dir, spec))
++      e = Gem::GemNotInHomeException.new \
++        "Gem '#{spec.full_name}' is not installed in directory #{@gem_home}"
++      e.spec = spec
++
++      raise e
++    end
++
++    raise Gem::FilePermissionError, spec.base_dir unless
++      File.writable?(spec.base_dir)
++
++    full_gem_path = spec.full_gem_path
++    exclusions = []
++
++    if default_spec_matches?(spec) && spec.executables.any?
++      exclusions = spec.executables.map {|exe| File.join(spec.bin_dir, exe) }
++      exclusions << File.dirname(exclusions.last) until exclusions.last == full_gem_path
++    end
++
++    safe_delete { rm_r full_gem_path, exclusions: exclusions }
++    safe_delete { FileUtils.rm_r spec.extension_dir }
++    safe_delete { FileUtils.rm_f spec.build_info_file }
++    safe_delete { FileUtils.rm_f File.join(spec.build_info_dir, "#{spec.full_name}.mkmf.log") }
++    safe_delete { FileUtils.rm_f File.join(spec.build_info_dir, "#{spec.full_name}.gem_make.out") }
++
++    old_platform_name = spec.original_name
++
++    gem = spec.cache_file
++    gem = File.join(spec.cache_dir, "#{old_platform_name}.gem") unless
++      File.exist? gem
++
++    safe_delete { FileUtils.rm_r gem }
++
++    gemspec = spec.spec_file
++
++    unless File.exist? gemspec
++      gemspec = File.join(File.dirname(gemspec), "#{old_platform_name}.gemspec")
++    end
++
++    safe_delete { FileUtils.rm_r gemspec }
++    announce_deletion_of(spec)
++  end
++
++  ##
++  # Is +spec+ in +gem_dir+?
++
++  def path_ok?(gem_dir, spec)
++    full_path     = File.join gem_dir, "gems", spec.full_name
++    original_path = File.join gem_dir, "gems", spec.original_name
++
++    full_path == spec.full_gem_path || original_path == spec.full_gem_path
++  end
++
++  ##
++  # Returns true if it is OK to remove +spec+ or this is a forced
++  # uninstallation.
++
++  def dependencies_ok?(spec) # :nodoc:
++    return true if @force_ignore
++
++    deplist = Gem::DependencyList.from_specs
++    deplist.ok_to_remove?(spec.full_name, @check_dev)
++  end
++
++  ##
++  # Should the uninstallation abort if a dependency will go unsatisfied?
++  #
++  # See ::new.
++
++  def abort_on_dependent? # :nodoc:
++    @abort_on_dependent
++  end
++
++  ##
++  # Asks if it is OK to remove +spec+.  Returns true if it is OK.
++
++  def ask_if_ok(spec) # :nodoc:
++    msg = [""]
++    msg << "You have requested to uninstall the gem:"
++    msg << "\t#{spec.full_name}"
++    msg << ""
++
++    siblings = Gem::Specification.select do |s|
++      s.name == spec.name && s.full_name != spec.full_name
++    end
++
++    spec.dependent_gems(@check_dev).each do |dep_spec, dep, _satlist|
++      unless siblings.any? {|s| s.satisfies_requirement? dep }
++        msg << "#{dep_spec.name}-#{dep_spec.version} depends on #{dep}"
++      end
++    end
++
++    msg << "If you remove this gem, these dependencies will not be met."
++    msg << "Continue with Uninstall?"
++    ask_yes_no(msg.join("\n"), false)
++  end
++
++  ##
++  # Returns the formatted version of the executable +filename+
++
++  def formatted_program_filename(filename) # :nodoc:
++    # TODO perhaps the installer should leave a small manifest
++    # of what it did for us to find rather than trying to recreate
++    # it again.
++    if @format_executable
++      require_relative "installer"
++      Gem::Installer.exec_format % File.basename(filename)
++    else
++      filename
++    end
++  end
++
++  def safe_delete(&block)
++    block.call
++  rescue Errno::ENOENT
++    nil
++  rescue Errno::EPERM
++    e = Gem::UninstallError.new
++    e.spec = @spec
++
++    raise e
++  end
++
++  private
++
++  # Opal: upstream walks a FileUtils::Entry_, which this fileutils has not;
++  # without exclusions - the only case being a default gem, and Opal has none
++  # - it is the same rm_rf.
++  def rm_r(path, exclusions:)
++    return FileUtils.rm_rf(path) if exclusions.empty?
++
++    Dir.children(path).each do |entry|
++      child = File.join(path, entry)
++      if File.directory?(child) && !File.symlink?(child)
++        rm_r child, exclusions: exclusions
++      else
++        FileUtils.rm_f child unless exclusions.include? child
++      end
++    end
++    FileUtils.rmdir path unless exclusions.include? path
++  end
++
++  def specification_record
++    @specification_record ||= @install_dir ? Gem::SpecificationRecord.from_path(@install_dir) : Gem::Specification.specification_record
++  end
++
++  def announce_deletion_of(spec)
++    name = spec.full_name
++    say "Successfully uninstalled #{name}"
++    if default_spec_matches?(spec)
++      say(
++        "There was both a regular copy and a default copy of #{name}. The " \
++          "regular copy was successfully uninstalled, but the default copy " \
++          "was left around because default gems can't be removed."
++      )
++    end
++  end
++
++  # @return true if the specs of any default gems are `==` to the given `spec`.
++  def default_spec_matches?(spec)
++    !default_specs_that_match(spec).empty?
++  end
++
++  # @return [Array] specs of default gems that are `==` to the given `spec`.
++  def default_specs_that_match(spec)
++    @default_specs_matching_uninstall_params.select {|default_spec| spec == default_spec }
++  end
++
++  def warn_cannot_uninstall_default_gems(specs)
++    specs.each do |spec|
++      say "Gem #{spec.full_name} cannot be uninstalled because it is a default gem"
++    end
++  end
++end
+diff --git a/stdlib/rubygems/uri.rb b/stdlib/rubygems/uri.rb
+new file mode 100644
+index 000000000..0973fc459
+--- /dev/null
++++ b/stdlib/rubygems/uri.rb
+@@ -0,0 +1,173 @@
++# frozen_string_literal: true
++
++# The Uri handles rubygems source URIs.
++#
++# Opal: upstream parses with its own vendored copy of the uri library and
++# calls it Gem::URI; here the same library lives in stdlib/uri.rb and keeps
++# its upstream name, URI (see the note there). The RFC 2396 parser, which
++# upstream only uses to escape a source URI that failed to parse, is not
++# ported, so the RFC 3986 escape does that job: for the source URIs RubyGems
++# reads - a scheme, a host and a path, sometimes with a space or a brace -
++# both escape the same characters.
++
++require "uri"
++
++# Opal: upstream vendors the uri library under the name Gem::URI, and that
++# vendored copy brings the constructor Gem::URI(uri) the compact index client
++# and Gem::Resolver::APISet call. Here the library is stdlib/uri.rb and keeps
++# its upstream name (see the note above), so the name and the constructor get
++# defined to point at it, the way the vendored copy does.
++module Gem
++  URI = ::URI
++
++  ##
++  # Returns a URI object derived from the given +uri+, which may be a URI
++  # string or an existing URI object:
++  #
++  #   uri = Gem::URI('http://github.com/ruby/ruby')
++  #   #=> #<URI::HTTP http://github.com/ruby/ruby>
++  #   # Returns the given URI.
++  #   Gem::URI(uri)
++  #   #=> #<URI::HTTP http://github.com/ruby/ruby>
++
++  def URI(uri)
++    if uri.is_a?(::URI::Generic)
++      uri
++    elsif uri = String.try_convert(uri)
++      ::URI.parse(uri)
++    else
++      raise ArgumentError,
++        "bad argument (expected URI object or URI string)"
++    end
++  end
++  module_function :URI
++end
++
++class Gem::Uri
++  ##
++  # Parses and redacts uri
++
++  def self.redact(uri)
++    new(uri).redacted
++  end
++
++  ##
++  # Parses uri, raising if it's invalid
++
++  def self.parse!(uri)
++    raise URI::InvalidURIError unless uri
++
++    return uri unless uri.is_a?(String)
++
++    # Always escape URI's to deal with potential spaces and such
++    # It should also be considered that source_uri may already be
++    # a valid URI with escaped characters. e.g. "{DESede}" is encoded
++    # as "%7BDESede%7D". If this is escaped again the percentage
++    # symbols will be escaped.
++    begin
++      URI.parse(uri)
++    rescue URI::InvalidURIError
++      URI.parse(escape(uri))
++    end
++  end
++
++  # Opal: upstream hands the string to its vendored uri's RFC 2396 parser,
++  # whose #escape encodes whatever its pattern calls unsafe. This port carries
++  # the RFC 3986 parser only (see the header of stdlib/uri.rb), so URI::Util
++  # escapes what RFC 3986 refuses: for the source URIs RubyGems reads - a
++  # scheme, a host, a path, a space or a brace now and then - the answer is
++  # the same.
++  def self.escape(uri)
++    URI::Util.escape uri
++  end
++
++  ##
++  # Parses uri, returning the original uri if it's invalid
++
++  def self.parse(uri)
++    parse!(uri)
++  rescue URI::InvalidURIError
++    uri
++  end
++
++  def initialize(source_uri)
++    @parsed_uri = parse(source_uri)
++  end
++
++  def redacted
++    return self unless valid_uri?
++
++    if token? || oauth_basic?
++      with_redacted_user
++    elsif password?
++      with_redacted_password
++    else
++      self
++    end
++  end
++
++  def to_s
++    @parsed_uri.to_s
++  end
++
++  def redact_credentials_from(text)
++    return text unless valid_uri? && password? && text.include?(to_s)
++
++    text.sub(password, "REDACTED")
++  end
++
++  def method_missing(method_name, *args, &blk)
++    if @parsed_uri.respond_to?(method_name)
++      @parsed_uri.send(method_name, *args, &blk)
++    else
++      super
++    end
++  end
++
++  def respond_to_missing?(method_name, include_private = false)
++    @parsed_uri.respond_to?(method_name, include_private) || super
++  end
++
++  protected
++
++  # Add a protected reader for the cloned instance to access the original object's parsed uri
++  attr_reader :parsed_uri
++
++  private
++
++  def parse!(uri)
++    self.class.parse!(uri)
++  end
++
++  def parse(uri)
++    self.class.parse(uri)
++  end
++
++  def with_redacted_user
++    clone.tap {|uri| uri.user = "REDACTED" }
++  end
++
++  def with_redacted_password
++    clone.tap {|uri| uri.password = "REDACTED" }
++  end
++
++  def valid_uri?
++    !@parsed_uri.is_a?(String)
++  end
++
++  def password?
++    !password.nil? && !password.empty?
++  end
++
++  def oauth_basic?
++    password == "x-oauth-basic"
++  end
++
++  def token?
++    !user.nil? && !password?
++  end
++
++  def initialize_copy(original)
++    @parsed_uri = original.parsed_uri.clone
++  end
++end
+diff --git a/stdlib/rubygems/uri_formatter.rb b/stdlib/rubygems/uri_formatter.rb
+new file mode 100644
+index 000000000..d7fc5deb3
+--- /dev/null
++++ b/stdlib/rubygems/uri_formatter.rb
+@@ -0,0 +1,55 @@
++# frozen_string_literal: true
++
++##
++# The UriFormatter handles URIs from user-input and escaping.
++#
++#   uf = Gem::UriFormatter.new 'example.com'
++#
++#   p uf.normalize #=> 'http://example.com'
++#
++# Opal: upstream requires cgi/escape and cgi/util, the two pieces the standard
++# library splits CGI over; here that is one require of stdlib/cgi.rb, which
++# pulls cgi/util in. Its CGI.escape and CGI.unescape are Ruby's
++# form-urlencoded pair (the fix that let the two ruby/spec examples for them
++# come out of the filter list), so the basic-auth credentials #unescape hands
++# to Gem::RemoteFetcher#request are the ones the URI carries.
++
++class Gem::UriFormatter
++  ##
++  # The URI to be formatted.
++
++  attr_reader :uri
++
++  ##
++  # Creates a new URI formatter for +uri+.
++
++  def initialize(uri)
++    require "cgi"
++    require "cgi/util" unless defined?(CGI::Util)
++
++    @uri = uri
++  end
++
++  ##
++  # Escapes the #uri for use as a CGI parameter
++
++  def escape
++    return unless @uri
++    CGI.escape @uri
++  end
++
++  ##
++  # Normalize the URI by adding "http://" if it is missing.
++
++  def normalize
++    /^(https?|ftp|file):/i.match?(@uri) ? @uri : "http://#{@uri}"
++  end
++
++  ##
++  # Unescapes the #uri which came from a CGI parameter
++
++  def unescape
++    return unless @uri
++    CGI.unescape @uri
++  end
++end
+diff --git a/stdlib/rubygems/user_interaction.rb b/stdlib/rubygems/user_interaction.rb
+new file mode 100644
+index 000000000..ca0c14563
+--- /dev/null
++++ b/stdlib/rubygems/user_interaction.rb
+@@ -0,0 +1,640 @@
++# frozen_string_literal: true
++
++#--
++# Copyright 2006 by Chad Fowler, Rich Kilmer, Jim Weirich and others.
++# All rights reserved.
++# See LICENSE.txt for permissions.
++#++
++
++require_relative "text"
++
++##
++# Module that defines the default UserInteraction.  Any class including this
++# module will have access to the +ui+ method that returns the default UI.
++
++module Gem::DefaultUserInteraction
++  include Gem::Text
++
++  ##
++  # The default UI is a class variable of the singleton class for this
++  # module.
++
++  @ui = nil
++
++  ##
++  # Return the default UI.
++
++  def self.ui
++    @ui ||= Gem::ConsoleUI.new
++  end
++
++  ##
++  # Set the default UI.  If the default UI is never explicitly set, a simple
++  # console based UserInteraction will be used automatically.
++
++  def self.ui=(new_ui)
++    @ui = new_ui
++  end
++
++  ##
++  # Use +new_ui+ for the duration of +block+.
++
++  def self.use_ui(new_ui)
++    old_ui = @ui
++    @ui = new_ui
++    yield
++  ensure
++    @ui = old_ui
++  end
++
++  ##
++  # See DefaultUserInteraction::ui
++
++  def ui
++    Gem::DefaultUserInteraction.ui
++  end
++
++  ##
++  # See DefaultUserInteraction::ui=
++
++  def ui=(new_ui)
++    Gem::DefaultUserInteraction.ui = new_ui
++  end
++
++  ##
++  # See DefaultUserInteraction::use_ui
++
++  def use_ui(new_ui, &block)
++    Gem::DefaultUserInteraction.use_ui(new_ui, &block)
++  end
++end
++
++##
++# UserInteraction allows RubyGems to interact with the user through standard
++# methods that can be replaced with more-specific UI methods for different
++# displays.
++#
++# Since UserInteraction dispatches to a concrete UI class you may need to
++# reference other classes for specific behavior such as Gem::ConsoleUI or
++# Gem::SilentUI.
++#
++# Example:
++#
++#   class X
++#     include Gem::UserInteraction
++#
++#     def get_answer
++#       n = ask("What is the meaning of life?")
++#     end
++#   end
++
++module Gem::UserInteraction
++  include Gem::DefaultUserInteraction
++
++  ##
++  # Displays an alert +statement+.  Asks a +question+ if given.
++
++  def alert(statement, question = nil)
++    ui.alert statement, question
++  end
++
++  ##
++  # Displays an error +statement+ to the error output location.  Asks a
++  # +question+ if given.
++
++  def alert_error(statement, question = nil)
++    ui.alert_error statement, question
++  end
++
++  ##
++  # Displays a warning +statement+ to the warning output location.  Asks a
++  # +question+ if given.
++
++  def alert_warning(statement, question = nil)
++    ui.alert_warning statement, question
++  end
++
++  ##
++  # Asks a +question+ and returns the answer.
++
++  def ask(question)
++    ui.ask question
++  end
++
++  ##
++  # Asks for a password with a +prompt+
++
++  def ask_for_password(prompt)
++    ui.ask_for_password prompt
++  end
++
++  ##
++  # Asks a yes or no +question+.  Returns true for yes, false for no.
++
++  def ask_yes_no(question, default = nil)
++    ui.ask_yes_no question, default
++  end
++
++  ##
++  # Asks the user to answer +question+ with an answer from the given +list+.
++
++  def choose_from_list(question, list)
++    ui.choose_from_list question, list
++  end
++
++  ##
++  # Displays the given +statement+ on the standard output (or equivalent).
++
++  def say(statement = "")
++    ui.say statement
++  end
++
++  ##
++  # Terminates the RubyGems process with the given +exit_code+
++
++  def terminate_interaction(exit_code = 0)
++    ui.terminate_interaction exit_code
++  end
++
++  ##
++  # Calls +say+ with +msg+ or the results of the block if really_verbose
++  # is true.
++
++  def verbose(msg = nil)
++    say(clean_text(msg || yield)) if Gem.configuration.really_verbose
++  end
++end
++
++##
++# Gem::StreamUI implements a simple stream based user interface.
++
++class Gem::StreamUI
++  ##
++  # The input stream
++
++  attr_reader :ins
++
++  ##
++  # The output stream
++
++  attr_reader :outs
++
++  ##
++  # The error stream
++
++  attr_reader :errs
++
++  ##
++  # Creates a new StreamUI wrapping +in_stream+ for user input, +out_stream+
++  # for standard output, +err_stream+ for error output.  If +usetty+ is true
++  # then special operations (like asking for passwords) will use the TTY
++  # commands to disable character echo.
++
++  def initialize(in_stream, out_stream, err_stream = $stderr, usetty = true)
++    @ins = in_stream
++    @outs = out_stream
++    @errs = err_stream
++    @usetty = usetty
++  end
++
++  ##
++  # Returns true if TTY methods should be used on this StreamUI.
++
++  def tty?
++    @usetty && @ins.tty?
++  end
++
++  ##
++  # Prints a formatted backtrace to the errors stream if backtraces are
++  # enabled.
++
++  def backtrace(exception)
++    return unless Gem.configuration.backtrace
++
++    @errs.puts "\t#{exception.backtrace.join "\n\t"}"
++  end
++
++  ##
++  # Choose from a list of options.  +question+ is a prompt displayed above
++  # the list.  +list+ is a list of option strings.  Returns the pair
++  # [option_name, option_index].
++
++  def choose_from_list(question, list)
++    @outs.puts question
++
++    list.each_with_index do |item, index|
++      @outs.puts " #{index + 1}. #{item}"
++    end
++
++    @outs.print "> "
++    @outs.flush
++
++    result = @ins.gets
++
++    return nil, nil unless result
++
++    result = result.strip.to_i - 1
++    return nil, nil unless (0...list.size) === result
++    [list[result], result]
++  end
++
++  ##
++  # Ask a question.  Returns a true for yes, false for no.  If not connected
++  # to a tty, raises an exception if default is nil, otherwise returns
++  # default.
++
++  def ask_yes_no(question, default = nil)
++    unless tty?
++      if default.nil?
++        raise Gem::OperationNotSupportedError,
++              "Not connected to a tty and no default specified"
++      else
++        return default
++      end
++    end
++
++    default_answer = case default
++                     when nil
++                       "yn"
++                     when true
++                       "Yn"
++                     else
++                       "yN"
++    end
++
++    result = nil
++
++    while result.nil? do
++      result = case ask "#{question} [#{default_answer}]"
++               when /^y/i then true
++               when /^n/i then false
++               when /^$/  then default
++      end
++    end
++
++    result
++  end
++
++  ##
++  # Ask a question.  Returns an answer if connected to a tty, nil otherwise.
++
++  def ask(question)
++    return nil unless tty?
++
++    @outs.print(question + "  ")
++    @outs.flush
++
++    result = @ins.gets
++    result = result.chomp if result
++    result
++  end
++
++  ##
++  # Ask for a password. Does not echo response to terminal.
++
++  def ask_for_password(question)
++    return nil unless tty?
++
++    @outs.print(question, "  ")
++    @outs.flush
++
++    password = _gets_noecho
++    @outs.puts
++    password = password.chomp if password
++    password
++  end
++
++  def require_io_console
++    @require_io_console ||= begin
++      begin
++        require "io/console"
++      rescue LoadError
++      end
++      true
++    end
++  end
++
++  def _gets_noecho
++    require_io_console
++    @ins.noecho { @ins.gets }
++  end
++
++  ##
++  # Display a statement.
++
++  def say(statement = "")
++    @outs.puts statement
++  end
++
++  ##
++  # Display an informational alert.  Will ask +question+ if it is not nil.
++
++  def alert(statement, question = nil)
++    @outs.puts "INFO:  #{statement}"
++    ask(question) if question
++  end
++
++  ##
++  # Display a warning on stderr.  Will ask +question+ if it is not nil.
++
++  def alert_warning(statement, question = nil)
++    @errs.puts "WARNING:  #{statement}"
++    ask(question) if question
++  end
++
++  ##
++  # Display an error message in a location expected to get error messages.
++  # Will ask +question+ if it is not nil.
++
++  def alert_error(statement, question = nil)
++    @errs.puts "ERROR:  #{statement}"
++    ask(question) if question
++  end
++
++  ##
++  # Terminate the application with exit code +status+, running any exit
++  # handlers that might have been defined.
++
++  def terminate_interaction(status = 0)
++    close
++    raise Gem::SystemExitException, status
++  end
++
++  def close
++  end
++
++  ##
++  # Return a progress reporter object chosen from the current verbosity.
++
++  def progress_reporter(*args)
++    case Gem.configuration.verbose
++    when nil, false
++      SilentProgressReporter.new(@outs, *args)
++    when true
++      SimpleProgressReporter.new(@outs, *args)
++    else
++      VerboseProgressReporter.new(@outs, *args)
++    end
++  end
++
++  ##
++  # An absolutely silent progress reporter.
++
++  class SilentProgressReporter
++    ##
++    # The count of items is never updated for the silent progress reporter.
++
++    attr_reader :count
++
++    ##
++    # Creates a silent progress reporter that ignores all input arguments.
++
++    def initialize(out_stream, size, initial_message, terminal_message = nil)
++    end
++
++    ##
++    # Does not print +message+ when updated as this object has taken a vow of
++    # silence.
++
++    def updated(message)
++    end
++
++    ##
++    # Does not print anything when complete as this object has taken a vow of
++    # silence.
++
++    def done
++    end
++  end
++
++  ##
++  # A basic dotted progress reporter.
++
++  class SimpleProgressReporter
++    include Gem::DefaultUserInteraction
++
++    ##
++    # The number of progress items counted so far.
++
++    attr_reader :count
++
++    ##
++    # Creates a new progress reporter that will write to +out_stream+ for
++    # +size+ items.  Shows the given +initial_message+ when progress starts
++    # and the +terminal_message+ when it is complete.
++
++    def initialize(out_stream, size, initial_message, terminal_message = "complete")
++      @out = out_stream
++      @total = size
++      @count = 0
++      @terminal_message = terminal_message
++
++      @out.puts initial_message
++    end
++
++    ##
++    # Prints out a dot and ignores +message+.
++
++    def updated(message)
++      @count += 1
++      @out.print "."
++      @out.flush
++    end
++
++    ##
++    # Prints out the terminal message.
++
++    def done
++      @out.puts "\n#{@terminal_message}"
++    end
++  end
++
++  ##
++  # A progress reporter that prints out messages about the current progress.
++
++  class VerboseProgressReporter
++    include Gem::DefaultUserInteraction
++
++    ##
++    # The number of progress items counted so far.
++
++    attr_reader :count
++
++    ##
++    # Creates a new progress reporter that will write to +out_stream+ for
++    # +size+ items.  Shows the given +initial_message+ when progress starts
++    # and the +terminal_message+ when it is complete.
++
++    def initialize(out_stream, size, initial_message, terminal_message = "complete")
++      @out = out_stream
++      @total = size
++      @count = 0
++      @terminal_message = terminal_message
++
++      @out.puts initial_message
++    end
++
++    ##
++    # Prints out the position relative to the total and the +message+.
++
++    def updated(message)
++      @count += 1
++      @out.puts "#{@count}/#{@total}: #{message}"
++    end
++
++    ##
++    # Prints out the terminal message.
++
++    def done
++      @out.puts @terminal_message
++    end
++  end
++
++  ##
++  # Return a download reporter object chosen from the current verbosity
++
++  def download_reporter(*args)
++    if [nil, false].include?(Gem.configuration.verbose) || !@outs.tty?
++      SilentDownloadReporter.new(@outs, *args)
++    else
++      ThreadedDownloadReporter.new(@outs, *args)
++    end
++  end
++
++  ##
++  # An absolutely silent download reporter.
++
++  class SilentDownloadReporter
++    ##
++    # The silent download reporter ignores all arguments
++
++    def initialize(out_stream, *args)
++    end
++
++    ##
++    # The silent download reporter does not display +filename+ or care about
++    # +filesize+ because it is silent.
++
++    def fetch(filename, filesize)
++    end
++
++    ##
++    # Nothing can update the silent download reporter.
++
++    def update(current)
++    end
++
++    ##
++    # The silent download reporter won't tell you when the download is done.
++    # Because it is silent.
++
++    def done
++    end
++  end
++
++  ##
++  # A download reporter. Upstream wraps its output in a lock because several
++  # downloads run at once; Opal has one thread, so the lock is gone (D13).
++
++  class ThreadedDownloadReporter
++
++    ##
++    # The current file name being displayed
++
++    attr_reader :file_name
++
++    ##
++    # Creates a new threaded download reporter that will display on
++    # +out_stream+.  The other arguments are ignored.
++
++    def initialize(out_stream, *args)
++      @file_name = nil
++      @out = out_stream
++    end
++
++    ##
++    # Tells the download reporter that the +file_name+ is being fetched.
++    # The other arguments are ignored.
++
++    def fetch(file_name, *args)
++      if @file_name.nil?
++        @file_name = file_name
++        @out.puts "Fetching #{@file_name}"
++      end
++    end
++
++    ##
++    # Updates the threaded download reporter for the given number of +bytes+.
++
++    def update(bytes)
++      # Do nothing.
++    end
++
++    ##
++    # Indicates the download is complete.
++
++    def done
++      # Do nothing.
++    end
++
++  end
++end
++
++##
++# Subclass of StreamUI that instantiates the user interaction using $stdin,
++# $stdout, and $stderr.
++
++class Gem::ConsoleUI < Gem::StreamUI
++  ##
++  # The Console UI has no arguments as it defaults to reading input from
++  # stdin, output to stdout and warnings or errors to stderr.
++
++  def initialize
++    super $stdin, $stdout, $stderr, true
++  end
++end
++
++##
++# SilentUI is a UI choice that is absolutely silent.
++
++class Gem::SilentUI < Gem::StreamUI
++  ##
++  # The SilentUI has no arguments as it does not use any stream.
++
++  def initialize
++    io = NullIO.new
++    super io, io, io, false
++  end
++
++  def close
++  end
++
++  def download_reporter(*args) # :nodoc:
++    SilentDownloadReporter.new(@outs, *args)
++  end
++
++  def progress_reporter(*args) # :nodoc:
++    SilentProgressReporter.new(@outs, *args)
++  end
++
++  ##
++  # An absolutely silent IO.
++
++  class NullIO
++    def puts(*args)
++    end
++
++    def print(*args)
++    end
++
++    def flush
++    end
++
++    def gets(*args)
++    end
++
++    def tty?
++      false
++    end
++  end
++end
+diff --git a/stdlib/rubygems/util.rb b/stdlib/rubygems/util.rb
+new file mode 100644
+index 000000000..cf2305304
+--- /dev/null
++++ b/stdlib/rubygems/util.rb
+@@ -0,0 +1,125 @@
++# frozen_string_literal: true
++
++##
++# This module contains various utility methods as module methods.
++
++module Gem::Util
++  ##
++  # Zlib::GzipReader wrapper that unzips +data+.
++
++  def self.gunzip(data)
++    require "zlib"
++    require "stringio"
++    data = StringIO.new(data, "r")
++
++    gzip_reader = begin
++                    Zlib::GzipReader.new(data)
++                  rescue Zlib::GzipFile::Error => e
++                    raise e.class, e.inspect, e.backtrace
++                  end
++
++    unzipped = gzip_reader.read
++    unzipped.force_encoding Encoding::BINARY
++    unzipped
++  end
++
++  ##
++  # Zlib::GzipWriter wrapper that zips +data+.
++
++  def self.gzip(data)
++    require "zlib"
++    require "stringio"
++    zipped = StringIO.new(String.new, "w")
++    zipped.set_encoding Encoding::BINARY
++
++    Zlib::GzipWriter.wrap zipped do |io|
++      io.write data
++    end
++
++    zipped.string
++  end
++
++  ##
++  # A Zlib::Inflate#inflate wrapper
++
++  def self.inflate(data)
++    require "zlib"
++    Zlib::Inflate.inflate data
++  end
++
++  ##
++  # This calls IO.popen and reads the result
++
++  def self.popen(*command)
++    IO.popen command, &:read
++  end
++
++  ##
++  # Enumerates the parents of +directory+.
++
++  def self.traverse_parents(directory, &block)
++    return enum_for __method__, directory unless block_given?
++
++    here = File.expand_path directory
++    loop do
++      begin
++        Dir.chdir here, &block
++      rescue StandardError
++        Errno::EACCES
++      end
++
++      new_here = File.expand_path("..", here)
++      return if new_here == here # toplevel
++      here = new_here
++    end
++  end
++
++  ##
++  # Globs for entries matching +glob+ inside of +base_path+, returning
++  # absolute paths to the matching files and directories. Unlike a plain
++  # Dir.glob with an interpolated path, glob metacharacters in +base_path+
++  # are not treated as part of the pattern. Matched entries are joined to
++  # +base_path+ literally, so an entry starting with `~` is not expanded
++  # into a home directory, and no other normalization is applied to them.
++
++  def self.glob_files_in_dir(glob, base_path)
++    expanded_path = nil
++    Dir.glob(glob, base: base_path).map! do |f|
++      # File.join instead of File.expand_path, so that matched entries
++      # starting with `~` are not expanded into the home directory
++      File.join(expanded_path ||= File.expand_path(base_path), f)
++    end
++  end
++
++  ##
++  # Duplicates +obj+ without Marshal, which cannot resolve Gem:: constants from
++  # the root box under Ruby::Box (RUBY_BOX=1). Hashes and arrays are copied
++  # recursively, anything else with a plain +dup+, so an object's internals stay
++  # shared with the original, as are hash keys. Shared references are not
++  # preserved, and a cyclic +obj+ raises SystemStackError.
++
++  def self.deep_dup(obj) # :nodoc:
++    case obj
++    when Hash then obj.to_h {|k, v| [k, deep_dup(v)] }
++    when Array then obj.map {|e| deep_dup(e) }
++    else
++      begin
++        obj.dup
++      rescue TypeError
++        obj
++      end
++    end
++  end
++
++  ##
++  # Corrects +path+ (usually returned by `Gem::URI.parse().path` on Windows), that
++  # comes with a leading slash.
++
++  def self.correct_for_windows_path(path)
++    if path[0].chr == "/" && path[1].chr.match?(/[a-z]/i) && path[2].chr == ":"
++      path[1..-1]
++    else
++      path
++    end
++  end
++end
+diff --git a/stdlib/rubygems/util/atomic_file_writer.rb b/stdlib/rubygems/util/atomic_file_writer.rb
+new file mode 100644
+index 000000000..02e6813ec
+--- /dev/null
++++ b/stdlib/rubygems/util/atomic_file_writer.rb
+@@ -0,0 +1,109 @@
++# frozen_string_literal: true
++
++# Based on ActiveSupport's AtomicFile implementation
++# Copyright (c) David Heinemeier Hansson
++# https://github.com/rails/rails/blob/main/activesupport/lib/active_support/core_ext/file/atomic.rb
++# Licensed under the MIT License
++
++module Gem
++  class AtomicFileWriter
++    ##
++    # Write to a file atomically. Useful for situations where you don't
++    # want other processes or threads to see half-written files.
++
++    def self.open(file_name)
++      require "securerandom"
++
++      old_stat = begin
++                   File.stat(file_name)
++                 rescue SystemCallError
++                   nil
++                 end
++
++      # Names can't be longer than 255B
++      tmp_suffix = ".tmp.#{SecureRandom.hex}"
++      dirname = File.dirname(file_name)
++      basename = File.basename(file_name)
++      base_slice = byteslice_at_char_boundary(basename, 254 - tmp_suffix.bytesize)
++      tmp_path = File.join(dirname, ".#{base_slice}#{tmp_suffix}")
++
++      # The temporary name is longer than the final one, so on Windows a
++      # writable destination can still map to a path beyond the 260-character
++      # MAX_PATH limit. Trim the random suffix first, keeping at least 8 hex
++      # characters to avoid collisions, then shorten the basename if that is not
++      # enough. Recomputing the basename from the trimmed suffix would just let
++      # it grow back, so trim the already-sliced basename instead.
++      if tmp_path.length >= 260 && Gem.win_platform?
++        overflow = tmp_path.length - 259
++        trim = [tmp_suffix.bytesize - (".tmp.".bytesize + 8), overflow].min
++        tmp_suffix = tmp_suffix.byteslice(0, tmp_suffix.bytesize - trim)
++        overflow -= trim
++        base_slice = byteslice_at_char_boundary(base_slice, [base_slice.bytesize - overflow, 0].max) if overflow > 0
++        tmp_path = File.join(dirname, ".#{base_slice}#{tmp_suffix}")
++      end
++
++      flags = File::RDWR | File::CREAT | File::EXCL | File::BINARY
++      flags |= File::SHARE_DELETE if defined?(File::SHARE_DELETE)
++
++      renamed = false
++      temp_file = File.open(tmp_path, flags)
++
++      begin
++        temp_file.binmode
++        if old_stat
++          # Set correct permissions on new file
++          begin
++            temp_file.chown(old_stat.uid, old_stat.gid)
++            # This operation will affect filesystem ACL's
++            temp_file.chmod(old_stat.mode)
++          rescue Errno::EPERM, Errno::EACCES
++            # Changing file ownership failed, moving on.
++          end
++        end
++
++        return_val = yield temp_file
++
++        # Any data still buffered is handed to the filesystem on close, so a
++        # failing flush must surface while the destination is still intact.
++        # That means closing the temporary file before the rename. Note this
++        # does not fsync, so the write is atomic but not crash durable.
++        temp_file.close
++        File.rename(tmp_path, file_name)
++        renamed = true
++
++        return_val
++      ensure
++        unless renamed
++          begin
++            temp_file.close
++          rescue StandardError
++            nil
++          ensure
++            # The unlink runs from an ensure so that a non-StandardError raised by
++            # the close above, a second Ctrl-C for instance, still reaches it. An
++            # interrupt landing on the unlink itself is not covered.
++            begin
++              File.unlink(tmp_path)
++            rescue StandardError
++              nil
++            end
++          end
++        end
++      end
++    end
++
++    # Returns the longest prefix of string that is at most max_bytesize bytes
++    # and ends on a character boundary. A string that is invalid in its own
++    # encoding would be cut back to its last valid prefix, discarding an
++    # unbounded part of the name, so it is sliced as raw bytes instead and can
++    # still be cut mid-character.
++    #
++    # Opal: String#valid_encoding? is not ported, so a name that is not a
++    # sequence of valid UTF-8 bytes is not cut back either: the byte slice can
++    # end mid-character. A file name read from the disk is always valid here.
++    def self.byteslice_at_char_boundary(string, max_bytesize)
++      string.byteslice(0, max_bytesize)
++    end
++    private_class_method :byteslice_at_char_boundary
++  end
++end
+diff --git a/stdlib/rubygems/util/licenses.rb b/stdlib/rubygems/util/licenses.rb
+new file mode 100644
+index 000000000..78d1b2627
+--- /dev/null
++++ b/stdlib/rubygems/util/licenses.rb
+@@ -0,0 +1,888 @@
++# frozen_string_literal: true
++
++# This is generated by generate_spdx_license_list.rb, any edits to this
++# file will be discarded.
++
++require_relative "../text"
++
++class Gem::Licenses
++  extend Gem::Text
++
++  NONSTANDARD = "Nonstandard"
++  LICENSE_REF = "LicenseRef-.+"
++
++  # Software Package Data Exchange (SPDX) standard open-source software
++  # license identifiers
++  LICENSE_IDENTIFIERS = %w[
++    0BSD
++    3D-Slicer-1.0
++    AAL
++    ADSL
++    AFL-1.1
++    AFL-1.2
++    AFL-2.0
++    AFL-2.1
++    AFL-3.0
++    AGPL-1.0-only
++    AGPL-1.0-or-later
++    AGPL-3.0-only
++    AGPL-3.0-or-later
++    ALGLIB-Documentation
++    AMD-newlib
++    AMDPLPA
++    AML
++    AML-glslang
++    AMPAS
++    ANTLR-PD
++    ANTLR-PD-fallback
++    APAFML
++    APL-1.0
++    APSL-1.0
++    APSL-1.1
++    APSL-1.2
++    APSL-2.0
++    ASWF-Digital-Assets-1.0
++    ASWF-Digital-Assets-1.1
++    Abstyles
++    AdaCore-doc
++    Adobe-2006
++    Adobe-Display-PostScript
++    Adobe-Glyph
++    Adobe-Utopia
++    Advanced-Cryptics-Dictionary
++    Afmparse
++    Aladdin
++    Apache-1.0
++    Apache-1.1
++    Apache-2.0
++    App-s2p
++    Arphic-1999
++    Artistic-1.0
++    Artistic-1.0-Perl
++    Artistic-1.0-cl8
++    Artistic-2.0
++    Artistic-dist
++    Aspell-RU
++    BOLA-1.1
++    BSD-1-Clause
++    BSD-2-Clause
++    BSD-2-Clause-Darwin
++    BSD-2-Clause-Patent
++    BSD-2-Clause-Views
++    BSD-2-Clause-first-lines
++    BSD-2-Clause-pkgconf-disclaimer
++    BSD-3-Clause
++    BSD-3-Clause-Attribution
++    BSD-3-Clause-Clear
++    BSD-3-Clause-HP
++    BSD-3-Clause-LBNL
++    BSD-3-Clause-Modification
++    BSD-3-Clause-No-Military-License
++    BSD-3-Clause-No-Nuclear-License
++    BSD-3-Clause-No-Nuclear-License-2014
++    BSD-3-Clause-No-Nuclear-Warranty
++    BSD-3-Clause-Open-MPI
++    BSD-3-Clause-Sun
++    BSD-3-Clause-Tso
++    BSD-3-Clause-acpica
++    BSD-3-Clause-flex
++    BSD-4-Clause
++    BSD-4-Clause-Shortened
++    BSD-4-Clause-UC
++    BSD-4.3RENO
++    BSD-4.3TAHOE
++    BSD-Advertising-Acknowledgement
++    BSD-Attribution-HPND-disclaimer
++    BSD-Inferno-Nettverk
++    BSD-Mark-Modifications
++    BSD-Protection
++    BSD-Source-Code
++    BSD-Source-beginning-file
++    BSD-Systemics
++    BSD-Systemics-W3Works
++    BSL-1.0
++    BUSL-1.1
++    Baekmuk
++    Bahyph
++    Barr
++    Beerware
++    BitTorrent-1.0
++    BitTorrent-1.1
++    Bitstream-Charter
++    Bitstream-Vera
++    BlueOak-1.0.0
++    Boehm-GC
++    Boehm-GC-without-fee
++    Borceux
++    Brian-Gladman-2-Clause
++    Brian-Gladman-3-Clause
++    Buddy
++    C-UDA-1.0
++    CAL-1.0
++    CAL-1.0-Combined-Work-Exception
++    CAPEC-tou
++    CATOSL-1.1
++    CC-BY-1.0
++    CC-BY-2.0
++    CC-BY-2.5
++    CC-BY-2.5-AU
++    CC-BY-3.0
++    CC-BY-3.0-AT
++    CC-BY-3.0-AU
++    CC-BY-3.0-DE
++    CC-BY-3.0-IGO
++    CC-BY-3.0-NL
++    CC-BY-3.0-US
++    CC-BY-4.0
++    CC-BY-NC-1.0
++    CC-BY-NC-2.0
++    CC-BY-NC-2.5
++    CC-BY-NC-3.0
++    CC-BY-NC-3.0-DE
++    CC-BY-NC-4.0
++    CC-BY-NC-ND-1.0
++    CC-BY-NC-ND-2.0
++    CC-BY-NC-ND-2.5
++    CC-BY-NC-ND-3.0
++    CC-BY-NC-ND-3.0-DE
++    CC-BY-NC-ND-3.0-IGO
++    CC-BY-NC-ND-4.0
++    CC-BY-NC-SA-1.0
++    CC-BY-NC-SA-2.0
++    CC-BY-NC-SA-2.0-DE
++    CC-BY-NC-SA-2.0-FR
++    CC-BY-NC-SA-2.0-UK
++    CC-BY-NC-SA-2.5
++    CC-BY-NC-SA-3.0
++    CC-BY-NC-SA-3.0-DE
++    CC-BY-NC-SA-3.0-IGO
++    CC-BY-NC-SA-4.0
++    CC-BY-ND-1.0
++    CC-BY-ND-2.0
++    CC-BY-ND-2.5
++    CC-BY-ND-3.0
++    CC-BY-ND-3.0-DE
++    CC-BY-ND-4.0
++    CC-BY-SA-1.0
++    CC-BY-SA-2.0
++    CC-BY-SA-2.0-UK
++    CC-BY-SA-2.1-JP
++    CC-BY-SA-2.5
++    CC-BY-SA-3.0
++    CC-BY-SA-3.0-AT
++    CC-BY-SA-3.0-DE
++    CC-BY-SA-3.0-IGO
++    CC-BY-SA-4.0
++    CC-PDDC
++    CC-PDM-1.0
++    CC-SA-1.0
++    CC0-1.0
++    CDDL-1.0
++    CDDL-1.1
++    CDL-1.0
++    CDLA-Permissive-1.0
++    CDLA-Permissive-2.0
++    CDLA-Sharing-1.0
++    CECILL-1.0
++    CECILL-1.1
++    CECILL-2.0
++    CECILL-2.1
++    CECILL-B
++    CECILL-C
++    CERN-OHL-1.1
++    CERN-OHL-1.2
++    CERN-OHL-P-2.0
++    CERN-OHL-S-2.0
++    CERN-OHL-W-2.0
++    CFITSIO
++    CMU-Mach
++    CMU-Mach-nodoc
++    CNRI-Jython
++    CNRI-Python
++    CNRI-Python-GPL-Compatible
++    COIL-1.0
++    CPAL-1.0
++    CPL-1.0
++    CPOL-1.02
++    CUA-OPL-1.0
++    Caldera
++    Caldera-no-preamble
++    Catharon
++    ClArtistic
++    Clips
++    Community-Spec-1.0
++    Condor-1.1
++    Cornell-Lossless-JPEG
++    Cronyx
++    Crossword
++    CryptoSwift
++    CrystalStacker
++    Cube
++    D-FSL-1.0
++    DEC-3-Clause
++    DL-DE-BY-2.0
++    DL-DE-ZERO-2.0
++    DOC
++    DRL-1.0
++    DRL-1.1
++    DSDP
++    DocBook-DTD
++    DocBook-Schema
++    DocBook-Stylesheet
++    DocBook-XML
++    Dotseqn
++    ECL-1.0
++    ECL-2.0
++    EFL-1.0
++    EFL-2.0
++    EPICS
++    EPL-1.0
++    EPL-2.0
++    ESA-PL-permissive-2.4
++    ESA-PL-strong-copyleft-2.4
++    ESA-PL-weak-copyleft-2.4
++    EUDatagrid
++    EUPL-1.0
++    EUPL-1.1
++    EUPL-1.2
++    Elastic-2.0
++    Entessa
++    ErlPL-1.1
++    Eurosym
++    FBM
++    FDK-AAC
++    FSFAP
++    FSFAP-no-warranty-disclaimer
++    FSFUL
++    FSFULLR
++    FSFULLRSD
++    FSFULLRWD
++    FSL-1.1-ALv2
++    FSL-1.1-MIT
++    FTL
++    Fair
++    Ferguson-Twofish
++    Frameworx-1.0
++    FreeBSD-DOC
++    FreeImage
++    Furuseth
++    GCR-docs
++    GD
++    GFDL-1.1-invariants-only
++    GFDL-1.1-invariants-or-later
++    GFDL-1.1-no-invariants-only
++    GFDL-1.1-no-invariants-or-later
++    GFDL-1.1-only
++    GFDL-1.1-or-later
++    GFDL-1.2-invariants-only
++    GFDL-1.2-invariants-or-later
++    GFDL-1.2-no-invariants-only
++    GFDL-1.2-no-invariants-or-later
++    GFDL-1.2-only
++    GFDL-1.2-or-later
++    GFDL-1.3-invariants-only
++    GFDL-1.3-invariants-or-later
++    GFDL-1.3-no-invariants-only
++    GFDL-1.3-no-invariants-or-later
++    GFDL-1.3-only
++    GFDL-1.3-or-later
++    GL2PS
++    GLWTPL
++    GPL-1.0-only
++    GPL-1.0-or-later
++    GPL-2.0-only
++    GPL-2.0-or-later
++    GPL-3.0-only
++    GPL-3.0-or-later
++    Game-Programming-Gems
++    Giftware
++    Glide
++    Glulxe
++    Graphics-Gems
++    Gutmann
++    HDF5
++    HIDAPI
++    HP-1986
++    HP-1989
++    HPND
++    HPND-DEC
++    HPND-Fenneberg-Livingston
++    HPND-INRIA-IMAG
++    HPND-Intel
++    HPND-Kevlin-Henney
++    HPND-MIT-disclaimer
++    HPND-Markus-Kuhn
++    HPND-Netrek
++    HPND-Pbmplus
++    HPND-SMC
++    HPND-UC
++    HPND-UC-export-US
++    HPND-doc
++    HPND-doc-sell
++    HPND-export-US
++    HPND-export-US-acknowledgement
++    HPND-export-US-modify
++    HPND-export2-US
++    HPND-merchantability-variant
++    HPND-sell-MIT-disclaimer-xserver
++    HPND-sell-regexpr
++    HPND-sell-variant
++    HPND-sell-variant-MIT-disclaimer
++    HPND-sell-variant-MIT-disclaimer-rev
++    HPND-sell-variant-critical-systems
++    HTMLTIDY
++    HaskellReport
++    Hippocratic-2.1
++    IBM-pibs
++    ICU
++    IEC-Code-Components-EULA
++    IJG
++    IJG-short
++    IPA
++    IPL-1.0
++    ISC
++    ISC-Veillard
++    ISO-permission
++    ImageMagick
++    Imlib2
++    Info-ZIP
++    Inner-Net-2.0
++    InnoSetup
++    Intel
++    Intel-ACPI
++    Interbase-1.0
++    JPL-image
++    JPNIC
++    JSON
++    Jam
++    JasPer-2.0
++    Kastrup
++    Kazlib
++    Knuth-CTAN
++    LAL-1.2
++    LAL-1.3
++    LGPL-2.0-only
++    LGPL-2.0-or-later
++    LGPL-2.1-only
++    LGPL-2.1-or-later
++    LGPL-3.0-only
++    LGPL-3.0-or-later
++    LGPLLR
++    LOOP
++    LPD-document
++    LPL-1.0
++    LPL-1.02
++    LPPL-1.0
++    LPPL-1.1
++    LPPL-1.2
++    LPPL-1.3a
++    LPPL-1.3c
++    LZMA-SDK-9.11-to-9.20
++    LZMA-SDK-9.22
++    Latex2e
++    Latex2e-translated-notice
++    Leptonica
++    LiLiQ-P-1.1
++    LiLiQ-R-1.1
++    LiLiQ-Rplus-1.1
++    Libpng
++    Linux-OpenIB
++    Linux-man-pages-1-para
++    Linux-man-pages-copyleft
++    Linux-man-pages-copyleft-2-para
++    Linux-man-pages-copyleft-var
++    Lucida-Bitmap-Fonts
++    MIPS
++    MIT
++    MIT-0
++    MIT-CMU
++    MIT-Click
++    MIT-Festival
++    MIT-Khronos-old
++    MIT-Modern-Variant
++    MIT-STK
++    MIT-Wu
++    MIT-advertising
++    MIT-enna
++    MIT-feh
++    MIT-open-group
++    MIT-testregex
++    MITNFA
++    MMIXware
++    MMPL-1.0.1
++    MPEG-SSG
++    MPL-1.0
++    MPL-1.1
++    MPL-2.0
++    MPL-2.0-no-copyleft-exception
++    MS-LPL
++    MS-PL
++    MS-RL
++    MTLL
++    Mackerras-3-Clause
++    Mackerras-3-Clause-acknowledgment
++    MakeIndex
++    Martin-Birgmeier
++    McPhee-slideshow
++    Minpack
++    MirOS
++    Motosoto
++    MulanPSL-1.0
++    MulanPSL-2.0
++    Multics
++    Mup
++    NAIST-2003
++    NASA-1.3
++    NBPL-1.0
++    NCBI-PD
++    NCGL-UK-2.0
++    NCL
++    NCSA
++    NGPL
++    NICTA-1.0
++    NIST-PD
++    NIST-PD-TNT
++    NIST-PD-fallback
++    NIST-Software
++    NLOD-1.0
++    NLOD-2.0
++    NLPL
++    NOSL
++    NPL-1.0
++    NPL-1.1
++    NPOSL-3.0
++    NRL
++    NTIA-PD
++    NTP
++    NTP-0
++    Naumen
++    NetCDF
++    Newsletr
++    Nokia
++    Noweb
++    O-UDA-1.0
++    OAR
++    OCCT-PL
++    OCLC-2.0
++    ODC-By-1.0
++    ODbL-1.0
++    OFFIS
++    OFL-1.0
++    OFL-1.0-RFN
++    OFL-1.0-no-RFN
++    OFL-1.1
++    OFL-1.1-RFN
++    OFL-1.1-no-RFN
++    OGC-1.0
++    OGDL-Taiwan-1.0
++    OGL-Canada-2.0
++    OGL-UK-1.0
++    OGL-UK-2.0
++    OGL-UK-3.0
++    OGTSL
++    OLDAP-1.1
++    OLDAP-1.2
++    OLDAP-1.3
++    OLDAP-1.4
++    OLDAP-2.0
++    OLDAP-2.0.1
++    OLDAP-2.1
++    OLDAP-2.2
++    OLDAP-2.2.1
++    OLDAP-2.2.2
++    OLDAP-2.3
++    OLDAP-2.4
++    OLDAP-2.5
++    OLDAP-2.6
++    OLDAP-2.7
++    OLDAP-2.8
++    OLFL-1.3
++    OML
++    OPL-1.0
++    OPL-UK-3.0
++    OPUBL-1.0
++    OSC-1.0
++    OSET-PL-2.1
++    OSL-1.0
++    OSL-1.1
++    OSL-2.0
++    OSL-2.1
++    OSL-3.0
++    OSSP
++    OpenMDW-1.0
++    OpenPBS-2.3
++    OpenSSL
++    OpenSSL-standalone
++    OpenVision
++    PADL
++    PDDL-1.0
++    PHP-3.0
++    PHP-3.01
++    PPL
++    PSF-2.0
++    ParaType-Free-Font-1.3
++    Parity-6.0.0
++    Parity-7.0.0
++    Pixar
++    Plexus
++    PolyForm-Noncommercial-1.0.0
++    PolyForm-Small-Business-1.0.0
++    PostgreSQL
++    Python-2.0
++    Python-2.0.1
++    QPL-1.0
++    QPL-1.0-INRIA-2004
++    Qhull
++    RHeCos-1.1
++    RPL-1.1
++    RPL-1.5
++    RPSL-1.0
++    RSA-MD
++    RSCPL
++    Rdisc
++    Ruby
++    Ruby-pty
++    SAX-PD
++    SAX-PD-2.0
++    SCEA
++    SGI-B-1.0
++    SGI-B-1.1
++    SGI-B-2.0
++    SGI-OpenGL
++    SGMLUG-PM
++    SGP4
++    SHL-0.5
++    SHL-0.51
++    SISSL
++    SISSL-1.2
++    SL
++    SMAIL-GPL
++    SMLNJ
++    SMPPL
++    SNIA
++    SOFA
++    SPL-1.0
++    SSH-OpenSSH
++    SSH-short
++    SSLeay-standalone
++    SSPL-1.0
++    SUL-1.0
++    SWL
++    Saxpath
++    SchemeReport
++    Sendmail
++    Sendmail-8.23
++    Sendmail-Open-Source-1.1
++    SimPL-2.0
++    Sleepycat
++    Soundex
++    Spencer-86
++    Spencer-94
++    Spencer-99
++    SugarCRM-1.1.3
++    Sun-PPP
++    Sun-PPP-2000
++    SunPro
++    Symlinks
++    TAPR-OHL-1.0
++    TCL
++    TCP-wrappers
++    TGPPL-1.0
++    TMate
++    TORQUE-1.1
++    TOSL
++    TPDL
++    TPL-1.0
++    TTWL
++    TTYP0
++    TU-Berlin-1.0
++    TU-Berlin-2.0
++    TekHVC
++    TermReadKey
++    ThirdEye
++    TrustedQSL
++    UCAR
++    UCL-1.0
++    UMich-Merit
++    UPL-1.0
++    URT-RLE
++    Ubuntu-font-1.0
++    UnRAR
++    Unicode-3.0
++    Unicode-DFS-2015
++    Unicode-DFS-2016
++    Unicode-TOU
++    UnixCrypt
++    Unlicense
++    Unlicense-libtelnet
++    Unlicense-libwhirlpool
++    VOSTROM
++    VSL-1.0
++    Vim
++    Vixie-Cron
++    W3C
++    W3C-19980720
++    W3C-20150513
++    WTFNMFPL
++    WTFPL
++    Watcom-1.0
++    Widget-Workshop
++    WordNet
++    Wsuipa
++    X11
++    X11-distribute-modifications-variant
++    X11-no-permit-persons
++    X11-swapped
++    XFree86-1.1
++    XSkat
++    Xdebug-1.03
++    Xerox
++    Xfig
++    Xnet
++    YPL-1.0
++    YPL-1.1
++    ZPL-1.1
++    ZPL-2.0
++    ZPL-2.1
++    Zed
++    Zeeff
++    Zend-2.0
++    Zimbra-1.3
++    Zimbra-1.4
++    Zlib
++    any-OSI
++    any-OSI-perl-modules
++    bcrypt-Solar-Designer
++    blessing
++    bzip2-1.0.6
++    check-cvs
++    checkmk
++    copyleft-next-0.3.0
++    copyleft-next-0.3.1
++    curl
++    cve-tou
++    diffmark
++    dtoa
++    dvipdfm
++    eGenix
++    etalab-2.0
++    fwlw
++    gSOAP-1.3b
++    generic-xts
++    gnuplot
++    gtkbook
++    hdparm
++    hyphen-bulgarian
++    iMatix
++    jove
++    libpng-1.6.35
++    libpng-2.0
++    libselinux-1.0
++    libtiff
++    libutil-David-Nugent
++    lsof
++    magaz
++    mailprio
++    man2html
++    metamail
++    mpi-permissive
++    mpich2
++    mplus
++    ngrep
++    pkgconf
++    pnmstitch
++    psfrag
++    psutils
++    python-ldap
++    radvd
++    snprintf
++    softSurfer
++    ssh-keyscan
++    swrule
++    threeparttable
++    ulem
++    w3m
++    wwl
++    xinetd
++    xkeyboard-config-Zinoviev
++    xlock
++    xpp
++    xzoom
++    zlib-acknowledgement
++  ].freeze
++
++  DEPRECATED_LICENSE_IDENTIFIERS = %w[
++    AGPL-1.0
++    AGPL-3.0
++    BSD-2-Clause-FreeBSD
++    BSD-2-Clause-NetBSD
++    GFDL-1.1
++    GFDL-1.2
++    GFDL-1.3
++    GPL-1.0
++    GPL-1.0+
++    GPL-2.0
++    GPL-2.0+
++    GPL-2.0-with-GCC-exception
++    GPL-2.0-with-autoconf-exception
++    GPL-2.0-with-bison-exception
++    GPL-2.0-with-classpath-exception
++    GPL-2.0-with-font-exception
++    GPL-3.0
++    GPL-3.0+
++    GPL-3.0-with-GCC-exception
++    GPL-3.0-with-autoconf-exception
++    LGPL-2.0
++    LGPL-2.0+
++    LGPL-2.1
++    LGPL-2.1+
++    LGPL-3.0
++    LGPL-3.0+
++    Net-SNMP
++    Nunit
++    StandardML-NJ
++    bzip2-1.0.5
++    eCos-2.0
++    wxWindows
++  ].freeze
++
++  # exception identifiers
++  EXCEPTION_IDENTIFIERS = %w[
++    389-exception
++    Asterisk-exception
++    Asterisk-linking-protocols-exception
++    Autoconf-exception-2.0
++    Autoconf-exception-3.0
++    Autoconf-exception-generic
++    Autoconf-exception-generic-3.0
++    Autoconf-exception-macro
++    Bison-exception-1.24
++    Bison-exception-2.2
++    Bootloader-exception
++    CGAL-linking-exception
++    CLISP-exception-2.0
++    Classpath-exception-2.0
++    Classpath-exception-2.0-short
++    DigiRule-FOSS-exception
++    Digia-Qt-LGPL-exception-1.1
++    FLTK-exception
++    Fawkes-Runtime-exception
++    Font-exception-2.0
++    GCC-exception-2.0
++    GCC-exception-2.0-note
++    GCC-exception-3.1
++    GNAT-exception
++    GNOME-examples-exception
++    GNU-compiler-exception
++    GPL-3.0-389-ds-base-exception
++    GPL-3.0-interface-exception
++    GPL-3.0-linking-exception
++    GPL-3.0-linking-source-exception
++    GPL-CC-1.0
++    GStreamer-exception-2005
++    GStreamer-exception-2008
++    Gmsh-exception
++    Independent-modules-exception
++    KiCad-libraries-exception
++    LGPL-3.0-linking-exception
++    LLGPL
++    LLVM-exception
++    LZMA-exception
++    Libtool-exception
++    Linux-syscall-note
++    OCCT-exception-1.0
++    OCaml-LGPL-linking-exception
++    OpenJDK-assembly-exception-1.0
++    PCRE2-exception
++    PS-or-PDF-font-exception-20170817
++    QPL-1.0-INRIA-2004-exception
++    Qt-GPL-exception-1.0
++    Qt-LGPL-exception-1.1
++    Qwt-exception-1.0
++    RRDtool-FLOSS-exception-2.0
++    SANE-exception
++    SHL-2.0
++    SHL-2.1
++    SWI-exception
++    Simple-Library-Usage-exception
++    Swift-exception
++    Texinfo-exception
++    UBDL-exception
++    Universal-FOSS-exception-1.0
++    WxWindows-exception-3.1
++    cryptsetup-OpenSSL-exception
++    eCos-exception-2.0
++    erlang-otp-linking-exception
++    fmt-exception
++    freertos-exception-2.0
++    gnu-javamail-exception
++    harbour-exception
++    i2p-gpl-java-exception
++    kvirc-openssl-exception
++    libpri-OpenH323-exception
++    mif-exception
++    mxml-exception
++    openvpn-openssl-exception
++    polyparse-exception
++    romic-exception
++    rsync-linking-exception
++    sqlitestudio-OpenSSL-exception
++    stunnel-exception
++    u-boot-exception-2.0
++    vsftpd-openssl-exception
++    x11vnc-openssl-exception
++  ].freeze
++
++  DEPRECATED_EXCEPTION_IDENTIFIERS = %w[
++    Nokia-Qt-exception-1.1
++  ].freeze
++
++  VALID_REGEXP = /
++    \A
++    (?:
++      #{Regexp.union(LICENSE_IDENTIFIERS)}
++      \+?
++      (?:\s WITH \s #{Regexp.union(EXCEPTION_IDENTIFIERS)})?
++      | #{NONSTANDARD}
++      | #{LICENSE_REF}
++    )
++    \Z
++  /x
++
++  DEPRECATED_LICENSE_REGEXP = /
++    \A
++    #{Regexp.union(DEPRECATED_LICENSE_IDENTIFIERS)}
++    \+?
++    (?:\s WITH \s .+?)?
++    \Z
++  /x
++
++  DEPRECATED_EXCEPTION_REGEXP = /
++    \A
++    .+?
++    \+?
++    (?:\s WITH \s #{Regexp.union(DEPRECATED_EXCEPTION_IDENTIFIERS)})
++    \Z
++  /x
++
++  def self.match?(license)
++    VALID_REGEXP.match?(license)
++  end
++
++  def self.deprecated_license_id?(license)
++    DEPRECATED_LICENSE_REGEXP.match?(license)
++  end
++
++  def self.deprecated_exception_id?(license)
++    DEPRECATED_EXCEPTION_REGEXP.match?(license)
++  end
++
++  def self.suggestions(license)
++    by_distance = LICENSE_IDENTIFIERS.group_by do |identifier|
++      levenshtein_distance(identifier, license)
++    end
++    lowest = by_distance.keys.min
++    return unless lowest < license.size
++    by_distance[lowest]
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub.rb
+new file mode 100644
+index 000000000..e41b2d611
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub.rb
+@@ -0,0 +1,57 @@
++# Skip reloading when an identical copy (e.g. the one shipped inside the Bundler
++# gem) was already required from a different path, to avoid redefinition warnings.
++return if defined?(Gem::PubGrub::VERSION)
++
++require_relative "pub_grub/package"
++require_relative "pub_grub/static_package_source"
++require_relative "pub_grub/term"
++require_relative "pub_grub/version_range"
++require_relative "pub_grub/version_constraint"
++require_relative "pub_grub/version_union"
++require_relative "pub_grub/version_solver"
++require_relative "pub_grub/incompatibility"
++require_relative 'pub_grub/solve_failure'
++require_relative 'pub_grub/failure_writer'
++require_relative 'pub_grub/version'
++
++module Gem::PubGrub
++  # Minimal logger that doesn't require the 'logger' gem
++  class NullLogger
++    def info(&block); end
++    def debug(&block); end
++    def warn(&block); end
++    def error(&block); end
++  end
++
++  class StderrLogger
++    def info(&block)
++      $stderr.puts "INFO: #{block.call}" if block
++    end
++
++    def debug(&block)
++      $stderr.puts "DEBUG: #{block.call}" if block
++    end
++
++    def warn(&block)
++      $stderr.puts "WARN: #{block.call}" if block
++    end
++
++    def error(&block)
++      $stderr.puts "ERROR: #{block.call}" if block
++    end
++  end
++
++  class << self
++    attr_writer :logger
++
++    def logger
++      @logger || default_logger
++    end
++
++    private
++
++    def default_logger
++      @logger = $DEBUG ? StderrLogger.new : NullLogger.new
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/assignment.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/assignment.rb
+new file mode 100644
+index 000000000..7a11cf093
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/assignment.rb
+@@ -0,0 +1,20 @@
++module Gem::PubGrub
++  class Assignment
++    attr_reader :term, :cause, :decision_level, :index
++    def initialize(term, cause, decision_level, index)
++      @term = term
++      @cause = cause
++      @decision_level = decision_level
++      @index = index
++    end
++
++    def self.decision(package, version, decision_level, index)
++      term = Term.new(VersionConstraint.exact(package, version), true)
++      new(term, :decision, decision_level, index)
++    end
++
++    def decision?
++      cause == :decision
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/basic_package_source.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/basic_package_source.rb
+new file mode 100644
+index 000000000..c8dbf2a5a
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/basic_package_source.rb
+@@ -0,0 +1,169 @@
++require_relative 'version_constraint'
++require_relative 'incompatibility'
++
++module Gem::PubGrub
++  # Types:
++  #
++  # Where possible, Gem::PubGrub will accept user-defined types, so long as they quack.
++  #
++  # ## "Package":
++  #
++  # This class will be used to represent the various packages being solved for.
++  # .to_s will be called when displaying errors and debugging info, it should
++  # probably return the package's name.
++  # It must also have a reasonable definition of #== and #hash
++  #
++  # Example classes: String ("rails")
++  #
++  #
++  # ## "Version":
++  #
++  # This class will be used to represent a single version number.
++  #
++  # Versions don't need to store their associated package, however they will
++  # only be compared against other versions of the same package.
++  #
++  # It must be Comparible (and implement <=> reasonably)
++  #
++  # Example classes: Gem::Version, Integer
++  #
++  #
++  # ## "Dependency"
++  #
++  # This class represents the requirement one package has on another. It is
++  # returned by dependencies_for(package, version) and will be passed to
++  # parse_dependency to convert it to a format Gem::PubGrub understands.
++  #
++  # It must also have a reasonable definition of #==
++  #
++  # Example classes: String ("~> 1.0"), Gem::Requirement
++  #
++  class BasicPackageSource
++    # Override me!
++    #
++    # This is called per package to find all possible versions of a package.
++    #
++    # It is called at most once per-package
++    #
++    # Returns: Array of versions for a package, in preferred order of selection
++    def all_versions_for(package)
++      raise NotImplementedError
++    end
++
++    # Override me!
++    #
++    # Returns: Hash in the form of { package => requirement, ... }
++    def dependencies_for(package, version)
++      raise NotImplementedError
++    end
++
++    # Override me!
++    #
++    # Convert a (user-defined) dependency into a format Gem::PubGrub understands.
++    #
++    # Package is passed to this method but for many implementations is not
++    # needed.
++    #
++    # Returns: either a Gem::PubGrub::VersionRange, Gem::PubGrub::VersionUnion, or a
++    #   Gem::PubGrub::VersionConstraint
++    def parse_dependency(package, dependency)
++      raise NotImplementedError
++    end
++
++    # Override me!
++    #
++    # If not overridden, this will call dependencies_for with the root package.
++    #
++    # Returns: Hash in the form of { package => requirement, ... } (see dependencies_for)
++    def root_dependencies
++      dependencies_for(@root_package, @root_version)
++    end
++
++    def initialize
++      @root_package = Package.root
++      @root_version = Package.root_version
++
++      @sorted_versions = Hash.new do |h,k|
++        if k == @root_package
++          h[k] = [@root_version]
++        else
++          h[k] = all_versions_for(k).sort
++        end
++      end
++
++      @cached_dependencies = Hash.new do |packages, package|
++        if package == @root_package
++          packages[package] = {
++            @root_version => root_dependencies
++          }
++        else
++          packages[package] = Hash.new do |versions, version|
++            versions[version] = dependencies_for(package, version)
++          end
++        end
++      end
++    end
++
++    def versions_for(package, range=VersionRange.any)
++      range.select_versions(@sorted_versions[package])
++    end
++
++    def no_versions_incompatibility_for(_package, unsatisfied_term)
++      cause = Incompatibility::NoVersions.new(unsatisfied_term)
++
++      Incompatibility.new([unsatisfied_term], cause: cause)
++    end
++
++    def incompatibilities_for(package, version)
++      package_deps = @cached_dependencies[package]
++      sorted_versions = @sorted_versions[package]
++      package_deps[version].map do |dep_package, dep_constraint_name|
++        low = high = sorted_versions.index(version)
++
++        # find version low such that all >= low share the same dep
++        while low > 0 &&
++            package_deps[sorted_versions[low - 1]][dep_package] == dep_constraint_name
++          low -= 1
++        end
++        low =
++          if low == 0
++            nil
++          else
++            sorted_versions[low]
++          end
++
++        # find version high such that all < high share the same dep
++        while high < sorted_versions.length &&
++            package_deps[sorted_versions[high]][dep_package] == dep_constraint_name
++          high += 1
++        end
++        high =
++          if high == sorted_versions.length
++            nil
++          else
++            sorted_versions[high]
++          end
++
++        range = VersionRange.new(min: low, max: high, include_min: !low.nil?)
++
++        self_constraint = VersionConstraint.new(package, range: range)
++
++        if !@packages.include?(dep_package)
++          # no such package -> this version is invalid
++        end
++
++        dep_constraint = parse_dependency(dep_package, dep_constraint_name)
++        if !dep_constraint
++          # falsey indicates this dependency was invalid
++          cause = Gem::PubGrub::Incompatibility::InvalidDependency.new(dep_package, dep_constraint_name)
++          return [Incompatibility.new([Term.new(self_constraint, true)], cause: cause)]
++        elsif !dep_constraint.is_a?(VersionConstraint)
++          # Upgrade range/union to VersionConstraint
++          dep_constraint = VersionConstraint.new(dep_package, range: dep_constraint)
++        end
++
++        Incompatibility.new([Term.new(self_constraint, true), Term.new(dep_constraint, false)], cause: :dependency)
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/failure_writer.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/failure_writer.rb
+new file mode 100644
+index 000000000..d8bfde028
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/failure_writer.rb
+@@ -0,0 +1,182 @@
++module Gem::PubGrub
++  class FailureWriter
++    def initialize(root)
++      @root = root
++
++      # { Incompatibility => Integer }
++      @derivations = {}
++
++      # [ [ String, Integer or nil ] ]
++      @lines = []
++
++      # { Incompatibility => Integer }
++      @line_numbers = {}
++
++      count_derivations(root)
++    end
++
++    def write
++      return @root.to_s unless @root.conflict?
++
++      visit(@root)
++
++      padding = @line_numbers.empty? ? 0 : "(#{@line_numbers.values.last}) ".length
++
++      @lines.map do |message, number|
++        next "" if message.empty?
++
++        lead = number ? "(#{number}) " : ""
++        lead = lead.ljust(padding)
++        message = message.gsub("\n", "\n" + " " * (padding + 2))
++        "#{lead}#{message}"
++      end.join("\n")
++    end
++
++    private
++
++    def write_line(incompatibility, message, numbered:)
++      if numbered
++        number = @line_numbers.length + 1
++        @line_numbers[incompatibility] = number
++      end
++
++      @lines << [message, number]
++    end
++
++    def visit(incompatibility, conclusion: false)
++      raise unless incompatibility.conflict?
++
++      numbered = conclusion || @derivations[incompatibility] > 1;
++      conjunction = conclusion || incompatibility == @root ? "So," : "And"
++
++      cause = incompatibility.cause
++
++      if cause.conflict.conflict? && cause.other.conflict?
++        conflict_line = @line_numbers[cause.conflict]
++        other_line = @line_numbers[cause.other]
++
++        if conflict_line && other_line
++          write_line(
++            incompatibility,
++            "Because #{cause.conflict} (#{conflict_line})\nand #{cause.other} (#{other_line}),\n#{incompatibility}.",
++            numbered: numbered
++          )
++        elsif conflict_line || other_line
++          with_line    = conflict_line ? cause.conflict : cause.other
++          without_line = conflict_line ? cause.other : cause.conflict
++          line = @line_numbers[with_line]
++
++          visit(without_line);
++          write_line(
++            incompatibility,
++            "#{conjunction} because #{with_line} (#{line}),\n#{incompatibility}.",
++            numbered: numbered
++          )
++        else
++          single_line_conflict = single_line?(cause.conflict.cause)
++          single_line_other    = single_line?(cause.other.cause)
++
++          if single_line_conflict || single_line_other
++            first  = single_line_other ? cause.conflict : cause.other
++            second = single_line_other ? cause.other : cause.conflict
++            visit(first)
++            visit(second)
++            write_line(
++              incompatibility,
++              "Thus, #{incompatibility}.",
++              numbered: numbered
++            )
++          else
++            visit(cause.conflict, conclusion: true)
++            @lines << ["", nil]
++            visit(cause.other)
++
++            write_line(
++              incompatibility,
++              "#{conjunction} because #{cause.conflict} (#{@line_numbers[cause.conflict]}),\n#{incompatibility}.",
++              numbered: numbered
++            )
++          end
++        end
++      elsif cause.conflict.conflict? || cause.other.conflict?
++        derived = cause.conflict.conflict? ? cause.conflict : cause.other
++        ext     = cause.conflict.conflict? ? cause.other : cause.conflict
++
++        derived_line = @line_numbers[derived]
++        if derived_line
++          write_line(
++            incompatibility,
++            "Because #{ext}\nand #{derived} (#{derived_line}),\n#{incompatibility}.",
++            numbered: numbered
++          )
++        elsif collapsible?(derived)
++          derived_cause = derived.cause
++          if derived_cause.conflict.conflict?
++            collapsed_derived = derived_cause.conflict
++            collapsed_ext = derived_cause.other
++          else
++            collapsed_derived = derived_cause.other
++            collapsed_ext = derived_cause.conflict
++          end
++
++          visit(collapsed_derived)
++
++          write_line(
++            incompatibility,
++            "#{conjunction} because #{collapsed_ext}\nand #{ext},\n#{incompatibility}.",
++            numbered: numbered
++          )
++        else
++          visit(derived)
++          write_line(
++            incompatibility,
++            "#{conjunction} because #{ext},\n#{incompatibility}.",
++            numbered: numbered
++          )
++        end
++      else
++        write_line(
++          incompatibility,
++          "Because #{cause.conflict}\nand #{cause.other},\n#{incompatibility}.",
++          numbered: numbered
++        )
++      end
++    end
++
++    def single_line?(cause)
++      !cause.conflict.conflict? && !cause.other.conflict?
++    end
++
++    def collapsible?(incompatibility)
++      return false if @derivations[incompatibility] > 1
++
++      cause = incompatibility.cause
++      # If incompatibility is derived from two derived incompatibilities,
++      # there are too many transitive causes to display concisely.
++      return false if cause.conflict.conflict? && cause.other.conflict?
++
++      # If incompatibility is derived from two external incompatibilities, it
++      # tends to be confusing to collapse it.
++      return false unless cause.conflict.conflict? || cause.other.conflict?
++
++      # If incompatibility's internal cause is numbered, collapsing it would
++      # get too noisy.
++      complex = cause.conflict.conflict? ? cause.conflict : cause.other
++
++      !@line_numbers.has_key?(complex)
++    end
++
++    def count_derivations(incompatibility)
++      if @derivations.has_key?(incompatibility)
++        @derivations[incompatibility] += 1
++      else
++        @derivations[incompatibility] = 1
++        if incompatibility.conflict?
++          cause = incompatibility.cause
++          count_derivations(cause.conflict)
++          count_derivations(cause.other)
++        end
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/incompatibility.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/incompatibility.rb
+new file mode 100644
+index 000000000..b5652b5e0
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/incompatibility.rb
+@@ -0,0 +1,150 @@
++module Gem::PubGrub
++  class Incompatibility
++    ConflictCause = Struct.new(:incompatibility, :satisfier) do
++      alias_method :conflict, :incompatibility
++      alias_method :other, :satisfier
++    end
++
++    InvalidDependency = Struct.new(:package, :constraint) do
++    end
++
++    NoVersions = Struct.new(:constraint) do
++    end
++
++    attr_reader :terms, :cause
++
++    def initialize(terms, cause:, custom_explanation: nil)
++      @cause = cause
++      @terms = cleanup_terms(terms)
++      @custom_explanation = custom_explanation
++
++      if cause == :dependency && @terms.length != 2
++        raise ArgumentError, "a dependency Incompatibility must have exactly two terms. Got #{@terms.inspect}"
++      end
++    end
++
++    def hash
++      cause.hash ^ terms.hash
++    end
++
++    def eql?(other)
++      cause.eql?(other.cause) &&
++        terms.eql?(other.terms)
++    end
++
++    def failure?
++      terms.empty? || (terms.length == 1 && Package.root?(terms[0].package) && terms[0].positive?)
++    end
++
++    def conflict?
++      ConflictCause === cause
++    end
++
++    # Returns all external incompatibilities in this incompatibility's
++    # derivation graph
++    def external_incompatibilities
++      if conflict?
++        [
++          cause.conflict,
++          cause.other
++        ].flat_map(&:external_incompatibilities)
++      else
++        [this]
++      end
++    end
++
++    def to_s
++      return @custom_explanation if @custom_explanation
++
++      case cause
++      when :root
++        "(root dependency)"
++      when :dependency
++        "#{terms[0].to_s(allow_every: true)} depends on #{terms[1].invert}"
++      when Gem::PubGrub::Incompatibility::InvalidDependency
++        "#{terms[0].to_s(allow_every: true)} depends on unknown package #{cause.package}"
++      when Gem::PubGrub::Incompatibility::NoVersions
++        "no versions satisfy #{cause.constraint}"
++      when Gem::PubGrub::Incompatibility::ConflictCause
++        if failure?
++          "version solving has failed"
++        elsif terms.length == 1
++          term = terms[0]
++          if term.positive?
++            if term.constraint.any?
++              "#{term.package} cannot be used"
++            else
++              "#{term.to_s(allow_every: true)} cannot be used"
++            end
++          else
++            "#{term.invert} is required"
++          end
++        else
++          if terms.all?(&:positive?)
++            if terms.length == 2
++              "#{terms[0].to_s(allow_every: true)} is incompatible with #{terms[1]}"
++            else
++              "one of #{terms.map(&:to_s).join(" or ")} must be false"
++            end
++          elsif terms.all?(&:negative?)
++            if terms.length == 2
++              "either #{terms[0].invert} or #{terms[1].invert}"
++            else
++              "one of #{terms.map(&:invert).join(" or ")} must be true";
++            end
++          else
++            positive = terms.select(&:positive?)
++            negative = terms.select(&:negative?).map(&:invert)
++
++            if positive.length == 1
++              "#{positive[0].to_s(allow_every: true)} requires #{negative.join(" or ")}"
++            else
++              "if #{positive.join(" and ")} then #{negative.join(" or ")}"
++            end
++          end
++        end
++      else
++        raise "unhandled cause: #{cause.inspect}"
++      end
++    end
++
++    def inspect
++      "#<#{self.class} #{to_s}>"
++    end
++
++    def pretty_print(q)
++      q.group 2, "#<#{self.class}", ">" do
++        q.breakable
++        q.text to_s
++
++        q.breakable
++        q.text " caused by "
++        q.pp @cause
++      end
++    end
++
++    private
++
++    def cleanup_terms(terms)
++      terms.each do |term|
++        raise "#{term.inspect} must be a term" unless term.is_a?(Term)
++      end
++
++      if terms.length != 1 && ConflictCause === cause
++        terms = terms.reject do |term|
++          term.positive? && Package.root?(term.package)
++        end
++      end
++
++      # Optimized simple cases
++      return terms if terms.length <= 1
++      return terms if terms.length == 2 && terms[0].package != terms[1].package
++
++      terms.group_by(&:package).map do |package, common_terms|
++        common_terms.inject do |acc, term|
++          acc.intersect(term)
++        end
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/package.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/package.rb
+new file mode 100644
+index 000000000..6baa908f6
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/package.rb
+@@ -0,0 +1,43 @@
++# frozen_string_literal: true
++
++module Gem::PubGrub
++  class Package
++
++    attr_reader :name
++
++    def initialize(name)
++      @name = name
++    end
++
++    def inspect
++      "#<#{self.class} #{name.inspect}>"
++    end
++
++    def <=>(other)
++      name <=> other.name
++    end
++
++    ROOT = Package.new(:root)
++    ROOT_VERSION = 0
++
++    def self.root
++      ROOT
++    end
++
++    def self.root_version
++      ROOT_VERSION
++    end
++
++    def self.root?(package)
++      if package.respond_to?(:root?)
++        package.root?
++      else
++        package == root
++      end
++    end
++
++    def to_s
++      name.to_s
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/partial_solution.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/partial_solution.rb
+new file mode 100644
+index 000000000..f6a6ae696
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/partial_solution.rb
+@@ -0,0 +1,121 @@
++require_relative 'assignment'
++
++module Gem::PubGrub
++  class PartialSolution
++    attr_reader :assignments, :decisions
++    attr_reader :attempted_solutions
++
++    def initialize
++      reset!
++
++      @attempted_solutions = 1
++      @backtracking = false
++    end
++
++    def decision_level
++      @decisions.length
++    end
++
++    def relation(term)
++      package = term.package
++      return :overlap if !@terms.key?(package)
++
++      @relation_cache[package][term] ||=
++        @terms[package].relation(term)
++    end
++
++    def satisfies?(term)
++      relation(term) == :subset
++    end
++
++    def derive(term, cause)
++      add_assignment(Assignment.new(term, cause, decision_level, assignments.length))
++    end
++
++    def satisfier(term)
++      assignment =
++        @assignments_by[term.package].bsearch do |assignment_by|
++          @cumulative_assignments[assignment_by].satisfies?(term)
++        end
++
++      assignment || raise("#{term} unsatisfied")
++    end
++
++    # A list of unsatisfied terms
++    def unsatisfied
++      @required.keys.reject do |package|
++        @decisions.key?(package)
++      end.map do |package|
++        @terms[package]
++      end
++    end
++
++    def decide(package, version)
++      @attempted_solutions += 1 if @backtracking
++      @backtracking = false;
++
++      decisions[package] = version
++      assignment = Assignment.decision(package, version, decision_level, assignments.length)
++      add_assignment(assignment)
++    end
++
++    def backtrack(previous_level)
++      @backtracking = true
++
++      new_assignments = assignments.select do |assignment|
++        assignment.decision_level <= previous_level
++      end
++
++      new_decisions = Hash[decisions.first(previous_level)]
++
++      reset!
++
++      @decisions = new_decisions
++
++      new_assignments.each do |assignment|
++        add_assignment(assignment)
++      end
++    end
++
++    private
++
++    def reset!
++      # { Array<Assignment> }
++      @assignments = []
++
++      # { Package => Array<Assignment> }
++      @assignments_by = Hash.new { |h,k| h[k] = [] }
++      @cumulative_assignments = {}.compare_by_identity
++
++      # { Package => Package::Version }
++      @decisions = {}
++
++      # { Package => Term }
++      @terms = {}
++      @relation_cache = Hash.new { |h,k| h[k] = {} }
++
++      # { Package => Boolean }
++      @required = {}
++    end
++
++    def add_assignment(assignment)
++      term = assignment.term
++      package = term.package
++
++      @assignments << assignment
++      @assignments_by[package] << assignment
++
++      @required[package] = true if term.positive?
++
++      if @terms.key?(package)
++        old_term = @terms[package]
++        @terms[package] = old_term.intersect(term)
++      else
++        @terms[package] = term
++      end
++      @relation_cache[package].clear
++
++      @cumulative_assignments[assignment] = @terms[package]
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/rubygems.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/rubygems.rb
+new file mode 100644
+index 000000000..60ca3ca2e
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/rubygems.rb
+@@ -0,0 +1,45 @@
++module Gem::PubGrub
++  module RubyGems
++    extend self
++
++    def requirement_to_range(requirement)
++      ranges = requirement.requirements.map do |(op, ver)|
++        case op
++        when "~>"
++          name = "~> #{ver}"
++          bump = ver.class.new(ver.bump.to_s + ".A")
++          VersionRange.new(name: name, min: ver, max: bump, include_min: true)
++        when ">"
++          VersionRange.new(min: ver)
++        when ">="
++          VersionRange.new(min: ver, include_min: true)
++        when "<"
++          VersionRange.new(max: ver)
++        when "<="
++          VersionRange.new(max: ver, include_max: true)
++        when "="
++          VersionRange.new(min: ver, max: ver, include_min: true, include_max: true)
++        when "!="
++          VersionRange.new(min: ver, max: ver, include_min: true, include_max: true).invert
++        else
++          raise "bad version specifier: #{op}"
++        end
++      end
++
++      ranges.inject(&:intersect)
++    end
++
++    def requirement_to_constraint(package, requirement)
++      Gem::PubGrub::VersionConstraint.new(package, range: requirement_to_range(requirement))
++    end
++
++    def parse_range(dep)
++      requirement_to_range(Gem::Requirement.new(dep))
++    end
++
++    def parse_constraint(package, dep)
++      range = parse_range(dep)
++      Gem::PubGrub::VersionConstraint.new(package, range: range)
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/solve_failure.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/solve_failure.rb
+new file mode 100644
+index 000000000..c4181d2b2
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/solve_failure.rb
+@@ -0,0 +1,19 @@
++require_relative 'failure_writer'
++
++module Gem::PubGrub
++  class SolveFailure < StandardError
++    attr_reader :incompatibility
++
++    def initialize(incompatibility)
++      @incompatibility = incompatibility
++    end
++
++    def to_s
++      "Could not find compatible versions\n\n#{explanation}"
++    end
++
++    def explanation
++      @explanation ||= FailureWriter.new(@incompatibility).write
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/static_package_source.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/static_package_source.rb
+new file mode 100644
+index 000000000..9e1de7d7a
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/static_package_source.rb
+@@ -0,0 +1,61 @@
++require_relative 'package'
++require_relative 'rubygems'
++require_relative 'version_constraint'
++require_relative 'incompatibility'
++require_relative 'basic_package_source'
++
++module Gem::PubGrub
++  class StaticPackageSource < BasicPackageSource
++    class DSL
++      def initialize(packages, root_deps)
++        @packages = packages
++        @root_deps = root_deps
++      end
++
++      def root(deps:)
++        @root_deps.update(deps)
++      end
++
++      def add(name, version, deps: {})
++        version = Gem::Version.new(version)
++        @packages[name] ||= {}
++        raise ArgumentError, "#{name} #{version} declared twice" if @packages[name].key?(version)
++        @packages[name][version] = clean_deps(name, version, deps)
++      end
++
++      private
++
++      # Exclude redundant self-referencing dependencies
++      def clean_deps(name, version, deps)
++        deps.reject {|dep_name, req| name == dep_name && Gem::PubGrub::RubyGems.parse_range(req).include?(version) }
++      end
++    end
++
++    def initialize
++      @root_deps = {}
++      @packages = {}
++
++      yield DSL.new(@packages, @root_deps)
++
++      super()
++    end
++
++    def all_versions_for(package)
++      @packages[package].keys
++    end
++
++    def root_dependencies
++      @root_deps
++    end
++
++    def dependencies_for(package, version)
++      @packages[package][version]
++    end
++
++    def parse_dependency(package, dependency)
++      return false unless @packages.key?(package)
++
++      Gem::PubGrub::RubyGems.parse_constraint(package, dependency)
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/strategy.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/strategy.rb
+new file mode 100644
+index 000000000..53f8e2659
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/strategy.rb
+@@ -0,0 +1,68 @@
++# await: versions_for, all_versions_for, next_term_to_try_from, most_preferred_version_of, priority_key_for, version_indexes_for
++
++module Gem::PubGrub
++  class Strategy
++    def initialize(source)
++      @source = source
++
++      @root_package = Package.root
++      @root_version = Package.root_version
++
++      # Opal: all_versions_for awaits the network. The default-proc memo
++      # upstream keeps here would run inside Hash#[] and could not await,
++      # so the memo is the method below over a plain hash.
++      @version_indexes = {}
++    end
++
++    def next_package_and_version(unsatisfied)
++      package, range = next_term_to_try_from(unsatisfied)
++
++      [package, most_preferred_version_of(package, range)]
++    end
++
++    private
++
++    def most_preferred_version_of(package, range)
++      versions = @source.versions_for(package, range)
++
++      indexes = version_indexes_for(package)
++      versions.min_by {|version| indexes[version] || Float::INFINITY }
++    end
++
++    def version_indexes_for(package)
++      @version_indexes[package] ||=
++        if package == @root_package
++          { @root_version => 0 }
++        else
++          @source.all_versions_for(package).each.with_index.to_h
++        end
++    end
++
++    def next_term_to_try_from(unsatisfied)
++      # Opal: versions_for awaits, and a min_by block around it would be an
++      # async arrow Enumerable never joins, so this walks the pairs and keeps
++      # min_by's first-of-equals behaviour.
++      entries = unsatisfied.to_a
++      best = nil
++      best_key = nil
++      i = 0
++      while i < entries.length
++        package, range = entries[i]
++        key = priority_key_for(package, range)
++        if best_key.nil? || (key <=> best_key) < 0
++          best = [package, range]
++          best_key = key
++        end
++        i += 1
++      end
++      best
++    end
++
++    def priority_key_for(package, range)
++      matching_versions = @source.versions_for(package, range)
++      higher_versions = @source.versions_for(package, range.upper_invert)
++
++      [matching_versions.count <= 1 ? 0 : 1, higher_versions.count]
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/term.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/term.rb
+new file mode 100644
+index 000000000..bb26bdc91
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/term.rb
+@@ -0,0 +1,105 @@
++module Gem::PubGrub
++  class Term
++    attr_reader :package, :constraint, :positive
++
++    def initialize(constraint, positive)
++      @constraint = constraint
++      @package = @constraint.package
++      @positive = positive
++    end
++
++    def to_s(allow_every: false)
++      if positive
++        @constraint.to_s(allow_every: allow_every)
++      else
++        "not #{@constraint}"
++      end
++    end
++
++    def hash
++      constraint.hash ^ positive.hash
++    end
++
++    def eql?(other)
++      positive == other.positive &&
++        constraint.eql?(other.constraint)
++    end
++
++    def invert
++      self.class.new(@constraint, !@positive)
++    end
++    alias_method :inverse, :invert
++
++    def intersect(other)
++      raise ArgumentError, "packages must match" if package != other.package
++
++      if positive? && other.positive?
++        self.class.new(constraint.intersect(other.constraint), true)
++      elsif negative? && other.negative?
++        self.class.new(constraint.union(other.constraint), false)
++      else
++        positive = positive? ? self : other
++        negative = negative? ? self : other
++        self.class.new(positive.constraint.intersect(negative.constraint.invert), true)
++      end
++    end
++
++    def difference(other)
++      intersect(other.invert)
++    end
++
++    def relation(other)
++      if positive? && other.positive?
++        constraint.relation(other.constraint)
++      elsif negative? && other.positive?
++        if constraint.allows_all?(other.constraint)
++          :disjoint
++        else
++          :overlap
++        end
++      elsif positive? && other.negative?
++        if !other.constraint.allows_any?(constraint)
++          :subset
++        elsif other.constraint.allows_all?(constraint)
++          :disjoint
++        else
++          :overlap
++        end
++      elsif negative? && other.negative?
++        if constraint.allows_all?(other.constraint)
++          :subset
++        else
++          :overlap
++        end
++      else
++        raise
++      end
++    end
++
++    def normalized_constraint
++      @normalized_constraint ||= positive ? constraint : constraint.invert
++    end
++
++    def satisfies?(other)
++      raise ArgumentError, "packages must match" unless package == other.package
++
++      relation(other) == :subset
++    end
++
++    def positive?
++      @positive
++    end
++
++    def negative?
++      !positive?
++    end
++
++    def empty?
++      @empty ||= normalized_constraint.empty?
++    end
++
++    def inspect
++      "#<#{self.class} #{self}>"
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version.rb
+new file mode 100644
+index 000000000..5701bf065
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version.rb
+@@ -0,0 +1,3 @@
++module Gem::PubGrub
++  VERSION = "0.5.0"
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_constraint.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_constraint.rb
+new file mode 100644
+index 000000000..ee998b327
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_constraint.rb
+@@ -0,0 +1,129 @@
++require_relative 'version_range'
++
++module Gem::PubGrub
++  class VersionConstraint
++    attr_reader :package, :range
++
++    # @param package [Gem::PubGrub::Package]
++    # @param range [Gem::PubGrub::VersionRange]
++    def initialize(package, range: nil)
++      @package = package
++      @range = range
++    end
++
++    def hash
++      package.hash ^ range.hash
++    end
++
++    def ==(other)
++      package == other.package &&
++        range == other.range
++    end
++
++    def eql?(other)
++      package.eql?(other.package) &&
++        range.eql?(other.range)
++    end
++
++    class << self
++      def exact(package, version)
++        range = VersionRange.new(min: version, max: version, include_min: true, include_max: true)
++        new(package, range: range)
++      end
++
++      def any(package)
++        new(package, range: VersionRange.any)
++      end
++
++      def empty(package)
++        new(package, range: VersionRange.empty)
++      end
++    end
++
++    def intersect(other)
++      unless package == other.package
++        raise ArgumentError, "Can only intersect between VersionConstraint of the same package"
++      end
++
++      self.class.new(package, range: range.intersect(other.range))
++    end
++
++    def union(other)
++      unless package == other.package
++        raise ArgumentError, "Can only intersect between VersionConstraint of the same package"
++      end
++
++      self.class.new(package, range: range.union(other.range))
++    end
++
++    def invert
++      new_range = range.invert
++      self.class.new(package, range: new_range)
++    end
++
++    def difference(other)
++      intersect(other.invert)
++    end
++
++    def allows_all?(other)
++      range.allows_all?(other.range)
++    end
++
++    def allows_any?(other)
++      range.intersects?(other.range)
++    end
++
++    def subset?(other)
++      other.allows_all?(self)
++    end
++
++    def overlap?(other)
++      other.allows_any?(self)
++    end
++
++    def disjoint?(other)
++      !overlap?(other)
++    end
++
++    def relation(other)
++      if subset?(other)
++        :subset
++      elsif overlap?(other)
++        :overlap
++      else
++        :disjoint
++      end
++    end
++
++    def to_s(allow_every: false)
++      if Package.root?(package)
++        package.to_s
++      elsif allow_every && any?
++        "every version of #{package}"
++      else
++        "#{package} #{constraint_string}"
++      end
++    end
++
++    def constraint_string
++      if any?
++        ">= 0"
++      else
++        range.to_s
++      end
++    end
++
++    def empty?
++      range.empty?
++    end
++
++    # Does this match every version of the package
++    def any?
++      range.any?
++    end
++
++    def inspect
++      "#<#{self.class} #{self}>"
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_range.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_range.rb
+new file mode 100644
+index 000000000..fa0e2d574
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_range.rb
+@@ -0,0 +1,423 @@
++# frozen_string_literal: true
++
++module Gem::PubGrub
++  class VersionRange
++    attr_reader :min, :max, :include_min, :include_max
++
++    alias_method :include_min?, :include_min
++    alias_method :include_max?, :include_max
++
++    class Empty < VersionRange
++      undef_method :min, :max
++      undef_method :include_min, :include_min?
++      undef_method :include_max, :include_max?
++
++      def initialize
++      end
++
++      def empty?
++        true
++      end
++
++      def eql?(other)
++        other.empty?
++      end
++
++      def hash
++        [].hash
++      end
++
++      def intersects?(_)
++        false
++      end
++
++      def intersect(other)
++        self
++      end
++
++      def allows_all?(other)
++        other.empty?
++      end
++
++      def include?(_)
++        false
++      end
++
++      def any?
++        false
++      end
++
++      def to_s
++        "(no versions)"
++      end
++
++      def ==(other)
++        other.class == self.class
++      end
++
++      def invert
++        VersionRange.any
++      end
++
++      def select_versions(_)
++        []
++      end
++    end
++
++    EMPTY = Empty.new
++    Empty.singleton_class.undef_method(:new)
++
++    def self.empty
++      EMPTY
++    end
++
++    def self.any
++      new
++    end
++
++    def initialize(min: nil, max: nil, include_min: false, include_max: false, name: nil)
++      raise ArgumentError, "Ranges without a lower bound cannot have include_min == true" if !min && include_min == true
++      raise ArgumentError, "Ranges without an upper bound cannot have include_max == true" if !max && include_max == true
++
++      @min = min
++      @max = max
++      @include_min = include_min
++      @include_max = include_max
++      @name = name
++    end
++
++    def hash
++      @hash ||= min.hash ^ max.hash ^ include_min.hash ^ include_max.hash
++    end
++
++    def eql?(other)
++      if other.is_a?(VersionRange)
++        !other.empty? &&
++          min.eql?(other.min) &&
++          max.eql?(other.max) &&
++          include_min.eql?(other.include_min) &&
++          include_max.eql?(other.include_max)
++      else
++        ranges.eql?(other.ranges)
++      end
++    end
++
++    def ranges
++      [self]
++    end
++
++    def include?(version)
++      compare_version(version) == 0
++    end
++
++    # Partitions passed versions into [lower, within, higher]
++    #
++    # versions must be sorted
++    def partition_versions(versions)
++      min_index =
++        if !min || versions.empty?
++          0
++        elsif include_min?
++          (0..versions.size).bsearch { |i| versions[i].nil? || versions[i] >= min }
++        else
++          (0..versions.size).bsearch { |i| versions[i].nil? || versions[i] > min }
++        end
++
++      lower = versions.slice(0, min_index)
++      versions = versions.slice(min_index, versions.size)
++
++      max_index =
++        if !max || versions.empty?
++          versions.size
++        elsif include_max?
++          (0..versions.size).bsearch { |i| versions[i].nil? || versions[i] > max }
++        else
++          (0..versions.size).bsearch { |i| versions[i].nil? || versions[i] >= max }
++        end
++
++      [
++        lower,
++        versions.slice(0, max_index),
++        versions.slice(max_index, versions.size)
++      ]
++    end
++
++    # Returns versions which are included by this range.
++    #
++    # versions must be sorted
++    def select_versions(versions)
++      return versions if any?
++
++      partition_versions(versions)[1]
++    end
++
++    def compare_version(version)
++      if min
++        case version <=> min
++        when -1
++          return -1
++        when 0
++          return -1 if !include_min
++        when 1
++        end
++      end
++
++      if max
++        case version <=> max
++        when -1
++        when 0
++          return 1 if !include_max
++        when 1
++          return 1
++        end
++      end
++
++      0
++    end
++
++    def strictly_lower?(other)
++      return false if !max || !other.min
++
++      case max <=> other.min
++      when 0
++        !include_max || !other.include_min
++      when -1
++        true
++      when 1
++        false
++      end
++    end
++
++    def strictly_higher?(other)
++      other.strictly_lower?(self)
++    end
++
++    def intersects?(other)
++      return false if other.empty?
++      return other.intersects?(self) if other.is_a?(VersionUnion)
++      !strictly_lower?(other) && !strictly_higher?(other)
++    end
++    alias_method :allows_any?, :intersects?
++
++    def intersect(other)
++      return other if other.empty?
++      return other.intersect(self) if other.is_a?(VersionUnion)
++
++      min_range =
++        if !min
++          other
++        elsif !other.min
++          self
++        else
++          case min <=> other.min
++          when 0
++            include_min ? other : self
++          when -1
++            other
++          when 1
++            self
++          end
++        end
++
++      max_range =
++        if !max
++          other
++        elsif !other.max
++          self
++        else
++          case max <=> other.max
++          when 0
++            include_max ? other : self
++          when -1
++            self
++          when 1
++            other
++          end
++        end
++
++      if !min_range.equal?(max_range) && min_range.min && max_range.max
++        case min_range.min <=> max_range.max
++        when -1
++        when 0
++          if !min_range.include_min || !max_range.include_max
++            return EMPTY
++          end
++        when 1
++          return EMPTY
++        end
++      end
++
++      VersionRange.new(
++        min: min_range.min,
++        include_min: min_range.include_min,
++        max: max_range.max,
++        include_max: max_range.include_max
++      )
++    end
++
++    # The span covered by two ranges
++    #
++    # If self and other are contiguous, this builds a union of the two ranges.
++    # (if they aren't you are probably calling the wrong method)
++    def span(other)
++      return self if other.empty?
++
++      min_range =
++        if !min
++          self
++        elsif !other.min
++          other
++        else
++          case min <=> other.min
++          when 0
++            include_min ? self : other
++          when -1
++            self
++          when 1
++            other
++          end
++        end
++
++      max_range =
++        if !max
++          self
++        elsif !other.max
++          other
++        else
++          case max <=> other.max
++          when 0
++            include_max ? self : other
++          when -1
++            other
++          when 1
++            self
++          end
++        end
++
++      VersionRange.new(
++        min: min_range.min,
++        include_min: min_range.include_min,
++        max: max_range.max,
++        include_max: max_range.include_max
++      )
++    end
++
++    def union(other)
++      return other.union(self) if other.is_a?(VersionUnion)
++
++      if contiguous_to?(other)
++        span(other)
++      else
++        VersionUnion.union([self, other])
++      end
++    end
++
++    def contiguous_to?(other)
++      return false if other.empty?
++      return true if any?
++
++      intersects?(other) || contiguous_below?(other) || contiguous_above?(other)
++    end
++
++    def contiguous_below?(other)
++      return false if !max || !other.min
++
++      max == other.min && (include_max || other.include_min)
++    end
++
++    def contiguous_above?(other)
++      other.contiguous_below?(self)
++    end
++
++    def allows_all?(other)
++      return true if other.empty?
++
++      if other.is_a?(VersionUnion)
++        return VersionUnion.new([self]).allows_all?(other)
++      end
++
++      return false if max && !other.max
++      return false if min && !other.min
++
++      if min
++        case min <=> other.min
++        when -1
++        when 0
++          return false if !include_min && other.include_min
++        when 1
++          return false
++        end
++      end
++
++      if max
++        case max <=> other.max
++        when -1
++          return false
++        when 0
++          return false if !include_max && other.include_max
++        when 1
++        end
++      end
++
++      true
++    end
++
++    def any?
++      !min && !max
++    end
++
++    def empty?
++      false
++    end
++
++    def to_s
++      @name ||= constraints.join(", ")
++    end
++
++    def inspect
++      "#<#{self.class} #{to_s}>"
++    end
++
++    def upper_invert
++      return self.class.empty unless max
++
++      VersionRange.new(min: max, include_min: !include_max)
++    end
++
++    def invert
++      return self.class.empty if any?
++
++      low = -> { VersionRange.new(max: min, include_max: !include_min) }
++      high = -> { VersionRange.new(min: max, include_min: !include_max) }
++
++      if !min
++        high.call
++      elsif !max
++        low.call
++      else
++        low.call.union(high.call)
++      end
++    end
++
++    def ==(other)
++      self.class == other.class &&
++        min == other.min &&
++        max == other.max &&
++        include_min == other.include_min &&
++        include_max == other.include_max
++    end
++
++    private
++
++    def constraints
++      return ["any"] if any?
++      return ["= #{min}"] if min.to_s == max.to_s
++
++      c = []
++      c << "#{include_min ? ">=" : ">"} #{min}" if min
++      c << "#{include_max ? "<=" : "<"} #{max}" if max
++      c
++    end
++
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_solver.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_solver.rb
+new file mode 100644
+index 000000000..809b75f43
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_solver.rb
+@@ -0,0 +1,251 @@
++# await: work, solve, propagate, choose_package_version_from, next_package_and_version, no_versions_incompatibility_for, incompatibilities_for
++require_relative 'partial_solution'
++require_relative 'term'
++require_relative 'incompatibility'
++require_relative 'solve_failure'
++require_relative 'strategy'
++
++module Gem::PubGrub
++  class VersionSolver
++    attr_reader :logger
++    attr_reader :source
++    attr_reader :solution
++    attr_reader :strategy
++
++    def initialize(source:, root: Package.root, strategy: Strategy.new(source), logger: Gem::PubGrub.logger)
++      @logger = logger
++
++      @source = source
++      @strategy = strategy
++
++      # { package => [incompatibility, ...]}
++      @incompatibilities = Hash.new do |h, k|
++        h[k] = []
++      end
++
++      @seen_incompatibilities = {}
++
++      @solution = PartialSolution.new
++
++      add_incompatibility Incompatibility.new([
++        Term.new(VersionConstraint.any(root), false)
++      ], cause: :root)
++
++      # Opal: propagate(root) reaches the source - and the source methods
++      # await the network, which a constructor cannot. The propagation is
++      # deferred to the first solve (see prime); the root incompatibility
++      # itself is plain data and stays here.
++      @root = root
++      @primed = false
++    end
++
++    def solved?
++      solution.unsatisfied.empty?
++    end
++
++    # Returns true if there is more work to be done, false otherwise
++    def work
++      unsatisfied_terms = solution.unsatisfied
++      if unsatisfied_terms.empty?
++        logger.info { "Solution found after #{solution.attempted_solutions} attempts:" }
++        solution.decisions.each do |package, version|
++          next if Package.root?(package)
++          logger.info { "* #{package} #{version}" }
++        end
++
++        return false
++      end
++
++      next_package = choose_package_version_from(unsatisfied_terms)
++      propagate(next_package)
++
++      true
++    end
++
++    def solve
++      prime
++      while work; end
++
++      solution.decisions
++    end
++
++    alias_method :result, :solve
++
++    private
++
++    # Opal: the constructor's propagate(root) moved here - it awaits the
++    # source, so it runs at the start of the first solve instead.
++    def prime
++      return if @primed
++      @primed = true
++      propagate(@root)
++    end
++
++    def propagate(initial_package)
++      changed = [initial_package]
++      while package = changed.shift
++        @incompatibilities[package].reverse_each do |incompatibility|
++          result = propagate_incompatibility(incompatibility)
++          if result == :conflict
++            root_cause = resolve_conflict(incompatibility)
++            changed.clear
++            changed << propagate_incompatibility(root_cause)
++          elsif result # should be a Package
++            changed << result
++          end
++        end
++        changed.uniq!
++      end
++    end
++
++    def propagate_incompatibility(incompatibility)
++      unsatisfied = nil
++      incompatibility.terms.each do |term|
++        relation = solution.relation(term)
++        if relation == :disjoint
++          return nil
++        elsif relation == :overlap
++          # If more than one term is inconclusive, we can't deduce anything
++          return nil if unsatisfied
++          unsatisfied = term
++        end
++      end
++
++      if !unsatisfied
++        return :conflict
++      end
++
++      logger.debug { "derived: #{unsatisfied.invert}" }
++
++      solution.derive(unsatisfied.invert, incompatibility)
++
++      unsatisfied.package
++    end
++
++    def choose_package_version_from(unsatisfied_terms)
++      remaining = unsatisfied_terms.map { |t| [t.package, t.constraint.range] }.to_h
++
++      package, version = strategy.next_package_and_version(remaining)
++
++      logger.debug { "attempting #{package} #{version}" }
++
++      if version.nil?
++        unsatisfied_term = unsatisfied_terms.find { |t| t.package == package }
++        add_incompatibility source.no_versions_incompatibility_for(package, unsatisfied_term)
++        return package
++      end
++
++      conflict = false
++
++      source.incompatibilities_for(package, version).each do |incompatibility|
++        if @seen_incompatibilities.include?(incompatibility)
++          logger.debug { "knew: #{incompatibility}" }
++          next
++        end
++        @seen_incompatibilities[incompatibility] = true
++
++        add_incompatibility incompatibility
++
++        conflict ||= incompatibility.terms.all? do |term|
++          term.package == package || solution.satisfies?(term)
++        end
++      end
++
++      unless conflict
++        logger.info { "selected #{package} #{version}" }
++
++        solution.decide(package, version)
++      else
++        logger.info { "conflict: #{conflict.inspect}" }
++      end
++
++      package
++    end
++
++    def resolve_conflict(incompatibility)
++      logger.info { "conflict: #{incompatibility}" }
++
++      new_incompatibility = nil
++
++      while !incompatibility.failure?
++        most_recent_term = nil
++        most_recent_satisfier = nil
++        difference = nil
++
++        previous_level = 1
++
++        incompatibility.terms.each do |term|
++          satisfier = solution.satisfier(term)
++
++          if most_recent_satisfier.nil?
++            most_recent_term = term
++            most_recent_satisfier = satisfier
++          elsif most_recent_satisfier.index < satisfier.index
++            previous_level = [previous_level, most_recent_satisfier.decision_level].max
++            most_recent_term = term
++            most_recent_satisfier = satisfier
++            difference = nil
++          else
++            previous_level = [previous_level, satisfier.decision_level].max
++          end
++
++          if most_recent_term == term
++            difference = most_recent_satisfier.term.difference(most_recent_term)
++            if difference.empty?
++              difference = nil
++            else
++              difference_satisfier = solution.satisfier(difference.inverse)
++              previous_level = [previous_level, difference_satisfier.decision_level].max
++            end
++          end
++        end
++
++        if previous_level < most_recent_satisfier.decision_level ||
++            most_recent_satisfier.decision?
++
++          logger.info { "backtracking to #{previous_level}" }
++          solution.backtrack(previous_level)
++
++          if new_incompatibility
++            add_incompatibility(new_incompatibility)
++          end
++
++          return incompatibility
++        end
++
++        new_terms = []
++        new_terms += incompatibility.terms - [most_recent_term]
++        new_terms += most_recent_satisfier.cause.terms.reject { |term|
++          term.package == most_recent_satisfier.term.package
++        }
++        if difference
++          new_terms << difference.invert
++        end
++
++        new_incompatibility = Incompatibility.new(new_terms, cause: Incompatibility::ConflictCause.new(incompatibility, most_recent_satisfier.cause))
++
++        if incompatibility.to_s == new_incompatibility.to_s
++          logger.info { "!! failed to resolve conflicts, this shouldn't have happened" }
++          break
++        end
++
++        incompatibility = new_incompatibility
++
++        partially = difference ? " partially" : ""
++        logger.info { "! #{most_recent_term} is#{partially} satisfied by #{most_recent_satisfier.term}" }
++        logger.info { "! which is caused by #{most_recent_satisfier.cause}" }
++        logger.info { "! thus #{incompatibility}" }
++      end
++
++      raise SolveFailure.new(incompatibility)
++    end
++
++    def add_incompatibility(incompatibility)
++      logger.debug { "fact: #{incompatibility}" }
++      incompatibility.terms.each do |term|
++        package = term.package
++        @incompatibilities[package] << incompatibility
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_union.rb b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_union.rb
+new file mode 100644
+index 000000000..4166318a9
+--- /dev/null
++++ b/stdlib/rubygems/vendor/pub_grub/lib/pub_grub/version_union.rb
+@@ -0,0 +1,178 @@
++# frozen_string_literal: true
++
++module Gem::PubGrub
++  class VersionUnion
++    attr_reader :ranges
++
++    def self.normalize_ranges(ranges)
++      ranges = ranges.flat_map do |range|
++        range.ranges
++      end
++
++      ranges.reject!(&:empty?)
++
++      return [] if ranges.empty?
++
++      mins, ranges = ranges.partition { |r| !r.min }
++      original_ranges = mins + ranges.sort_by { |r| [r.min, r.include_min ? 0 : 1] }
++      ranges = [original_ranges.shift]
++      original_ranges.each do |range|
++        if ranges.last.contiguous_to?(range)
++          ranges << ranges.pop.span(range)
++        else
++          ranges << range
++        end
++      end
++
++      ranges
++    end
++
++    def self.union(ranges, normalize: true)
++      ranges = normalize_ranges(ranges) if normalize
++
++      if ranges.size == 0
++        VersionRange.empty
++      elsif ranges.size == 1
++        ranges[0]
++      else
++        new(ranges)
++      end
++    end
++
++    def initialize(ranges)
++      raise ArgumentError unless ranges.all? { |r| r.instance_of?(VersionRange) }
++      @ranges = ranges
++    end
++
++    def hash
++      ranges.hash
++    end
++
++    def eql?(other)
++      ranges.eql?(other.ranges)
++    end
++
++    def include?(version)
++      !!ranges.bsearch {|r| r.compare_version(version) }
++    end
++
++    def select_versions(all_versions)
++      versions = []
++      ranges.inject(all_versions) do |acc, range|
++        _, matching, higher = range.partition_versions(acc)
++        versions.concat matching
++        higher
++      end
++      versions
++    end
++
++    def intersects?(other)
++      my_ranges = ranges.dup
++      other_ranges = other.ranges.dup
++
++      my_range = my_ranges.shift
++      other_range = other_ranges.shift
++      while my_range && other_range
++        if my_range.intersects?(other_range)
++          return true
++        end
++
++        if !my_range.max || other_range.empty? || (other_range.max && other_range.max < my_range.max)
++          other_range = other_ranges.shift
++        else
++          my_range = my_ranges.shift
++        end
++      end
++    end
++    alias_method :allows_any?, :intersects?
++
++    def allows_all?(other)
++      my_ranges = ranges.dup
++
++      my_range = my_ranges.shift
++
++      other.ranges.all? do |other_range|
++        while my_range
++          break if my_range.allows_all?(other_range)
++          my_range = my_ranges.shift
++        end
++
++        !!my_range
++      end
++    end
++
++    def empty?
++      false
++    end
++
++    def any?
++      false
++    end
++
++    def intersect(other)
++      my_ranges = ranges.dup
++      other_ranges = other.ranges.dup
++      new_ranges = []
++
++      my_range = my_ranges.shift
++      other_range = other_ranges.shift
++      while my_range && other_range
++        new_ranges << my_range.intersect(other_range)
++
++        if !my_range.max || other_range.empty? || (other_range.max && other_range.max < my_range.max)
++          other_range = other_ranges.shift
++        else
++          my_range = my_ranges.shift
++        end
++      end
++      new_ranges.reject!(&:empty?)
++      VersionUnion.union(new_ranges, normalize: false)
++    end
++
++    def upper_invert
++      ranges.last.upper_invert
++    end
++
++    def invert
++      ranges.map(&:invert).inject(:intersect)
++    end
++
++    def union(other)
++      VersionUnion.union([self, other])
++    end
++
++    def to_s
++      output = []
++
++      ranges = self.ranges.dup
++      while !ranges.empty?
++        ne = []
++        range = ranges.shift
++        while !ranges.empty? && ranges[0].min.to_s == range.max.to_s
++          ne << range.max
++          range = range.span(ranges.shift)
++        end
++
++        ne.map! {|x| "!= #{x}" }
++        if ne.empty?
++          output << range.to_s
++        elsif range.any?
++          output << ne.join(', ')
++        else
++          output << "#{range}, #{ne.join(', ')}"
++        end
++      end
++
++      output.join(" OR ")
++    end
++
++    def inspect
++      "#<#{self.class} #{to_s}>"
++    end
++
++    def ==(other)
++      self.class == other.class &&
++        self.ranges == other.ranges
++    end
++  end
++end
+diff --git a/stdlib/rubygems/vendored_net_http.rb b/stdlib/rubygems/vendored_net_http.rb
+new file mode 100644
+index 000000000..b254a51f7
+--- /dev/null
++++ b/stdlib/rubygems/vendored_net_http.rb
+@@ -0,0 +1,30 @@
++# frozen_string_literal: true
++
++# The Gem::Net namespace of the gem port: the upstream net-http names the
++# ported RubyGems code reads requests and responses through.
++#
++# Opal: upstream vendors its own net-http under Gem::Net. This port aliases the
++# namespace onto the stdlib's own (stdlib/net/http.rb, Net::HTTP::Client and the
++# Net::HTTPXxx response family), so the ported code reads the very classes the
++# async client answers: `case response when Gem::Net::HTTPNotModified`,
++# response["Location"], response.body, response.class.body_permitted?.
++# Gem::RemoteFetcher#request drives those requests through Net::HTTP::Client.
++#
++# The port's older synchronous transport (the embedded http.cjs run on a Node
++# Worker) is gone with the async pass: every fetcher runs on the client and
++# its platform seam (Opal.platform.http_request).
++
++require "timeout"
++require "net/http"
++require_relative "exceptions"
++
++module Gem
++  # The name upstream's rescue lists use (it comes from the timeout library it
++  # vendors); the timeout itself is raised by whichever transport ran.
++  Timeout = ::Timeout
++
++  # The upstream net-http namespace, now the stdlib's own. The request verbs
++  # (Net::HTTP::Get/Head), the status classes and the response base all come
++  # from stdlib/net/http/response.rb.
++  Net = ::Net
++end
+diff --git a/stdlib/rubygems/vendored_optparse.rb b/stdlib/rubygems/vendored_optparse.rb
+new file mode 100644
+index 000000000..b5cd37627
+--- /dev/null
++++ b/stdlib/rubygems/vendored_optparse.rb
+@@ -0,0 +1,14 @@
++# frozen_string_literal: true
++
++# Opal: upstream vendors optparse (lib/rubygems/vendor/optparse) and hands the
++# commands its own name for it, Gem::OptionParser, which the command classes and
++# their option parsers below are written against. This port has one optparse -
++# stdlib/optparse.rb, the file the stdlib's own option parsers use - so the
++# vendor name is defined to point at it. The exceptions live under it too
++# (Gem::OptionParser::InvalidOption and the rest), which the alias carries.
++
++require "optparse"
++
++module Gem
++  OptionParser = ::OptionParser
++end
+diff --git a/stdlib/rubygems/vendored_pub_grub.rb b/stdlib/rubygems/vendored_pub_grub.rb
+new file mode 100644
+index 000000000..844d243ab
+--- /dev/null
++++ b/stdlib/rubygems/vendored_pub_grub.rb
+@@ -0,0 +1,3 @@
++# frozen_string_literal: true
++
++require_relative "vendor/pub_grub/lib/pub_grub"

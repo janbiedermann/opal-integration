@@ -1,0 +1,3166 @@
+# opal-integration cleanup/ruby-toolchain - part 11 of 11
+# apply with: git apply --index <patch>
+
+diff --git a/lib/opal/rewriters/thrower_finder.rb b/lib/opal/rewriters/thrower_finder.rb
+deleted file mode 100644
+index 517d28959..000000000
+--- a/lib/opal/rewriters/thrower_finder.rb
++++ /dev/null
+@@ -1,90 +0,0 @@
+-# frozen_string_literal: true
+-
+-# rubocop:disable Layout/EmptyLineBetweenDefs, Style/SingleLineMethods
+-module Opal
+-  module Rewriters
+-    # ThrowerFinder attempts to track the presence of throwers, like
+-    # break, redo, so we can make an informed guess in the early
+-    # compilation phase before traversing other nodes whether we
+-    # want to track a closure. Tracking a closure is often a deoptimizing
+-    # step, so we want to get that knowledge earlier.
+-    class ThrowerFinder < Opal::Rewriters::Base
+-      def initialize
+-        @break_stack = []
+-        @redo_stack = []
+-        @retry_stack = []
+-        @rescue_else_stack = []
+-      end
+-
+-      def on_break(node)
+-        tracking(:break, @break_stack)
+-        super
+-      end
+-
+-      def on_redo(node)
+-        tracking(:redo, @redo_stack)
+-        super
+-      end
+-
+-      def on_retry(node)
+-        tracking(:retry, @retry_stack)
+-        super
+-      end
+-
+-      def on_iter(node)
+-        pushing([@break_stack, node]) { super }
+-      end
+-
+-      def on_loop(node, &block)
+-        pushing([@redo_stack, node], [@break_stack, nil], &block)
+-      end
+-
+-      def on_for(node);        on_loop(node) { super }; end
+-      def on_while(node);      on_loop(node) { super }; end
+-      def on_while_post(node); on_loop(node) { super }; end
+-      def on_until(node);      on_loop(node) { super }; end
+-      def on_until_post(node); on_loop(node) { super }; end
+-
+-      # ignore throwers inside defined
+-      def on_defined(node)
+-        pushing(
+-          [@redo_stack, nil],
+-          [@break_stack, nil],
+-          [@retry_stack, nil]
+-        ) { super }
+-      end
+-
+-      # In Opal we handle rescue-else either in ensure or in
+-      # rescue. If ensure is present, we handle it in ensure.
+-      # Otherwise we handle it in rescue. ensure is always
+-      # above a rescue. This logic is about tracking if a given
+-      # ensure node should expect a rescue-else inside a
+-      # rescue node.
+-      def on_ensure(node)
+-        pushing([@rescue_else_stack, node]) { super }
+-      end
+-
+-      def on_rescue(node)
+-        if node.children[1..-1].detect { |sexp| sexp && sexp.type != :resbody }
+-          tracking(:rescue_else, @rescue_else_stack)
+-        end
+-
+-        pushing([@rescue_else_stack, nil], [@retry_stack, node]) { super }
+-      end
+-
+-      private
+-
+-      def pushing(*stacks)
+-        stacks.each { |stack, node| stack.push(node) }
+-        result = yield
+-        stacks.map(&:first).each(&:pop)
+-        result
+-      end
+-
+-      def tracking(breaker, stack)
+-        stack.last.meta[:"has_#{breaker}"] = true if stack.last
+-      end
+-    end
+-  end
+-end
+-# rubocop:enable Layout/EmptyLineBetweenDefs, Style/SingleLineMethods
+diff --git a/lib/opal/server.rb b/lib/opal/server.rb
+deleted file mode 100644
+index 71c0130a1..000000000
+--- a/lib/opal/server.rb
++++ /dev/null
+@@ -1,5 +0,0 @@
+-# frozen_string_literal: true
+-
+-Opal.deprecation "`require 'opal/server` and `Opal::Server` are deprecated in favor of `require 'opal/sprockets/server'` and `Opal::Sprockets::Server` (now part of the opal-sprockets gem)."
+-require 'opal/sprockets/server'
+-Opal::Server = Opal::Sprockets::Server
+diff --git a/lib/opal/simple_server.rb b/lib/opal/simple_server.rb
+deleted file mode 100644
+index 00e0e2a78..000000000
+--- a/lib/opal/simple_server.rb
++++ /dev/null
+@@ -1,144 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/deprecations'
+-
+-# Opal::SimpleServer is a very basic Rack server for Opal assets, it relies on
+-# Opal::Builder and Ruby corelib/stdlib. It's meant to be used just for local
+-# development.
+-#
+-# For a more complete implementation see opal-sprockets (Rubygems) or
+-# opal-webpack (NPM).
+-#
+-# @example (CLI)
+-#   rackup -ropal -ropal/simple_server -b 'Opal.append_path("app"); run Opal::SimpleServer.new'
+-#   ... or use the Server runner ...
+-#   opal -Rserver app.rb
+-class Opal::SimpleServer
+-  require 'set'
+-  require 'erb'
+-
+-  NotFound = Class.new(StandardError)
+-
+-  def initialize(options = {})
+-    @prefix = options.fetch(:prefix, 'assets').delete_prefix('/')
+-    @main = options.fetch(:main, 'application')
+-    @builder = options.fetch(:builder, nil)
+-    @transformations = []
+-    @index_path = nil
+-    @builders = {}
+-    yield self if block_given?
+-  end
+-
+-  attr_accessor :main, :index_path
+-
+-  def append_path(path)
+-    @transformations << [:append_paths, path]
+-  end
+-
+-  def call(env)
+-    case env['PATH_INFO']
+-    when %r{\A/#{@prefix}/(.*?)\.m?js(/.*)?\z}
+-      path, rest = Regexp.last_match(1), Regexp.last_match(2)&.delete_prefix('/').to_s
+-      call_js(path, rest)
+-    else call_index
+-    end
+-  rescue NotFound => error
+-    [404, {}, [error.to_s]]
+-  end
+-
+-  def call_js(path, rest)
+-    asset = fetch_asset(path, rest)
+-    [
+-      200,
+-      { 'content-type' => 'application/javascript' },
+-      @directory ? [asset[:data]] : [asset[:data], "\n", asset[:map].to_data_uri_comment],
+-    ]
+-  end
+-
+-  def builder(path)
+-    case @builder
+-    when Opal::Builder
+-      builder = @builder
+-    when Proc
+-      if @builder.arity == 0
+-        builder = @builder.call
+-      else
+-        builder = @builder.call(path)
+-      end
+-    else
+-      builder = Opal::Builder.new
+-      builder = apply_builder_transformations(builder)
+-      builder.build(path.gsub(/(\.(?:rb|m?js|opal))*\z/, ''))
+-    end
+-
+-    @esm = builder.compiler_options[:esm]
+-    @directory = builder.compiler_options[:directory]
+-
+-    builder
+-  end
+-
+-  # Only cache one builder at a time
+-  def cached_builder(path, uncache: false)
+-    @builders = {} if uncache || @builders.keys != [path]
+-    @builders[path] ||= builder(path)
+-  end
+-
+-  def apply_builder_transformations(builder)
+-    @transformations.each do |type, *args|
+-      case type
+-      when :append_paths
+-        builder.append_paths(*args)
+-      end
+-    end
+-    builder
+-  end
+-
+-  def fetch_asset(path, rest)
+-    builder = cached_builder(path)
+-    if @directory
+-      { data: builder.compile_to_directory(single_file: rest) }
+-    else
+-      {
+-        data: builder.to_s,
+-        map: builder.source_map
+-      }
+-    end
+-  end
+-
+-  def javascript_include_tag(path)
+-    # Uncache previous builders and cache a new one
+-    cached_builder(path, uncache: true)
+-
+-    path += ".#{js_ext}/index" if @directory
+-
+-    if @esm
+-      %{<script src="/#{@prefix}/#{path}.#{js_ext}" type="module"></script>}
+-    else
+-      %{<script src="/#{@prefix}/#{path}.#{js_ext}"></script>}
+-    end
+-  end
+-
+-  def call_index
+-    if @index_path
+-      contents = File.read(@index_path)
+-      html = ERB.new(contents).result binding
+-    else
+-      html = <<-HTML
+-      <!doctype html>
+-      <html>
+-        <head>
+-          <meta charset="utf-8">
+-        </head>
+-        <body>
+-          #{javascript_include_tag(main)}
+-        </body>
+-      </html>
+-      HTML
+-    end
+-    [200, { 'content-type' => 'text/html', 'cache-control' => 'no-cache' }, [html]]
+-  end
+-
+-  def js_ext
+-    @esm ? 'mjs' : 'js'
+-  end
+-end
+diff --git a/lib/opal/source_map.rb b/lib/opal/source_map.rb
+deleted file mode 100644
+index 9c8395779..000000000
+--- a/lib/opal/source_map.rb
++++ /dev/null
+@@ -1,12 +0,0 @@
+-# frozen_string_literal: true
+-
+-module Opal
+-  # To generate the source map for a single file use Opal::SourceMap::File.
+-  # To combine multiple files the Opal::SourceMap::Index should be used.
+-  module SourceMap
+-    autoload :Map,   'opal/source_map/map'
+-    autoload :File,  'opal/source_map/file'
+-    autoload :Index, 'opal/source_map/index'
+-    autoload :VLQ,   'opal/source_map/vlq'
+-  end
+-end
+diff --git a/lib/opal/source_map/file.rb b/lib/opal/source_map/file.rb
+deleted file mode 100644
+index 788e140b2..000000000
+--- a/lib/opal/source_map/file.rb
++++ /dev/null
+@@ -1,203 +0,0 @@
+-# frozen_string_literal: true
+-
+-class Opal::SourceMap::File
+-  include Opal::SourceMap::Map
+-
+-  attr_reader :fragments
+-  attr_reader :file
+-  attr_reader :source
+-
+-  def initialize(fragments, file, source, generated_code = nil)
+-    @fragments = fragments
+-    @file = file
+-    @source = source
+-    @names_map = Hash.new { |hash, name| hash[name] = hash.size }
+-    @generated_code = generated_code
+-    @absolute_mappings = nil
+-  end
+-
+-  def generated_code
+-    @generated_code ||= @fragments.map(&:code).join
+-  end
+-
+-  # Proposed Format
+-  # 1: {
+-  # 2: "version" : 3,
+-  # 3: "file": "out.js",
+-  # 4: "sourceRoot": "",
+-  # 5: "sources": ["foo.js", "bar.js"],
+-  # 6: "sourcesContent": [null, null],
+-  # 7: "names": ["src", "maps", "are", "fun"],
+-  # 8: "mappings": "A,AAAB;;ABCDE;"
+-  # 9: }
+-  #
+-  # Line 1: The entire file is a single JSON object
+-  # Line 2: File version (always the first entry in the object) and must be a
+-  #         positive integer.
+-  # Line 3: An optional name of the generated code that this source map is
+-  #         associated with.
+-  # Line 4: An optional source root, useful for relocating source files on a server
+-  #         or removing repeated values in the “sources” entry. This value is prepended to
+-  #         the individual entries in the “source” field.
+-  # Line 5: A list of original sources used by the “mappings” entry.
+-  # Line 6: An optional list of source content, useful when the “source” can’t be
+-  #         hosted. The contents are listed in the same order as the sources in line 5.
+-  #         “null” may be used if some original sources should be retrieved by name.
+-  # Line 7: A list of symbol names used by the “mappings” entry.
+-  # Line 8: A string with the encoded mapping data.
+-  def map(source_root: '')
+-    {
+-      version: 3,
+-      # file: "out.js", # This is optional
+-      sourceRoot: source_root,
+-      sources: [file],
+-      sourcesContent: [source.encoding == Encoding::UTF_8 ? source : source.encode('UTF-8', undef: :replace)],
+-      names: names,
+-      mappings: Opal::SourceMap::VLQ.encode_mappings(relative_mappings),
+-      # x_com_opalrb_original_lines: source.count("\n"),
+-      # x_com_opalrb_generated_lines: generated_code.count("\n"),
+-    }
+-  end
+-
+-  def names
+-    @names ||= begin
+-      absolute_mappings # let the processing happen
+-      @names_map.to_a.sort_by { |_, index| index }.map { |name, _| name }
+-    end
+-  end
+-
+-  # The fields in each segment are:
+-  #
+-  # 1. The zero-based starting column of the line in the generated code that
+-  #    the segment represents. If this is the first field of the first segment, or
+-  #    the first segment following a new generated line (“;”), then this field
+-  #    holds the whole base 64 VLQ. Otherwise, this field contains a base 64 VLQ
+-  #    that is relative to the previous occurrence of this field. Note that this
+-  #    is different than the fields below because the previous value is reset
+-  #    after every generated line.
+-  #
+-  # 2. If present, an zero-based index into the “sources” list. This field is
+-  #    a base 64 VLQ relative to the previous occurrence of this field, unless
+-  #    this is the first occurrence of this field, in which case the whole value
+-  #    is represented.
+-  #
+-  # 3. If present, the zero-based starting line in the original source
+-  #    represented. This field is a base 64 VLQ relative to the previous
+-  #    occurrence of this field, unless this is the first occurrence of this
+-  #    field, in which case the whole value is represented. Always present if
+-  #    there is a source field.
+-  #
+-  # 4. If present, the zero-based starting column of the line in the source
+-  #    represented. This field is a base 64 VLQ relative to the previous
+-  #    occurrence of this field, unless this is the first occurrence of this
+-  #    field, in which case the whole value is represented. Always present if
+-  #    there is a source field.
+-  #
+-  # 5. If present, the zero-based index into the “names” list associated with
+-  #    this segment. This field is a base 64 VLQ relative to the previous
+-  #    occurrence of this field, unless this is the first occurrence of this
+-  #    field, in which case the whole value is represented.
+-  def segment_from_fragment(fragment, generated_column)
+-    source_index     = 0                          # always 0, we're dealing with a single file
+-    original_line    = (fragment.line || 0) - 1   # fragments have 1-based lines
+-    original_line    = 0 if original_line < 0     # line 0 (-1) for fragments in source maps will crash
+-                                                  # browsers devtools and the webpack build process
+-    original_column  = fragment.column || 0       # fragments have 0-based columns
+-
+-    if fragment.source_map_name
+-      map_name_index = (@names_map[fragment.source_map_name.to_s] ||= @names_map.size)
+-      [
+-        generated_column,
+-        source_index,
+-        original_line,
+-        original_column,
+-        map_name_index,
+-      ]
+-    else
+-      [
+-        generated_column,
+-        source_index,
+-        original_line,
+-        original_column,
+-      ]
+-    end
+-  end
+-
+-  def relative_mappings
+-    @relative_mappings ||= begin
+-      reference_segment = [0, 0, 0, 0, 0]
+-      reference_name_index = 0
+-      absolute_mappings.map do |absolute_mapping|
+-        # [generated_column, source_index, original_line, original_column, map_name_index]
+-        reference_segment[0] = 0 # reset the generated_column at each new line
+-
+-        absolute_mapping.map do |absolute_segment|
+-          segment = []
+-
+-          segment[0] = absolute_segment[0] - reference_segment[0]
+-          segment[1] = absolute_segment[1] - (reference_segment[1] || 0)
+-          segment[2] = absolute_segment[2] - (reference_segment[2] || 0)
+-          segment[3] = absolute_segment[3] - (reference_segment[3] || 0)
+-
+-          # Since [4] can be nil we need to keep track of it in the reference_segment even if it's nil in absolute_segment
+-          if absolute_segment[4]
+-            segment[4] = absolute_segment[4].to_int - (reference_segment[4] || reference_name_index).to_int
+-            reference_name_index = absolute_segment[4]
+-          end
+-
+-          reference_segment = absolute_segment
+-          segment
+-        end
+-      end
+-    end
+-  end
+-
+-  # The “mappings” data is broken down as follows:
+-  #
+-  # each group representing a line in the generated file is separated by a ”;”
+-  # each segment is separated by a “,”
+-  # each segment is made up of 1,4 or 5 variable length fields.
+-  def absolute_mappings
+-    @absolute_mappings ||= begin
+-      mappings = []
+-
+-      fragments_by_line.each do |raw_segments|
+-        generated_column = 0
+-        segments = []
+-        raw_segments.each do |(generated_code, fragment)|
+-          unless fragment.is_a?(Opal::Fragment) && fragment.skip_source_map?
+-            segments << segment_from_fragment(fragment, generated_column)
+-          end
+-          generated_column += generated_code.size
+-        end
+-        mappings << segments
+-      end
+-
+-      mappings
+-    end
+-  end
+-
+-  private
+-
+-  def fragments_by_line
+-    raw_mappings = [[]]
+-    fragments.flat_map do |fragment|
+-      fragment_code = fragment.code
+-      splitter = /\r/.match?(fragment_code) ? /\r?\n/ : "\n"
+-      fragment_lines = fragment_code.split(splitter, -1) # a negative limit won't suppress trailing null values
+-      fragment_lines.each.with_index do |fragment_line, index|
+-        raw_segment = [fragment_line, fragment]
+-        if index.zero? && !fragment_line.size.zero?
+-          raw_mappings.last << raw_segment
+-        elsif index.zero? && fragment_line.size.zero?
+-          # noop
+-        elsif fragment_line.size.zero?
+-          raw_mappings << []
+-        else
+-          raw_mappings << [raw_segment]
+-        end
+-      end
+-    end
+-    raw_mappings
+-  end
+-end
+diff --git a/lib/opal/source_map/index.rb b/lib/opal/source_map/index.rb
+deleted file mode 100644
+index d9e13dd22..000000000
+--- a/lib/opal/source_map/index.rb
++++ /dev/null
+@@ -1,83 +0,0 @@
+-# frozen_string_literal: true
+-
+-class Opal::SourceMap::Index
+-  include Opal::SourceMap::Map
+-
+-  attr_reader :source_maps
+-
+-  # @param source_maps [Opal::SourceMap::File]
+-  # @param join: the string used to join the sources, empty by default, Opal::Builder uses "\n"
+-  def initialize(source_maps, join: nil)
+-    @source_maps = source_maps
+-    @join = join
+-  end
+-
+-  # To support concatenating generated code and other common post processing, an
+-  # alternate representation of a map is supported:
+-  #
+-  #  1: {
+-  #  2: version : 3,
+-  #  3: file: “app.js”,
+-  #  4: sections: [
+-  #  5:  { offset: {line:0, column:0}, url: “url_for_part1.map” }
+-  #  6:  { offset: {line:100, column:10}, map:
+-  #  7:    {
+-  #  8:      version : 3,
+-  #  9:      file: “section.js”,
+-  # 10:      sources: ["foo.js", "bar.js"],
+-  # 11:      names: ["src", "maps", "are", "fun"],
+-  # 12:      mappings: "AAAA,E;;ABCDE;"
+-  # 13:    }
+-  # 14:  }
+-  # 15: ],
+-  # 16: }
+-  #
+-  # The index map follow the form of the standard map
+-  #
+-  # Line 1: The entire file is an JSON object.
+-  # Line 2: The version field. See the description of the standard map.
+-  # Line 3: The name field. See the description of the standard map.
+-  # Line 4: The sections field.
+-  #
+-  # The “sections” field is an array of JSON objects that itself has two fields
+-  # “offset” and a source map reference. “offset” is an object with two fields,
+-  # “line” and “column”, that represent the offset into generated code that the
+-  # referenced source map represents.
+-  #
+-  # The other field must be either “url” or “map”. A “url” entry must be a URL
+-  # where a source map can be found for this section and the url is resolved in the
+-  # same way as the “sources” fields in the standard map. A “map” entry must be an
+-  # embedded complete source map object. An embedded map does not inherit any
+-  # values from the containing index map.
+-  #
+-  # The sections must be sorted by starting position and the represented sections
+-  # may not overlap.
+-  #
+-  def map
+-    offset_line = 0
+-    offset_column = 0
+-    {
+-      version: 3,
+-      # file: "app.js",
+-      sections: @source_maps.map do |source_map|
+-        map = {
+-          offset: {
+-            line: offset_line,
+-            column: offset_column,
+-          },
+-          map: source_map.to_h,
+-        }
+-
+-        generated_code  = source_map.generated_code
+-        generated_code += @join if @join
+-        new_lines_count = generated_code.count("\n")
+-        last_line       = generated_code[generated_code.rindex("\n") + 1..-1]
+-
+-        offset_line    += new_lines_count
+-        offset_column  += last_line.size
+-
+-        map
+-      end
+-    }
+-  end
+-end
+diff --git a/lib/opal/source_map/map.rb b/lib/opal/source_map/map.rb
+deleted file mode 100644
+index 0a624bcf7..000000000
+--- a/lib/opal/source_map/map.rb
++++ /dev/null
+@@ -1,48 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'base64'
+-require 'json'
+-
+-module Opal::SourceMap::Map
+-  def to_h
+-    @to_h || map
+-  end
+-
+-  def to_json
+-    map = to_h
+-    map.to_json
+-  rescue Encoding::UndefinedConversionError
+-    map[:sections].each do |i|
+-      i.to_json
+-    rescue Encoding::UndefinedConversionError
+-      map[:sections].delete(i)
+-    end
+-    map.to_json
+-  end
+-
+-  def as_json(*)
+-    to_h
+-  end
+-
+-  def to_s
+-    to_h.to_s
+-  end
+-
+-  def to_data_uri_comment
+-    "//# sourceMappingURL=data:application/json;base64,#{Base64.encode64(to_json).delete("\n")}"
+-  end
+-
+-  # Marshaling for cache shortpath
+-  def cache
+-    @to_h ||= map
+-    self
+-  end
+-
+-  def marshal_dump
+-    [to_h, generated_code]
+-  end
+-
+-  def marshal_load(value)
+-    @to_h, @generated_code = value
+-  end
+-end
+diff --git a/lib/opal/source_map/vlq.rb b/lib/opal/source_map/vlq.rb
+deleted file mode 100644
+index 5d8af74da..000000000
+--- a/lib/opal/source_map/vlq.rb
++++ /dev/null
+@@ -1,98 +0,0 @@
+-# Ported from http://github.com/maccman/sourcemap
+-#
+-# Adopted from ConradIrwin/ruby-source_map
+-#   https://github.com/ConradIrwin/ruby-source_map/blob/master/lib/source_map/vlq.rb
+-#
+-# Resources
+-#
+-#   http://en.wikipedia.org/wiki/Variable-length_quantity
+-#   https://docs.google.com/document/d/1U1RGAehQwRypUTovF1KRlpiOFze0b-_2gc6fAH0KY0k/edit
+-#   https://github.com/mozilla/source-map/blob/master/lib/source-map/base64-vlq.js
+-#
+-module Opal::SourceMap::VLQ
+-  VLQ_BASE_SHIFT = 5
+-  VLQ_BASE = 1 << VLQ_BASE_SHIFT
+-  VLQ_BASE_MASK = VLQ_BASE - 1
+-  VLQ_CONTINUATION_BIT = VLQ_BASE
+-
+-  BASE64_DIGITS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.split('')
+-  BASE64_VALUES = (0...64).inject({}) { |h, i| h[BASE64_DIGITS[i]] = i; h }
+-
+-  # Public: Encode a list of numbers into a compact VLQ string.
+-  #
+-  # ary - An Array of Integers
+-  #
+-  # Returns a VLQ String.
+-  def self.encode(ary)
+-    result = []
+-    ary.each do |n|
+-      vlq = n < 0 ? ((-n) << 1) + 1 : n << 1
+-      loop do
+-        digit  = vlq & VLQ_BASE_MASK
+-        vlq  >>= VLQ_BASE_SHIFT
+-        digit |= VLQ_CONTINUATION_BIT if vlq > 0
+-        result << BASE64_DIGITS[digit]
+-
+-        break unless vlq > 0
+-      end
+-    end
+-    result.join
+-  end
+-
+-  # Public: Decode a VLQ string.
+-  #
+-  # str - VLQ encoded String
+-  #
+-  # Returns an Array of Integers.
+-  def self.decode(str)
+-    result = []
+-    chars = str.split('')
+-    while chars.any?
+-      vlq = 0
+-      shift = 0
+-      continuation = true
+-      while continuation
+-        char = chars.shift
+-        raise ArgumentError unless char
+-        digit = BASE64_VALUES[char]
+-        continuation = false if (digit & VLQ_CONTINUATION_BIT) == 0
+-        digit &= VLQ_BASE_MASK
+-        vlq   += digit << shift
+-        shift += VLQ_BASE_SHIFT
+-      end
+-      result << (vlq & 1 == 1 ? -(vlq >> 1) : vlq >> 1)
+-    end
+-    result
+-  end
+-
+-  # Public: Encode a mapping array into a compact VLQ string.
+-  #
+-  # ary - Two dimensional Array of Integers.
+-  #
+-  # Returns a VLQ encoded String seperated by , and ;.
+-  def self.encode_mappings(ary)
+-    ary.map { |group|
+-      group.map { |segment|
+-        encode(segment)
+-      }.join(',')
+-    }.join(';')
+-  end
+-
+-  # Public: Decode a VLQ string into mapping numbers.
+-  #
+-  # str - VLQ encoded String
+-  #
+-  # Returns an two dimensional Array of Integers.
+-  def self.decode_mappings(str)
+-    mappings = []
+-
+-    str.split(';').each_with_index do |group, index|
+-      mappings[index] = []
+-      group.split(',').each do |segment|
+-        mappings[index] << decode(segment)
+-      end
+-    end
+-
+-    mappings
+-  end
+-end
+diff --git a/lib/opal/util.rb b/lib/opal/util.rb
+deleted file mode 100644
+index 87bd31221..000000000
+--- a/lib/opal/util.rb
++++ /dev/null
+@@ -1,34 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'open3'
+-
+-module Opal
+-  module Util
+-    extend self
+-
+-    ExitStatusError = Class.new(StandardError)
+-
+-    # Used for uglifying source to minify.
+-    #
+-    #     Opal::Util.uglify("javascript contents")
+-    #
+-    # @param str [String] string to minify
+-    # @return [String]
+-    def uglify(source, mangle: false)
+-      sh "#{'ruby ' if Gem.win_platform?}bin/yarn --silent run terser -c #{'-m' if mangle}", data: source
+-    end
+-
+-    # Gzip code to check file size.
+-    def gzip(source)
+-      sh 'gzip -f', data: source
+-    end
+-
+-    private
+-
+-    def sh(command, data:)
+-      out, _err, status = Open3.capture3(command, stdin_data: data)
+-      raise ExitStatusError, "exited with status #{status.exitstatus}" unless status.success?
+-      out
+-    end
+-  end
+-end
+diff --git a/lib/opal/version.rb b/lib/opal/version.rb
+deleted file mode 100644
+index 53f68c666..000000000
+--- a/lib/opal/version.rb
++++ /dev/null
+@@ -1,10 +0,0 @@
+-# frozen_string_literal: true
+-
+-module Opal
+-  # WHEN RELEASING:
+-  # Remember to update RUBY_ENGINE_VERSION in opal/corelib/constants.rb too!
+-  VERSION = '2.0.0dev'
+-
+-  # Only major and minor parts of version
+-  VERSION_MAJOR_MINOR = VERSION.split('.').first(2).join('.').freeze
+-end
+diff --git a/spec/lib/rewriters/base_spec.rb b/spec/lib/rewriters/base_spec.rb
+deleted file mode 100644
+index 8ae2f66d7..000000000
+--- a/spec/lib/rewriters/base_spec.rb
++++ /dev/null
+@@ -1,68 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-require 'opal/rewriters/base'
+-
+-RSpec.describe Opal::Rewriters::Base do
+-  include RewritersHelper
+-
+-  def body_ast_of(method_source)
+-    def_ast = parse_without_rewriting(method_source).children.first
+-    _, _, body_ast = *def_ast
+-    body_ast
+-  end
+-
+-  let(:node) { ast_of('INJECTED') } # s(:const, nil, :INJECTED)
+-  let(:rewriter) { described_class.new }
+-
+-  describe '#prepend_to_body' do
+-    context 'for empty body' do
+-      it 'replaces body with provided node' do
+-        body = body_ast_of('def m(a); end')
+-        rewritten = rewriter.prepend_to_body(body, node)
+-        expect(rewritten).to eq(body_ast_of('def m; INJECTED; end'))
+-      end
+-    end
+-
+-    context 'for single-line body' do
+-      it 'prepends a node to the body and wraps it with begin; end' do
+-        body = body_ast_of('def m; 1; end')
+-        rewritten = rewriter.prepend_to_body(body, node)
+-        expect(rewritten).to eq(body_ast_of('def m; INJECTED; 1; end'))
+-      end
+-    end
+-
+-    context 'for multi-line body' do
+-      it 'prepends a node to the body' do
+-        body = body_ast_of('def m(a); 1; 2; end')
+-        rewritten = rewriter.prepend_to_body(body, node)
+-        expect(rewritten).to eq(body_ast_of('def m; INJECTED; 1; 2; end'))
+-      end
+-    end
+-  end
+-
+-  describe '#append_to_body' do
+-    context 'for empty body' do
+-      it 'replaces body with provided node' do
+-        body = body_ast_of('def m(a); end')
+-        rewritten = rewriter.append_to_body(body, node)
+-        expect(rewritten).to eq(body_ast_of('def m; INJECTED; end'))
+-      end
+-    end
+-
+-    context 'for single-line body' do
+-      it 'appends a node to the body and wraps it with begin; end' do
+-        body = body_ast_of('def m(a); 1; end')
+-        rewritten = rewriter.append_to_body(body, node)
+-        expect(rewritten).to eq(body_ast_of('def m; 1; INJECTED; end'))
+-      end
+-    end
+-
+-    context 'for multi-line body' do
+-      it 'appends a node to the body' do
+-        body = body_ast_of('def m(a); 1; 2; end')
+-        rewritten = rewriter.append_to_body(body, node)
+-        expect(rewritten).to eq(body_ast_of('def m; 1; 2; INJECTED; end'))
+-      end
+-    end
+-  end
+-end
+diff --git a/spec/lib/rewriters/binary_operator_assignment_spec.rb b/spec/lib/rewriters/binary_operator_assignment_spec.rb
+deleted file mode 100644
+index 80cb81950..000000000
+--- a/spec/lib/rewriters/binary_operator_assignment_spec.rb
++++ /dev/null
+@@ -1,128 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-
+-RSpec.describe Opal::Rewriters::BinaryOperatorAssignment do
+-  include RewritersHelper
+-
+-  use_only_described_rewriter!
+-
+-  before(:each) { Opal::Rewriters::BinaryOperatorAssignment.reset_tmp_counter! }
+-  let(:cache_tmp_name) { :$binary_op_recvr_tmp_1 }
+-  let(:cached) { s(:js_tmp, cache_tmp_name) }
+-
+-  context 'rewriting or_asgn and and_asgn nodes' do
+-    context 'local variable' do
+-      include_examples 'it rewrites source-to-source', 'a = 1; a += 2', 'a = 1; a = a + 2'
+-    end
+-
+-    context 'instance variable' do
+-      include_examples 'it rewrites source-to-source', '@a += 1', '@a = @a + 1'
+-    end
+-
+-    context 'constant' do
+-      include_examples 'it rewrites source-to-source', 'CONST += 1', 'CONST = CONST + 1'
+-    end
+-
+-    context 'global variable' do
+-      include_examples 'it rewrites source-to-source', '$g += 1', '$g = $g + 1'
+-    end
+-
+-    context 'class variable' do
+-      include_examples 'it rewrites source-to-source', '@@a += 1', '@@a = @@a + 1'
+-    end
+-
+-    context 'simple method call' do
+-      include_examples 'it rewrites source-to-source', 'recvr = 1; recvr.meth += rhs', 'recvr = 1; recvr.meth = recvr.meth + rhs'
+-    end
+-
+-    context '[] / []= method call' do
+-      include_examples 'it rewrites source-to-source', 'recvr = 1; recvr[idx] += rhs', 'recvr = 1; recvr[idx] = recvr[idx] + rhs'
+-    end
+-
+-    context '[] / []= method call with multiple arguments' do
+-      include_examples 'it rewrites source-to-source',
+-        'recvr = 1; recvr[idx1, idx2] += rhs',
+-          'recvr = 1; recvr[idx1, idx2] = recvr[idx1, idx2] + rhs'
+-    end
+-
+-    context 'chain of method calls' do
+-      it 'rewrites += by caching receiver to a temporary local variable' do
+-        input = parse('recvr.a.b += rhs')
+-        rewritten = rewrite(input).children.first
+-
+-        expected = s(:begin,
+-          s(:lvasgn, cache_tmp_name, ast_of('recvr.a')), # cached = recvr.a
+-          s(:send, cached, :b=,
+-            s(:send,
+-              s(:send, cached, :b),
+-              :+,
+-              ast_of('rhs'))))
+-
+-        expect(rewritten).to eq(expected)
+-      end
+-    end
+-
+-    context 'method call using safe nafigator' do
+-      it 'rewrites += by caching receiver and rewriting it to if and or_asgn' do
+-        input = parse('recvr&.meth += rhs')
+-        rewritten = rewrite(input).children.first
+-
+-        expected = s(:begin,
+-          s(:lvasgn, cache_tmp_name, ast_of('recvr')), # cached = recvr
+-          s(:if, s(:send, cached, :nil?),              # if cached.nil?
+-            s(:nil),                                   #   nil
+-                                                       # else
+-            s(:send, cached, :meth=,                   #   cached.meth =
+-              s(:send,
+-                s(:send, cached, :meth),               #     cached.meth +
+-                :+,
+-                ast_of('rhs')))                        #     rhs
+-          ))                                           # end
+-
+-        expect(rewritten).to eq(expected)
+-      end
+-    end
+-  end
+-
+-  context 'rewriting defined?(or_asgn) and defined?(and_asgn)' do
+-    context 'local variable' do
+-      include_examples 'it rewrites source-to-source', 'a = nil; defined?(a += 1)', 'a = nil; "assignment"'
+-    end
+-
+-    context 'instance variable' do
+-      include_examples 'it rewrites source-to-source', 'defined?(@a += 1)', %q("assignment")
+-    end
+-
+-    context 'constant' do
+-      include_examples 'it rewrites source-to-source', 'defined?(CONST += 1)', %q("assignment")
+-    end
+-
+-    context 'global variable' do
+-      include_examples 'it rewrites source-to-source', 'defined?($g += 1)', %q("assignment")
+-    end
+-
+-    context 'class variable' do
+-      include_examples 'it rewrites source-to-source', 'defined?(@@a += 1)', %q("assignment")
+-    end
+-
+-    context 'simple method call' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr.meth += rhs)', %q("assignment")
+-    end
+-
+-    context '[] / []= method call' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr[idx] += rhs)', %q("assignment")
+-    end
+-
+-    context '[] / []= method call with multiple arguments' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr[idx1, idx2] += rhs)', %q("assignment")
+-    end
+-
+-    context 'chain of method calls' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr.a.b.c += rhs)', %q("assignment")
+-    end
+-
+-    context 'method call using safe nafigator' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr&.meth += rhs)', %q("assignment")
+-    end
+-  end
+-end
+diff --git a/spec/lib/rewriters/block_to_iter_spec.rb b/spec/lib/rewriters/block_to_iter_spec.rb
+deleted file mode 100644
+index 576400713..000000000
+--- a/spec/lib/rewriters/block_to_iter_spec.rb
++++ /dev/null
+@@ -1,25 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-
+-RSpec.describe Opal::Rewriters::BlockToIter do
+-  include RewritersHelper
+-
+-  let(:block_node) do
+-    # m { |arg1| 1 }
+-    s(:block,
+-      s(:send, nil, :m),
+-      s(:args, s(:arg, :arg1)),
+-      s(:int, 1)
+-    )
+-  end
+-
+-  let(:iter_node) do
+-    s(:send, nil, :m,
+-      s(:iter, s(:args, s(:arg, :arg1)), s(:int, 1))
+-    )
+-  end
+-
+-  it 'rewriters s(:block) to s(:iter)' do
+-    expect(rewritten(block_node)).to eq(iter_node)
+-  end
+-end
+diff --git a/spec/lib/rewriters/dot_js_syntax_spec.rb b/spec/lib/rewriters/dot_js_syntax_spec.rb
+deleted file mode 100644
+index 968bca29b..000000000
+--- a/spec/lib/rewriters/dot_js_syntax_spec.rb
++++ /dev/null
+@@ -1,105 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-
+-RSpec.describe Opal::Rewriters::DotJsSyntax do
+-  include RewritersHelper
+-
+-  context '.JS. syntax' do
+-    let(:send_node) do
+-      # a.JS.b(1)
+-      s(:send,
+-        s(:send, s(:lvar, :a), :JS),
+-        :b,
+-        s(:int, 1)
+-      )
+-    end
+-
+-    let(:dot_js_node) do
+-      s(:jscall, s(:lvar, :a), :b, s(:int, 1))
+-    end
+-
+-    it 'rewrites s(:send, s(:send, obj, :JS), :js_method, ...) to s(:jscall, obj, :js_method, ...)' do
+-      expect(rewriter.process(send_node)).to eq(dot_js_node)
+-    end
+-  end
+-
+-  context '.JS[] syntax' do
+-    context 'when passed one argument' do
+-      let(:send_node) do
+-        # a.JS[1, 2]
+-        s(:send,
+-          s(:send, s(:lvar, :a), :JS),
+-          :[],
+-          s(:int, 1)
+-        )
+-      end
+-
+-      let(:jsattr_node) do
+-        s(:jsattr, s(:lvar, :a), s(:int, 1))
+-      end
+-
+-      it 'rewrites s(:send, s(:send, obj, :JS), :[], arg) to s(:jsattr, obj, arg)' do
+-        expect(rewriter.process(send_node)).to eq(jsattr_node)
+-      end
+-    end
+-
+-    context 'when passed 1+ arguments' do
+-      let(:send_node) do
+-        # a.JS[1, 2]
+-        s(:send,
+-          s(:send, s(:lvar, :a), :JS),
+-          :[],
+-          s(:int, 1),
+-          s(:int, 2)
+-        )
+-      end
+-
+-      it 'raises syntax error' do
+-        expect {
+-          rewriter.process(send_node)
+-        }.to raise_error(Opal::RewritingError)
+-      end
+-    end
+-  end
+-
+-  context '.JS[]= syntax' do
+-    context 'when passed two arguments' do
+-      let(:send_node) do
+-        # a.JS[1] = 2
+-        s(:send,
+-          s(:send, s(:lvar, :a), :JS),
+-          :[]=,
+-          s(:int, 1),
+-          s(:int, 2)
+-        )
+-      end
+-
+-      let(:jsattr_asgn_node) do
+-        s(:jsattrasgn, s(:lvar, :a), s(:int, 1), s(:int, 2))
+-      end
+-
+-      it 'converts send node to jsattrasgn' do
+-        expect(rewriter.process(send_node)).to eq(jsattr_asgn_node)
+-      end
+-    end
+-
+-    context 'when passed 2+ arguments' do
+-      let(:send_node) do
+-        # a.JS[1, 2] = 3
+-        s(:send,
+-          s(:send, s(:lvar, :a), :JS),
+-          :[]=,
+-          s(:int, 1),
+-          s(:int, 2),
+-          s(:int, 3)
+-        )
+-      end
+-
+-      it 'raises syntax error' do
+-        expect {
+-          rewriter.process(send_node)
+-        }.to raise_error(Opal::RewritingError)
+-      end
+-    end
+-  end
+-end
+diff --git a/spec/lib/rewriters/for_rewriter_spec.rb b/spec/lib/rewriters/for_rewriter_spec.rb
+deleted file mode 100644
+index 5054af0ef..000000000
+--- a/spec/lib/rewriters/for_rewriter_spec.rb
++++ /dev/null
+@@ -1,91 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-require 'opal/rewriters/for_rewriter'
+-
+-RSpec.describe Opal::Rewriters::ForRewriter do
+-  include RewritersHelper
+-
+-  before(:each) { Opal::Rewriters::ForRewriter.reset_tmp_counter! }
+-
+-  include_examples 'it rewrites source-to-AST', 'for i in (0..3); for j in (4..6); a = i + j; end; end', s(:begin,
+-    s(:lvdeclare, :i),
+-    s(:lvdeclare, :j),
+-    s(:lvdeclare, :a),
+-    s(:send,
+-      ast_of('(0..3)'),
+-      :each,
+-      s(:iter,
+-        s(:args,
+-          s(:arg, :$for_tmp1)),
+-        s(:begin,
+-          s(:initialize_iter_arg, :$for_tmp1),
+-          s(:lvasgn, :i,
+-            s(:js_tmp, :$for_tmp1)),
+-          s(:begin,
+-            s(:lvdeclare, :j),
+-            s(:lvdeclare, :a),
+-            s(:send,
+-              ast_of('(4..6)'),
+-              :each,
+-              s(:iter,
+-                s(:args,
+-                  s(:arg, :$for_tmp2)),
+-                s(:begin,
+-                  s(:initialize_iter_arg, :$for_tmp2),
+-                  s(:lvasgn, :j,
+-                    s(:js_tmp, :$for_tmp2)),
+-                  s(:lvasgn, :a,
+-                    s(:send,
+-                      s(:lvar, :i), :+,
+-                      s(:lvar, :j)
+-                    )
+-                  )
+-                )
+-              )
+-            )
+-          )
+-        )
+-      )
+-    )
+-  )
+-
+-  include_examples 'it rewrites source-to-AST', 'for i in (0..3); a = 1; b = 2; end', s(:begin,
+-    s(:lvdeclare, :i),
+-    s(:lvdeclare, :a),
+-    s(:lvdeclare, :b),
+-    s(:send,
+-      ast_of('(0..3)'),
+-      :each,
+-      s(:iter,
+-        s(:args, s(:arg, :$for_tmp1)),
+-        s(:begin,
+-          s(:initialize_iter_arg, :$for_tmp1),
+-          s(:lvasgn, :i, s(:js_tmp, :$for_tmp1)),
+-          ast_of('a = 1'),
+-          ast_of('b = 2')
+-        )
+-      )
+-    )
+-  )
+-
+-  include_examples 'it rewrites source-to-AST', 'for i, j in obj; a = 1; b, c = 2, 3; end', s(:begin,
+-    s(:lvdeclare, :i),
+-    s(:lvdeclare, :j),
+-    s(:lvdeclare, :a),
+-    s(:lvdeclare, :b),
+-    s(:lvdeclare, :c),
+-    s(:send,
+-      ast_of('obj'),
+-      :each,
+-      s(:iter,
+-        s(:args, s(:arg, :$for_tmp1)),
+-        s(:begin,
+-          s(:initialize_iter_arg, :$for_tmp1),
+-          s(:masgn, s(:mlhs, s(:lvasgn, :i), s(:lvasgn, :j)), s(:js_tmp, :$for_tmp1)),
+-          ast_of('a = 1'),
+-          ast_of('b, c = 2, 3')
+-        )
+-      )
+-    )
+-  )
+-end
+diff --git a/spec/lib/rewriters/forward_args_spec.rb b/spec/lib/rewriters/forward_args_spec.rb
+deleted file mode 100644
+index ddfbfdc80..000000000
+--- a/spec/lib/rewriters/forward_args_spec.rb
++++ /dev/null
+@@ -1,80 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-require 'opal/rewriters/forward_args'
+-
+-RSpec.describe Opal::Rewriters::ForwardArgs do
+-  include RewritersHelper
+-
+-  before(:each) { Opal::Rewriters::ForRewriter.reset_tmp_counter! }
+-
+-  correct_names = proc do |ast|
+-    case ast
+-    when Opal::AST::Node
+-      ast.children.map do |i|
+-        correct_names.(i)
+-      end.yield_self { |children| s(ast.type, *children) }
+-    when :fwd_rest
+-      "$fwd_rest"
+-    when :fwd_kwrest
+-      "$fwd_kwrest"
+-    when :fwd_block
+-      "$fwd_block"
+-    else
+-      ast
+-    end
+-  end
+-
+-  include_examples 'it rewrites source-to-AST', <<~ENDSOURCE, correct_names.(ast_of(<<~ENDDEST))
+-    def forward(...)
+-      other(...)
+-    end
+-  ENDSOURCE
+-    def forward(*fwd_rest, &fwd_block)
+-      other(*fwd_rest, &fwd_block)
+-    end
+-  ENDDEST
+-
+-  include_examples 'it rewrites source-to-AST', <<~ENDSOURCE, correct_names.(ast_of(<<~ENDDEST))
+-    def forward_star(*)
+-      other(*)
+-    end
+-  ENDSOURCE
+-    def forward_star(*fwd_rest)
+-      other(*fwd_rest)
+-    end
+-  ENDDEST
+-
+-  include_examples 'it rewrites source-to-AST', <<~ENDSOURCE, correct_names.(ast_of(<<~ENDDEST))
+-    def forward_kwstar(**)
+-      other(**)
+-    end
+-  ENDSOURCE
+-    def forward_kwstar(**fwd_kwrest)
+-      other(**fwd_kwrest)
+-    end
+-  ENDDEST
+-
+-  include_examples 'it rewrites source-to-AST', <<~ENDSOURCE, correct_names.(ast_of(<<~ENDDEST))
+-    def forward_block(&)
+-      other(&)
+-    end
+-  ENDSOURCE
+-    def forward_block(&fwd_block)
+-      other(&fwd_block)
+-    end
+-  ENDDEST
+-
+-  include_examples 'it rewrites source-to-AST', <<~ENDSOURCE, correct_names.(ast_of(<<~ENDDEST))
+-    def forward(first_arg, ...)
+-      other(first_arg, second_arg, ...)
+-      other(other_arg, ...)
+-      other(...)
+-    end
+-  ENDSOURCE
+-    def forward(first_arg, *fwd_rest, &fwd_block)
+-      other(first_arg, second_arg, *fwd_rest, &fwd_block)
+-      other(other_arg, *fwd_rest, &fwd_block)
+-      other(*fwd_rest, &fwd_block)
+-    end
+-  ENDDEST
+-end
+diff --git a/spec/lib/rewriters/hashes/key_duplicates_rewriter_spec.rb b/spec/lib/rewriters/hashes/key_duplicates_rewriter_spec.rb
+deleted file mode 100644
+index 40647ef2e..000000000
+--- a/spec/lib/rewriters/hashes/key_duplicates_rewriter_spec.rb
++++ /dev/null
+@@ -1,47 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-require 'opal/rewriters/hashes/key_duplicates_rewriter'
+-
+-RSpec.describe Opal::Rewriters::Hashes::KeyDuplicatesRewriter do
+-  include RewritersHelper
+-
+-  shared_examples 'it warns' do |code, key_to_warn|
+-    context "for #{code} code" do
+-      it "warns about #{key_to_warn.inspect} being overwritten" do
+-        expect(Kernel).to receive(:warn).with("warning: key #{key_to_warn.inspect} is duplicated and overwritten") { nil }
+-
+-        ast = parse_without_rewriting(code)
+-        rewrite(ast)
+-      end
+-    end
+-  end
+-
+-  include_examples 'it warns', '{ a: 1, a: 2 }',             :a
+-  include_examples 'it warns', '{ a: 1, **{ a: 2 } }',       :a
+-  include_examples 'it warns', '{ a: 1, **{ **{ a: 2 } } }', :a
+-
+-  include_examples 'it warns', '{ "a" => 1, "a" => 2 }',             'a'
+-  include_examples 'it warns', '{ "a" => 1, **{ "a" => 2 } }',       'a'
+-  include_examples 'it warns', '{ "a" => 1, **{ **{ "a" => 2 } } }', 'a'
+-
+-  shared_examples 'it does not warn' do |code|
+-    context "for #{code} code" do
+-      it "does not warn anything" do
+-        expect(Kernel).to_not receive(:warn).with(/is duplicated and overwritten/)
+-
+-        ast = parse_without_rewriting(code)
+-        rewrite(ast)
+-      end
+-    end
+-  end
+-
+-  include_examples 'it does not warn', '{ a: 1 }'
+-  include_examples 'it does not warn', '{ a: 1, "a" => 2 }'
+-  include_examples 'it does not warn', '{ "a" => 1, a: 2 }'
+-  include_examples 'it does not warn', '{ a: 1, **{ "a" => 2 } }'
+-  include_examples 'it does not warn', '{ "a" => 1, **{ a: 2 } }'
+-  include_examples 'it does not warn', '{ a: 1, nested: { a: 2 } }'
+-
+-  include_examples 'it does not warn', 'key = "key"; { "#{key}" => 1, "#{key}" => 2 }'
+-  include_examples 'it does not warn', 'key = "key"; { :"#{key}" => 1, :"#{key}" => 2 }'
+-end
+diff --git a/spec/lib/rewriters/js_reserved_words_spec.rb b/spec/lib/rewriters/js_reserved_words_spec.rb
+deleted file mode 100644
+index b9082d7af..000000000
+--- a/spec/lib/rewriters/js_reserved_words_spec.rb
++++ /dev/null
+@@ -1,106 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-
+-RSpec.describe Opal::Rewriters::JsReservedWords do
+-  include RewritersHelper
+-
+-  reserved_lvars = %i(
+-    do if in for let new try var case else enum eval false
+-    null this true void with break catch class const super
+-    throw while yield delete export import public return
+-    static switch typeof default extends finally package
+-    private continue debugger function arguments interface
+-    protected implements instanceof
+-
+-    int byte char goto long final float short double native
+-    throws boolean abstract volatile transient synchronized
+-
+-    NaN Infinity undefined
+-  )
+-
+-  reserved_ivars = %i(
+-    @constructor @displayName
+-    @hasOwnProperty @valueOf
+-    @__proto__ @__parent__
+-    @__noSuchMethod__ @__count__
+-  )
+-
+-  context 'reserved lvars' do
+-    reserved_lvars.each do |lvar_name|
+-      context 'as lvars' do
+-        it "appends '$'" do
+-          expect_rewritten(
+-            s(:lvar, lvar_name)
+-          ).to eq(
+-            s(:lvar, :"#{lvar_name}$")
+-          )
+-
+-          expect_rewritten(
+-            s(:lvasgn, lvar_name, s(:int, 1))
+-          ).to eq(
+-            s(:lvasgn, :"#{lvar_name}$", s(:int, 1))
+-          )
+-        end
+-      end
+-
+-      context 'as arguments' do
+-        it "appends '$'" do
+-          [:arg, :restarg, :blockarg, :shadowarg, :kwrestarg, :kwarg].each do |type|
+-            rewritten = rewrite(s(type, lvar_name))
+-            expect(rewritten).to eq(s(type, :"#{lvar_name}$"))
+-            expect(rewritten.meta[:arg_name]).to eq(lvar_name)
+-          end
+-
+-          [:optarg, :kwoptarg].each do |type|
+-            rewritten = rewrite(s(type, lvar_name, s(:nil)))
+-            expect(rewritten).to eq(s(type, :"#{lvar_name}$", s(:nil)))
+-            expect(rewritten.meta[:arg_name]).to eq(lvar_name)
+-          end
+-        end
+-      end
+-    end
+-  end
+-
+-  context 'reserved ivars' do
+-    reserved_ivars.each do |ivar_name|
+-      it "appends '$' to :ivar #{ivar_name}" do
+-        expect_rewritten(
+-          s(:ivar, ivar_name)
+-        ).to eq(
+-          s(:ivar, :"#{ivar_name}$")
+-        )
+-      end
+-
+-      it "appends '$' to :ivasgn #{ivar_name}" do
+-        expect_rewritten(
+-          s(:ivasgn, ivar_name, s(:nil))
+-        ).to eq(
+-          s(:ivasgn, :"#{ivar_name}$", s(:nil))
+-        )
+-      end
+-    end
+-  end
+-
+-  context 'normal lvar name' do
+-    it 'does not modify AST' do
+-      expect_no_rewriting_for(s(:lvar, :a))
+-      expect_no_rewriting_for(s(:lvasgn, :a))
+-    end
+-  end
+-
+-  context 'normal ivar name' do
+-    it 'does not modify AST' do
+-      [:arg, :restarg, :blockarg, :shadowarg, :kwarg, :kwrestarg].each do |type|
+-        rewritten = rewrite(s(type, :a))
+-        expect(rewritten).to eq(s(type, :a))
+-        expect(rewritten.meta[:arg_name]).to eq(:a)
+-      end
+-
+-      [:optarg, :kwoptarg].each do |type|
+-        rewritten = rewrite(s(type, :a, s(:nil)))
+-        expect(rewritten).to eq(s(type, :a, s(:nil)))
+-        expect(rewritten.meta[:arg_name]).to eq(:a)
+-      end
+-    end
+-  end
+-end
+diff --git a/spec/lib/rewriters/logical_operator_assignment_spec.rb b/spec/lib/rewriters/logical_operator_assignment_spec.rb
+deleted file mode 100644
+index 0f219d4cb..000000000
+--- a/spec/lib/rewriters/logical_operator_assignment_spec.rb
++++ /dev/null
+@@ -1,177 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-
+-RSpec.describe Opal::Rewriters::LogicalOperatorAssignment do
+-  include RewritersHelper
+-
+-  use_only_described_rewriter!
+-
+-  before(:each) { Opal::Rewriters::LogicalOperatorAssignment.reset_tmp_counter! }
+-  let(:cache_tmp_name) { :$logical_op_recvr_tmp_1 }
+-  let(:cached) { s(:js_tmp, cache_tmp_name) }
+-
+-  context 'rewriting or_asgn and and_asgn nodes' do
+-    context 'local variable' do
+-      include_examples 'it rewrites source-to-source', 'a = local; a ||= 1', 'a = local; a = a || 1'
+-      include_examples 'it rewrites source-to-source', 'a = local; a &&= 1', 'a = local; a = a && 1'
+-    end
+-
+-    context 'instance variable' do
+-      include_examples 'it rewrites source-to-source', '@a ||= 1', '@a = @a || 1'
+-      include_examples 'it rewrites source-to-source', '@a &&= 1', '@a = @a && 1'
+-    end
+-
+-    context 'constant' do
+-      include_examples 'it rewrites source-to-source', 'CONST ||= 1', 'CONST = defined?(CONST) ? (CONST || 1) : 1'
+-      include_examples 'it rewrites source-to-source', 'CONST &&= 1', 'CONST = CONST && 1'
+-    end
+-
+-    context 'global variable' do
+-      include_examples 'it rewrites source-to-source', '$g ||= 1', '$g = $g || 1'
+-      include_examples 'it rewrites source-to-source', '$g &&= 1', '$g = $g && 1'
+-    end
+-
+-    context 'class variable' do
+-      include_examples 'it rewrites source-to-source', '@@a ||= 1', '@@a = defined?(@@a) ? (@@a || 1) : 1'
+-      include_examples 'it rewrites source-to-source', '@@a &&= 1', '@@a = @@a && 1'
+-    end
+-
+-    context 'simple method call' do
+-      include_examples 'it rewrites source-to-source', 'recvr = 1; recvr.meth ||= rhs', 'recvr = 1; recvr.meth || recvr.meth = rhs'
+-      include_examples 'it rewrites source-to-source', 'recvr = 1; recvr.meth &&= rhs', 'recvr = 1; recvr.meth && recvr.meth = rhs'
+-    end
+-
+-    context '[] / []= method call' do
+-      include_examples 'it rewrites source-to-source', 'recvr = 1; recvr[idx] ||= rhs', 'recvr = 1; recvr[idx] || recvr[idx] = rhs'
+-      include_examples 'it rewrites source-to-source', 'recvr = 1; recvr[idx] &&= rhs', 'recvr = 1; recvr[idx] && recvr[idx] = rhs'
+-    end
+-
+-    context '[] / []= method call with multiple arguments' do
+-      include_examples 'it rewrites source-to-source',
+-        'recvr = 1; recvr[idx1, idx2] ||= rhs',
+-          'recvr = 1; recvr[idx1, idx2] || recvr[idx1, idx2] = rhs'
+-
+-      include_examples 'it rewrites source-to-source',
+-        'recvr = 1; recvr[idx1, idx2] &&= rhs',
+-          'recvr = 1; recvr[idx1, idx2] && recvr[idx1, idx2] = rhs'
+-    end
+-
+-    context 'chain of method calls' do
+-      it 'rewrites ||= by caching receiver to a temporary local variable' do
+-        input = parse('recvr.a.b ||= rhs')
+-        rewritten = rewrite(input).children.first
+-
+-        expected = s(:begin,
+-          s(:lvasgn, cache_tmp_name, ast_of('recvr.a')), # cached = recvr.a
+-          s(:or,
+-            s(:send, cached, :b),                        # cached.b ||
+-            s(:send, cached, :b=, ast_of('rhs'))))       # cached.b = rhs
+-
+-        expect(rewritten).to eq(expected)
+-      end
+-
+-      it 'rewrites &&= by caching receiver to a temporary local variable' do
+-        input = parse('recvr.a.b &&= rhs')
+-        rewritten = rewrite(input).children.first
+-
+-        expected = s(:begin,
+-          s(:lvasgn, cache_tmp_name, ast_of('recvr.a')), # cached = recvr.a
+-          s(:and,
+-            s(:send, cached, :b),                        # cached.b ||
+-            s(:send, cached, :b=, ast_of('rhs'))))       # cached.b = rhs
+-
+-        expect(rewritten).to eq(expected)
+-      end
+-    end
+-
+-    context 'method call using safe nafigator' do
+-      it 'rewrites ||= by caching receiver and rewriting it to if and or_asgn' do
+-        input = parse('recvr&.meth ||= rhs')
+-        rewritten = rewrite(input).children.first
+-
+-        expected = s(:begin,
+-          s(:lvasgn, cache_tmp_name, ast_of('recvr')), # cached = recvr
+-          s(:if, s(:send, cached, :nil?),              # if cached.nil?
+-            s(:nil),                                   #   nil
+-                                                       # else
+-            s(:or,
+-              s(:send, cached, :meth),                 #   cached.meth ||
+-              s(:send, cached, :meth=, ast_of('rhs'))) #     cached.meth = rhs
+-            )                                          # end
+-          )
+-
+-        expect(rewritten).to eq(expected)
+-      end
+-
+-      it 'rewrites &&= by caching receiver and rewriting it to if and or_asgn' do
+-        input = parse('recvr&.meth &&= rhs')
+-        rewritten = rewrite(input).children.first
+-
+-        expected = s(:begin,
+-          s(:lvasgn, cache_tmp_name, ast_of('recvr')), # cached = recvr
+-          s(:if, s(:send, cached, :nil?),              # if cached.nil?
+-            s(:nil),                                   #   nil
+-                                                       # else
+-            s(:and,
+-              s(:send, cached, :meth),                 #   cached.meth &&
+-              s(:send, cached, :meth=, ast_of('rhs'))) #     cached.meth = rhs
+-            )                                          # end
+-          )
+-
+-        expect(rewritten).to eq(expected)
+-      end
+-    end
+-  end
+-
+-  context 'rewriting defined?(or_asgn) and defined?(and_asgn)' do
+-    context 'local variable' do
+-      include_examples 'it rewrites source-to-source', 'a = nil; defined?(a ||= 1)', 'a = nil; "assignment"'
+-      include_examples 'it rewrites source-to-source', 'a = nil; defined?(a &&= 1)', 'a = nil; "assignment"'
+-    end
+-
+-    context 'instance variable' do
+-      include_examples 'it rewrites source-to-source', 'defined?(@a ||= 1)', %q("assignment")
+-      include_examples 'it rewrites source-to-source', 'defined?(@a &&= 1)', %q("assignment")
+-    end
+-
+-    context 'constant' do
+-      include_examples 'it rewrites source-to-source', 'defined?(CONST ||= 1)', %q("assignment")
+-      include_examples 'it rewrites source-to-source', 'defined?(CONST &&= 1)', %q("assignment")
+-    end
+-
+-    context 'global variable' do
+-      include_examples 'it rewrites source-to-source', 'defined?($g ||= 1)', %q("assignment")
+-      include_examples 'it rewrites source-to-source', 'defined?($g &&= 1)', %q("assignment")
+-    end
+-
+-    context 'class variable' do
+-      include_examples 'it rewrites source-to-source', 'defined?(@@a ||= 1)', %q("assignment")
+-      include_examples 'it rewrites source-to-source', 'defined?(@@a &&= 1)', %q("assignment")
+-    end
+-
+-    context 'simple method call' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr.meth ||= rhs)', %q("assignment")
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr.meth &&= rhs)', %q("assignment")
+-    end
+-
+-    context '[] / []= method call' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr[idx] ||= rhs)', %q("assignment")
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr[idx] &&= rhs)', %q("assignment")
+-    end
+-
+-    context '[] / []= method call with multiple arguments' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr[idx1, idx2] ||= rhs)', %q("assignment")
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr[idx1, idx2] &&= rhs)', %q("assignment")
+-    end
+-
+-    context 'chain of method calls' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr.a.b.c ||= rhs)', %q("assignment")
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr.a.b.c &&= rhs)', %q("assignment")
+-    end
+-
+-    context 'method call using safe nafigator' do
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr&.meth ||= rhs)', %q("assignment")
+-      include_examples 'it rewrites source-to-source', 'defined?(recvr&.meth &&= rhs)', %q("assignment")
+-    end
+-  end
+-end
+diff --git a/spec/lib/rewriters/numblocks_spec.rb b/spec/lib/rewriters/numblocks_spec.rb
+deleted file mode 100644
+index 86aafd71c..000000000
+--- a/spec/lib/rewriters/numblocks_spec.rb
++++ /dev/null
+@@ -1,42 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-require 'opal/rewriters/numblocks'
+-
+-RSpec.describe Opal::Rewriters::Numblocks do
+-  include RewritersHelper
+-  extend RewritersHelper # s() in example scope
+-
+-  correct_names = proc do |ast|
+-    case ast
+-    when Opal::AST::Node
+-      ast.children.map do |i|
+-        correct_names.(i)
+-      end.yield_self { |children| s(ast.type, *children) }
+-    when :arg1 then :_1
+-    when :arg2 then :_2
+-    when :arg3 then :_3
+-    else
+-      ast
+-    end
+-  end
+-
+-  include_examples 'it rewrites source-to-AST', <<~ENDSOURCE, correct_names.(ast_of(<<~ENDDEST))
+-    proc do
+-      _1
+-    end
+-  ENDSOURCE
+-    proc do |arg1|
+-      arg1
+-    end
+-  ENDDEST
+-
+-  include_examples 'it rewrites source-to-AST', <<~ENDSOURCE, correct_names.(ast_of(<<~ENDDEST))
+-    proc do
+-      _3
+-    end
+-  ENDSOURCE
+-    proc do |arg1, arg2, arg3|
+-      arg3
+-    end
+-  ENDDEST
+-end
+diff --git a/spec/lib/rewriters/opal_engine_check_spec.rb b/spec/lib/rewriters/opal_engine_check_spec.rb
+deleted file mode 100644
+index 27f223949..000000000
+--- a/spec/lib/rewriters/opal_engine_check_spec.rb
++++ /dev/null
+@@ -1,122 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-
+-RSpec.describe Opal::Rewriters::OpalEngineCheck do
+-  include RewritersHelper
+-
+-  let(:opal_str_sexp) { s(:str, 'opal') }
+-  let(:jruby_str_sexp) { s(:str, 'jruby') }
+-  let(:true_branch) { s(:int, 1) }
+-  let(:false_branch) { s(:int, 2) }
+-
+-  [:RUBY_ENGINE, :RUBY_PLATFORM].each do |const_name|
+-    context "for #{const_name} constant" do
+-      let(:ruby_const_sexp) { s(:const, nil, const_name) }
+-
+-      context "#{const_name} == rhs" do
+-        context "when rhs == 'opal'" do
+-          let(:check) do
+-            s(:send, ruby_const_sexp, :==, opal_str_sexp)
+-          end
+-
+-          it 'replaces the expression with the true branch' do
+-            expect_rewritten(
+-              s(:if, check, true_branch, false_branch)
+-            ).to eq(
+-              true_branch
+-            )
+-          end
+-        end
+-
+-        context "when rhs == 'jruby'" do
+-          let(:check) do
+-            s(:send, ruby_const_sexp, :==, jruby_str_sexp)
+-          end
+-
+-          it 'replaces the expression with the false branch' do
+-            expect_rewritten(
+-              s(:if, check, true_branch, false_branch)
+-            ).to eq(
+-              false_branch
+-            )
+-          end
+-        end
+-      end
+-
+-      context "#{const_name} != rhs" do
+-        context "when rhs == 'opal'" do
+-          let(:check) do
+-            s(:send, ruby_const_sexp, :!=, opal_str_sexp)
+-          end
+-
+-          it 'replaces the expression with the false branch' do
+-            expect_rewritten(
+-              s(:if, check, true_branch, false_branch)
+-            ).to eq(
+-              false_branch
+-            )
+-          end
+-        end
+-
+-        context "when rhs == 'jruby'" do
+-          let(:check) do
+-            s(:send, ruby_const_sexp, :!=, jruby_str_sexp)
+-          end
+-
+-          it 'replaces the expression with the true branch' do
+-            expect_rewritten(
+-              s(:if, check, true_branch, false_branch)
+-            ).to eq(
+-              true_branch
+-            )
+-          end
+-        end
+-      end
+-
+-      it 'supports nested blocks' do
+-        expect_rewritten(
+-          # if true
+-          #   if RUBY_ENGINE == 'opal'
+-          #     if RUBY_ENGINE == 'opal'
+-          #       :a
+-          #     end
+-          #     if RUBY_ENGINE != 'opal'
+-          #       :b
+-          #     end
+-          #   end
+-          # end
+-
+-          s(:if,
+-            s(:true),
+-            s(:if,
+-              s(:send, ruby_const_sexp, :==, opal_str_sexp),
+-              s(:begin,
+-                s(:if,
+-                  s(:send, ruby_const_sexp, :==, opal_str_sexp),
+-                  s(:sym, :a)
+-                ),
+-                s(:if,
+-                  s(:send, ruby_const_sexp, :!=, opal_str_sexp),
+-                  s(:sym, :b)
+-                )
+-              )
+-            )
+-          )
+-        ).to eq(
+-          # if true
+-          #   :a
+-          #   nil
+-          # end
+-
+-          s(:if,
+-            s(:true),
+-            s(:begin,
+-              s(:sym, :a),
+-              s(:nil)
+-            )
+-          )
+-        )
+-      end
+-    end
+-  end
+-end
+diff --git a/spec/lib/rewriters/returnable_logic_spec.rb b/spec/lib/rewriters/returnable_logic_spec.rb
+deleted file mode 100644
+index a318cca83..000000000
+--- a/spec/lib/rewriters/returnable_logic_spec.rb
++++ /dev/null
+@@ -1,52 +0,0 @@
+-require 'lib/spec_helper'
+-require 'support/rewriters_helper'
+-require 'opal/rewriters/for_rewriter'
+-
+-RSpec.describe Opal::Rewriters::ReturnableLogic do
+-  include RewritersHelper
+-  extend  RewritersHelper
+-
+-  include_examples 'it rewrites source-to-AST', 'true or false', s(:if,
+-    s(:lvasgn, "$ret_or_1", s(:true)),
+-    s(:js_tmp, "$ret_or_1"),
+-    s(:false)
+-  )
+-
+-  include_examples 'it rewrites source-to-AST', 'true and false', s(:if,
+-    s(:lvasgn, "$ret_or_1", s(:true)),
+-    s(:false),
+-    s(:js_tmp, "$ret_or_1")
+-  )
+-
+-  include_examples 'it rewrites source-to-AST', 'true or next', s(:if,
+-    s(:lvasgn, "$ret_or_1", s(:true)),
+-    s(:js_tmp, "$ret_or_1"),
+-    s(:next)
+-  )
+-
+-  include_examples 'it rewrites source-to-AST', 'true and next', s(:if,
+-    s(:lvasgn, "$ret_or_1", s(:true)),
+-    s(:next),
+-    s(:js_tmp, "$ret_or_1")
+-  )
+-
+-  include_examples 'it rewrites source-to-AST', 'true or false or maybe', s(:if,
+-    s(:lvasgn, "$ret_or_1", s(:if,
+-      s(:lvasgn, "$ret_or_2", s(:true)),
+-      s(:js_tmp, "$ret_or_2"),
+-      s(:false)
+-    )),
+-    s(:js_tmp, "$ret_or_1"),
+-    s(:send, nil, :maybe)
+-  )
+-
+-  include_examples 'it rewrites source-to-AST', 'true and false and surely', s(:if,
+-    s(:lvasgn, "$ret_or_1", s(:if,
+-      s(:lvasgn, "$ret_or_2", s(:true)),
+-      s(:false),
+-      s(:js_tmp, "$ret_or_2")
+-    )),
+-    s(:send, nil, :surely),
+-    s(:js_tmp, "$ret_or_1")
+-  )
+-end
+diff --git a/spec/lib/rewriters/rubyspec/filters_rewriter_spec.rb b/spec/lib/rewriters/rubyspec/filters_rewriter_spec.rb
+deleted file mode 100644
+index f2b4be059..000000000
+--- a/spec/lib/rewriters/rubyspec/filters_rewriter_spec.rb
++++ /dev/null
+@@ -1,67 +0,0 @@
+-require 'lib/spec_helper'
+-require 'opal/rewriters/rubyspec/filters_rewriter'
+-require 'support/rewriters_helper'
+-
+-RSpec.describe Opal::Rubyspec::FiltersRewriter do
+-  include RewritersHelper
+-
+-  let(:source) do
+-    <<-SOURCE
+-      describe 'User#email' do
+-        context 'when this' do
+-          it 'does that'
+-
+-          it 'and does that' do
+-            42
+-          end
+-        end
+-
+-        it 'also does something else'
+-      end
+-    SOURCE
+-  end
+-
+-  let(:ast) { parse(source) }
+-
+-  context 'when spec is filtered' do
+-    around(:each) do |e|
+-      Opal::Rubyspec::FiltersRewriter.filter 'User#email when this does that'
+-      Opal::Rubyspec::FiltersRewriter.filter 'User#email when this and does that'
+-      e.run
+-      Opal::Rubyspec::FiltersRewriter.clear_filters!
+-    end
+-
+-    let(:rewritten_source) do
+-      <<-SOURCE
+-        describe 'User#email' do
+-          context 'when this' do
+-            nil # <- right here
+-            nil # <- and here
+-          end
+-
+-          it 'also does something else'
+-        end
+-      SOURCE
+-    end
+-
+-    let(:expected_ast) { parse(rewritten_source) }
+-
+-    it 'replaces it with nil' do
+-      expect_rewritten(ast).to eq(expected_ast)
+-    end
+-
+-    it 'disables cache' do
+-      expect(rewritten(ast).meta[:dynamic_cache_result]).to be_truthy
+-    end
+-  end
+-
+-  context 'when spec is not filtered' do
+-    it 'does not rewrite it' do
+-      expect_no_rewriting_for(ast)
+-    end
+-
+-    it 'disables cache' do
+-      expect(rewritten(ast).meta[:dynamic_cache_result]).to be_truthy
+-    end
+-  end
+-end
+diff --git a/tasks/benchmarking.rake b/tasks/benchmarking.rake
+deleted file mode 100644
+index 653bcb981..000000000
+--- a/tasks/benchmarking.rake
++++ /dev/null
+@@ -1,156 +0,0 @@
+-require_relative '../lib/opal/version'
+-require_relative '../lib/opal/cli_runners'
+-
+-namespace :bench do
+-  directory "tmp/bench"
+-
+-  report_file_for = -> name {
+-    index = Dir['tmp/bench/*'].map{|f| File.basename(f).to_i}.sort.last.to_i + 1
+-    "tmp/bench/#{index}_#{name.gsub('.', '-')}.txt"
+-  }
+-
+-  runners = Opal::CliRunners.registered_runners.sort.reject { |r| r == 'Compiler' }
+-  runners.each do |runner|
+-    desc "Benchmark Opal with #{runner}"
+-    runner_dc = runner.downcase
+-    task_name = "opal_#{runner_dc}".to_sym
+-    task task_name => "tmp/bench" do |t, args|
+-      files = Array(args[:files]) + args.extras
+-      report = report_file_for["opal-#{runner_dc}-#{Opal::VERSION}"]
+-      sh "bundle exec ruby benchmark/run.rb --#{runner_dc} #{files.join(" ")} | tee #{report}"
+-    end
+-  end
+-
+-  desc "Benchmark Ruby"
+-  task :ruby => "tmp/bench" do |t, args|
+-    files = Array(args[:files]) + args.extras
+-    report = report_file_for["ruby-#{RUBY_VERSION}"]
+-    sh "bundle exec ruby benchmark/run.rb --ruby #{files.join(" ")} | tee #{report}"
+-  end
+-
+-  desc "Benchmark Ruby vs Opal Node"
+-  task :ruby_vs_opal => "tmp/bench" do |t, args|
+-    files = Array(args[:files]) + args.extras
+-    report = report_file_for["ruby-#{RUBY_VERSION}-vs-opal-node-#{Opal::VERSION}"]
+-    sh "bundle exec ruby benchmark/run.rb --ruby --node #{files.join(" ")} | tee #{report}"
+-  end
+-
+-  desc "Benchmark All Engines"
+-  task :all => "tmp/bench" do |t, args|
+-    files = Array(args[:files]) + args.extras
+-    report = report_file_for["ruby-#{RUBY_VERSION}-vs-opal-all-#{Opal::VERSION}"]
+-    sh "bundle exec ruby benchmark/run.rb --ruby --node --chrome --firefox #{files.join(" ")} | tee #{report}"
+-  end
+-
+-  desc "Delete all benchmark results"
+-  task :clear do
+-    sh "rm tmp/bench/*"
+-  end
+-
+-  def results_to_f(results)
+-    ips = results.compact
+-    ips.each_with_index do |i, idx|
+-      factor = case i[-1]
+-               when 'G' then 1_000_000_000
+-               when 'M' then 1_000_000
+-               when 'k' then 1_000
+-               else
+-                 1
+-               end
+-      ips[idx] = (factor > 1 ? i[0..-2].to_f : i.to_f) * factor
+-    end
+-    ips
+-  end
+-
+-  desc "Combined report of all benchmark results"
+-  task :report do |t, args|
+-    files = Array(args[:files]) + args.extras
+-    if files.empty?
+-      files = Dir["tmp/bench/*"]
+-    else
+-      files = files.map{|file| "tmp/bench/#{ file }"}
+-    end
+-    reports = []
+-    benchmark_names = []
+-
+-    files.each do |file|
+-      report_name = File.basename(file, File.extname(file))
+-      report_results = {}
+-      File.read(file).each_line do |line|
+-        benchmark_name, benchmark_result_a, benchmark_result_b, benchmark_result_c = line.split(" ")
+-        if benchmark_result_b == "i/s"
+-          benchmark_result_b = benchmark_result_c = nil
+-        elsif benchmark_result_c == "i/s"
+-          benchmark_result_c = nil
+-        end
+-        report_results[benchmark_name] = [benchmark_result_a, benchmark_result_b, benchmark_result_c]
+-        benchmark_names << benchmark_name
+-      end
+-      reports << [report_name, report_results]
+-    end
+-
+-    benchmark_names.uniq!
+-
+-    header = ["Benchmark"]
+-    reports.each do |report_name, _|
+-      header << (report_name+' | ')
+-    end
+-
+-    base_report_name, base_report_results = reports.to_a.first
+-    puts "Base: #{base_report_name}"
+-
+-    table = [header]
+-    result_rows = []
+-    benchmark_names.each do |benchmark_name|
+-      row = [benchmark_name]
+-      reports.each do |report_name, report_results|
+-        results_string = ""
+-
+-        if report_results[benchmark_name]
+-          ips = results_to_f(report_results[benchmark_name])
+-          base_ips = report_name != base_report_name && base_report_results[benchmark_name] ? results_to_f(base_report_results[benchmark_name]) : []
+-
+-          ips.each_with_index do |i, idx|
+-            if base_ips[idx]
+-              delta_percent = -((1 - i/base_ips[idx])*100)
+-              results_string << format("%+0.2f%%", delta_percent).rjust(10).ljust(12)
+-            else
+-              results_string << (" "*14)
+-            end
+-
+-            results_string << format("%0.3f i/s", i).rjust(9)
+-          end
+-        end
+-        results_string << ' | '
+-        row << results_string
+-      end
+-      result_rows << row
+-    end
+-
+-    table += result_rows.sort_by{|row| row[2].scan(/([\+|\-]\d+\.\d+)%/).flatten.first.to_f}
+-
+-    fmt = ""
+-    table.transpose.each_with_index do |column, index|
+-      column_width = column.max_by{|string| string.length}.length
+-      if index.zero?
+-        fmt << "%-#{ column_width }s"
+-      else
+-        fmt << "  %#{ column_width }s"
+-      end
+-    end
+-    fmt << "\n"
+-
+-    table.each do |row|
+-      printf fmt, *row
+-    end
+-  end
+-
+-  task :ips do
+-    files = Dir[ENV['FILE'] || "#{__dir__}/../benchmark-ips/bm_*.rb"]
+-    raise ArgumentError, "no files provided" if files.empty?
+-    puts "=== Files: #{files.join ', '}"
+-    files.each do |bm_path|
+-      sh "bundle exec opal --dynamic-require ignore --missing-require ignore -ropal/platform -gbenchmark-ips -rbenchmark/ips -A #{bm_path}"
+-    end
+-  end
+-end
+diff --git a/tasks/building.rake b/tasks/building.rake
+deleted file mode 100644
+index af770b7d1..000000000
+--- a/tasks/building.rake
++++ /dev/null
+@@ -1,83 +0,0 @@
+-require 'opal/version'
+-
+-desc <<-DESC
+-Build *corelib* and *stdlib* to "build/"
+-
+-You can restrict the file list with the FILES env var (comma separated)
+-and the destination dir with the DIR env var, FORMATS to select output formats.
+-
+-Example: rake dist DIR=/tmp/foo FILES='opal.rb,base64.rb'
+-Example: rake dist DIR=cdn/opal/#{Opal::VERSION}
+-Example: rake dist DIR=cdn/opal/master
+-Example: rake dist DIR=cdn/opal/master FORMATS=js,min,gz
+-Example: rake dist DIR=cdn/opal/master FORMATS=js,map
+-DESC
+-task :dist do
+-  require 'opal/util'
+-  require 'opal/config'
+-  require 'opal/builder/scheduler/sequential'
+-  require 'fileutils'
+-
+-  Opal::Config.arity_check_enabled = false
+-  Opal::Config.const_missing_enabled = false
+-  Opal::Config.dynamic_require_severity = :warning
+-  Opal::Config.missing_require_severity = :error
+-
+-  build_dir = ENV['DIR'] || 'build'
+-  files     = ENV['FILES'] ? ENV['FILES'].split(',') :
+-              Dir['{opal,stdlib}/*.rb'].map { |lib| File.basename(lib, '.rb') } +
+-              Dir['opal/opal/*.rb'].map { |lib| 'opal/' + File.basename(lib, '.rb') }
+-  formats = (ENV['FORMATS'] || 'js,min,gz').split(',')
+-
+-  mkdir_p build_dir unless File.directory? build_dir
+-  width = files.map(&:size).max
+-
+-  def threaded_or_sequential(lib, &block)
+-    if Opal.builder_scheduler == Opal::Builder::Scheduler::Sequential
+-      # threaded Sequential scheduler execution
+-      Thread.new { block.call(lib) }
+-    else
+-      # Don't create files.size times parallel executions of parallel executions
+-      # instead execute parallel Schedulers sequentially here
+-      # but still return a Thread as expected below
+-      value = block.call(lib)
+-      Thread.new(value) { |value| value }
+-    end
+-  end
+-
+-  files.map do |lib|
+-    threaded_or_sequential(lib) do |lib|
+-      log = ''
+-      log << "* building #{lib}...".ljust(width+'* building ... '.size)
+-      $stdout.flush
+-
+-      # Set requirable to true, unless building opal. This allows opal to be auto-loaded.
+-      requirable = !(%w[opal opal/mini opal/base].include? lib)
+-      builder = Opal::Builder.build(lib, requirable: requirable)
+-
+-      src = builder.to_s if (formats & %w[js min gz]).any?
+-      src << ";" << builder.source_map.to_data_uri_comment if (formats & %w[map]).any?
+-      min = Opal::Util.uglify src if (formats & %w[min gz]).any?
+-      gzp = Opal::Util.gzip min if (formats & %w[gz]).any?
+-
+-      FileUtils.mkdir_p(File.dirname("#{build_dir}/#{lib}.js"))
+-
+-      File.open("#{build_dir}/#{lib}.js", 'w+')        { |f| f << src }
+-      File.open("#{build_dir}/#{lib}.min.js", 'w+')    { |f| f << min } if min
+-      File.open("#{build_dir}/#{lib}.min.js.gz", 'w+') { |f| f << gzp } if gzp
+-
+-      log << "done. ("
+-      log << "development: #{('%.2f' % (src.size/1000.0)).rjust(7)}KB"
+-      log <<  ", minified: #{('%.2f' % (min.size/1000.0)).rjust(7)}KB" if min
+-      log <<   ", gzipped: #{('%.2f' % (gzp.size/1000.0)).rjust(7)}KB" if gzp
+-      log << ")."
+-      log
+-    end
+-  end.map(&:value).sort.each(&method(:puts))
+-end
+-
+-desc 'Remove any generated file.'
+-task :clobber do
+-  rm_r './build'
+-end
+-
+diff --git a/tasks/github.rake b/tasks/github.rake
+deleted file mode 100644
+index ccc6a1426..000000000
+--- a/tasks/github.rake
++++ /dev/null
+@@ -1,19 +0,0 @@
+-namespace :github do
+-  desc "Upload assets to github"
+-  task :upload_assets do
+-    require 'octokit'
+-    # https://github.com/octokit/octokit.rb#oauth-access-tokens
+-    token_path = '.github_access_token'
+-    File.exist?(token_path) or raise ArgumentError, "Please create a personal access token (https://github.com/settings/tokens/new) and paste it inside #{token_path.inspect}"
+-    token = File.read(token_path).strip
+-    client = Octokit::Client.new :access_token => token
+-    tag_name = ENV['TAG'] || raise(ArgumentError, 'missing the TAG env variable (e.g. TAG=v0.4.4)')
+-    release = client.releases('opal/opal').find{|r| p(r.id); p(r).tag_name == tag_name}
+-    release_url = "https://api.github.com/repos/opal/opal/releases/#{release.id}"
+-    %w[opal opal-parser].each do |name|
+-      client.upload_asset release_url, "build/#{name}.js", :content_type => 'application/x-javascript'
+-      client.upload_asset release_url, "build/#{name}.min.js", :content_type => 'application/x-javascript'
+-      client.upload_asset release_url, "build/#{name}.min.js.gz", :content_type => 'application/octet-stream'
+-    end
+-  end
+-end
+diff --git a/tasks/linting.rake b/tasks/linting.rake
+deleted file mode 100644
+index 45a6b1e90..000000000
+--- a/tasks/linting.rake
++++ /dev/null
+@@ -1,37 +0,0 @@
+-import 'tasks/building.rake'
+-
+-
+-namespace :lint do
+-  desc "Build *corelib* and *stdlib* and lint the result"
+-  task :eslint do
+-    require 'json'
+-    require 'pathname'
+-
+-    result_path = "tmp/lint/result.json"
+-    dir = ENV['DIR'] ||= 'tmp/lint'
+-    ENV['FORMATS'] = 'js,map'
+-    rm_rf dir if File.exist? dir
+-
+-    Rake::Task[:dist].invoke
+-
+-    files = Dir["#{dir}/*.js"]
+-
+-    sh "yarn", "run", "eslint", *files, "--format", "json", "--output-file", result_path do |ok, _|
+-      if ok
+-        puts "Successful."
+-      else
+-        sh 'node tasks/linting-parse-eslint-results.js'
+-      end
+-    end
+-  end
+-end
+-
+-require 'rubocop/rake_task'
+-desc 'Run RuboCop on lib/, opal/ and stdlib/ directories'
+-RuboCop::RakeTask.new('lint:rubocop') do |task|
+-  task.options << '--extra-details'
+-  task.options << '--display-style-guide'
+-  task.options << '--parallel'
+-end
+-
+-task :lint => %w[lint:eslint lint:rubocop]
+diff --git a/tasks/performance.rake b/tasks/performance.rake
+deleted file mode 100644
+index 054bd0f2f..000000000
+--- a/tasks/performance.rake
++++ /dev/null
+@@ -1,202 +0,0 @@
+-# A set of tasks to track performance regressions by the CI
+-
+-require_relative "#{__dir__}/../lib/opal/util"
+-require_relative "#{__dir__}/../lib/opal/os"
+-
+-OS = Opal::OS unless defined? OS
+-
+-class Timing
+-  def initialize(tries: 31, &block)
+-    @tries = tries
+-    @times = tries.times.map do
+-      t = now
+-      block.()
+-      (now - t)
+-    end.sort
+-  end
+-
+-  def now
+-    Process.clock_gettime Process::CLOCK_MONOTONIC, :float_microsecond
+-  end
+-
+-  attr_reader :times, :tries
+-
+-  # Runs a block N times and returns the best number of seconds it took to run it.
+-  def mean_time
+-    @times.sort[tries/2.0.floor + 1]
+-  end
+-
+-  def best_time
+-    @times.min
+-  end
+-
+-  def error
+-    @times.max - @times.min
+-  end
+-
+-  def compare_to(previous, name)
+-    current = self
+-    percent = ->(a, b) { (a / b) * 100 }
+-    change = percent[(current.best_time - previous.best_time), previous.best_time]
+-
+-    puts ("%30s: %.3f (+%.2f%%) -> %.3f (+%.2f%%) (change: %+.2f%%)" % [
+-      name,
+-      previous.best_time / 1_000_000.0, percent[previous.error, previous.best_time],
+-      current.best_time / 1_000_000.0, percent[current.error, current.best_time],
+-      change
+-    ]).gsub('.000','')
+-
+-    $failures << "#{name} increased by more than 5%" if change > 5.0
+-  end
+-end
+-
+-class Size
+-  def initialize(size)
+-    @size = size
+-  end
+-
+-  attr_reader :size
+-
+-  def compare_to(previous, name)
+-    change = 100.0 * (size - previous.size) / previous.size
+-    puts ("%30s: %5.2f kB -> %5.2f kB (change: %+.2f%%)" % [
+-      name,
+-      previous.size / 1_000.0,
+-      size / 1_000.0,
+-      change,
+-    ])
+-
+-    $failures << "#{name} increased by more than 5%" if change > 5.0
+-  end
+-end
+-
+-$failures = []
+-
+-ASCIIDOCTOR_REPO_BASE = ENV['ASCIIDOCTOR_REPO_BASE'] || 'https://github.com/asciidoctor'
+-ASCIIDOCTOR_COMMIT = '869e8236'
+-ASCIIDOCTOR_JS_COMMIT = '053fa0d3'
+-# Selected asciidoctor versions were working on Aug 19 2021, feel free to update.
+-S = OS.path_sep
+-ASCIIDOCTOR_PREPARE = OS.bash_c(
+-  "pushd tmp#{S}performance",
+-  "git clone #{ASCIIDOCTOR_REPO_BASE}/asciidoctor >#{OS.dev_null} 2>&1",
+-  "pushd asciidoctor", "git checkout #{ASCIIDOCTOR_COMMIT} >#{OS.dev_null} 2>&1", "popd",
+-  "git clone #{ASCIIDOCTOR_REPO_BASE}/asciidoctor.js >#{OS.dev_null} 2>&1",
+-  "pushd asciidoctor.js", "git checkout #{ASCIIDOCTOR_JS_COMMIT} >#{OS.dev_null} 2>&1", "popd",
+-  "erb ../../tasks/performance/asciidoctor_test.rb.erb > asciidoctor_test.rb",
+-  "popd"
+-)
+-
+-ASCIIDOCTOR_BUILD_OPAL = "#{'ruby ' if Gem.win_platform?}bin/opal --no-cache -c " \
+-                         "-Itmp/performance/asciidoctor/lib " \
+-                         "-Itmp/performance/asciidoctor.js/packages/core/lib " \
+-                         "-sconcurrent/map -sslim/include " \
+-                         "tmp/performance/asciidoctor_test.rb > tmp/performance/asciidoctor_test.js"
+-ASCIIDOCTOR_RUN_RUBY = "bundle exec ruby -Itmp/performance/asciidoctor/lib tmp/performance/asciidoctor_test.rb"
+-ASCIIDOCTOR_RUN_OPAL = { node: "node tmp/performance/asciidoctor_test.js",
+-                        # bun:  "bun  tmp/performance/asciidoctor_test.js"
+- }
+-
+-# Generate V8 function optimization status report for corelib methods
+-NODE_OPTSTATUS = if Gem.win_platform?
+-  "set NODE_OPTS=--allow-natives-syntax && ruby bin/opal tasks/performance/optimization_status.rb"
+-else
+-  "env NODE_OPTS=--allow-natives-syntax bin/opal tasks/performance/optimization_status.rb"
+-end
+-
+-performance_stat = ->(name) {
+-  stat = {}
+-
+-  # Run on current
+-  puts "\n* Checking optimization status with #{name}..."
+-  sh("#{NODE_OPTSTATUS} > tmp/performance/optstatus_#{name}")
+-
+-  puts "\n* Building AsciiDoctor with #{name}..."
+-  stat[:compiler_time] = Timing.new(tries: 7) { sh(ASCIIDOCTOR_BUILD_OPAL) }
+-
+-  puts "\n* Running AsciiDoctor with #{name}..."
+-  stat[:run_time] = {}
+-  stat[:correct] = {}
+-  ASCIIDOCTOR_RUN_OPAL.each do |engine, command|
+-    stat[:run_time][engine] = Timing.new { sh("#{command} > tmp/performance/opal_result_#{name}_#{engine}.html") }
+-    stat[:correct][engine] = File.read("tmp/performance/opal_result_#{name}_#{engine}.html") == File.read("tmp/performance/ruby_result.html")
+-  end
+-  stat[:size] = Size.new File.size("tmp/performance/asciidoctor_test.js")
+-  puts "\n* Minifying AsciiDoctor with #{name}..."
+-  source = File.read("tmp/performance/asciidoctor_test.js")
+-  stat[:min_size] = Size.new Opal::Util.uglify(source).bytesize rescue Size.new(Float::INFINITY)
+-  stat[:min_size_m] = Size.new Opal::Util.uglify(source, mangle: true).bytesize rescue Size.new(Float::INFINITY)
+-
+-  stat
+-}
+-
+-namespace :performance do
+-  task :compare do
+-    this_ref = `git describe --tags`.chomp
+-    ref = 'master'
+-    ref = ENV['GITHUB_BASE_REF'] if ENV['GITHUB_BASE_REF'] && !ENV['GITHUB_BASE_REF'].empty?
+-
+-    # Prepare
+-    puts "\n* Preparing asciidoctor..."
+-    FileUtils.mkdir_p("tmp/performance") unless Dir.exist?("tmp/performance")
+-    sh(*ASCIIDOCTOR_PREPARE)
+-
+-    puts "\n* Running AsciiDoctor with CRuby..."
+-    sh("#{ASCIIDOCTOR_RUN_RUBY} > tmp/performance/ruby_result.html")
+-
+-    current = performance_stat.(:current)
+-
+-    # Prepare previous
+-    sh("git checkout --recurse-submodules #{ref} && bundle install >#{OS.dev_null} 2>&1")
+-
+-    previous = performance_stat.(:previous)
+-
+-    # Restore current
+-    sh("git checkout --recurse-submodules - && bundle install >#{OS.dev_null} 2>&1")
+-
+-    # Summary
+-    puts "\n=== Summary ==="
+-    puts "Summary of performance changes between (previous) #{ref} and (current) #{this_ref}:"
+-
+-    diff = `diff --report-identical-files -F '^Class' -Naur tmp/performance/optstatus_previous tmp/performance/optstatus_current`
+-    diff_lines = diff.split("\n")
+-
+-    puts
+-    puts "Comparison of V8 function optimization status:"
+-    puts diff
+-
+-    if diff_lines.grep(/^-\s+\[COMPILED\]/).count > 0
+-      $failures << "Some methods are no longer compiled on V8"
+-    end
+-
+-    puts
+-    puts "Comparison of the Asciidoctor (a real-life Opal application) compile and run:"
+-
+-    ASCIIDOCTOR_RUN_OPAL.each_key do |engine| 
+-      $failures << "Wrong result on the current branch for #{engine}" unless current[:correct][engine]
+-      $failures << "Wrong result on the previous branch for #{engine} - ignore it" unless previous[:correct][engine]
+-    end
+-
+-    current[:compiler_time].compare_to(previous[:compiler_time], "Compile time")
+-    ASCIIDOCTOR_RUN_OPAL.each_key do |engine| 
+-      current[:run_time][engine].compare_to(previous[:run_time][engine], "Run time on #{engine}")
+-    end
+-    current[:size         ].compare_to(previous[:size         ], "Bundle size")
+-    current[:min_size     ].compare_to(previous[:min_size     ], "Minified bundle size")
+-    current[:min_size_m   ].compare_to(previous[:min_size_m   ], "Mangled & minified")
+-
+-    if $failures.any?
+-      puts "--- Failures ---"
+-      $failures.each do |f|
+-        puts " - #{f}"
+-      end
+-      puts
+-      puts "This run failed - some performance checks did not pass. Don't worry, this is"
+-      puts "informative, not fatal. It may be worth to rerun the task, rebase the branch,"
+-      puts "or consult those results with a pull request reviewer."
+-      fail
+-    end
+-  end
+-end
+-
+-task :performance => ['performance:compare']
+diff --git a/tasks/releasing.rake b/tasks/releasing.rake
+deleted file mode 100644
+index 6db3b76f0..000000000
+--- a/tasks/releasing.rake
++++ /dev/null
+@@ -1,128 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'bundler'
+-Bundler.require
+-Bundler::GemHelper.install_tasks
+-
+-github_releases = -> do
+-  require 'date'
+-  require 'octokit'
+-  Octokit.auto_paginate = true
+-
+-  Octokit.releases('opal/opal').sort_by do |r|
+-    Gem::Version.new(r[:tag_name][1..-1])
+-  end.select do |release|
+-    release[:tag_name] =~ /^v(\d+)(\.\d+)*$/
+-  end
+-end
+-
+-expand_pull_request_links = -> string {
+-  string.gsub(/\(#(\d+)\)/, '([#\1](https://github.com/opal/opal/pull/\1))')
+-}
+-
+-changelog_entry = -> (
+-  tag_name:,
+-  release_date:,
+-  previous_tag_name:,
+-  body:
+-) do
+-  compare_url = "https://github.com/opal/opal/compare/#{previous_tag_name}...#{tag_name}"
+-  version_name = tag_name == 'HEAD' ? 'Unreleased' : tag_name.sub(/^v/, '')
+-  [
+-    "## [#{version_name}](#{compare_url}) - #{release_date}\n\n\n",
+-    expand_pull_request_links[body.gsub("\r\n", "\n").strip],
+-  ].join('')
+-end
+-
+-CHANGELOG_HEADING = <<~MARKDOWN
+-  # Change Log
+-
+-  All notable changes to this project will be documented in this file.
+-  This project *tries* to adhere to [Semantic Versioning](http://semver.org/), even before v1.0.
+-
+-  Changes are grouped as follows:
+-  - **Added** for new features.
+-  - **Changed** for changes in existing functionality.
+-  - **Deprecated** for once-stable features removed in upcoming releases.
+-  - **Removed** for deprecated features removed in this release.
+-  - **Fixed** for any bug fixes.
+-  - **Security** to invite users to upgrade in case of vulnerabilities.
+-  - **Performance** changes related to speed and efficiency.
+-MARKDOWN
+-
+-desc "Update CHANGELOG.md using info from published GitHub releases (the first unreleased section is preserved)"
+-task :changelog do
+-  changelog_path    = "#{__dir__}/../CHANGELOG.md"
+-  unreleased_path   = "#{__dir__}/../UNRELEASED.md"
+-  changelog_entries = []
+-  previous_tag_name = '000000'
+-
+-  github_releases.call.each do |release|
+-    changelog_entries.unshift changelog_entry.call(
+-      tag_name: release[:tag_name],
+-      release_date: release[:created_at].to_date.iso8601, # YYYY-MM-DD
+-      previous_tag_name: previous_tag_name,
+-      body: release[:body],
+-    )
+-    previous_tag_name = release[:tag_name]
+-  end
+-
+-  changelog_entries.unshift changelog_entry.call(
+-    tag_name: ENV['VERSION'] || 'HEAD',
+-    release_date: (ENV['VERSION'] ? Time.now.to_date.iso8601 : 'unreleased'),
+-    previous_tag_name: previous_tag_name,
+-    body: File.read(unreleased_path),
+-  )
+-
+-  changelog_entries.unshift CHANGELOG_HEADING
+-
+-  changelog_entries << nil # for the final newlines
+-
+-  File.write changelog_path, changelog_entries.join("\n\n\n\n\n")
+-end
+-
+-namespace :release do
+-  task :prepare do
+-    version = ENV['VERSION'] or abort "please provide a version as the first argument, e.g.: #{$0} 1.2.3"
+-    version = version[1..] if version.start_with? 'v'
+-    gem_version = Gem::Version.new(version)
+-
+-    version_path = "#{__dir__}/../lib/opal/version.rb"
+-    puts "== update #{version_path}"
+-    require_relative version_path
+-    File.write version_path, File.read(version_path).sub(Opal::VERSION, version)
+-
+-    constants_path = "#{__dir__}/../opal/corelib/constants.rb"
+-    puts "== update #{constants_path}"
+-    require_relative constants_path
+-    File.write constants_path, File.read(constants_path).sub(Opal::VERSION, version).sub(
+-      %r{(RUBY_RELEASE_DATE *= *')\d{4}-\d{2}-\d{2}(')},
+-      '\1' + Time.now.strftime('%F') + '\2'
+-    )
+-
+-    if gem_version.prerelease?
+-      puts "== (skipping changlog update)"
+-    else
+-      puts "== update changelog"
+-
+-      system "bin/rake changelog VERSION=v#{version}" or abort('changelog update failed')
+-      File.write "#{__dir__}/../UNRELEASED.md", <<~MARKDOWN
+-      <!--
+-      ### Internal
+-      ### Changed
+-      ### Added
+-      ### Removed
+-      ### Deprecated
+-      ### Performance
+-      ### Fixed
+-      -->
+-
+-      MARKDOWN
+-    end
+-
+-    puts "== committing"
+-    sh 'git add UNRELEASED.md CHANGELOG.md opal/corelib/constants.rb lib/opal/version.rb'
+-    sh "git commit -m 'Release v#{version}'"
+-    sh 'git show | cat'
+-  end
+-end
+diff --git a/tasks/testing.rake b/tasks/testing.rake
+deleted file mode 100644
+index 18d66570f..000000000
+--- a/tasks/testing.rake
++++ /dev/null
+@@ -1,521 +0,0 @@
+-require_relative "#{__dir__}/../lib/opal/os"
+-require_relative "#{__dir__}/../lib/opal/cli_runners"
+-
+-require 'timeout'
+-require 'rspec/core/rake_task'
+-
+-OS = Opal::OS unless defined? OS
+-
+-RSpec::Core::RakeTask.new(:rspec) do |t|
+-  t.pattern = 'spec/lib/**/*_spec.rb'
+-end
+-
+-if ENV.key?('RUBYSPEC')
+-  warn "Did you mean RUBYSPECS=...? (RUBYSPEC was found among ENV variables)"
+-  exit 1
+-end
+-
+-module Testing
+-  extend self
+-
+-  def get_random_seed(env)
+-    random_seed = env['RANDOM_SEED'] ? env['RANDOM_SEED'] : rand(100_000)
+-    puts "export RANDOM_SEED=#{random_seed} # to re-use the same randomization"
+-    random_seed
+-  end
+-
+-  module MSpec
+-    extend self
+-
+-    def stubs
+-      %w[
+-        mspec/helpers/tmp
+-        mspec/helpers/environment
+-        mspec/guards/block_device
+-        a_file
+-        lib/spec_helper
+-        mspec/commands/mspec-run
+-        etc
+-        rubygems
+-        zlib
+-      ]
+-    end
+-
+-    def specs(env = ENV)
+-      suite = env['SUITE']
+-      pattern = env['PATTERN']
+-      whitelist_pattern = !!env['RUBYSPECS']
+-      env['OPAL_PLATFORM_NAME'] = RbConfig::CONFIG['host_os'] unless env['OPAL_PLATFORM_NAME']
+-
+-      excepting = []
+-      rubyspecs = File.read('spec/ruby_specs').lines.reject do |l|
+-        l.strip!
+-        l.start_with?('#') || l.empty? || (l.start_with?('!') && excepting.push(l.sub('!', 'spec/') + '.rb'))
+-      end.flat_map do |path|
+-        path = "spec/#{path}"
+-        File.directory?(path) ? Dir[path+'/*.rb'] : "#{path}.rb"
+-      end - excepting
+-
+-      opalspecs = Dir['spec/{opal,lib/parser}/**/*_spec.rb']
+-      userspecs = Dir[pattern] if pattern
+-      userspecs &= rubyspecs if whitelist_pattern
+-
+-      specs = []
+-      add_specs = ->(name, new_specs) do
+-        puts "Adding #{new_specs.size.to_s.rjust(3)} files (#{name})"
+-        specs += new_specs
+-      end
+-
+-      if pattern
+-        add_specs["PATTERN=#{pattern}", userspecs.sort]
+-      elsif suite == 'opal'
+-        add_specs['spec/opal', opalspecs.sort]
+-      elsif suite == 'ruby'
+-        add_specs['spec/ruby', rubyspecs.sort]
+-      else
+-        warn 'Please provide at lease one of the following environment variables:'
+-        warn 'PATTERN # e.g. PATTERN=spec/ruby/core/numeric/**_spec.rb'
+-        warn 'SUITE   # can be either SUITE=opal or SUITE=ruby'
+-        exit 1
+-      end
+-
+-      specs
+-    end
+-
+-    def filters(suite, platform)
+-      opalspec_filters = Dir['spec/filters/**/*_opal.rb']
+-
+-      if ENV['INVERT_RUNNING_MODE']
+-        # When we run an inverted test suite we should run only 'bugs'.
+-        # Unsupported features are not supported anyway
+-        rubyspec_filters = Dir['spec/filters/bugs/*.rb'] - opalspec_filters
+-      else
+-        rubyspec_filters = Dir["spec/filters/{unsupported,bugs,platform/#{platform}}/*.rb"] - opalspec_filters
+-      end
+-
+-      suite == 'opal' ? opalspec_filters : rubyspec_filters
+-    end
+-
+-    def write_file(filename, filters, specs, env)
+-      bm_filepath = env['BM_FILEPATH']
+-
+-      [filters, specs].each do |files|
+-        files.map! { |s| "'#{s.sub(/^spec\//,'')}'" }
+-      end
+-
+-      filter_requires = filters.map { |s| "require #{s}" }.join("\n")
+-      spec_requires = specs.map { |s| "requirable_spec_file #{s}" }.join("\n")
+-      spec_registration = specs.join(",\n  ")
+-
+-      if bm_filepath
+-        enter_benchmarking_mode = "OpalBM.main.register(#{Integer(env['BM'])}, '#{bm_filepath}')"
+-      end
+-
+-      random_seed = Testing.get_random_seed(env)
+-
+-      env_data = env.map{ |k,v| "ENV[#{k.inspect}] = #{v.to_s.inspect}" unless v.nil? }.join("\n")
+-
+-      File.write filename, <<~RUBY
+-        require 'opal/platform' # in node ENV is replaced
+-        #{env_data}
+-
+-        require 'opal/full'
+-        require 'spec_helper'
+-        require 'securerandom'
+-        #{enter_benchmarking_mode}
+-
+-        #{filter_requires}
+-
+-        #{spec_requires}
+-
+-        MSpec.register_files [
+-          #{spec_registration}
+-        ]
+-
+-        srand(#{random_seed})
+-        MSpec.randomize = true
+-
+-        # legacy MSpec
+-        def frozen_error_class
+-          FrozenError
+-        end
+-
+-        MSpec.process
+-        OSpecFilter.main.unused_filters_message(list: #{!!ENV['LIST_UNUSED_FILTERS']})
+-        exit MSpec.exit_code
+-      RUBY
+-    end
+-
+-    def bm_filepath
+-      mkdir_p 'tmp/bench'
+-      index = 0
+-      begin
+-        index += 1
+-        filepath = "tmp/bench/Spec#{index}"
+-      end while File.exist?(filepath)
+-      filepath
+-    end
+-  end
+-
+-  module Minitest
+-    extend self
+-    extend FileUtils
+-
+-    def write_file(filename, files = [], env = {})
+-      env_data = env.map{ |k,v| "ENV[#{k.inspect}] = #{v.to_s.inspect}" unless v.nil? }.join("\n")
+-      requires = files.map{|f| "require '#{f}'"}
+-      mkdir_p File.dirname(filename)
+-
+-      random_seed = Testing.get_random_seed(env)
+-
+-      File.write filename, <<-RUBY
+-        require 'opal/platform' # in node ENV is replaced
+-        require 'opal-parser'
+-        #{env_data}
+-        srand(#{random_seed})
+-
+-        #{requires.join("\n")}
+-      RUBY
+-    end
+-  end
+-
+-  class SauceLabs
+-    include FileUtils
+-
+-    def initialize(options = {})
+-      @host = options.fetch(:host, '127.0.0.1')
+-      @port = options.fetch(:port, '3000')
+-      @username = options.fetch(:username)
+-      @access_key = options.fetch(:access_key)
+-      @tunnel = options.fetch(:tunnel, nil)
+-    end
+-    attr_reader :host, :port, :username, :access_key, :tunnel
+-
+-    def with_server
+-      cd 'examples/rack'
+-      system 'bundle install' or raise 'bundle install failed'
+-      begin
+-        server = Process.spawn "bundle exec rackup --host #{host} --port #{port}"
+-        puts 'Waiting for server…'
+-        Timeout.timeout(30) do
+-          sleep 0.1 until system "curl -s 'http://#{host}:#{port}/' > /dev/null"
+-        end
+-        puts 'Server ready.'
+-        yield self
+-      rescue Timeout::Error
+-        puts 'Failed to start rack server'
+-        exit(1)
+-      ensure
+-        Process.kill(:TERM, server)
+-        Process.wait(server)
+-      end
+-    end
+-
+-    def on_platform(options = {})
+-      browser = options.fetch(:browser)
+-      version = options.fetch(:version)
+-      platform = options.fetch(:platform, nil)
+-      device = options.fetch(:device, nil)
+-
+-      puts "=============== Testing on browser: #{browser} v#{version} #{"(#{platform})" if platform}"
+-      require "selenium/webdriver"
+-
+-      caps = {}
+-      caps[:platform]           = platform if platform
+-      caps[:browserName]        = browser if browser
+-      caps[:version]            = version if version
+-      caps[:device]             = device if device
+-      caps['tunnel-identifier'] = tunnel if tunnel
+-
+-      driver = Selenium::WebDriver.for(
+-        :remote,
+-        url: "http://#{username}:#{access_key}@localhost:4445/wd/hub",
+-        desired_capabilities: caps
+-      )
+-
+-      driver.get("http://#{host}:#{port}/")
+-      yield driver
+-      driver.quit
+-    end
+-
+-    def test_title(driver)
+-      if (title = driver.title) == 'Bob is authenticated'
+-        puts "SUCCESS! title of webpage is: #{title}"
+-      else
+-        raise "FAILED! title of webpage is: #{title}"
+-      end
+-    end
+-
+-    def run(**options)
+-      on_platform(**options) do |driver|
+-        test_title(driver)
+-      end
+-    end
+-  end
+-
+-  class HTTPServer
+-    def with_server
+-      begin
+-        server = Process.spawn 'ruby test/opal/http_server.rb'
+-        puts 'Waiting for server…'
+-        Timeout.timeout(30) do
+-          sleep 0.1 until sinatra_server_running?
+-        end
+-        puts 'Server ready.'
+-        yield self
+-      rescue Timeout::Error
+-        puts 'Failed to start Sinatra server'
+-        exit(1)
+-      ensure
+-        if OS.windows?
+-          # https://blog.simplificator.com/2016/01/18/how-to-kill-processes-on-windows-using-ruby/
+-          # system("taskkill /f /pid #{pid}")
+-          Process.kill("KILL", server)
+-        else
+-          Process.kill(:TERM, server)
+-        end
+-        Process.wait(server)
+-      end
+-    end
+-
+-    def sinatra_server_running?
+-      puts "Connecting to localhost:4567..."
+-      TCPSocket.new('localhost', '4567').close
+-      true
+-    rescue Errno::ECONNREFUSED, Errno::EADDRNOTAVAIL
+-      false
+-    end
+-  end
+-end
+-
+-
+-pattern_usage = <<-DESC
+-Use PATTERN environment variable to manually set the glob for specs:
+-
+-  # Will run all specs matching the specified pattern.
+-  # (Note: the ruby_specs filters will still apply)
+-  bundle exec rake mspec_nodejs PATTERN=spec/ruby/core/module/class_variable*_spec.rb
+-  bundle exec rake mspec_nodejs PATTERN=spec/ruby/core/numeric/**_spec.rb
+-DESC
+-runners = Opal::CliRunners.to_h.keys.map(&:to_s).reject { |r| r == 'compiler' }
+-platforms = (%w[opalopal_nodejs] + runners).sort
+-node_platforms = %w[nodejs opalopal_nodejs]
+-mspec_suites = %w[ruby opal]
+-minitest_suites = %w[cruby]
+-
+-require 'opal/paths'
+-opalopal_cmdline = "-sreadline -rnodejs -rcorelib/string/unpack -popal/cli_runners/nodejs exe/opal -- #{Opal.paths.map{|i| "-I#{i}"}.join(" ")} --no-source-map "
+-
+-platforms.each do |platform|
+-  mspec_suites.each do |suite|
+-    desc "Run the MSpec test suite on Opal::Builder/#{platform}" + pattern_usage
+-    task :"mspec_#{suite}_#{platform}" do
+-      filename = "tmp/mspec_#{platform}.rb"
+-      if platform.start_with? "opalopal_"
+-        platform = platform.split('_').last
+-        cmdline = opalopal_cmdline
+-      end
+-      mkdir_p File.dirname(filename)
+-      bm_filepath = Testing::MSpec.bm_filepath if ENV['BM']
+-      specs_env = {
+-        'SUITE' => suite,
+-        'FORMATTER' => platform, # Use the current platform as the default formatter
+-        'BM_FILEPATH' => bm_filepath,
+-      }.merge(ENV.to_hash)
+-      Testing::MSpec.write_file filename, Testing::MSpec.filters(suite, platform), Testing::MSpec.specs(specs_env), specs_env
+-
+-      stubs = Testing::MSpec.stubs.map{|s| "-s#{s}"}.join(' ')
+-
+-      sh "ruby -w -rbundler/setup -r#{__dir__}/testing/mspec_special_calls "\
+-         "exe/opal #{cmdline} -Ispec/mspec/lib -Ispec -Ilib #{stubs} -R#{platform} -Dwarning -A --enable-source-location #{filename}"
+-
+-      if bm_filepath
+-        puts "Benchmark results have been written to #{bm_filepath}"
+-        puts "To view the results, run bundle exec rake bench:report"
+-      end
+-    end
+-  end
+-
+-  minitest_suites.each do |suite|
+-    desc "Run the Minitest suite on Opal::Builder/#{platform}" + pattern_usage
+-    task :"minitest_#{suite}_#{platform}" do
+-      if ENV.key? 'FILES'
+-        files = Dir[ENV['FILES']]
+-        includes = "-Itmp"
+-      else
+-        includes = "-Itest/cruby/test"
+-        files = %w[
+-          benchmark/test_benchmark.rb
+-          opal/test_io_buffer.rb
+-          opal/test_keyword.rb
+-          opal/test_base64.rb
+-          opal/test_openuri.rb
+-          opal/test_uri.rb
+-          opal/unsupported_and_bugs.rb
+-          opal/test_matrix.rb
+-          opal/promisev2/test_always.rb
+-          opal/promisev2/test_error.rb
+-          opal/promisev2/test_rescue.rb
+-          opal/promisev2/test_then.rb
+-          opal/promisev2/test_trace.rb
+-          opal/promisev2/test_value.rb
+-          opal/promisev2/test_when.rb
+-        ]
+-      end
+-      Testing::HTTPServer.new.with_server do |session|
+-        filename = "tmp/minitest_#{suite}_#{platform}.rb"
+-        if platform.start_with? "opalopal_"
+-          platform = platform.split('_').last
+-          cmdline = opalopal_cmdline
+-        end
+-        files.push('nodejs') if platform == 'nodejs'
+-        Testing::Minitest.write_file(filename, files, ENV)
+-
+-        stubs = "-soptparse -sio/console -stimeout -smutex_m -srubygems -stempfile -smonitor"
+-        includes = "-Itest -Ilib -Ivendored-minitest #{includes}"
+-
+-        sh "ruby -rbundler/setup "\
+-         "exe/opal #{cmdline} #{includes} #{stubs} -R#{platform} -Dwarning -A --enable-source-location #{filename}"
+-      end
+-    end
+-  end
+-end
+-
+-node_platforms.each do |platform|
+-  # The name ends with the platform, which is of course mandated in this case
+-  desc "Run the Node.js Minitest suite on #{platform}"
+-  task :"minitest_node_#{platform}" do
+-    if platform.start_with? "opalopal_"
+-      platform = platform.split('_').last
+-      cmdline = opalopal_cmdline
+-    end
+-    files = %w[
+-      nodejs
+-      opal-parser
+-      nodejs/test_dir.rb
+-      nodejs/test_env.rb
+-      nodejs/test_error.rb
+-      nodejs/test_file.rb
+-      nodejs/test_file_encoding.rb
+-      nodejs/test_io.rb
+-      nodejs/test_opal_builder.rb
+-      nodejs/test_string.rb
+-      nodejs/test_await.rb
+-      nodejs/test_tracepoint_end.rb
+-      nodejs/test_yaml.rb
+-    ]
+-
+-    filename = "tmp/minitest_node_nodejs.rb"
+-    Testing::Minitest.write_file(filename, files, ENV)
+-
+-    stubs = "-soptparse -sio/console -stimeout -smutex_m -srubygems -stempfile -smonitor"
+-    includes = "-Itest -Ilib -Ivendored-minitest"
+-
+-    use_strict_opt = ENV['USE_STRICT'] ? ' --use-strict' : ''
+-    sh "ruby -rbundler/setup "\
+-      "exe/opal #{cmdline} #{includes} #{stubs} -R#{platform} -Dwarning -A --enable-source-location#{use_strict_opt} #{filename}"
+-  end
+-end
+-
+-desc 'Run smoke tests with opal-rspec to see if something is broken'
+-task :smoke_test do
+-  opal_rspec_dir = File.expand_path('tmp/smoke_test_opal_rspec')
+-  gemfile_name = 'opal_rspec_smoketest.Gemfile'
+-  actual_output_path = "#{opal_rspec_dir}/output.txt"
+-
+-  # Travis caching might be creating this, manage the state idempotently
+-  unless File.exist?(File.join(opal_rspec_dir, '.git'))
+-    rm_rf opal_rspec_dir
+-    sh "git clone https://github.com/opal/opal-rspec.git #{opal_rspec_dir}"
+-  end
+-
+-  cp "tasks/testing/#{gemfile_name}", "#{opal_rspec_dir}/Gemfile"
+-
+-  cd opal_rspec_dir do
+-    Bundler.with_unbundled_env do
+-      sh 'bundle check && bundle update opal-rspec || bundle install'
+-      sh %{bundle exec opal-rspec --color --default-path=../../spec ../../spec/lib/deprecations_spec.rb > #{actual_output_path}}
+-
+-      actual_output = File.read(actual_output_path)
+-      begin
+-        require 'rspec/expectations'
+-        extend RSpec::Matchers
+-        expect(actual_output.lines[0]).to    eq("\n")
+-        expect(actual_output.lines[1]).to    eq("Opal::Deprecations\n")
+-        expect(actual_output.lines[2]).to    eq("\e[32m  defaults to warn\e[0m\n")
+-        expect(actual_output.lines[3]).to    eq("\e[32m  can be set to raise\e[0m\n")
+-        expect(actual_output.lines[4]).to    eq("\n")
+-
+-        expect(actual_output.lines[5]).to match(%r{Top 2 slowest examples \(\d+\.\d+ seconds, \d+\.\d+% of total time\):\n})
+-        expect(actual_output.lines[7]).to match(%r{    \[1m\d+\.\d+\[0m \[1mseconds\[0m .*deprecations_spec\.rb:7\n})
+-        expect(actual_output.lines[9]).to match(%r{    \[1m\d+\.\d+\[0m \[1mseconds\[0m .*deprecations_spec\.rb:12\n})
+-        expect(actual_output.lines[10]).to    eq("\n")
+-        expect(actual_output.lines[11]).to match(%r{^Finished in \d+\.\d+ seconds \(files took \d+\.\d+ seconds to load\)\n$})
+-        expect(actual_output.lines[12]).to    eq("[32m2 examples, 0 failures[0m\n")
+-        expect([
+-          actual_output.lines[6],
+-          actual_output.lines[8],
+-        ]).to contain_exactly(
+-          "  Opal::Deprecations defaults to warn\n",
+-          "  Opal::Deprecations can be set to raise\n",
+-        )
+-      rescue RSpec::Expectations::ExpectationNotMetError
+-        warn $!.message
+-        warn "\n\n== Full output:\n#{actual_output}"
+-        exit 1
+-      end
+-    end
+-  end
+-
+-  puts "Smoke test was successful!"
+-end
+-
+-desc 'Run browser tests with SauceLabs'
+-task :browser_test do
+-  credentials = {
+-    username: ENV['SAUCE_USERNAME'] || warn('missing SAUCE_USERNAME env var'),
+-    access_key: ENV['SAUCE_ACCESS_KEY'] || warn('missing SAUCE_ACCESS_KEY env var'),
+-    tunnel: ENV['TRAVIS_JOB_NUMBER'],
+-  }
+-
+-  # Exit if we're missing credentials.
+-  exit unless credentials[:username] && credentials[:access_key]
+-
+-  Testing::SauceLabs.new(credentials).with_server do |session|
+-    session.run(browser: 'Internet Explorer', version: '9')
+-    session.run(browser: 'Internet Explorer', version: '10')
+-    session.run(browser: 'Internet Explorer', version: '11')
+-    # session.run(browser: 'Edge', version: '13') # something goes wrong
+-    session.run(browser: 'Firefox', version: '47')
+-    session.run(browser: 'Firefox', version: '48')
+-    # session.run(browser: 'Chrome', version: '52') # chrome webdriver is broken
+-    # session.run(browser: 'Chrome', version: '53') # chrome webdriver is broken
+-    session.run(browser: 'Safari', version: '8')
+-    session.run(browser: 'Safari', version: '9')
+-    session.run(browser: 'Safari', version: '10')
+-  end
+-end
+-
+-platforms.each do |platform|
+-  desc "Run the whole MSpec suite on #{platform}"
+-  task :"mspec_#{platform}" => mspec_suites.map { |suite| :"mspec_#{suite}_#{platform}" }
+-end
+-
+-platforms.each do |platform|
+-  desc "Run the whole Minitest suite on #{platform}"
+-  task :"minitest_#{platform}" => minitest_suites.map { |suite| :"minitest_#{suite}_#{platform}" }
+-end
+-
+-desc "Run the whole MSpec suite on all platforms"
+-task :mspec    => [:mspec_chrome, :mspec_nodejs]
+-
+-desc "Run the whole Minitest suite on all platforms"
+-task :minitest => [:minitest_chrome, :minitest_nodejs, :minitest_node_nodejs]
+-
+-desc "Run all tests"
+-task :test_all => [:rspec, :mspec, :minitest]
+-
+-# deprecated, can be removed after 0.11
+-task(:cruby_tests) { warn "The task 'cruby_tests' has been renamed to 'minitest_cruby_nodejs'."; exit 1 }
+-task(:test_cruby)  { warn "The task 'test_cruby' has been renamed to 'minitest_cruby_nodejs'."; exit 1 }
+-task(:test_nodejs) { warn "The task 'test_nodejs' has been renamed to 'minitest_node_nodejs'."; exit 1 }

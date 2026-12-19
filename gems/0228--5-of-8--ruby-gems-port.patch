@@ -1,0 +1,3502 @@
+# opal-integration gems/ruby-gems-port - part 5 of 8
+# apply with: git apply --index <patch>
+
+diff --git a/stdlib/rubygems/resolver/installer_set.rb b/stdlib/rubygems/resolver/installer_set.rb
+new file mode 100644
+index 000000000..17009b75b
+--- /dev/null
++++ b/stdlib/rubygems/resolver/installer_set.rb
+@@ -0,0 +1,297 @@
++# frozen_string_literal: true
++# await: find_all, metadata_satisfied?
++
++##
++# A set of gems for installation sourced from remote sources and local .gem
++# files
++
++class Gem::Resolver::InstallerSet < Gem::Resolver::Set
++  ##
++  # List of Gem::Specification objects that must always be installed.
++
++  attr_reader :always_install # :nodoc:
++
++  ##
++  # Only install gems in the always_install list
++
++  attr_accessor :ignore_dependencies # :nodoc:
++
++  ##
++  # Do not look in the installed set when finding specifications.  This is
++  # used by the --install-dir option to `gem install`
++
++  attr_accessor :ignore_installed # :nodoc:
++
++  ##
++  # The remote_set looks up remote gems for installation.
++
++  attr_reader :remote_set # :nodoc:
++
++  ##
++  # Ignore ruby & rubygems specification constraints.
++  #
++
++  attr_accessor :force # :nodoc:
++
++  ##
++  # Creates a new InstallerSet that will look for gems in +domain+.
++
++  def initialize(domain)
++    super()
++
++    @domain = domain
++
++    @f = Gem::SpecFetcher.fetcher
++
++    @always_install      = []
++    @ignore_dependencies = false
++    @ignore_installed    = false
++    @local               = {}
++    @local_source        = Gem::Source::Local.new
++    @remote_set          = Gem::Resolver::BestSet.new
++    @force               = false
++    @specs               = {}
++  end
++
++  ##
++  # Looks up the latest specification for +dependency+ and adds it to the
++  # always_install list.
++
++  def add_always_install(dependency)
++    request = Gem::Resolver::DependencyRequest.new dependency, nil
++
++    found = find_all request
++
++    found.delete_if do |s|
++      s.version.prerelease? && !s.local?
++    end unless dependency.prerelease?
++
++    # Opal: IndexSpecification#installable_platform? awaits (the base class
++    # reads the fetched full spec); select's block could not join it, so
++    # this is an index loop. __await__ passes the synchronous answers of the
++    # other specification kinds through untouched.
++    kept = []
++    i = 0
++    while i < found.length
++      s = found[i]
++      i += 1
++      kept << s if Gem::Source::SpecificFile === s.source || s.installable_platform?.__await__
++    end
++    found = kept
++
++    found = found.sort_by do |s|
++      [s.version, Gem::Platform.sort_priority(s.platform)]
++    end
++
++    newest = found.last
++
++    unless newest
++      exc = Gem::UnsatisfiableDependencyError.new request
++      exc.errors = errors
++
++      raise exc
++    end
++
++    unless @force
++      # Opal: metadata_satisfied? awaits - for an IndexSpecification the
++      # required_*_version readers fetch the full spec over the network -
++      # so find's block could not join those awaits; this walks the
++      # reversed array with find's first-match semantics instead.
++      candidates = found.reverse
++      found_matching_metadata = nil
++      i = 0
++      while i < candidates.length
++        if metadata_satisfied?(candidates[i])
++          found_matching_metadata = candidates[i]
++          break
++        end
++        i += 1
++      end
++
++      if found_matching_metadata.nil?
++        # Opal: IndexSpecification#spec fetches, so the full spec is read
++        # and awaited once here before the checks that only see it.
++        newest_spec = newest.spec.__await__
++        ensure_required_ruby_version_met(newest_spec)
++        ensure_required_rubygems_version_met(newest_spec)
++      else
++        newest = found_matching_metadata
++      end
++    end
++
++    @always_install << newest.spec.__await__
++  end
++
++  ##
++  # Adds a local gem requested using +dep_name+ with the given +spec+ that can
++  # be loaded and installed using the +source+.
++
++  def add_local(dep_name, spec, source)
++    @local[dep_name] = [spec, source]
++  end
++
++  ##
++  # Should local gems should be considered?
++
++  def consider_local? # :nodoc:
++    @domain == :both || @domain == :local
++  end
++
++  ##
++  # Should remote gems should be considered?
++
++  def consider_remote? # :nodoc:
++    @domain == :both || @domain == :remote
++  end
++
++  ##
++  # Errors encountered while resolving gems
++
++  def errors
++    @errors + @remote_set.errors
++  end
++
++  ##
++  # Returns an array of IndexSpecification objects matching DependencyRequest
++  # +req+.
++
++  def find_all(req)
++    res = []
++
++    dep = req.dependency
++
++    return res if @ignore_dependencies &&
++                  @always_install.none? {|spec| dep.match? spec }
++
++    name = dep.name
++
++    dep.matching_specs.each do |gemspec|
++      next if @always_install.any? {|spec| spec.name == gemspec.name }
++
++      res << Gem::Resolver::InstalledSpecification.new(self, gemspec)
++    end unless @ignore_installed
++
++    matching_local = []
++
++    if consider_local?
++      matching_local = @local.values.select do |spec, _|
++        req.match? spec
++      end.map do |spec, source|
++        Gem::Resolver::LocalSpecification.new self, spec, source
++      end
++
++      res.concat matching_local
++
++      begin
++        @local_source.find_all_gems(name, dep.requirement).each do |local_spec|
++          res << Gem::Resolver::IndexSpecification.new(
++            self, local_spec.name, local_spec.version,
++            @local_source, local_spec.platform, content_address: local_spec.content_address
++          )
++        end
++      rescue Gem::Package::FormatError
++        # ignore
++      end
++    end
++
++    res.concat @remote_set.find_all req if consider_remote? && matching_local.empty?
++
++    res
++  end
++
++  def prefetch(reqs)
++    @remote_set.prefetch(reqs) if consider_remote?
++  end
++
++  def prerelease=(allow_prerelease)
++    super
++
++    @remote_set.prerelease = allow_prerelease
++  end
++
++  def inspect # :nodoc:
++    always_install = @always_install.map(&:full_name)
++
++    format("#<%s domain: %s specs: %p always install: %p>", self.class, @domain, @specs.keys, always_install)
++  end
++
++  ##
++  # Called from IndexSpecification to get a true Specification
++  # object.
++
++  def load_spec(name, ver, platform, source) # :nodoc:
++    key = "#{name}-#{ver}-#{platform}"
++
++    @specs.fetch key do
++      tuple = Gem::NameTuple.new name, ver, platform
++
++      @specs[key] = source.fetch_spec tuple
++    end
++  end
++
++  ##
++  # Has a local gem for +dep_name+ been added to this set?
++
++  def local?(dep_name) # :nodoc:
++    spec, _ = @local[dep_name]
++
++    spec
++  end
++
++  def pretty_print(q) # :nodoc:
++    q.group 2, "[InstallerSet", "]" do
++      q.breakable
++      q.text "domain: #{@domain}"
++
++      q.breakable
++      q.text "specs: "
++      q.pp @specs.keys
++
++      q.breakable
++      q.text "always install: "
++      q.pp @always_install
++    end
++  end
++
++  def remote=(remote) # :nodoc:
++    case @domain
++    when :local then
++      @domain = :both if remote
++    when :remote then
++      @domain = nil unless remote
++    when :both then
++      @domain = :local unless remote
++    end
++  end
++
++  private
++
++  def metadata_satisfied?(spec)
++    # Opal: the required_* readers are async on an IndexSpecification (they
++    # fetch the full spec) and plain values on the other kinds, so both
++    # reads go through __await__, which resolves either.
++    spec.required_ruby_version.__await__.satisfied_by?(Gem.ruby_version) &&
++      spec.required_rubygems_version.__await__.satisfied_by?(Gem.rubygems_version)
++  end
++
++  def ensure_required_ruby_version_met(spec) # :nodoc:
++    if rrv = spec.required_ruby_version
++      ruby_version = Gem.ruby_version
++      unless rrv.satisfied_by? ruby_version
++        raise Gem::RuntimeRequirementNotMetError,
++          "#{spec.full_name} requires Ruby version #{rrv}. The current ruby version is #{ruby_version}."
++      end
++    end
++  end
++
++  def ensure_required_rubygems_version_met(spec) # :nodoc:
++    if rrgv = spec.required_rubygems_version
++      unless rrgv.satisfied_by? Gem.rubygems_version
++        rg_version = Gem::VERSION
++        raise Gem::RuntimeRequirementNotMetError,
++          "#{spec.full_name} requires RubyGems version #{rrgv}. The current RubyGems version is #{rg_version}. " \
++          "Try 'gem update --system' to update RubyGems itself."
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/resolver/local_specification.rb b/stdlib/rubygems/resolver/local_specification.rb
+new file mode 100644
+index 000000000..b57d40e79
+--- /dev/null
++++ b/stdlib/rubygems/resolver/local_specification.rb
+@@ -0,0 +1,40 @@
++# frozen_string_literal: true
++
++##
++# A LocalSpecification comes from a .gem file on the local filesystem.
++
++class Gem::Resolver::LocalSpecification < Gem::Resolver::SpecSpecification
++  ##
++  # Returns +true+ if this gem is installable for the current platform.
++
++  def installable_platform?
++    return true if @source.is_a? Gem::Source::SpecificFile
++
++    super
++  end
++
++  def local? # :nodoc:
++    true
++  end
++
++  def pretty_print(q) # :nodoc:
++    q.group 2, "[LocalSpecification", "]" do
++      q.breakable
++      q.text "name: #{name}"
++
++      q.breakable
++      q.text "version: #{version}"
++
++      q.breakable
++      q.text "platform: #{platform}"
++
++      q.breakable
++      q.text "dependencies:"
++      q.breakable
++      q.pp dependencies
++
++      q.breakable
++      q.text "source: #{@source.path}"
++    end
++  end
++end
+diff --git a/stdlib/rubygems/resolver/requirement_list.rb b/stdlib/rubygems/resolver/requirement_list.rb
+new file mode 100644
+index 000000000..6f86f0f41
+--- /dev/null
++++ b/stdlib/rubygems/resolver/requirement_list.rb
+@@ -0,0 +1,82 @@
++# frozen_string_literal: true
++
++##
++# The RequirementList is used to hold the requirements being considered
++# while resolving a set of gems.
++#
++# The RequirementList acts like a queue where the oldest items are removed
++# first.
++
++class Gem::Resolver::RequirementList
++  include Enumerable
++
++  ##
++  # Creates a new RequirementList.
++
++  def initialize
++    @exact = []
++    @list = []
++  end
++
++  def initialize_copy(other) # :nodoc:
++    @exact = @exact.dup
++    @list = @list.dup
++  end
++
++  ##
++  # Adds Resolver::DependencyRequest +req+ to this requirements list.
++
++  def add(req)
++    if req.requirement.exact?
++      @exact.push req
++    else
++      @list.push req
++    end
++    req
++  end
++
++  ##
++  # Enumerates requirements in the list
++
++  def each # :nodoc:
++    return enum_for __method__ unless block_given?
++
++    @exact.each do |requirement|
++      yield requirement
++    end
++
++    @list.each do |requirement|
++      yield requirement
++    end
++  end
++
++  ##
++  # How many elements are in the list
++
++  def size
++    @exact.size + @list.size
++  end
++
++  ##
++  # Is the list empty?
++
++  def empty?
++    @exact.empty? && @list.empty?
++  end
++
++  ##
++  # Remove the oldest DependencyRequest from the list.
++
++  def remove
++    return @exact.shift unless @exact.empty?
++    @list.shift
++  end
++
++  ##
++  # Returns the oldest five entries from the list.
++
++  def next5
++    x = @exact[0,5]
++    x + @list[0,5 - x.size]
++  end
++end
+diff --git a/stdlib/rubygems/resolver/set.rb b/stdlib/rubygems/resolver/set.rb
+new file mode 100644
+index 000000000..243fee5fd
+--- /dev/null
++++ b/stdlib/rubygems/resolver/set.rb
+@@ -0,0 +1,55 @@
++# frozen_string_literal: true
++
++##
++# Resolver sets are used to look up specifications (and their
++# dependencies) used in resolution.  This set is abstract.
++
++class Gem::Resolver::Set
++  ##
++  # Set to true to disable network access for this set
++
++  attr_accessor :remote
++
++  ##
++  # Errors encountered when resolving gems
++
++  attr_accessor :errors
++
++  ##
++  # When true, allows matching of requests to prerelease gems.
++
++  attr_accessor :prerelease
++
++  def initialize # :nodoc:
++    @prerelease = false
++    @remote     = true
++    @errors     = []
++  end
++
++  ##
++  # The find_all method must be implemented.  It returns all Resolver
++  # Specification objects matching the given DependencyRequest +req+.
++
++  def find_all(req)
++    raise NotImplementedError
++  end
++
++  ##
++  # The #prefetch method may be overridden, but this is not necessary.  This
++  # default implementation does nothing, which is suitable for sets where
++  # looking up a specification is cheap (such as installed gems).
++  #
++  # When overridden, the #prefetch method should look up specifications
++  # matching +reqs+.
++
++  def prefetch(reqs)
++  end
++
++  ##
++  # When true, this set is allowed to access the network when looking up
++  # specifications or dependencies.
++
++  def remote? # :nodoc:
++    @remote
++  end
++end
+diff --git a/stdlib/rubygems/resolver/source_set.rb b/stdlib/rubygems/resolver/source_set.rb
+new file mode 100644
+index 000000000..d44e4478f
+--- /dev/null
++++ b/stdlib/rubygems/resolver/source_set.rb
+@@ -0,0 +1,48 @@
++# frozen_string_literal: true
++# await: get_set, find_all, dependency_resolver_set
++
++##
++# The SourceSet chooses the best available method to query a remote index.
++#
++# Kind off like BestSet but filters the sources for gems
++
++class Gem::Resolver::SourceSet < Gem::Resolver::Set
++  ##
++  # Creates a SourceSet for the given +sources+ or Gem::sources if none are
++  # specified.  +sources+ must be a Gem::SourceList.
++
++  def initialize
++    super()
++
++    @links = {}
++    @sets  = {}
++  end
++
++  def find_all(req) # :nodoc:
++    if set = get_set(req.dependency.name)
++      set.find_all req
++    else
++      []
++    end
++  end
++
++  # potentially no-op
++  def prefetch(reqs) # :nodoc:
++    reqs.each do |req|
++      if set = get_set(req.dependency.name)
++        set.prefetch reqs
++      end
++    end
++  end
++
++  def add_source_gem(name, source)
++    @links[name] = source
++  end
++
++  private
++
++  def get_set(name)
++    link = @links[name]
++    @sets[link] ||= Gem::Source.new(link).dependency_resolver_set(@prerelease) if link
++  end
++end
+diff --git a/stdlib/rubygems/resolver/spec_specification.rb b/stdlib/rubygems/resolver/spec_specification.rb
+new file mode 100644
+index 000000000..f08d9773f
+--- /dev/null
++++ b/stdlib/rubygems/resolver/spec_specification.rb
+@@ -0,0 +1,80 @@
++# frozen_string_literal: true
++
++##
++# The Resolver::SpecSpecification contains common functionality for
++# Resolver specifications that are backed by a Gem::Specification.
++
++class Gem::Resolver::SpecSpecification < Gem::Resolver::Specification
++  ##
++  # A SpecSpecification is created for a +set+ for a Gem::Specification in
++  # +spec+.  The +source+ is either where the +spec+ came from, or should be
++  # loaded from.
++
++  def initialize(set, spec, source = nil)
++    @set    = set
++    @source = source
++    @spec   = spec
++  end
++
++  ##
++  # The dependencies of the gem for this specification
++
++  def dependencies
++    spec.dependencies
++  end
++
++  def content_address # :nodoc:
++    spec.content_address
++  end
++
++  ##
++  # The required_ruby_version constraint for this specification
++
++  def required_ruby_version
++    spec.required_ruby_version
++  end
++
++  ##
++  # The required_rubygems_version constraint for this specification
++
++  def required_rubygems_version
++    spec.required_rubygems_version
++  end
++
++  ##
++  # The name and version of the specification.
++  #
++  # Unlike Gem::Specification#full_name, the platform is not included.
++
++  def full_name
++    "#{spec.name}-#{spec.version}"
++  end
++
++  ##
++  # The name of the gem for this specification
++
++  def name
++    spec.name
++  end
++
++  ##
++  # The platform this gem works on.
++
++  def platform
++    spec.platform
++  end
++
++  ##
++  # The version of the gem for this specification.
++
++  def version
++    spec.version
++  end
++
++  ##
++  # The hash value for this specification.
++
++  def hash
++    spec.hash
++  end
++end
+diff --git a/stdlib/rubygems/resolver/specification.rb b/stdlib/rubygems/resolver/specification.rb
+new file mode 100644
+index 000000000..f48f73165
+--- /dev/null
++++ b/stdlib/rubygems/resolver/specification.rb
+@@ -0,0 +1,151 @@
++# frozen_string_literal: true
++# await: download, install
++
++##
++# A Resolver::Specification contains a subset of the information
++# contained in a Gem::Specification.  Only the information necessary for
++# dependency resolution in the resolver is included.
++
++class Gem::Resolver::Specification
++  ##
++  # The dependencies of the gem for this specification
++
++  attr_reader :dependencies
++
++  ##
++  # The name of the gem for this specification
++
++  attr_reader :name
++
++  ##
++  # The platform this gem works on.
++
++  attr_reader :platform
++
++  ##
++  # The set this specification came from.
++
++  attr_reader :set
++
++  ##
++  # The source for this specification
++
++  attr_reader :source
++
++  ##
++  # The Gem::Specification for this Resolver::Specification.
++  #
++  # Implementers, note that #install updates @spec, so be sure to cache the
++  # Gem::Specification in @spec when overriding.
++
++  attr_reader :spec
++
++  ##
++  # The version of the gem for this specification.
++
++  attr_reader :version
++
++  ##
++  # The required_ruby_version constraint for this specification.
++
++  attr_reader :required_ruby_version
++
++  ##
++  # The required_ruby_version constraint for this specification.
++
++  attr_reader :required_rubygems_version
++
++  ##
++  # The time this gem version was published, when the source provides it
++  # (compact index v2), nil otherwise.
++
++  attr_reader :created_at
++
++  ##
++  # The content address of this specification.
++
++  attr_reader :content_address
++
++  ##
++  # Sets default instance variables for the specification.
++
++  def initialize
++    @created_at   = nil
++    @dependencies = nil
++    @name         = nil
++    @platform     = nil
++    @set          = nil
++    @source       = nil
++    @version      = nil
++    @required_ruby_version = Gem::Requirement.default
++    @required_rubygems_version = Gem::Requirement.default
++    @content_address = nil
++  end
++
++  ##
++  # Fetches development dependencies if the source does not provide them by
++  # default (see APISpecification).
++
++  def fetch_development_dependencies # :nodoc:
++  end
++
++  ##
++  # The name and version of the specification.
++  #
++  # Unlike Gem::Specification#full_name, the platform is not included.
++
++  def full_name
++    "#{@name}-#{@version}"
++  end
++
++  ##
++  # Installs this specification using the Gem::Installer +options+.  The
++  # install method yields a Gem::Installer instance, which indicates the
++  # gem will be installed, or +nil+, which indicates the gem is already
++  # installed.
++  #
++  # After installation #spec is updated to point to the just-installed
++  # specification.
++
++  def install(options = {})
++    require_relative "../installer"
++
++    gem = download options
++
++    # Opal: #spec is async on an IndexSpecification (it fetches the full
++    # spec); read it once, awaited, for the two reads below.
++    full_spec = spec.__await__
++
++    installer = Gem::Installer.at gem, options.merge(
++      content_address: (full_spec.content_address if Gem::ContentAddress.content_addressed?(full_spec, validate_ruby_abi: false))
++    )
++
++    yield installer if block_given?
++
++    @spec = installer.install
++  end
++
++  def download(options)
++    dir = options[:install_dir] || Gem.dir
++
++    Gem.ensure_gem_subdirectories dir
++
++    # Opal: source.download fetches over the network, and #spec is async on
++    # an IndexSpecification.
++    source.download spec.__await__, dir
++  end
++
++  ##
++  # Returns true if this specification is installable on this platform.
++
++  def installable_platform?
++    # Opal: the platform check reads the full spec, which an
++    # IndexSpecification fetches, so this answer is a Promise; callers
++    # await it (see InstallerSet#add_always_install).
++    Gem::Platform.match_spec? spec.__await__
++  end
++
++  def local? # :nodoc:
++    false
++  end
++end
+diff --git a/stdlib/rubygems/resolver/strategy.rb b/stdlib/rubygems/resolver/strategy.rb
+new file mode 100644
+index 000000000..f97533c06
+--- /dev/null
++++ b/stdlib/rubygems/resolver/strategy.rb
+@@ -0,0 +1,74 @@
++# frozen_string_literal: true
++# await: versions_for, all_versions_for, next_term_to_try_from, most_preferred_version_of, priority_key_for, version_indexes_for
++
++# Custom PubGrub strategy with caching for version selection.
++# Modeled after Bundler's
++# strategy to avoid redundant versions_for calls during the solver's
++# package selection loop.
++#
++# Opal: all_versions_for and versions_for on the source await the network.
++# The default-proc memo upstream keeps for @version_indexes would run
++# inside Hash#[] and cannot await, so it becomes the version_indexes_for
++# method below; and next_term_to_try_from's min_by block would compile to
++# an async arrow Enumerable never joins, so the minimum is picked in an
++# index loop (keeping min_by's first-of-equals behaviour). The @package_
++# priority_cache stays a default proc: it is a plain bucket of hashes with
++# no computation behind it, and its fill happens in priority_key_for's own
++# frame.
++
++class Gem::Resolver::Strategy
++  def initialize(source)
++    @source = source
++    @package_priority_cache = Hash.new {|h, pkg| h[pkg] = {} }
++
++    @version_indexes = {}
++  end
++
++  def next_package_and_version(unsatisfied)
++    package, range = next_term_to_try_from(unsatisfied)
++    [package, most_preferred_version_of(package, range)]
++  end
++
++  private
++
++  def most_preferred_version_of(package, range)
++    versions = @source.versions_for(package, range)
++    indexes = version_indexes_for(package)
++    versions.min_by {|version| indexes[version] || Float::INFINITY }
++  end
++
++  def version_indexes_for(package)
++    @version_indexes[package] ||=
++      if Gem::PubGrub::Package.root?(package)
++        { Gem::PubGrub::Package.root_version => 0 }
++      else
++        @source.all_versions_for(package).each.with_index.to_h
++      end
++  end
++
++  def next_term_to_try_from(unsatisfied)
++    entries = unsatisfied.to_a
++    best = nil
++    best_key = nil
++    i = 0
++    while i < entries.length
++      package, range = entries[i]
++      key = priority_key_for(package, range)
++      if best_key.nil? || (key <=> best_key) < 0
++        best = [package, range]
++        best_key = key
++      end
++      i += 1
++    end
++    best
++  end
++
++  def priority_key_for(package, range)
++    @package_priority_cache[package][range] ||= begin
++      matching_versions = @source.versions_for(package, range)
++      higher_versions = @source.versions_for(package, range.upper_invert)
++
++      [matching_versions.count <= 1 ? 0 : 1, higher_versions.count]
++    end
++  end
++end
+diff --git a/stdlib/rubygems/safe_marshal.rb b/stdlib/rubygems/safe_marshal.rb
+new file mode 100644
+index 000000000..a6da8aba2
+--- /dev/null
++++ b/stdlib/rubygems/safe_marshal.rb
+@@ -0,0 +1,81 @@
++# frozen_string_literal: true
++
++require "stringio"
++
++# Opal: Marshal is not a built-in constant here - opal/full autoloads it from
++# corelib/marshal, and the smaller subsets do not have it at all - so the port
++# asks for the file itself. The reader below reads Marshal::MAJOR_VERSION and
++# the Time path re-enters Marshal.
++require "corelib/marshal"
++
++require_relative "safe_marshal/reader"
++require_relative "safe_marshal/visitors/to_ruby"
++
++module Gem
++  ###
++  # This module is used for safely loading Marshal specs from a gem.  The
++  # `safe_load` method defined on this module is specifically designed for
++  # loading Gem specifications.
++
++  module SafeMarshal
++    PERMITTED_CLASSES = %w[
++      Date
++      Time
++      Rational
++
++      Gem::Dependency
++      Gem::NameTuple
++      Gem::Platform
++      Gem::Requirement
++      Gem::Specification
++      Gem::Version
++      Gem::Version::Requirement
++
++      YAML::Syck::DefaultKey
++      YAML::PrivateType
++    ].freeze
++    private_constant :PERMITTED_CLASSES
++
++    PERMITTED_SYMBOLS = %w[
++      development
++      runtime
++
++      name
++      number
++      platform
++      dependencies
++    ].freeze
++    private_constant :PERMITTED_SYMBOLS
++
++    PERMITTED_IVARS = {
++      "String" => %w[E encoding @taguri @debug_created_info],
++      "Time" => %w[
++        offset zone nano_num nano_den submicro
++        @_zone @marshal_with_utc_coercion
++      ],
++      "Gem::Dependency" => %w[
++        @name @requirement @prerelease @version_requirement @version_requirements @type
++        @force_ruby_platform
++      ],
++      "Gem::NameTuple" => %w[@name @version @platform @content_address @ruby_abi],
++      "Gem::Platform" => %w[@os @cpu @version],
++      "Psych::PrivateType" => %w[@value @type_id],
++      "YAML::PrivateType" => %w[@value @type_id],
++    }.freeze
++    private_constant :PERMITTED_IVARS
++
++    def self.safe_load(input)
++      load(input, permitted_classes: PERMITTED_CLASSES, permitted_symbols: PERMITTED_SYMBOLS, permitted_ivars: PERMITTED_IVARS)
++    end
++
++    def self.load(input, permitted_classes: [::Symbol], permitted_symbols: [], permitted_ivars: {})
++      root = Reader.new(StringIO.new(input, "r").binmode).read!
++
++      Visitors::ToRuby.new(
++        permitted_classes: permitted_classes,
++        permitted_symbols: permitted_symbols,
++        permitted_ivars: permitted_ivars,
++      ).visit(root)
++    end
++  end
++end
+diff --git a/stdlib/rubygems/safe_marshal/elements.rb b/stdlib/rubygems/safe_marshal/elements.rb
+new file mode 100644
+index 000000000..f8874b1b2
+--- /dev/null
++++ b/stdlib/rubygems/safe_marshal/elements.rb
+@@ -0,0 +1,146 @@
++# frozen_string_literal: true
++
++module Gem
++  module SafeMarshal
++    module Elements
++      class Element
++      end
++
++      class Symbol < Element
++        def initialize(name)
++          @name = name
++        end
++        attr_reader :name
++      end
++
++      class UserDefined < Element
++        def initialize(name, binary_string)
++          @name = name
++          @binary_string = binary_string
++        end
++
++        attr_reader :name, :binary_string
++      end
++
++      class UserMarshal < Element
++        def initialize(name, data)
++          @name = name
++          @data = data
++        end
++
++        attr_reader :name, :data
++      end
++
++      class String < Element
++        def initialize(str)
++          @str = str
++        end
++
++        attr_reader :str
++      end
++
++      class Hash < Element
++        def initialize(pairs)
++          @pairs = pairs
++        end
++
++        attr_reader :pairs
++      end
++
++      class HashWithDefaultValue < Hash
++        def initialize(pairs, default)
++          super(pairs)
++          @default = default
++        end
++
++        attr_reader :default
++      end
++
++      class Array < Element
++        def initialize(elements)
++          @elements = elements
++        end
++
++        attr_reader :elements
++      end
++
++      class Integer < Element
++        def initialize(int)
++          @int = int
++        end
++
++        attr_reader :int
++      end
++
++      class True < Element
++        def initialize
++        end
++        TRUE = new.freeze
++      end
++
++      class False < Element
++        def initialize
++        end
++
++        FALSE = new.freeze
++      end
++
++      class WithIvars < Element
++        def initialize(object, ivars)
++          @object = object
++          @ivars = ivars
++        end
++
++        attr_reader :object, :ivars
++      end
++
++      class Object < Element
++        def initialize(name)
++          @name = name
++        end
++        attr_reader :name
++      end
++
++      class Nil < Element
++        NIL = new.freeze
++      end
++
++      class ObjectLink < Element
++        def initialize(offset)
++          @offset = offset
++        end
++        attr_reader :offset
++      end
++
++      class SymbolLink < Element
++        def initialize(offset)
++          @offset = offset
++        end
++        attr_reader :offset
++      end
++
++      class Float < Element
++        def initialize(string)
++          @string = string
++        end
++        attr_reader :string
++      end
++
++      class Bignum < Element # rubocop:disable Lint/UnifiedInteger
++        def initialize(sign, data)
++          @sign = sign
++          @data = data
++        end
++        attr_reader :sign, :data
++      end
++
++      class UserClass < Element
++        def initialize(name, wrapped_object)
++          @name = name
++          @wrapped_object = wrapped_object
++        end
++        attr_reader :name, :wrapped_object
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/safe_marshal/reader.rb b/stdlib/rubygems/safe_marshal/reader.rb
+new file mode 100644
+index 000000000..ac33f9198
+--- /dev/null
++++ b/stdlib/rubygems/safe_marshal/reader.rb
+@@ -0,0 +1,304 @@
++# frozen_string_literal: true
++
++require_relative "elements"
++
++module Gem
++  module SafeMarshal
++    class Reader
++      class Error < StandardError
++      end
++
++      class UnsupportedVersionError < Error
++      end
++
++      class UnconsumedBytesError < Error
++      end
++
++      class NotImplementedError < Error
++      end
++
++      class EOFError < Error
++      end
++
++      class DataTooShortError < Error
++      end
++
++      class NegativeLengthError < Error
++      end
++
++      class LengthTooLongError < Error
++      end
++
++      def initialize(io)
++        @io = io
++        @object_links = {}
++        @symbol_links = {}
++      end
++
++      def read!
++        read_header
++        root = read_element
++        raise UnconsumedBytesError, "expected EOF, got #{@io.read(10).inspect}... after top-level element #{root.class}" unless @io.eof?
++        root
++      end
++
++      private
++
++      MARSHAL_VERSION = [Marshal::MAJOR_VERSION, Marshal::MINOR_VERSION].map(&:chr).join.freeze
++      private_constant :MARSHAL_VERSION
++
++      def read_header
++        v = @io.read(2)
++        raise UnsupportedVersionError, "Unsupported marshal version #{v.bytes.map(&:ord).join(".")}, expected #{Marshal::MAJOR_VERSION}.#{Marshal::MINOR_VERSION}" unless v == MARSHAL_VERSION
++      end
++
++      def read_bytes(n)
++        raise NegativeLengthError if n < 0
++        str = @io.read(n)
++        raise EOFError, "expected #{n} bytes, got EOF" if str.nil?
++        raise DataTooShortError, "expected #{n} bytes, got #{str.inspect}" unless str.bytesize == n
++        str
++      end
++
++      def read_byte
++        @io.getbyte || raise(EOFError, "Unexpected EOF")
++      end
++
++      def read_integer
++        b = read_byte
++
++        case b
++        when 0x00
++          0
++        when 0x01
++          read_byte
++        when 0x02
++          read_byte | (read_byte << 8)
++        when 0x03
++          read_byte | (read_byte << 8) | (read_byte << 16)
++        when 0x04
++          read_byte | (read_byte << 8) | (read_byte << 16) | (read_byte << 24)
++        when 0xFC
++          read_byte | (read_byte << 8) | (read_byte << 16) | (read_byte << 24) | -0x100000000
++        when 0xFD
++          read_byte | (read_byte << 8) | (read_byte << 16) | -0x1000000
++        when 0xFE
++          read_byte | (read_byte << 8) | -0x10000
++        when 0xFF
++          read_byte | -0x100
++        else
++          signed = (b ^ 128) - 128
++          if b >= 128
++            signed + 5
++          else
++            signed - 5
++          end
++        end
++      end
++
++      # Reads an element count and validates it against the number of bytes
++      # remaining in the input, since each element to be read consumes at
++      # least one byte. This prevents allocating huge backing stores for
++      # maliciously crafted lengths that could never be satisfied.
++      def read_count
++        count = read_integer
++        raise NegativeLengthError if count < 0
++        remaining = @io.size - @io.pos
++        raise LengthTooLongError, "expected #{count} elements, but only #{remaining} bytes remain" if count > remaining
++        count
++      end
++
++      def read_element
++        type = read_byte
++        case type
++        when 34 then read_string # ?"
++        when 48 then read_nil # ?0
++        when 58 then read_symbol # ?:
++        when 59 then read_symbol_link # ?;
++        when 64 then read_object_link # ?@
++        when 70 then read_false # ?F
++        when 73 then read_object_with_ivars # ?I
++        when 84 then read_true # ?T
++        when 85 then read_user_marshal # ?U
++        when 91 then read_array # ?[
++        when 102 then read_float # ?f
++        when 105 then Elements::Integer.new(read_integer) # ?i
++        when 108 then read_bignum # ?l
++        when 111 then read_object # ?o
++        when 117 then read_user_defined # ?u
++        when 123 then read_hash # ?{
++        when 125 then read_hash_with_default_value # ?}
++        when 101 then read_extended_object # ?e
++        when 99 then read_class # ?c
++        when 109 then read_module # ?m
++        when 77 then read_class_or_module # ?M
++        when 100 then read_data # ?d
++        when 47 then read_regexp # ?/
++        when 83 then read_struct # ?S
++        when 67 then read_user_class # ?C
++        else
++          raise Error, "Unknown marshal type discriminator #{type.chr.inspect} (#{type})"
++        end
++      end
++
++      STRING_E_SYMBOL = Elements::Symbol.new("E").freeze
++      private_constant :STRING_E_SYMBOL
++
++      def read_symbol
++        len = read_integer
++        if len == 1
++          byte = read_byte
++          if byte == 69 # ?E
++            STRING_E_SYMBOL
++          else
++            Elements::Symbol.new(byte.chr)
++          end
++        else
++          name = read_bytes(len)
++          Elements::Symbol.new(name)
++        end
++      end
++
++      EMPTY_STRING = Elements::String.new("".b.freeze).freeze
++      private_constant :EMPTY_STRING
++
++      def read_string
++        length = read_integer
++        return EMPTY_STRING if length == 0
++        str = read_bytes(length)
++        Elements::String.new(str)
++      end
++
++      def read_true
++        Elements::True::TRUE
++      end
++
++      def read_false
++        Elements::False::FALSE
++      end
++
++      def read_user_defined
++        name = read_element
++        binary_string = read_bytes(read_integer)
++        Elements::UserDefined.new(name, binary_string)
++      end
++
++      EMPTY_ARRAY = Elements::Array.new([].freeze).freeze
++      private_constant :EMPTY_ARRAY
++
++      def read_array
++        length = read_count
++        return EMPTY_ARRAY if length == 0
++        elements = Array.new(length) do
++          read_element
++        end
++        Elements::Array.new(elements)
++      end
++
++      def read_object_with_ivars
++        object = read_element
++        length = read_count
++        ivars = Array.new(length) do
++          [read_element, read_element]
++        end
++        Elements::WithIvars.new(object, ivars)
++      end
++
++      def read_symbol_link
++        offset = read_integer
++        @symbol_links[offset] ||= Elements::SymbolLink.new(offset)
++      end
++
++      def read_user_marshal
++        name = read_element
++        data = read_element
++        Elements::UserMarshal.new(name, data)
++      end
++
++      def read_object_link
++        offset = read_integer
++        @object_links[offset] ||= Elements::ObjectLink.new(offset)
++      end
++
++      EMPTY_HASH = Elements::Hash.new([].freeze).freeze
++      private_constant :EMPTY_HASH
++
++      def read_hash
++        length = read_count
++        return EMPTY_HASH if length == 0
++        pairs = Array.new(length) do
++          [read_element, read_element]
++        end
++        Elements::Hash.new(pairs)
++      end
++
++      def read_hash_with_default_value
++        length = read_count
++        pairs = Array.new(length) do
++          [read_element, read_element]
++        end
++        default = read_element
++        Elements::HashWithDefaultValue.new(pairs, default)
++      end
++
++      def read_object
++        name = read_element
++        object = Elements::Object.new(name)
++        length = read_count
++        ivars = Array.new(length) do
++          [read_element, read_element]
++        end
++        Elements::WithIvars.new(object, ivars)
++      end
++
++      def read_nil
++        Elements::Nil::NIL
++      end
++
++      def read_float
++        string = read_bytes(read_integer)
++        Elements::Float.new(string)
++      end
++
++      def read_bignum
++        sign = read_byte
++        data = read_bytes(read_integer * 2)
++        Elements::Bignum.new(sign, data)
++      end
++
++      def read_extended_object
++        raise NotImplementedError, "Reading Marshal objects of type extended_object is not implemented"
++      end
++
++      def read_class
++        raise NotImplementedError, "Reading Marshal objects of type class is not implemented"
++      end
++
++      def read_module
++        raise NotImplementedError, "Reading Marshal objects of type module is not implemented"
++      end
++
++      def read_class_or_module
++        raise NotImplementedError, "Reading Marshal objects of type class_or_module is not implemented"
++      end
++
++      def read_data
++        raise NotImplementedError, "Reading Marshal objects of type data is not implemented"
++      end
++
++      def read_regexp
++        raise NotImplementedError, "Reading Marshal objects of type regexp is not implemented"
++      end
++
++      def read_struct
++        raise NotImplementedError, "Reading Marshal objects of type struct is not implemented"
++      end
++
++      def read_user_class
++        name = read_element
++        wrapped_object = read_element
++        Elements::UserClass.new(name, wrapped_object)
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/safe_marshal/visitors/stream_printer.rb b/stdlib/rubygems/safe_marshal/visitors/stream_printer.rb
+new file mode 100644
+index 000000000..162b36ad0
+--- /dev/null
++++ b/stdlib/rubygems/safe_marshal/visitors/stream_printer.rb
+@@ -0,0 +1,31 @@
++# frozen_string_literal: true
++
++require_relative "visitor"
++
++module Gem::SafeMarshal
++  module Visitors
++    class StreamPrinter < Visitor
++      def initialize(io, indent: "")
++        @io = io
++        @indent = indent
++        @level = 0
++      end
++
++      def visit(target)
++        @io.write("#{@indent * @level}#{target.class}")
++        target.instance_variables.each do |ivar|
++          value = target.instance_variable_get(ivar)
++          next if Elements::Element === value || Array === value
++          @io.write(" #{ivar}=#{value.inspect}")
++        end
++        @io.write("\n")
++        begin
++          @level += 1
++          super
++        ensure
++          @level -= 1
++        end
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/safe_marshal/visitors/to_ruby.rb b/stdlib/rubygems/safe_marshal/visitors/to_ruby.rb
+new file mode 100644
+index 000000000..902de9e0f
+--- /dev/null
++++ b/stdlib/rubygems/safe_marshal/visitors/to_ruby.rb
+@@ -0,0 +1,506 @@
++# frozen_string_literal: true
++# backtick_javascript: true
++
++# Opal: the magic comment above is what makes the %x{} in #decode_utf8 below
++# JavaScript rather than a shell call; upstream files need no such comment.
++
++require_relative "visitor"
++
++module Gem::SafeMarshal
++  module Visitors
++    class ToRuby < Visitor
++      def initialize(permitted_classes:, permitted_symbols:, permitted_ivars:)
++        @permitted_classes = permitted_classes
++        @permitted_symbols = ["E"].concat(permitted_symbols).concat(permitted_classes)
++        @permitted_ivars = permitted_ivars
++
++        @objects = []
++        @symbols = []
++        @class_cache = {}
++
++        @stack = ["root"]
++        @stack_idx = 1
++      end
++
++      def inspect # :nodoc:
++        format("#<%s permitted_classes: %p permitted_symbols: %p permitted_ivars: %p>",
++          self.class, @permitted_classes, @permitted_symbols, @permitted_ivars)
++      end
++
++      def visit(target)
++        stack_idx = @stack_idx
++        super
++      ensure
++        @stack_idx = stack_idx - 1
++      end
++
++      private
++
++      def push_stack(element)
++        @stack[@stack_idx] = element
++        @stack_idx += 1
++      end
++
++      def visit_Gem_SafeMarshal_Elements_Array(a)
++        array = register_object([])
++
++        elements = a.elements
++        size = elements.size
++        idx = 0
++        # not idiomatic, but there's a huge number of IMEMOs allocated here, so we avoid the block
++        # because this is such a hot path when doing a bundle install with the full index
++        while idx < size
++          push_stack idx
++          array << visit(elements[idx])
++          idx += 1
++        end
++
++        array
++      end
++
++      def visit_Gem_SafeMarshal_Elements_Symbol(s)
++        name = s.name
++        raise UnpermittedSymbolError.new(symbol: name, stack: formatted_stack) unless @permitted_symbols.include?(name)
++        visit_symbol_type(s)
++      end
++
++      def map_ivars(klass, ivars)
++        stack_idx = @stack_idx
++        ivars.map.with_index do |(k, v), i|
++          @stack_idx = stack_idx
++
++          push_stack "ivar_"
++          push_stack i
++          k = resolve_ivar(klass, k)
++
++          @stack_idx = stack_idx
++          push_stack k
++
++          next k, visit(v)
++        end
++      end
++
++      def visit_Gem_SafeMarshal_Elements_WithIvars(e)
++        object_offset = @objects.size
++        push_stack "object"
++        object = visit(e.object)
++        ivars = map_ivars(object.class, e.ivars)
++
++        case e.object
++        when Elements::UserDefined
++          if object.class == ::Time
++            # Opal: upstream rebuilds the marshal stream for the Time and hands
++            # it back to Marshal.load, because a Time's ivars - @offset, @zone,
++            # the nanoseconds - are its internal representation and can only be
++            # applied while it is read. Marshal here has no Time support at all,
++            # so the port reads the body itself, see #time_from_dump. The ivars
++            # that body came with are part of that representation: the
++            # microseconds are already in the two packed words, and the ones
++            # beyond them - @nano_num, @nano_den, @submicro - are out of reach
++            # for a Time backed by a JavaScript Date, which stops at
++            # milliseconds; @offset and @zone say how the writing process
++            # displayed the instant, and this Time has no zone to display it in.
++            ivars.reject! do |k, _|
++              case k
++              when :offset, :zone, :nano_num, :nano_den, :submicro
++                true
++              else
++                false
++              end
++            end
++          end
++        when Elements::String
++          enc = nil
++
++          ivars.reject! do |k, v|
++            case k
++            when :E
++              case v
++              when TrueClass
++                enc = "UTF-8"
++              when FalseClass
++                enc = "US-ASCII"
++              else
++                raise FormatError, "Unexpected value for String :E #{v.inspect}"
++              end
++            when :encoding
++              enc = v
++            else
++              next false
++            end
++            true
++          end
++
++          # Opal: the reader hands back the stream's bytes, one character per
++          # byte, while an Opal String holds characters - a force_encoding only
++          # retags them, so "café" would stay caf\xC3\xA9. The stream says
++          # UTF-8 with the :E ivar (or an :encoding ivar), and TextDecoder
++          # turns those bytes into characters; a string tagged US-ASCII or
++          # BINARY keeps its bytes, which is what keeps "\xff" one byte rather
++          # than a replacement character. A plain stream string (no ivars) is
++          # ASCII-only, so its bytes are already its characters.
++          if enc == "UTF-8"
++            object = @objects[object_offset] = decode_utf8(object)
++          elsif enc
++            object = @objects[object_offset] = object.force_encoding(enc)
++          end
++        end
++
++        ivars.each do |k, v|
++          object.instance_variable_set k, v
++        end
++        object
++      end
++
++      def visit_Gem_SafeMarshal_Elements_Hash(o)
++        hash = register_object({})
++
++        o.pairs.each_with_index do |(k, v), i|
++          push_stack i
++          k = visit(k)
++          push_stack k
++          hash[k] = visit(v)
++        end
++
++        hash
++      end
++
++      def visit_Gem_SafeMarshal_Elements_HashWithDefaultValue(o)
++        hash = visit_Gem_SafeMarshal_Elements_Hash(o)
++        push_stack :default
++        hash.default = visit(o.default)
++        hash
++      end
++
++      def visit_Gem_SafeMarshal_Elements_Object(o)
++        register_object(resolve_class(o.name).allocate)
++      end
++
++      def visit_Gem_SafeMarshal_Elements_ObjectLink(o)
++        @objects.fetch(o.offset)
++      end
++
++      def visit_Gem_SafeMarshal_Elements_SymbolLink(o)
++        @symbols.fetch(o.offset)
++      end
++
++      SAFE_USER_DEFINED_CLASSES = [::Time, ::Gem::Specification].freeze
++      private_constant :SAFE_USER_DEFINED_CLASSES
++
++      # The two packed words every CRuby Time dump is made of, see
++      # #time_from_dump; a year outside 1900..2099 appends a tail this port does
++      # not need and refuses.
++      TIME_DUMP_SIZE = 8
++      private_constant :TIME_DUMP_SIZE
++
++      def visit_Gem_SafeMarshal_Elements_UserDefined(o)
++        klass = resolve_class(o.name)
++        unless SAFE_USER_DEFINED_CLASSES.include?(klass)
++          raise UnsupportedError.new("Unsupported user-defined class #{klass} in marshal stream", stack: formatted_stack)
++        end
++        # Opal: a Time's user-defined body is not something a Time here could
++        # be handed - there is no Time._load, and the method Marshal's reader
++        # would call does not exist - so the packed body is decoded below
++        # instead (#time_from_dump); every other permitted user-defined class
++        # answers its own _load, as upstream does.
++        if klass == ::Time
++          register_object(time_from_dump(o.binary_string))
++        else
++          register_object(call_method(klass, :_load, o.binary_string))
++        end
++      end
++
++      def visit_Gem_SafeMarshal_Elements_UserMarshal(o)
++        klass = resolve_class(o.name)
++        compat = COMPAT_CLASSES.fetch(klass, nil)
++        idx = @objects.size
++        object = register_object(call_method(compat || klass, :allocate))
++
++        push_stack :data
++        ret = call_method(object, :marshal_load, visit(o.data))
++
++        if compat
++          object = @objects[idx] = ret
++        end
++
++        object
++      end
++
++      def visit_Gem_SafeMarshal_Elements_Integer(i)
++        i.int
++      end
++
++      def visit_Gem_SafeMarshal_Elements_Nil(_)
++        nil
++      end
++
++      def visit_Gem_SafeMarshal_Elements_True(_)
++        true
++      end
++
++      def visit_Gem_SafeMarshal_Elements_False(_)
++        false
++      end
++
++      def visit_Gem_SafeMarshal_Elements_String(s)
++        register_object(+s.str)
++      end
++
++      def visit_Gem_SafeMarshal_Elements_Float(f)
++        register_object(
++          case f.string
++          when "inf"
++            ::Float::INFINITY
++          when "-inf"
++            -::Float::INFINITY
++          when "nan"
++            ::Float::NAN
++          else
++            f.string.to_f
++          end
++        )
++      end
++
++      def visit_Gem_SafeMarshal_Elements_Bignum(b)
++        result = 0
++        b.data.each_byte.with_index do |byte, exp|
++          result += (byte * 2**(exp * 8))
++        end
++
++        case b.sign
++        when 43 # ?+
++          result
++        when 45 # ?-
++          -result
++        else
++          raise FormatError, "Unexpected sign for Bignum #{b.sign.chr.inspect} (#{b.sign})"
++        end
++      end
++
++      def visit_Gem_SafeMarshal_Elements_UserClass(r)
++        if resolve_class(r.name) == ::Hash && r.wrapped_object.is_a?(Elements::Hash)
++
++          hash = register_object({}.compare_by_identity)
++
++          o = r.wrapped_object
++          o.pairs.each_with_index do |(k, v), i|
++            push_stack i
++            k = visit(k)
++            push_stack k
++            hash[k] = visit(v)
++          end
++
++          if o.is_a?(Elements::HashWithDefaultValue)
++            push_stack :default
++            hash.default = visit(o.default)
++          end
++
++          hash
++        else
++          raise UnsupportedError.new("Unsupported user class #{resolve_class(r.name)} in marshal stream", stack: formatted_stack)
++        end
++      end
++
++      def resolve_class(n)
++        @class_cache[n] ||= begin
++          to_s = resolve_symbol_name(n)
++          raise UnpermittedClassError.new(name: to_s, stack: formatted_stack) unless @permitted_classes.include?(to_s)
++          visit_symbol_type(n)
++          begin
++            ::Object.const_get(to_s)
++          rescue NameError
++            raise ArgumentError, "Undefined class #{to_s.inspect}"
++          end
++        end
++      end
++
++      class RationalCompat
++        def marshal_load(s)
++          num, den = s
++          raise ArgumentError, "Expected 2 ints" unless s.size == 2 && num.is_a?(Integer) && den.is_a?(Integer)
++          Rational(num, den)
++        end
++      end
++      private_constant :RationalCompat
++
++      COMPAT_CLASSES = {}.tap do |h|
++        h[Rational] = RationalCompat
++      end.compare_by_identity.freeze
++      private_constant :COMPAT_CLASSES
++
++      # Opal: an Opal String holds characters, the stream holds bytes, and
++      # force_encoding only retags - so the UTF-8 bytes of a stream string are
++      # decoded here with TextDecoder, which Node.js and both browser runners
++      # have. fatal: false keeps a damaged stream readable instead of raising
++      # over one bad sequence.
++      def decode_utf8(bytes)
++        %x{
++          const characters = new TextDecoder('utf-8', { fatal: false })
++            .decode(Uint8Array.from(#{bytes}.valueOf(), (character) => character.charCodeAt(0)));
++          return Opal.str(characters, 'UTF-8');
++        }
++      end
++
++      # Opal: CRuby dumps a Time as a user-defined object whose body is two
++      # little-endian words of packed calendar fields, the format time.c's
++      # rb_time_mdump writes:
++      #
++      #   first word  - a marker bit, whether the instant was kept in UTC,
++      #                 the year minus 1900, the month, the day and the hour
++      #   second word - the minute, the second and the microsecond
++      #
++      # Upstream rebuilds a marshal stream around that body and asks Marshal to
++      # read it; Marshal here has no Time at all, which is why every
++      # "Marshal.load for a Time" example sits in spec/filters/bugs/marshal.rb.
++      # So the words are unpacked here and the instant is answered with the Time
++      # this Opal has: milliseconds at best, and the process's own zone, because
++      # an Opal Time carries no zone to display the instant in - which is also
++      # why the offset, zone and nanosecond ivars are dropped above.
++      #
++      # The fields are read with division and remainder rather than shifts and
++      # masks: a JavaScript shift first squeezes its operand into a *signed*
++      # 32-bit integer, so shifting a word with its top bit set answers a
++      # negative number.
++      def time_from_dump(payload)
++        bytes = payload.bytes
++        raise FormatError, "Invalid Time dump: #{payload.bytesize} bytes" if bytes.size < TIME_DUMP_SIZE
++
++        # A year outside 1900..2099 appends an extended-year tail to the words,
++        # which upstream lets Marshal read. No gem timestamp has ever needed it,
++        # so the port names it instead of decoding a form it cannot test.
++        if bytes.size > TIME_DUMP_SIZE
++          raise TimeTooLargeError.new("Time dump of #{bytes.size} bytes: an extended year", stack: formatted_stack)
++        end
++
++        first = bytes[0] + bytes[1] * 256 + bytes[2] * 65_536 + bytes[3] * 16_777_216
++        second = bytes[4] + bytes[5] * 256 + bytes[6] * 65_536 + bytes[7] * 16_777_216
++
++        # Ruby 1.9 and older wrote the time_t and the microseconds straight out.
++        return Time.at(first + second / 1_000_000.0) if first < 0x8000_0000
++
++        first -= 0x8000_0000
++        utc = first >= 0x4000_0000
++        first -= 0x4000_0000 if utc
++
++        year = first / 0x4000 + 1900
++        month = first % 0x4000 / 0x400
++        # The month has four bits, so a December of the older encoding spills
++        # into the next year - the same fix Ruby's own reader applies.
++        if month >= 12
++          month -= 12
++          year += 1
++        end
++
++        rest = first % 0x400
++        seconds = Time.utc(year, month + 1, rest / 32, rest % 32, second / 0x4000_000, second % 0x4000_000 / 0x10_0000).to_i
++        time = Time.at(seconds + second % 0x10_0000 / 1_000_000.0)
++        utc ? time.utc : time
++      end
++
++      def resolve_ivar(klass, name)
++        to_s = resolve_symbol_name(name)
++
++        raise UnpermittedIvarError.new(symbol: to_s, klass: klass, stack: formatted_stack) unless @permitted_ivars.fetch(klass.name, [].freeze).include?(to_s)
++
++        visit_symbol_type(name)
++      end
++
++      def visit_symbol_type(element)
++        case element
++        when Elements::Symbol
++          sym = element.name.to_sym
++          @symbols << sym
++          sym
++        when Elements::SymbolLink
++          visit_Gem_SafeMarshal_Elements_SymbolLink(element)
++        end
++      end
++
++      def resolve_symbol_name(element)
++        case element
++        when Elements::Symbol
++          element.name
++        when Elements::SymbolLink
++          visit_Gem_SafeMarshal_Elements_SymbolLink(element).name
++        else
++          raise FormatError, "Expected symbol or symbol link, got #{element.inspect} @ #{formatted_stack.join(".")}"
++        end
++      end
++
++      def register_object(o)
++        @objects << o
++        o
++      end
++
++      def call_method(receiver, method, *args)
++        receiver.__send__(method, *args)
++      rescue NoMethodError => e
++        raise unless e.receiver == receiver
++
++        raise MethodCallError, "Unable to call #{method.inspect} on #{receiver.inspect}, perhaps it is a class using marshal compat, which is not visible in ruby? #{e}"
++      end
++
++      def formatted_stack
++        formatted = []
++        @stack[0, @stack_idx].each do |e|
++          if e.is_a?(Integer)
++            if formatted.last == "ivar_"
++              formatted[-1] = "ivar_#{e}"
++            else
++              formatted << "[#{e}]"
++            end
++          else
++            formatted << e
++          end
++        end
++        formatted
++      end
++
++      class Error < StandardError
++      end
++
++      class TimeTooLargeError < Error
++        def initialize(message, stack:)
++          super "#{message} @ #{stack.join "."}"
++        end
++      end
++
++      class UnpermittedSymbolError < Error
++        def initialize(symbol:, stack:)
++          @symbol = symbol
++          @stack = stack
++          super "Attempting to load unpermitted symbol #{symbol.inspect} @ #{stack.join "."}"
++        end
++      end
++
++      class UnpermittedIvarError < Error
++        def initialize(symbol:, klass:, stack:)
++          @symbol = symbol
++          @klass = klass
++          @stack = stack
++          super "Attempting to set unpermitted ivar #{symbol.inspect} on object of class #{klass} @ #{stack.join "."}"
++        end
++      end
++
++      class UnpermittedClassError < Error
++        def initialize(name:, stack:)
++          @name = name
++          @stack = stack
++          super "Attempting to load unpermitted class #{name.inspect} @ #{stack.join "."}"
++        end
++      end
++
++      class UnsupportedError < Error
++        def initialize(message, stack:)
++          super "#{message} @ #{stack.join "."}"
++        end
++      end
++
++      class FormatError < Error
++      end
++
++      class MethodCallError < Error
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/safe_marshal/visitors/visitor.rb b/stdlib/rubygems/safe_marshal/visitors/visitor.rb
+new file mode 100644
+index 000000000..c9a079dc0
+--- /dev/null
++++ b/stdlib/rubygems/safe_marshal/visitors/visitor.rb
+@@ -0,0 +1,74 @@
++# frozen_string_literal: true
++
++module Gem::SafeMarshal::Visitors
++  class Visitor
++    def visit(target)
++      send DISPATCH.fetch(target.class), target
++    end
++
++    private
++
++    DISPATCH = Gem::SafeMarshal::Elements.constants.each_with_object({}) do |c, h|
++      next if c == :Element
++
++      klass = Gem::SafeMarshal::Elements.const_get(c)
++      h[klass] = :"visit_#{klass.name.gsub("::", "_")}"
++      h.default = :visit_unknown_element
++    end.compare_by_identity.freeze
++    private_constant :DISPATCH
++
++    def visit_unknown_element(e)
++      raise ArgumentError, "Attempting to visit unknown element #{e.inspect}"
++    end
++
++    def visit_Gem_SafeMarshal_Elements_Array(target)
++      target.elements.each {|e| visit(e) }
++    end
++
++    def visit_Gem_SafeMarshal_Elements_Bignum(target); end
++    def visit_Gem_SafeMarshal_Elements_False(target); end
++    def visit_Gem_SafeMarshal_Elements_Float(target); end
++
++    def visit_Gem_SafeMarshal_Elements_Hash(target)
++      target.pairs.each do |k, v|
++        visit(k)
++        visit(v)
++      end
++    end
++
++    def visit_Gem_SafeMarshal_Elements_HashWithDefaultValue(target)
++      visit_Gem_SafeMarshal_Elements_Hash(target)
++      visit(target.default)
++    end
++
++    def visit_Gem_SafeMarshal_Elements_Integer(target); end
++    def visit_Gem_SafeMarshal_Elements_Nil(target); end
++
++    def visit_Gem_SafeMarshal_Elements_Object(target)
++      visit(target.name)
++    end
++
++    def visit_Gem_SafeMarshal_Elements_ObjectLink(target); end
++    def visit_Gem_SafeMarshal_Elements_String(target); end
++    def visit_Gem_SafeMarshal_Elements_Symbol(target); end
++    def visit_Gem_SafeMarshal_Elements_SymbolLink(target); end
++    def visit_Gem_SafeMarshal_Elements_True(target); end
++
++    def visit_Gem_SafeMarshal_Elements_UserDefined(target)
++      visit(target.name)
++    end
++
++    def visit_Gem_SafeMarshal_Elements_UserMarshal(target)
++      visit(target.name)
++      visit(target.data)
++    end
++
++    def visit_Gem_SafeMarshal_Elements_WithIvars(target)
++      visit(target.object)
++      target.ivars.each do |k, v|
++        visit(k)
++        visit(v)
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/safe_yaml.rb b/stdlib/rubygems/safe_yaml.rb
+new file mode 100644
+index 000000000..6ecdd1d50
+--- /dev/null
++++ b/stdlib/rubygems/safe_yaml.rb
+@@ -0,0 +1,62 @@
++# frozen_string_literal: true
++
++module Gem
++  ###
++  # This module is used for safely loading YAML specs from a gem.  The
++  # `safe_load` method defined on this module is specifically designed for
++  # loading Gem specifications.  For loading other YAML safely, please see
++  # Psych.safe_load
++
++  module SafeYAML
++    PERMITTED_CLASSES = %w[
++      Symbol
++      Time
++      Date
++      Gem::Dependency
++      Gem::Platform
++      Gem::Requirement
++      Gem::Specification
++      Gem::Version
++      Gem::Version::Requirement
++    ].freeze
++
++    PERMITTED_SYMBOLS = %w[
++      development
++      runtime
++    ].freeze
++
++    @aliases_enabled = true
++    def self.aliases_enabled=(value) # :nodoc:
++      @aliases_enabled = !!value
++    end
++
++    def self.aliases_enabled? # :nodoc:
++      @aliases_enabled
++    end
++
++    def self.safe_load(input)
++      # Psych rejects legacy metadata bytes, so preserve them with the internal parser.
++      if Gem.use_psych? && valid_encoding?(input)
++        ::Psych.safe_load(input, permitted_classes: PERMITTED_CLASSES,
++                                 permitted_symbols: PERMITTED_SYMBOLS, aliases: @aliases_enabled)
++      else
++        Gem::YAMLSerializer.load(
++          input,
++          permitted_classes: PERMITTED_CLASSES,
++          permitted_symbols: PERMITTED_SYMBOLS,
++          aliases: aliases_enabled?
++        )
++      end
++    end
++
++    class << self
++      alias_method :load, :safe_load
++    end
++
++    private_class_method def self.valid_encoding?(input)
++      return true unless input.is_a?(String)
++
++      input.dup.force_encoding(Encoding::UTF_8).valid_encoding?
++    end
++  end
++end
+diff --git a/stdlib/rubygems/security.rb b/stdlib/rubygems/security.rb
+new file mode 100644
+index 000000000..a560a83d1
+--- /dev/null
++++ b/stdlib/rubygems/security.rb
+@@ -0,0 +1,202 @@
++# frozen_string_literal: true
++
++# Opal's Gem::Security: the checksums of a package, and nothing more.
++#
++# The upstream file is seven hundred lines of OpenSSL: signing a gem, its
++# certificate chain, the trust store and the four security policies that
++# decide whether an unsigned or a wrongly signed gem may be installed. None
++# of it is possible without an OpenSSL, and none of it is what makes an
++# install safe here: what a --verify run can check is that the bytes of the
++# package still hash to the checksums its own checksums.yaml.gz carries, and
++# that is what this file does. A gem that carries a signature is installed
++# with the signature unread, and `gem cert` and `gem sign` say so.
++
++require "digest"
++
++module Gem
++  module Security
++    ##
++    # Raised for the signing and certificate commands this port refuses.
++
++    class Exception < Gem::Exception; end
++
++    ##
++    # The algorithm a package's checksums are written with.
++
++    DIGEST_NAME = "SHA256"
++
++    DIGEST_ALGORITHM = Digest::SHA256
++
++    ##
++    # The algorithms a checksums.yaml.gz may name.
++
++    SUPPORTED_DIGESTS = {
++      "MD5" => Digest::MD5,
++      "SHA1" => Digest::SHA1,
++      "SHA256" => Digest::SHA256,
++      "SHA384" => Digest::SHA384,
++      "SHA512" => Digest::SHA512,
++    }.freeze
++
++    ##
++    # A digest of one named algorithm, which both feeds bytes to a running
++    # digest and hands out fresh ones: Gem::Package#digest feeds it the bytes
++    # of an entry, while Gem::Package::TarWriter#add_file_digest asks it for a
++    # new digest per file. OpenSSL::Digest does both, which is why upstream
++    # can call .new on what create_digest answers.
++
++    class Digester
++      attr_reader :name
++
++      def initialize(name)
++        @name = name
++        @algorithm = Security.digest_algorithm(name)
++        @digest = @algorithm.new
++      end
++
++      def new
++        digest = @algorithm.new
++        # TarWriter names a digest by #name, falling back to the class name;
++        # OpenSSL::Digest answers name, a Digest class here does not, so the
++        # digest gets the name it was created under. Without it every digest
++        # of a package lands under the same key.
++        name = @name
++        digest.define_singleton_method(:name) { name }
++        digest
++      end
++
++      def <<(data)
++        @digest << data
++        self
++      end
++
++      def digest(*args)
++        @digest.digest(*args)
++      end
++
++      def hexdigest(*args)
++        @digest.hexdigest(*args)
++      end
++
++      def reset
++        @digest = @algorithm.new
++        self
++      end
++    end
++
++    ##
++    # The Digest class of an algorithm name, or nil when there is none.
++
++    def self.digest_algorithm(digest_name)
++      algorithm = SUPPORTED_DIGESTS[digest_name] ||
++        (Digest.const_defined?(digest_name.upcase) && Digest.const_get(digest_name.upcase))
++
++      raise ArgumentError, "unsupported digest algorithm: #{digest_name}" unless algorithm
++
++      algorithm
++    end
++
++    ##
++    # The digest of +data+, named the way checksums.yaml.gz names it.
++
++    def self.create_digest(digest_name = DIGEST_NAME, data = nil)
++      digester = Digester.new(digest_name)
++      return digester unless data
++
++      digester.new.digest data
++    end
++
++    ##
++    # There is no trust store to look certificates up in.
++
++    def self.trust_dir
++      nil
++    end
++
++    def self.create_cert_store(_chain)
++      raise Gem::OperationNotSupportedError, "Opal cannot verify gem signatures: there is no OpenSSL"
++    end
++
++    ##
++    # A signer without a key, which is what a gem built here has: the
++    # package asks it for the digest to write checksums with, and only reaches
++    # for #sign when there is a key, which there cannot be. Upstream's Signer
++    # builds keys and signs with OpenSSL.
++
++    class Signer
++      attr_reader :key, :cert_chain, :passphrase, :digest_name, :digest_algorithm
++
++      def initialize(key = nil, cert_chain = nil, passphrase = nil, options = {})
++        if key
++          raise Gem::OperationNotSupportedError,
++            "Opal cannot sign a gem: there is no OpenSSL"
++        end
++
++        @key = nil
++        @cert_chain = cert_chain || []
++        @passphrase = passphrase
++        @digest_name = DIGEST_NAME
++        @digest_algorithm = Gem::Security.create_digest(@digest_name)
++      end
++
++      def sign(data)
++        raise Gem::OperationNotSupportedError,
++          "Opal cannot sign a gem: there is no OpenSSL"
++      end
++
++      def verify(*args)
++        raise Gem::OperationNotSupportedError,
++          "Opal cannot verify a gem signature: there is no OpenSSL"
++      end
++    end
++
++    class Verifier
++      def initialize(*args)
++        raise Gem::OperationNotSupportedError,
++          "Opal cannot verify a gem signature: there is no OpenSSL"
++      end
++    end
++
++    ##
++    # The digest of one file of a package, checked against its checksums.
++
++    class DigestOptions
++      attr_reader :none
++
++      def initialize(options = {})
++        @none = false
++        @tar_steam = nil
++
++        return if options.nil?
++        return self.none = true if options[:none]
++        return self.none = true if options == :none
++
++        self.tar_stream = options[:tar_stream]
++      end
++
++      def self.from_options(options)
++        return nil if options.nil?
++        return nil if options == :none
++        return nil if options[:none]
++
++        new options
++      end
++
++      def none?
++        @none
++      end
++
++      attr_writer :none
++
++      ##
++      # The stream the digests are read from, in the order the package was
++      # written: a gem's checksums are only right for the byte order it ships.
++
++      attr_reader :tar_stream
++
++      def tar_stream=(stream)
++        @tar_stream = stream
++      end
++    end
++  end
++end
+diff --git a/stdlib/rubygems/source.rb b/stdlib/rubygems/source.rb
+new file mode 100644
+index 000000000..d05e15ece
+--- /dev/null
++++ b/stdlib/rubygems/source.rb
+@@ -0,0 +1,369 @@
++# frozen_string_literal: true
++# await: download, fetch_path, cache_update_path, versions, compact_index_versions, load_specs, load_marshal_specs, load_compact_index_specs, new_dependency_resolver_set
++
++require_relative "text"
++require_relative "uri"
++
++##
++# A Source knows how to list and fetch gems from a RubyGems marshal index.
++#
++# There are other Source subclasses for installed gems, local gems, the
++# Compact Index API and so-forth.
++#
++# Opal: the remote reads are upstream's - the compact index through
++# Gem::CompactIndexClient, the marshal spec indexes through Gem::SafeMarshal, a
++# .gem through Gem::RemoteFetcher - and each one is only reached through the
++# fetcher, which source.rb does not require, exactly as upstream leaves it.
++#
++# What this file does not carry is the content-addressable half of 4.1's index
++# handling: ContentAddressableInfo, #decode_content_addressable_tuples,
++# #content_addressable_tuples and -metadata, #compact_index_info_rows,
++# #compact_index_requirements, #created_at and #created_at_for_tuple (they read
++# Gem::Cooldown, which is not ported, §1) and the cooldown
++# require. A tuple read from the compact index still carries a content address
++# when the versions line has one - Gem::NameTuple and Gem::ContentAddress are
++# ported - but nothing goes back to the index to turn that address into a
++# platform and a Ruby ABI, so such a gem is fetched by the address as its
++# platform, the way RubyGems 3.6 did before the /info metadata existed.
++
++class Gem::Source
++  include Comparable
++  include Gem::Text
++
++  FILES = { # :nodoc:
++    released: "specs",
++    latest: "latest_specs",
++    prerelease: "prerelease_specs",
++  }.freeze
++
++  ##
++  # The URI this source will fetch gems from.
++
++  attr_reader :uri
++
++  ##
++  # Creates a new Source which will use the index located at +uri+.
++
++  def initialize(uri)
++    @uri = Gem::Uri.parse!(uri)
++    @update_cache = nil
++  end
++
++  ##
++  # Sources are ordered by installation preference.
++  #
++  # Opal: upstream also sorts Git, Lock and Vendor sources, which this port
++  # has no equivalent of (GEMS.md §1).
++
++  def <=>(other)
++    case other
++    when Gem::Source::Installed,
++         Gem::Source::Local,
++         Gem::Source::SpecificFile then
++      -1
++    when Gem::Source then
++      unless @uri
++        return 0 unless other.uri
++        return 1
++      end
++
++      return -1 unless other.uri
++
++      # Returning 1 here ensures that when sorting a list of sources, the
++      # original ordering of sources supplied by the user is preserved.
++      return 1 unless @uri.to_s == other.uri.to_s
++
++      0
++    end
++  end
++
++  def ==(other) # :nodoc:
++    self.class === other && @uri == other.uri
++  end
++
++  alias_method :eql?, :== # :nodoc:
++
++  ##
++  # Returns a Set that can fetch specifications from this source.
++  #
++  # The set will optionally fetch prereleases if requested.
++
++  def dependency_resolver_set(prerelease = false)
++    new_dependency_resolver_set.tap {|set| set.prerelease = prerelease }
++  end
++
++  def hash # :nodoc:
++    @uri.hash
++  end
++
++  ##
++  # Returns the local directory to write +uri+ to.
++
++  def cache_dir(uri)
++    # Correct for windows paths
++    escaped_path = uri.path.sub(%r{^/([a-z]):/}i, '/\\1-/')
++
++    File.join Gem.spec_cache_dir, "#{uri.host}%#{uri.port}", File.dirname(escaped_path)
++  end
++
++  ##
++  # Returns true when it is possible and safe to update the cache directory.
++
++  def update_cache?
++    return @update_cache unless @update_cache.nil?
++    @update_cache =
++      begin
++        File.stat(Gem.user_home).uid == Process.uid
++      rescue Errno::ENOENT
++        false
++      end
++  end
++
++  ##
++  # Downloads +spec+ and writes it to +dir+.  See also
++  # Gem::RemoteFetcher#download.
++
++  def download(spec, dir = Dir.pwd)
++    fetcher = Gem::RemoteFetcher.fetcher
++    fetcher.download spec, uri.to_s, dir
++  end
++
++  ##
++  # Loads +type+ kind of specs fetching from +@uri+ if the on-disk cache is
++  # out of date.
++  #
++  # +type+ is one of the following:
++  #
++  # :released   => Return the list of all released specs
++  # :latest     => Return the list of only the highest version of each gem
++  # :prerelease => Return the list of all prerelease only specs
++  #
++  # The compact index is used when the source provides it, falling back
++  # to the Marshal spec indexes.
++
++  def load_specs(type)
++    load_compact_index_specs(type) || load_marshal_specs(type)
++  end
++
++  ##
++  # True when this source's host is within +distance_threshold+ edits of +host+,
++  # which is how `gem sources -a` catches a typo of rubygems.org.
++
++  def typo_squatting?(host, distance_threshold = 4)
++    return if @uri.host.nil?
++
++    levenshtein_distance(@uri.host, host).between? 1, distance_threshold
++  end
++
++  ##
++  # The compact index client for this source, caching under
++  # Gem.spec_cache_dir. Also used by Gem::Resolver::APISet.
++
++  def compact_index_client # :nodoc:
++    @compact_index_client ||= begin
++      require_relative "compact_index_client"
++
++      index_uri = compact_index_uri
++
++      Gem::CompactIndexClient.new(compact_index_cache_dir(index_uri),
++        Gem::CompactIndexClient::HTTPFetcher.new(index_uri))
++    end
++  end
++
++  ##
++  # Fetches a specification for the given Gem::NameTuple.
++
++  def fetch_spec(name_tuple)
++    fetcher = Gem::RemoteFetcher.fetcher
++
++    spec_file_name = name_tuple.spec_name
++
++    # The name tuple comes from a remote index and is not otherwise
++    # validated, so refuse anything that would escape the spec cache
++    # directory when used as a path component.
++    if File.basename(spec_file_name) != spec_file_name
++      raise Gem::Exception, "malformed spec name: #{spec_file_name.inspect}"
++    end
++
++    source_uri = enforce_trailing_slash(uri) + "#{Gem::MARSHAL_SPEC_DIR}#{spec_file_name}"
++
++    cache_dir = cache_dir source_uri
++
++    local_spec = File.join cache_dir, spec_file_name
++
++    if File.exist? local_spec
++      spec = Gem::read_binary local_spec
++      Gem.load_safe_marshal
++      spec = begin
++               Gem::SafeMarshal.safe_load(spec)
++             rescue StandardError
++               nil
++             end
++      return spec if spec
++    end
++
++    # Opal: upstream shoves ".rz" onto the path with String#<<, which mutates
++    # the URI object along with the string; a String is immutable here, so the
++    # fetcher gets a copy of the URI whose path is longer.
++    source_uri = source_uri.dup
++    source_uri.path = "#{source_uri.path}.rz"
++
++    spec = fetcher.fetch_path source_uri
++    spec = Gem::Util.inflate spec
++
++    if update_cache?
++      require "fileutils"
++      FileUtils.mkdir_p cache_dir
++
++      File.open local_spec, "wb" do |io|
++        io.write spec
++      end
++    end
++
++    Gem.load_safe_marshal
++    # TODO: Investigate setting Gem::Specification#loaded_from to a URI
++    Gem::SafeMarshal.safe_load spec
++  end
++
++  ##
++  # Which resolver set reads this source: a directory of the old marshal
++  # indexes for a file:// source, otherwise the compact index when the server
++  # publishes one and the marshal index when it does not.
++
++  def new_dependency_resolver_set
++    return Gem::Resolver::IndexSet.new self if uri.scheme == "file"
++
++    bundler_api_uri = enforce_trailing_slash(compact_index_uri) + "versions"
++
++    begin
++      fetcher = Gem::RemoteFetcher.fetcher
++      response = fetcher.fetch_path bundler_api_uri, nil, true
++    rescue Gem::RemoteFetcher::FetchError
++      Gem::Resolver::IndexSet.new self
++    else
++      Gem::Resolver::APISet.new response.uri + "./info/"
++    end
++  end
++
++  private
++
++  def load_marshal_specs(type)
++    file       = FILES[type]
++    fetcher    = Gem::RemoteFetcher.fetcher
++    file_name  = "#{file}.#{Gem.marshal_version}"
++    spec_path  = enforce_trailing_slash(uri) + "#{file_name}.gz"
++    cache_dir  = cache_dir spec_path
++    local_file = File.join(cache_dir, file_name)
++    retried    = false
++
++    if update_cache?
++      require "fileutils"
++      FileUtils.mkdir_p cache_dir
++    end
++
++    spec_dump = fetcher.cache_update_path spec_path, local_file, update_cache?
++
++    Gem.load_safe_marshal
++    begin
++      Gem::NameTuple.from_list Gem::SafeMarshal.safe_load(spec_dump)
++    rescue ArgumentError
++      if update_cache? && !retried
++        FileUtils.rm local_file
++        retried = true
++        retry
++      else
++        raise Gem::Exception.new("Invalid spec cache file in #{local_file}")
++      end
++    end
++  end
++
++  ##
++  # Builds the name tuple list for +type+ from the compact index versions
++  # file. Returns nil when the source does not provide a usable compact
++  # index, so the caller can fall back to the Marshal spec indexes.
++
++  def load_compact_index_specs(type)
++    return unless %w[http https].include?(uri.scheme)
++
++    versions = compact_index_versions
++    return if versions.nil? || versions.empty?
++
++    tuples = []
++
++    versions.each_value do |rows|
++      gem_tuples = rows.filter_map do |row_name, version_string, suffix|
++        next unless Gem::Version.correct?(version_string)
++
++        version = Gem::Version.new(version_string)
++        next if version.prerelease? != (type == :prerelease)
++
++        suffix ||= "ruby"
++        content_address = suffix if Gem::ContentAddress.match?(suffix)
++
++        Gem::NameTuple.new(row_name, version, suffix, content_address: content_address)
++      end
++
++      gem_tuples = max_versions_by_platform(gem_tuples) if type == :latest
++
++      tuples.concat(gem_tuples)
++    end
++
++    tuples
++  end
++
++  def compact_index_versions
++    @compact_index_versions ||= compact_index_client.versions
++  rescue Gem::RemoteFetcher::FetchError, Gem::CompactIndexClient::Error
++    @compact_index_versions = {}
++    nil
++  end
++
++  def max_versions_by_platform(tuples)
++    grouped_tuples = tuples.group_by {|tuple| latest_platform_key(tuple) }
++    grouped_tuples.map do |_, platform_tuples|
++      platform_tuples.max_by(&:version)
++    end
++  end
++
++  def latest_platform_key(tuple)
++    if tuple.content_address
++      [tuple.platform, tuple.ruby_abi || tuple.content_address]
++    else
++      tuple.platform
++    end
++  end
++
++  def compact_index_uri
++    if uri.host == "rubygems.org"
++      index_uri = uri.dup
++      index_uri.host = "index.rubygems.org"
++      index_uri
++    else
++      uri
++    end
++  end
++
++  def compact_index_cache_dir(index_uri)
++    if update_cache?
++      # Correct for windows paths
++      escaped_path = index_uri.path.sub(%r{^/([a-z]):/}i, '/\\1-/')
++
++      File.join Gem.spec_cache_dir, "compact_index",
++        "#{index_uri.host}%#{index_uri.port}", *escaped_path.split("/").reject(&:empty?)
++    else
++      require "tmpdir"
++      require "fileutils"
++      dir = Dir.mktmpdir "gem_compact_index"
++      at_exit { FileUtils.rm_rf dir }
++      dir
++    end
++  end
++
++  def enforce_trailing_slash(uri)
++    uri.merge(uri.path.gsub(%r{/+$}, "") + "/")
++  end
++end
++
++require_relative "source/installed"
++require_relative "source/specific_file"
++require_relative "source/local"
+diff --git a/stdlib/rubygems/source/installed.rb b/stdlib/rubygems/source/installed.rb
+new file mode 100644
+index 000000000..923a08eb7
+--- /dev/null
++++ b/stdlib/rubygems/source/installed.rb
+@@ -0,0 +1,36 @@
++# frozen_string_literal: true
++
++##
++# Represents an installed gem.  This is used for dependency resolution.
++
++class Gem::Source::Installed < Gem::Source
++  def initialize # :nodoc:
++    @uri = nil
++  end
++
++  ##
++  # Installed sources sort before all other sources.
++  #
++  # Opal: upstream also sorts Git, Lock and Vendor sources, which this port
++  # has no equivalent of (GEMS.md §1).
++
++  def <=>(other)
++    case other
++    when Gem::Source::Installed then
++      0
++    when Gem::Source then
++      1
++    end
++  end
++
++  ##
++  # We don't need to download an installed gem
++
++  def download(spec, path)
++    nil
++  end
++
++  def inspect # :nodoc:
++    "#<#{self.class} Installed>"
++  end
++end
+diff --git a/stdlib/rubygems/source/local.rb b/stdlib/rubygems/source/local.rb
+new file mode 100644
+index 000000000..af0f2ff8a
+--- /dev/null
++++ b/stdlib/rubygems/source/local.rb
+@@ -0,0 +1,124 @@
++# frozen_string_literal: true
++
++##
++# The local source finds gems in the current directory for fulfilling
++# dependencies.
++
++class Gem::Source::Local < Gem::Source
++  def initialize # :nodoc:
++    @specs   = nil
++    @uri     = nil
++    @load_specs_names = {}
++  end
++
++  ##
++  # Local sorts before Gem::Source and after Gem::Source::Installed.
++  #
++  # Opal: upstream also sorts a Lock source, which this port has no
++  # equivalent of (GEMS.md §1).
++
++  def <=>(other)
++    case other
++    when Gem::Source::Installed then
++      -1
++    when Gem::Source::Local then
++      0
++    when Gem::Source then
++      1
++    end
++  end
++
++  def inspect # :nodoc:
++    keys = @specs ? @specs.keys.sort : "NOT LOADED"
++    format("#<%s specs: %p>", self.class, keys)
++  end
++
++  def load_specs(type) # :nodoc:
++    @load_specs_names[type] ||= begin
++      names = []
++
++      @specs = {}
++
++      Dir["*.gem"].each do |file|
++        pkg = Gem::Package.new(file)
++        spec = pkg.spec
++        spec.content_address = pkg.content_address
++      rescue SystemCallError, Gem::Package::FormatError, Gem::InstallError
++        # ignore
++      else
++        tup = spec.name_tuple
++        @specs[tup] = [File.expand_path(file), pkg]
++
++        case type
++        when :released
++          unless pkg.spec.version.prerelease?
++            names << pkg.spec.name_tuple
++          end
++        when :prerelease
++          if pkg.spec.version.prerelease?
++            names << pkg.spec.name_tuple
++          end
++        when :latest
++          tup = pkg.spec.name_tuple
++
++          cur = names.find {|x| x.name == tup.name }
++          if !cur
++            names << tup
++          elsif cur.version < tup.version
++            names.delete cur
++            names << tup
++          end
++        else
++          names << pkg.spec.name_tuple
++        end
++      end
++
++      names
++    end
++  end
++
++  def find_gem(gem_name, version = Gem::Requirement.default, prerelease = false) # :nodoc:
++    find_all_gems(gem_name, version, prerelease).max_by(&:version)
++  end
++
++  def find_all_gems(gem_name, version = Gem::Requirement.default, prerelease = false) # :nodoc:
++    load_specs :complete
++
++    found = []
++
++    @specs.each do |n, data|
++      next unless n.name == gem_name
++      s = data[1].spec
++
++      if version.satisfied_by?(s.version)
++        if prerelease
++          found << s
++        elsif !s.version.prerelease? || version.prerelease?
++          found << s
++        end
++      end
++    end
++
++    found
++  end
++
++  def fetch_spec(name) # :nodoc:
++    load_specs :complete
++
++    if data = @specs[name]
++      data.last.spec
++    else
++      raise Gem::Exception, "Unable to find spec for #{name.inspect}"
++    end
++  end
++
++  def download(spec, cache_dir = nil) # :nodoc:
++    load_specs :complete
++
++    @specs.each do |_name, data|
++      return data[0] if data[1].spec == spec
++    end
++
++    raise Gem::Exception, "Unable to find file for '#{spec.full_name}'"
++  end
++end
+diff --git a/stdlib/rubygems/source/specific_file.rb b/stdlib/rubygems/source/specific_file.rb
+new file mode 100644
+index 000000000..2daa3b8d7
+--- /dev/null
++++ b/stdlib/rubygems/source/specific_file.rb
+@@ -0,0 +1,68 @@
++# frozen_string_literal: true
++
++##
++# A source representing a single .gem file.  This is used for installation of
++# local gems.
++
++class Gem::Source::SpecificFile < Gem::Source
++  ##
++  # The path to the gem for this specific file.
++
++  attr_reader :path
++
++  ##
++  # Creates a new SpecificFile for the gem in +file+
++
++  def initialize(file)
++    @uri = nil
++    @path = ::File.expand_path(file)
++
++    @package = Gem::Package.new @path
++    @spec = @package.spec
++    @name = @spec.name_tuple
++  end
++
++  ##
++  # The Gem::Specification extracted from this .gem.
++
++  attr_reader :spec
++
++  def load_specs(*a) # :nodoc:
++    [@name]
++  end
++
++  def fetch_spec(name) # :nodoc:
++    return @spec if name == @name
++    raise Gem::Exception, "Unable to find '#{name}'"
++  end
++
++  def download(spec, dir = nil) # :nodoc:
++    return @path if spec == @spec
++    raise Gem::Exception, "Unable to download '#{spec.full_name}'"
++  end
++
++  def inspect # :nodoc:
++    "#<#{self.class} #{@path}>"
++  end
++
++  ##
++  # Orders this source against +other+.
++  #
++  # If +other+ is a SpecificFile from a different gem name +nil+ is returned.
++  #
++  # If +other+ is a SpecificFile from the same gem name the versions are
++  # compared using Gem::Version#<=>
++  #
++  # Otherwise Gem::Source#<=> is used.
++
++  def <=>(other)
++    case other
++    when Gem::Source::SpecificFile then
++      return nil if @spec.name != other.spec.name
++
++      @spec.version <=> other.spec.version
++    else
++      super
++    end
++  end
++end
+diff --git a/stdlib/rubygems/source_list.rb b/stdlib/rubygems/source_list.rb
+new file mode 100644
+index 000000000..e5d5a4bc9
+--- /dev/null
++++ b/stdlib/rubygems/source_list.rb
+@@ -0,0 +1,182 @@
++# frozen_string_literal: true
++
++##
++# The SourceList represents the sources rubygems has been configured to use.
++# A source may be created from an array of sources:
++#
++#   Gem::SourceList.from %w[https://rubygems.example https://internal.example]
++#
++# Or by adding them:
++#
++#   sources = Gem::SourceList.new
++#   sources << 'https://rubygems.example'
++#
++# The most common way to get a SourceList is Gem.sources.
++
++class Gem::SourceList
++  include Enumerable
++
++  ##
++  # Creates a new SourceList
++
++  def initialize
++    @sources = []
++  end
++
++  ##
++  # The sources in this list
++
++  attr_reader :sources
++
++  ##
++  # Creates a new SourceList from an array of sources.
++
++  def self.from(ary)
++    list = new
++
++    list.replace ary
++
++    list
++  end
++
++  def initialize_copy(other) # :nodoc:
++    @sources = @sources.dup
++  end
++
++  ##
++  # Appends +obj+ to the source list which may be a Gem::Source, a URI or a
++  # URI String.
++
++  def <<(obj)
++    src = case obj
++          when Gem::Source
++            obj
++          else
++            Gem::Source.new(obj)
++    end
++
++    @sources << src unless @sources.include?(src)
++    src
++  end
++
++  ##
++  # Prepends +obj+ to the beginning of the source list which may be a
++  # Gem::Source, a URI or a URI String.
++  # Moves +obj+ to the beginning of the list if already present.
++
++  def prepend(obj)
++    src = case obj
++          when Gem::Source
++            obj
++          else
++            Gem::Source.new(obj)
++    end
++
++    @sources.delete(src) if @sources.include?(src)
++    @sources.unshift(src)
++    src
++  end
++
++  ##
++  # Appends +obj+ to the end of the source list, moving it if already present.
++  # +obj+ may be a Gem::Source, a URI or a URI String.
++  # Moves +obj+ to the end of the list if already present.
++
++  def append(obj)
++    src = case obj
++          when Gem::Source
++            obj
++          else
++            Gem::Source.new(obj)
++    end
++
++    @sources.delete(src) if @sources.include?(src)
++    @sources << src
++    src
++  end
++
++  ##
++  # Replaces this SourceList with the sources in +other+  See #<< for
++  # acceptable items in +other+.
++
++  def replace(other)
++    clear
++
++    other.each do |x|
++      self << x
++    end
++
++    self
++  end
++
++  ##
++  # Removes all sources from the SourceList.
++
++  def clear
++    @sources.clear
++  end
++
++  ##
++  # Yields each source URI in the list.
++
++  def each
++    @sources.each {|s| yield s.uri.to_s }
++  end
++
++  ##
++  # Yields each source in the list.
++
++  def each_source(&b)
++    @sources.each(&b)
++  end
++
++  ##
++  # Returns true if there are no sources in this SourceList.
++
++  def empty?
++    @sources.empty?
++  end
++
++  def ==(other) # :nodoc:
++    to_a == other
++  end
++
++  ##
++  # Returns an Array of source URI Strings.
++
++  def to_a
++    @sources.map {|x| x.uri.to_s }
++  end
++
++  alias_method :to_ary, :to_a
++
++  ##
++  # Returns the first source in the list.
++
++  def first
++    @sources.first
++  end
++
++  ##
++  # Returns true if this source list includes +other+ which may be a
++  # Gem::Source or a source URI.
++
++  def include?(other)
++    if other.is_a? Gem::Source
++      @sources.include? other
++    else
++      @sources.find {|x| x.uri.to_s == other.to_s }
++    end
++  end
++
++  ##
++  # Deletes +source+ from the source list which may be a Gem::Source or a URI.
++
++  def delete(source)
++    if source.is_a? Gem::Source
++      @sources.delete source
++    else
++      @sources.delete_if {|x| x.uri.to_s == source.to_s }
++    end
++  end
++end
+diff --git a/stdlib/rubygems/spec_fetcher.rb b/stdlib/rubygems/spec_fetcher.rb
+new file mode 100644
+index 000000000..001267e3e
+--- /dev/null
++++ b/stdlib/rubygems/spec_fetcher.rb
+@@ -0,0 +1,355 @@
++# frozen_string_literal: true
++# await: available_specs, tuples_for, load_specs, fetch_spec, search_for_dependency, suggest_gems_from_name
++
++# Opal: upstream's require of rubygems/remote_fetcher below, the HTTP layer,
++# stayed out while that layer was unwritten (M5's first half) and came back with
++# it. Every remote lookup this class makes goes through it, and it is what puts
++# Gem::RemoteFetcher in front of the sources: source.rb uses that constant
++# without requiring it, as upstream leaves it, so a port that required neither
++# would NameError on the first marshal-index read. A `gem` command reaches this
++# file eagerly through lib/rubygems.rb, and the remote fetch failures stay
++# Gem::Exception subclasses either way, so the rescues below collect them as a
++# Gem::SourceFetchProblem, as they do upstream when a source is down.
++require_relative "user_interaction"
++require_relative "errors"
++require_relative "text"
++require_relative "name_tuple"
++require_relative "remote_fetcher"
++
++##
++# SpecFetcher handles metadata updates from remote gem repositories.
++
++class Gem::SpecFetcher
++  include Gem::UserInteraction
++  include Gem::Text
++
++  ##
++  # Cache of latest specs
++
++  attr_reader :latest_specs # :nodoc:
++
++  ##
++  # Sources for this SpecFetcher
++
++  attr_reader :sources # :nodoc:
++
++  ##
++  # Cache of all released specs
++
++  attr_reader :specs # :nodoc:
++
++  ##
++  # Cache of prerelease specs
++
++  attr_reader :prerelease_specs # :nodoc:
++
++  @fetcher = nil
++
++  ##
++  # Default fetcher instance.  Use this instead of ::new to reduce object
++  # allocation.
++
++  def self.fetcher
++    @fetcher ||= new
++  end
++
++  def self.fetcher=(fetcher) # :nodoc:
++    @fetcher = fetcher
++  end
++
++  ##
++  # Creates a new SpecFetcher.  Ordinarily you want to use the default fetcher
++  # from Gem::SpecFetcher::fetcher which uses the Gem.sources.
++  #
++  # If you need to retrieve specifications from a different +source+, you can
++  # send it as an argument.
++
++  def initialize(sources = nil)
++    @sources = sources || Gem.sources
++
++    @update_cache =
++      begin
++        File.stat(Gem.user_home).uid == Process.uid
++      rescue Errno::EACCES, Errno::ENOENT
++        false
++      end
++
++    @specs = {}
++    @latest_specs = {}
++    @prerelease_specs = {}
++
++    @caches = {
++      latest: @latest_specs,
++      prerelease: @prerelease_specs,
++      released: @specs,
++    }
++
++    # Opal: upstream stores the transport here and never reads it again in this
++    # file - every remote read goes through Gem::Source - so it stays nil until
++    # Gem::RemoteFetcher lands with M5's transport.
++    @fetcher = nil
++  end
++
++  ##
++  #
++  # Find and fetch gem name tuples that match +dependency+.
++  #
++  # If +matching_platform+ is false, gems for all platforms are returned.
++  #
++  # +type+ overrides the index type derived from +dependency+.  See
++  # #available_specs for the list of types.
++
++  def search_for_dependency(dependency, matching_platform = true, type: nil)
++    found = {}
++
++    rejected_specs = {}
++
++    specs_type = type || dependency.identity
++    list, errors = available_specs(specs_type)
++
++    list.each do |source, specs|
++      if dependency.name.is_a?(String) && specs.respond_to?(:bsearch)
++        start_index = (0...specs.length).bsearch {|i| specs[i].name >= dependency.name }
++        end_index   = (0...specs.length).bsearch {|i| specs[i].name > dependency.name }
++        specs = specs[start_index...end_index] if start_index && end_index
++      end
++
++      specs = specs.select {|tup| dependency.match?(tup) }
++      specs = decode_source_content_addressable_tuples(source, specs, latest: specs_type == :latest)
++
++      found[source] = specs.select do |tup|
++        if matching_platform && !Gem::Platform.match_gem?(tup.platform, tup.name)
++          pm = (
++            rejected_specs[dependency] ||= \
++              Gem::PlatformMismatch.new(tup.name, tup.version))
++          pm.add_platform tup.platform
++          false
++        elsif matching_platform && !ruby_abi_match?(tup)
++          false
++        else
++          true
++        end
++      end
++    end
++
++    errors += rejected_specs.values
++
++    tuples = []
++
++    found.each do |source, specs|
++      specs.each do |s|
++        tuples << [s, source]
++      end
++    end
++
++    tuples = tuples.sort_by {|x| x[0].version }
++
++    [tuples, errors]
++  end
++
++  ##
++  # Return all gem name tuples who's names match +obj+
++
++  def detect(type = :complete)
++    tuples = []
++
++    list, _ = available_specs(type)
++    list.each do |source, specs|
++      specs.each do |tup|
++        if yield(tup)
++          tuples << [tup, source]
++        end
++      end
++    end
++
++    tuples
++  end
++
++  ##
++  # Find and fetch specs that match +dependency+.
++  #
++  # If +matching_platform+ is false, gems for all platforms are returned.
++
++  def spec_for_dependency(dependency, matching_platform = true)
++    tuples, errors = search_for_dependency(dependency, matching_platform)
++
++    specs = []
++    # Opal: fetch_spec awaits the network; an each block around it would
++    # compile to an async arrow that Array#each never waits for, so the loop
++    # walks the tuple array and the awaits stay in this frame.
++    i = 0
++    while i < tuples.length
++      tup, source = tuples[i]
++      begin
++        spec = source.fetch_spec(tup)
++        spec.content_address = tup.content_address if tup.content_address
++        specs << [spec, source]
++      rescue Gem::Exception => e # see the note at the top of the file
++        errors << Gem::SourceFetchProblem.new(source, e)
++      end
++      i += 1
++    end
++
++    [specs, errors]
++  end
++
++  ##
++  # Decodes the content-addressable tuples in +spec_tuples+ ([tuple, source]
++  # pairs) to carry their real platform and Ruby ABI via each source.
++
++  def decode_content_addressable_tuples(spec_tuples, latest: false)
++    spec_tuples.group_by {|_, source| source }.flat_map do |source, source_tuples|
++      tuples = source_tuples.map(&:first)
++      decode_source_content_addressable_tuples(source, tuples, latest: latest).map {|tuple| [tuple, source] }
++    end
++  end
++
++  ##
++  # Suggests gems based on the supplied +gem_name+. Returns an array of
++  # alternative gem names.
++
++  def suggest_gems_from_name(gem_name, type = :latest, num_results = 5)
++    gem_name = gem_name.downcase.tr("_-", "")
++
++    # All results for 3-character-or-shorter (minus hyphens/underscores) gem
++    # names get rejected, so we just return an empty array immediately instead.
++    return [] if gem_name.length <= 3
++
++    max   = gem_name.size / 2
++    names = available_specs(type).first.values.flatten(1)
++
++    min_length = gem_name.length - max
++    max_length = gem_name.length + max
++
++    gem_name_with_postfix = "#{gem_name}ruby"
++    gem_name_with_prefix = "ruby#{gem_name}"
++
++    matches = names.filter_map do |n|
++      len = n.name.length
++      # If the gem doesn't support the current platform, bail early.
++      next unless n.match_platform?
++
++      # If the length is min_length or shorter, we've done `max` deletions.
++      # This would be rejected later, so we skip it for performance.
++      next if len <= min_length
++
++      # The candidate name, normalized the same as gem_name. (Opal: upstream
++      # trs in place; Strings are immutable here, so the copy is what tr
++      # answers.)
++      normalized_name = n.name.downcase.tr("_-", "")
++
++      # If the gem is "{NAME}-ruby" and "ruby-{NAME}", we want to return it.
++      # But we already removed hyphens, so we check "{NAME}ruby" and "ruby{NAME}".
++      next [n.name, 0] if normalized_name == gem_name_with_postfix
++      next [n.name, 0] if normalized_name == gem_name_with_prefix
++
++      # If the length is max_length or longer, we've done `max` insertions.
++      # This would be rejected later, so we skip it for performance.
++      next if len >= max_length
++
++      # If we found an exact match (after stripping underscores and hyphens),
++      # that's our most likely candidate.
++      # Return it immediately, and skip the rest of the loop.
++      return [n.name] if normalized_name == gem_name
++
++      distance = levenshtein_distance gem_name, normalized_name
++
++      # Skip current candidate, if the edit distance is greater than allowed.
++      next if distance >= max
++
++      # If all else fails, return the name and the calculated distance.
++      [n.name, distance]
++    end
++
++    matches = if matches.empty? && type != :prerelease
++      suggest_gems_from_name gem_name, :prerelease
++    else
++      matches.uniq.sort_by {|_name, dist| dist }
++    end
++
++    matches.map {|name, _dist| name }.uniq.first(num_results)
++  end
++
++  ##
++  # Returns a list of gems available for each source in Gem::sources.
++  #
++  # +type+ can be one of 3 values:
++  # :released   => Return the list of all released specs
++  # :complete   => Return the list of all specs
++  # :latest     => Return the list of only the highest version of each gem
++  # :prerelease => Return the list of all prerelease only specs
++  #
++
++  def available_specs(type)
++    errors = []
++    list = {}
++
++    # Opal: tuples_for awaits the network. each_source is a plain Array#each,
++    # so a block around those awaits would be an async arrow no one joins;
++    # the walk is a while loop over the SourceList's own array instead.
++    sources = @sources.sources
++    i = 0
++    while i < sources.length
++      source = sources[i]
++      i += 1
++      begin
++        names = case type
++                when :latest
++                  tuples_for source, :latest
++                when :released
++                  tuples_for source, :released
++                when :complete
++                  names =
++                    tuples_for(source, :prerelease, true) +
++                    tuples_for(source, :released)
++
++                  names.sort
++                when :abs_latest
++                  names =
++                    tuples_for(source, :prerelease, true) +
++                    tuples_for(source, :latest)
++
++                  names.sort
++                when :prerelease
++                  tuples_for(source, :prerelease)
++                else
++                  raise Gem::Exception, "Unknown type - :#{type}"
++        end
++
++        list[source] = names
++      rescue Gem::Exception => e # see the note at the top of the file
++        errors << Gem::SourceFetchProblem.new(source, e)
++      end
++    end
++
++    [list, errors]
++  end
++
++  ##
++  # Retrieves NameTuples from +source+ of the given +type+ (:prerelease,
++  # etc.).  If +gracefully_ignore+ is true, errors are ignored.
++
++  def tuples_for(source, type, gracefully_ignore = false) # :nodoc:
++    @caches[type][source.uri] ||=
++      source.load_specs(type).sort_by(&:name)
++  rescue Gem::Exception # see the note at the top of the file
++    raise unless gracefully_ignore
++    []
++  end
++
++  private
++
++  def decode_source_content_addressable_tuples(source, tuples, latest: false) # :nodoc:
++    return tuples unless source.respond_to?(:decode_content_addressable_tuples)
++
++    source.decode_content_addressable_tuples(tuples, latest: latest)
++  end
++
++  def ruby_abi_match?(tuple) # :nodoc:
++    !tuple.ruby_abi || tuple.ruby_abi == current_ruby_abi
++  end
++
++  def current_ruby_abi # :nodoc:
++    @current_ruby_abi ||= Gem.ruby_abi
++  end
++end

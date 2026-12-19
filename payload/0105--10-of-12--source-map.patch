@@ -1,0 +1,328 @@
+# opal-integration payload/source-map - part 10 of 12
+# apply with: git apply --index <patch>
+
+diff --git a/lib/opal/dependencies/source-map-support-browser.js b/lib/opal/dependencies/source-map-support-browser.js
+index 70c8fed..d4ad889 100644
+--- a/lib/opal/dependencies/source-map-support-browser.js
++++ b/lib/opal/dependencies/source-map-support-browser.js
+@@ -6181,3 +6181,320 @@ function CallSiteToString() {
+     line += functionName;
+   } else {
+     line += fileLocation;
++    addSuffix = false;
++  }
++  if (addSuffix) {
++    line += " (" + fileLocation + ")";
++  }
++  line = fileLocation + ":in `" + (functionName || methodName) + "'"
++  return line;
++}
++
++function cloneCallSite(frame) {
++  var object = {};
++  Object.getOwnPropertyNames(Object.getPrototypeOf(frame)).forEach(function(name) {
++    object[name] = /^(?:is|get)/.test(name) ? function() { return frame[name].call(frame); } : frame[name];
++  });
++  object.toString = CallSiteToString;
++  return object;
++}
++
++function wrapCallSite(frame, state) {
++  // provides interface backward compatibility
++  if (state === undefined) {
++    state = { nextPosition: null, curPosition: null }
++  }
++  if(frame.isNative()) {
++    state.curPosition = null;
++    return frame;
++  }
++
++  // Most call sites will return the source file from getFileName(), but code
++  // passed to eval() ending in "//# sourceURL=..." will return the source file
++  // from getScriptNameOrSourceURL() instead
++  var source = frame.getFileName() || frame.getScriptNameOrSourceURL();
++  if (source) {
++    var line = frame.getLineNumber();
++    var column = frame.getColumnNumber() - 1;
++
++    // Fix position in Node where some (internal) code is prepended.
++    // See https://github.com/evanw/node-source-map-support/issues/36
++    // Header removed in node at ^10.16 || >=11.11.0
++    // v11 is not an LTS candidate, we can just test the one version with it.
++    // Test node versions for: 10.16-19, 10.20+, 12-19, 20-99, 100+, or 11.11
++    var noHeader = /^v(10\.1[6-9]|10\.[2-9][0-9]|10\.[0-9]{3,}|1[2-9]\d*|[2-9]\d|\d{3,}|11\.11)/;
++    var headerLength = noHeader.test(process.version) ? 0 : 62;
++    if (line === 1 && column > headerLength && !isInBrowser() && !frame.isEval()) {
++      column -= headerLength;
++    }
++
++    var position = mapSourcePosition({
++      source: source,
++      line: line,
++      column: column
++    });
++    state.curPosition = position;
++    frame = cloneCallSite(frame);
++    var originalFunctionName = frame.getFunctionName;
++    frame.getFunctionName = function() {
++      if (state.nextPosition == null) {
++        return originalFunctionName();
++      }
++      return state.nextPosition.name || originalFunctionName();
++    };
++    frame.getFileName = function() { return position.source; };
++    frame.getLineNumber = function() { return position.line; };
++    frame.getColumnNumber = function() { return position.column + 1; };
++    frame.getScriptNameOrSourceURL = function() { return position.source; };
++    return frame;
++  }
++
++  // Code called using eval() needs special handling
++  var origin = frame.isEval() && frame.getEvalOrigin();
++  if (origin) {
++    origin = mapEvalOrigin(origin);
++    frame = cloneCallSite(frame);
++    frame.getEvalOrigin = function() { return origin; };
++    return frame;
++  }
++
++  // If we get here then we were unable to change the source position
++  return frame;
++}
++
++// This function is part of the V8 stack trace API, for more info see:
++// https://v8.dev/docs/stack-trace-api
++function prepareStackTrace(error, stack) {
++  if (emptyCacheBetweenOperations) {
++    fileContentsCache = {};
++    sourceMapCache = {};
++  }
++
++  var name = error.name || 'Error';
++  var message = error.message || '';
++  var errorString = name + ": " + message;
++
++  var state = { nextPosition: null, curPosition: null };
++  var processedStack = [];
++  for (var i = stack.length - 1; i >= 0; i--) {
++    processedStack.push('\n  from ' + wrapCallSite(stack[i], state));
++    state.nextPosition = state.curPosition;
++  }
++  state.curPosition = state.nextPosition = null;
++  return errorString + processedStack.reverse().join('');
++}
++
++// Generate position and snippet of original source with pointer
++function getErrorSource(error) {
++  var match = /\n  from [^(]+ \((.*):(\d+):(\d+)\)/.exec(error.stack);
++  if (match) {
++    var source = match[1];
++    var line = +match[2];
++    var column = +match[3];
++
++    // Support the inline sourceContents inside the source map
++    var contents = fileContentsCache[source];
++
++    // Support files on disk
++    if (!contents && fs && fs.existsSync(source)) {
++      try {
++        contents = fs.readFileSync(source, 'utf8');
++      } catch (er) {
++        contents = '';
++      }
++    }
++
++    // Format the line from the original source code like node does
++    if (contents) {
++      var code = contents.split(/(?:\r\n|\r|\n)/)[line - 1];
++      if (code) {
++        return source + ':' + line + '\n' + code + '\n' +
++          new Array(column).join(' ') + '^';
++      }
++    }
++  }
++  return null;
++}
++
++function printErrorAndExit (error) {
++  var source = getErrorSource(error);
++
++  // Ensure error is printed synchronously and not truncated
++  if (process.stderr._handle && process.stderr._handle.setBlocking) {
++    process.stderr._handle.setBlocking(true);
++  }
++
++  if (typeof error.$full_message === 'function') {
++    var full_message = error.$full_message();
++    while (full_message[full_message.length - 1] == "\n") {
++      full_message = full_message.slice(0, full_message.length - 1);
++    }
++    console.error(full_message);
++  }
++  else {
++    if (source) {
++      console.error();
++      console.error(source);
++    }
++
++    console.error(error.stack);
++  }
++  process.exit(1);
++}
++
++function shimEmitUncaughtException () {
++  var origEmit = process.emit;
++
++  process.emit = function (type) {
++    if (type === 'uncaughtException') {
++      var hasStack = (arguments[1] && arguments[1].stack);
++      var hasListeners = (this.listeners(type).length > 0);
++
++      if (hasStack && !hasListeners) {
++        return printErrorAndExit(arguments[1]);
++      }
++    }
++
++    return origEmit.apply(this, arguments);
++  };
++}
++
++var originalRetrieveFileHandlers = retrieveFileHandlers.slice(0);
++var originalRetrieveMapHandlers = retrieveMapHandlers.slice(0);
++
++exports.wrapCallSite = wrapCallSite;
++exports.getErrorSource = getErrorSource;
++exports.mapSourcePosition = mapSourcePosition;
++exports.retrieveSourceMap = retrieveSourceMap;
++
++exports.install = function(options) {
++  options = options || {};
++
++  if (options.environment) {
++    environment = options.environment;
++    if (["node", "browser", "auto"].indexOf(environment) === -1) {
++      throw new Error("environment " + environment + " was unknown. Available options are {auto, browser, node}")
++    }
++  }
++
++  // Allow sources to be found by methods other than reading the files
++  // directly from disk.
++  if (options.retrieveFile) {
++    if (options.overrideRetrieveFile) {
++      retrieveFileHandlers.length = 0;
++    }
++
++    retrieveFileHandlers.unshift(options.retrieveFile);
++  }
++
++  // Allow source maps to be found by methods other than reading the files
++  // directly from disk.
++  if (options.retrieveSourceMap) {
++    if (options.overrideRetrieveSourceMap) {
++      retrieveMapHandlers.length = 0;
++    }
++
++    retrieveMapHandlers.unshift(options.retrieveSourceMap);
++  }
++
++  // Support runtime transpilers that include inline source maps
++  if (options.hookRequire && !isInBrowser()) {
++    // Use dynamicRequire to avoid including in browser bundles
++    var Module = dynamicRequire(module, 'module');
++    var $compile = Module.prototype._compile;
++
++    if (!$compile.__sourceMapSupport) {
++      Module.prototype._compile = function(content, filename) {
++        fileContentsCache[filename] = content;
++        sourceMapCache[filename] = undefined;
++        return $compile.call(this, content, filename);
++      };
++
++      Module.prototype._compile.__sourceMapSupport = true;
++    }
++  }
++
++  // Configure options
++  if (!emptyCacheBetweenOperations) {
++    emptyCacheBetweenOperations = 'emptyCacheBetweenOperations' in options ?
++      options.emptyCacheBetweenOperations : false;
++  }
++
++  // Install the error reformatter
++  if (!errorFormatterInstalled) {
++    errorFormatterInstalled = true;
++    Error.prepareStackTrace = prepareStackTrace;
++  }
++
++  if (!uncaughtShimInstalled) {
++    var installHandler = 'handleUncaughtExceptions' in options ?
++      options.handleUncaughtExceptions : true;
++
++    // Do not override 'uncaughtException' with our own handler in Node.js
++    // Worker threads. Workers pass the error to the main thread as an event,
++    // rather than printing something to stderr and exiting.
++    try {
++      // We need to use `dynamicRequire` because `require` on it's own will be optimized by WebPack/Browserify.
++      var worker_threads = dynamicRequire(module, 'worker_threads');
++      if (worker_threads.isMainThread === false) {
++        installHandler = false;
++      }
++    } catch(e) {}      
++
++    // Provide the option to not install the uncaught exception handler. This is
++    // to support other uncaught exception handlers (in test frameworks, for
++    // example). If this handler is not installed and there are no other uncaught
++    // exception handlers, uncaught exceptions will be caught by node's built-in
++    // exception handler and the process will still be terminated. However, the
++    // generated JavaScript code will be shown above the stack trace instead of
++    // the original source code.
++    if (installHandler && hasGlobalProcessEventEmitter()) {
++      uncaughtShimInstalled = true;
++      shimEmitUncaughtException();
++    }
++  }
++};
++
++exports.resetRetrieveHandlers = function() {
++  retrieveFileHandlers.length = 0;
++  retrieveMapHandlers.length = 0;
++
++  retrieveFileHandlers = originalRetrieveFileHandlers.slice(0);
++  retrieveMapHandlers = originalRetrieveMapHandlers.slice(0);
++
++  retrieveSourceMap = handlerExec(retrieveMapHandlers);
++  retrieveFile = handlerExec(retrieveFileHandlers);
++}
++
++// Autoinstall.
++exports.install();
++
++// Regenerate the browser version with:
++// browserify lib/opal/cli_runners/source-map-support.js -s sourceMapSupport | uglifyjs -c > lib/opal/cli_runners/source-map-support-browser.js
++
++// = Stacktrace Examples:
++//
++// == Traditional Ruby stacktrace:
++//
++// /Users/elia/Code/opal/lib/opal/cli_runners/system_runner.rb:43:in `call': unhandled exception
++//   from /Users/elia/Code/opal/lib/opal/cli_runners/nodejs.rb:14:in `call'
++//   from /Users/elia/Code/opal/lib/opal/cli_runners.rb:50:in `block in register_runner'
++//   from /Users/elia/Code/opal/lib/opal/cli.rb:62:in `run'
++//   from /Users/elia/Code/opal/exe/opal:24:in `<top (required)>'
++//   from bin/opal:4:in `load'
++//   from bin/opal:4:in `<main>'
++//
++// == Traceback style:
++//
++// Traceback (most recent call last):
++//   6: from bin/opal:4:in `<main>'
++//   5: from bin/opal:4:in `load'
++//   4: from /Users/elia/Code/opal/exe/opal:24:in `<top (required)>'
++//   3: from /Users/elia/Code/opal/lib/opal/cli.rb:62:in `run'
++//   2: from /Users/elia/Code/opal/lib/opal/cli_runners.rb:50:in `block in register_runner'
++//   1: from /Users/elia/Code/opal/lib/opal/cli_runners/nodejs.rb:14:in `call'
++// /Users/elia/Code/opal/lib/opal/cli_runners/system_runner.rb:43:in `call': unhandled exception
++
++}).call(this)}).call(this,require('_process'))
++},{"_process":7,"buffer-from":3,"fs":2,"path":6,"source-map":18}]},{},[])("/lib/opal/cli_runners/source-map-support.js")
++});

@@ -1,0 +1,2869 @@
+# opal-integration parser/prism-port - part 13 of 14
+# apply with: git apply --index <patch>
+
+diff --git a/lib/opal/parser/regexp.mjs b/lib/opal/parser/regexp.mjs
+new file mode 100644
+index 000000000..e0064a64e
+--- /dev/null
++++ b/lib/opal/parser/regexp.mjs
+@@ -0,0 +1,1384 @@
++// Ported from src/regexp.c (Prism 2.1: encoding validation moved from
++// prism.c into this file, and the pattern walk now tracks the escape and
++// literal encoding state - has_hex_escape/has_unicode_escape/property
++// escapes/non-ASCII literals - that the validation needs).
++// Pointers into the scanned buffer are numeric offsets; `parser.source` here
++// is a plain JS string held on the regexp parser object (the scanned source
++// is caller-provided and not necessarily the main parser source).
++//
++// UNI-BUILD: C's encoding_changed is never set in this build (single
++// encoding, no encoding-change callback fires), so the invalid-multibyte
++// machinery (pm_regexp_parse_invalid_multibyte and the single-byte-encoding
++// arms of the item default case) is dead and dropped; the
++// has_invalid_multibyte field stays (false) because the validation entry
++// consults it first. The encoding-equality tests of the validation -
++// `parser->encoding == PM_ENCODING_US_ASCII_ENTRY`,
++// `parser->encoding != modifier_encoding`,
++// `parser->encoding != PM_ENCODING_UTF_8_ENTRY` - are hand-compiled for the
++// emulated UTF-8 source encoding exactly like parser_part2's
++// parse_and_validate_regular_expression_encoding did: the source is never
++// US-ASCII (its per-byte literal errors never fire), and it differs from
++// every modifier encoding except 'u'.
++
++import { pm_encoding_utf_8_char_width, PM_ENCODING_UTF_8_ENTRY } from "./encoding.mjs";
++import { PM_REGULAR_EXPRESSION_FLAGS_EXTENDED, PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT, PM_REGULAR_EXPRESSION_FLAGS_UTF_8, PM_REGULAR_EXPRESSION_FLAGS_EUC_JP, PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J, PM_REGULAR_EXPRESSION_FLAGS_FORCED_UTF8_ENCODING, PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING, PM_NODE_FLAG_P } from "./ast.mjs";
++import { PM_ERR_ESCAPE_INVALID_UNICODE_LIST, PM_ERR_INVALID_MULTIBYTE_ESCAPE, PM_ERR_REGEXP_ENCODING_OPTION_MISMATCH, PM_ERR_REGEXP_ESCAPED_NON_ASCII_IN_UTF8, PM_ERR_REGEXP_INCOMPAT_CHAR_ENCODING, PM_ERR_REGEXP_INVALID_CHAR_PROPERTY, PM_ERR_REGEXP_INVALID_UNICODE_RANGE, PM_ERR_REGEXP_NON_ESCAPED_MBC, PM_ERR_REGEXP_PARSE_ERROR, PM_ERR_REGEXP_UTF8_CHAR_NON_UTF8_REGEXP, pm_diagnostic_list_append_format } from "./diagnostic.mjs";
++
++// UNI-BUILD: C copies Onigmo's own limit here (a count of parse-depth
++// units, checked against a C-stack-based recursion). This grammar's
++// mutual recursion (parse_group -> parse_expression -> parse_item ->
++// parse_group -> ...) costs several JS stack frames per depth unit, and
++// JS's own call stack is much shallower than the C limit this constant
++// was designed for - empirically, `node cmd.js` starts throwing
++// `RangeError: Maximum call stack size exceeded` (from the *uncounted*
++// recursion inside pm_regexp_parse_group, before this check even runs)
++// somewhere around 2100-2250 nested groups. 1000 leaves a comfortable
++// margin below that while staying far above any depth a real regex would
++// ever legitimately nest to.
++const PM_REGEXP_PARSE_DEPTH_MAX = 1000;
++
++// enum { PM_REGEXP_RANGE_QUANTIFIER_STATE_START, ... }
++export const PM_REGEXP_RANGE_QUANTIFIER_STATE_START = 0;
++export const PM_REGEXP_RANGE_QUANTIFIER_STATE_MINIMUM = 1;
++export const PM_REGEXP_RANGE_QUANTIFIER_STATE_MAXIMUM = 2;
++export const PM_REGEXP_RANGE_QUANTIFIER_STATE_COMMA = 3;
++
++// typedef enum { PM_REGEXP_OPTION_STATE_INVALID, ... } pm_regexp_option_state_t;
++export const PM_REGEXP_OPTION_STATE_INVALID = 0;
++export const PM_REGEXP_OPTION_STATE_TOGGLEABLE = 1;
++export const PM_REGEXP_OPTION_STATE_ADDABLE = 2;
++export const PM_REGEXP_OPTION_STATE_ADDED = 3;
++export const PM_REGEXP_OPTION_STATE_REMOVED = 4;
++
++export const PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM = "a".charCodeAt(0);
++export const PRISM_REGEXP_OPTION_STATE_SLOT_MAXIMUM = "x".charCodeAt(0);
++export const PRISM_REGEXP_OPTION_STATE_SLOTS =
++    PRISM_REGEXP_OPTION_STATE_SLOT_MAXIMUM - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM + 1;
++
++// Append a syntax error to the parser. When the scanned source aliases
++// parser.source (C's `shared` strings), the offsets are exact source
++// offsets plus the view's base; otherwise the whole regexp node is blamed.
++function pm_regexp_parse_error(parser, start, end, message) {
++    if (parser.shared) {
++        pm_diagnostic_list_append_format(parser.parser.error_list, start + parser.base, end + parser.base, PM_ERR_REGEXP_PARSE_ERROR, message);
++    } else {
++        pm_diagnostic_list_append_format(parser.parser.error_list, parser.node_start, parser.node_end, PM_ERR_REGEXP_PARSE_ERROR, message);
++    }
++}
++
++// The C macro of the same name: same location logic, formatted diagnostic.
++function pm_regexp_parse_error_format(parser, start, end, diag_id, ...args) {
++    if (parser.shared) {
++        pm_diagnostic_list_append_format(parser.parser.error_list, start + parser.base, end + parser.base, diag_id, ...args);
++    } else {
++        pm_diagnostic_list_append_format(parser.parser.error_list, parser.node_start, parser.node_end, diag_id, ...args);
++    }
++}
++
++// C's PM_REGEXP_ENCODING_ERROR macro: an encoding validation error is
++// always reported on the whole regexp node.
++function pm_regexp_encoding_error(parser, diag_id, ...args) {
++    pm_diagnostic_list_append_format(parser.parser.error_list, parser.node_start, parser.node_end, diag_id, ...args);
++}
++
++// This appends a new string to the list of named captures. This function
++// assumes the caller has already checked the validity of the name callback.
++function pm_regexp_parser_named_capture(parser, start, end) {
++    parser.name_callback(start, end, parser.name_data);
++}
++
++// Returns true if the next character is the end of the source.
++function pm_regexp_char_is_eof(parser) {
++    return parser.cursor >= parser.end;
++}
++
++// Optionally accept a char and consume it if it exists.
++function pm_regexp_char_accept(parser, char) {
++    if (!pm_regexp_char_is_eof(parser) && parser.source[parser.cursor] === char) {
++        parser.cursor++;
++        return true;
++    }
++    return false;
++}
++
++// Expect a character to be present and consume it. Identical to accept in the
++// C original (both consume on match; the caller pairs expect with an error).
++const pm_regexp_char_expect = pm_regexp_char_accept;
++
++// This advances the current token to the next instance of the given character.
++function pm_regexp_char_find(parser, char) {
++    if (pm_regexp_char_is_eof(parser)) {
++        return false;
++    }
++
++    const raw_end = parser.source.indexOf(char, parser.cursor);
++    const search_limit = parser.end;
++    const end = (raw_end !== -1 && raw_end < search_limit) ? raw_end : -1;
++    if (end === -1) {
++        return false;
++    }
++
++    parser.cursor = end + 1;
++    return true;
++}
++
++// Mark a group boundary in the hex escape byte buffer. When consecutive hex
++// escape bytes >= 0x80 are followed by a non-hex-escape, this appends a 0x00
++// sentinel to separate the groups for later multibyte validation.
++function pm_regexp_hex_group_boundary(parser) {
++    if (parser.hex_group_active) {
++        parser.hex_escape_buffer.push(0x00);
++        parser.hex_group_active = false;
++    }
++}
++
++// Track a hex escape byte value >= 0x80 for multibyte validation.
++function pm_regexp_track_hex_escape(parser, byte) {
++    if (byte >= 0x80) {
++        parser.hex_escape_buffer.push(byte);
++        parser.hex_group_active = true;
++        parser.has_hex_escape = true;
++
++        parser.explicit_encoding = parser.encoding;
++        parser.last_escape_was_unicode = false;
++    } else {
++        pm_regexp_hex_group_boundary(parser);
++    }
++}
++
++// Parse a hex digit character and return its value, or -1 if not a hex digit.
++// Takes the code unit (parser.source.charCodeAt(...)), not the one-character
++// string, like C's uint8_t.
++function pm_regexp_hex_digit_value(code) {
++    if (code >= 48 && code <= 57) return code - 48; // '0'..'9'
++    if (code >= 97 && code <= 102) return code - 97 + 10; // 'a'..'f'
++    if (code >= 65 && code <= 70) return code - 65 + 10; // 'A'..'F'
++    return -1;
++}
++
++// Range quantifiers are a special class of quantifiers that look like
++//
++// * {digit}
++// * {digit,}
++// * {digit,digit}
++// * {,digit}
++//
++// Unfortunately, if there are any spaces in between, then this just becomes a
++// regular character match expression and we have to backtrack. So when this
++// function first starts running, we'll create a "save" point and then attempt
++// to parse the quantifier. If it fails, we'll restore the save point and
++// return.
++//
++// Note that by the time we've hit this function, the lbrace has already been
++// consumed so we're in the start state.
++// True if `char` (a one-character string, or undefined past the end of the
++// source) is an ASCII digit. String comparison operators are lexicographic
++// per UTF-16 code unit, and "0"-"9" are contiguous, so this is exact.
++function pm_regexp_char_is_digit(char) {
++    return char >= "0" && char <= "9";
++}
++
++function pm_regexp_parse_range_quantifier(parser) {
++    const savepoint = parser.cursor;
++
++    let state = PM_REGEXP_RANGE_QUANTIFIER_STATE_START;
++
++    while (true) {
++        if (parser.cursor >= parser.end) {
++            parser.cursor = savepoint;
++            return true;
++        }
++
++        const char = parser.source[parser.cursor];
++
++        switch (state) {
++            case PM_REGEXP_RANGE_QUANTIFIER_STATE_START:
++                if (pm_regexp_char_is_digit(char)) {
++                    parser.cursor++;
++                    state = PM_REGEXP_RANGE_QUANTIFIER_STATE_MINIMUM;
++                } else if (char === ",") {
++                    parser.cursor++;
++                    state = PM_REGEXP_RANGE_QUANTIFIER_STATE_COMMA;
++                } else {
++                    parser.cursor = savepoint;
++                    return true;
++                }
++                break;
++            case PM_REGEXP_RANGE_QUANTIFIER_STATE_MINIMUM:
++                if (pm_regexp_char_is_digit(char)) {
++                    parser.cursor++;
++                } else if (char === ",") {
++                    parser.cursor++;
++                    state = PM_REGEXP_RANGE_QUANTIFIER_STATE_MAXIMUM;
++                } else if (char === "}") {
++                    parser.cursor++;
++                    return true;
++                } else {
++                    parser.cursor = savepoint;
++                    return true;
++                }
++                break;
++            case PM_REGEXP_RANGE_QUANTIFIER_STATE_COMMA:
++                if (pm_regexp_char_is_digit(char)) {
++                    parser.cursor++;
++                    state = PM_REGEXP_RANGE_QUANTIFIER_STATE_MAXIMUM;
++                } else {
++                    parser.cursor = savepoint;
++                    return true;
++                }
++                break;
++            case PM_REGEXP_RANGE_QUANTIFIER_STATE_MAXIMUM:
++                if (pm_regexp_char_is_digit(char)) {
++                    parser.cursor++;
++                } else if (char === "}") {
++                    parser.cursor++;
++                    return true;
++                } else {
++                    parser.cursor = savepoint;
++                    return true;
++                }
++                break;
++        }
++    }
++}
++
++// quantifier : star-quantifier
++//            | plus-quantifier
++//            | optional-quantifier
++//            | range-quantifier
++//            | <empty>
++//            ;
++function pm_regexp_parse_quantifier(parser) {
++    while (!pm_regexp_char_is_eof(parser)) {
++        switch (parser.source[parser.cursor]) {
++            case "*":
++            case "+":
++            case "?":
++                parser.cursor++;
++                break;
++            case "{":
++                parser.cursor++;
++                if (!pm_regexp_parse_range_quantifier(parser)) return false;
++                break;
++            default:
++                // In this case there is no quantifier.
++                return true;
++        }
++    }
++
++    return true;
++}
++
++// match-posix-class : '[' '[' ':' '^'? CHAR+ ':' ']' ']'
++//                   ;
++function pm_regexp_parse_posix_class(parser) {
++    if (!pm_regexp_char_expect(parser, ":")) {
++        return false;
++    }
++
++    pm_regexp_char_accept(parser, "^");
++
++    return (
++        pm_regexp_char_find(parser, ":") &&
++        pm_regexp_char_expect(parser, "]") &&
++        pm_regexp_char_expect(parser, "]")
++    );
++}
++
++// Unicode property tiers. C's comment:
++//
++// - POSIX properties (Alnum, Alpha, ASCII, Blank, Cntrl, Digit, Graph, Lower,
++//   Print, Punct, Space, Upper, XDigit, Word): valid in all encodings.
++// - Script properties (Hiragana, Katakana, Han, Latin, Greek, Cyrillic):
++//   valid in EUC-JP (/e), Windows-31J (/s), and UTF-8 (/u), but not
++//   ASCII-8BIT (/n).
++// - Unicode-only properties (general categories like L, Ll, Lu, etc., plus
++//   Any, Assigned): valid only in UTF-8 (/u).
++const PM_REGEXP_PROPERTY_POSIX = 0;
++const PM_REGEXP_PROPERTY_SCRIPT = 1;
++const PM_REGEXP_PROPERTY_UNICODE = 2;
++
++// Classify a property name. The name may start with '^' for negation, which
++// is skipped before matching. C dispatches on the byte length and
++// case-compares (pm_strncasecmp) against each candidate; the JS port takes
++// the slice and lowercases it - the candidate list is all-lowercase ASCII.
++function pm_regexp_classify_property(parser, name_start, length) {
++    if (length > 0 && parser.source[name_start] === "^") {
++        name_start++;
++        length--;
++    }
++
++    const name = parser.source.slice(name_start, name_start + length).toLowerCase();
++
++    switch (length) {
++        case 3:
++            if (name === "han") return PM_REGEXP_PROPERTY_SCRIPT;
++            break;
++        case 4:
++            if (name === "word") return PM_REGEXP_PROPERTY_POSIX;
++            break;
++        case 5:
++            /* Most properties are length 5, so dispatch on first character. */
++            switch (parser.source.charCodeAt(name_start) | 0x20) {
++                case 97: // 'a'
++                    if (name === "alnum") return PM_REGEXP_PROPERTY_POSIX;
++                    if (name === "alpha") return PM_REGEXP_PROPERTY_POSIX;
++                    if (name === "ascii") return PM_REGEXP_PROPERTY_POSIX;
++                    break;
++                case 98: // 'b'
++                    if (name === "blank") return PM_REGEXP_PROPERTY_POSIX;
++                    break;
++                case 99: // 'c'
++                    if (name === "cntrl") return PM_REGEXP_PROPERTY_POSIX;
++                    break;
++                case 100: // 'd'
++                    if (name === "digit") return PM_REGEXP_PROPERTY_POSIX;
++                    break;
++                case 103: // 'g'
++                    if (name === "graph") return PM_REGEXP_PROPERTY_POSIX;
++                    if (name === "greek") return PM_REGEXP_PROPERTY_SCRIPT;
++                    break;
++                case 108: // 'l'
++                    if (name === "lower") return PM_REGEXP_PROPERTY_POSIX;
++                    if (name === "latin") return PM_REGEXP_PROPERTY_SCRIPT;
++                    break;
++                case 112: // 'p'
++                    if (name === "print") return PM_REGEXP_PROPERTY_POSIX;
++                    if (name === "punct") return PM_REGEXP_PROPERTY_POSIX;
++                    break;
++                case 115: // 's'
++                    if (name === "space") return PM_REGEXP_PROPERTY_POSIX;
++                    break;
++                case 117: // 'u'
++                    if (name === "upper") return PM_REGEXP_PROPERTY_POSIX;
++                    break;
++            }
++            break;
++        case 6:
++            if (name === "xdigit") return PM_REGEXP_PROPERTY_POSIX;
++            break;
++        case 8:
++            if (name === "hiragana") return PM_REGEXP_PROPERTY_SCRIPT;
++            if (name === "katakana") return PM_REGEXP_PROPERTY_SCRIPT;
++            if (name === "cyrillic") return PM_REGEXP_PROPERTY_SCRIPT;
++            break;
++    }
++
++    // Everything else is Unicode-only (general categories, other scripts, etc.).
++    return PM_REGEXP_PROPERTY_UNICODE;
++}
++
++// Check for and skip a `\p{...}` or `\P{...}` Unicode property escape. The
++// cursor should be pointing at 'p' or 'P' when this is called. If a property
++// escape is found, record it on the regexp parser and advance past the
++// closing '}'.
++function pm_regexp_parse_property_escape(parser) {
++    // assert(parser.source[parser.cursor] === 'p' || parser.source[parser.cursor] === 'P')
++
++    if (parser.cursor + 1 < parser.end && parser.source[parser.cursor + 1] === "{") {
++        const name_start = parser.cursor + 2;
++        let search = name_start;
++
++        while (search < parser.end && parser.source[search] !== "}") search++;
++
++        if (search < parser.end) {
++            const name_length = search - name_start;
++            parser.has_property_escape = true;
++
++            const type = pm_regexp_classify_property(parser, name_start, name_length);
++
++            // Track the first non-POSIX property name (for /n error messages).
++            if (type >= PM_REGEXP_PROPERTY_SCRIPT && parser.property_name === null) {
++                parser.property_name = name_start;
++                parser.property_name_length = name_length;
++            }
++
++            // Track the first Unicode-only property name (for /e, /s error messages).
++            if (type === PM_REGEXP_PROPERTY_UNICODE) {
++                parser.has_unicode_property_escape = true;
++                if (parser.unicode_property_name === null) {
++                    parser.unicode_property_name = name_start;
++                    parser.unicode_property_name_length = name_length;
++                }
++            }
++
++            parser.cursor = search + 1; // skip past '}'
++            return true;
++        }
++    }
++
++    // Not a property escape, just skip the single character after '\'.
++    parser.cursor++;
++    return false;
++}
++
++function pm_regexp_char_is_whitespace(code) {
++    return code === 32 || (code >= 9 && code <= 13);
++}
++
++// Validate and skip a \u escape sequence in a regular expression. The cursor
++// should be pointing at the character after 'u' when this is called. This
++// handles both the \u{NNNN MMMM} and \uNNNN forms. Also tracks encoding
++// state for validation.
++function pm_regexp_parse_unicode_escape(parser) {
++    const escape_start = parser.cursor - 2; // points to '\'
++
++    if (pm_regexp_char_is_eof(parser)) {
++        pm_regexp_parse_error(parser, escape_start, parser.cursor, "invalid Unicode escape");
++        return;
++    }
++
++    if (parser.source[parser.cursor] === "{") {
++        parser.cursor++; // skip '{'
++
++        // Skip leading whitespace.
++        while (!pm_regexp_char_is_eof(parser) && pm_regexp_char_is_whitespace(parser.source.charCodeAt(parser.cursor))) {
++            parser.cursor++;
++        }
++
++        let has_codepoint = false;
++
++        while (!pm_regexp_char_is_eof(parser) && parser.source[parser.cursor] !== "}") {
++            // Parse the hex digits to compute the codepoint value.
++            let value = 0;
++            let hex_count = 0;
++
++            let digit;
++            while (!pm_regexp_char_is_eof(parser) && (digit = pm_regexp_hex_digit_value(parser.source.charCodeAt(parser.cursor))) >= 0) {
++                value = (value << 4) | digit;
++                hex_count++;
++                parser.cursor++;
++            }
++
++            if (hex_count === 0) {
++                // Skip to '}' or end of regexp to find the full extent.
++                while (!pm_regexp_char_is_eof(parser) && parser.source[parser.cursor] !== "}") {
++                    parser.cursor++;
++                }
++
++                let escape_end = parser.cursor;
++                if (!pm_regexp_char_is_eof(parser)) {
++                    escape_end++;
++                    parser.cursor++; // skip '}'
++                }
++
++                pm_regexp_parse_error_format(parser, escape_start, escape_end, PM_ERR_ESCAPE_INVALID_UNICODE_LIST, escape_end - escape_start, parser.source.slice(escape_start, escape_end));
++                return;
++            }
++
++            if (hex_count > 6) {
++                pm_regexp_parse_error(parser, escape_start, parser.cursor, "invalid Unicode range");
++            }
++
++            // Track encoding state for this codepoint.
++            if (value >= 0x80) {
++                parser.has_unicode_escape = true;
++                parser.explicit_encoding = PM_ENCODING_UTF_8_ENTRY;
++                parser.last_escape_was_unicode = true;
++                pm_regexp_hex_group_boundary(parser);
++            }
++
++            // Check for invalid Unicode range (surrogates or > 0x10FFFF).
++            if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) {
++                parser.invalid_unicode_range = true;
++            }
++
++            has_codepoint = true;
++
++            // Skip whitespace between codepoints.
++            while (!pm_regexp_char_is_eof(parser) && pm_regexp_char_is_whitespace(parser.source.charCodeAt(parser.cursor))) {
++                parser.cursor++;
++            }
++        }
++
++        if (pm_regexp_char_is_eof(parser)) {
++            pm_regexp_parse_error(parser, escape_start, parser.cursor, "unterminated Unicode escape");
++        } else {
++            if (!has_codepoint) {
++                pm_regexp_parse_error_format(parser, escape_start, parser.cursor + 1, PM_ERR_ESCAPE_INVALID_UNICODE_LIST, parser.cursor + 1 - escape_start, parser.source.slice(escape_start, parser.cursor + 1));
++            }
++            parser.cursor++; // skip '}'
++        }
++    } else {
++        // \uNNNN form - need exactly 4 hex digits.
++        let value = 0;
++        let hex_count = 0;
++
++        let digit;
++        while (hex_count < 4 && !pm_regexp_char_is_eof(parser) && (digit = pm_regexp_hex_digit_value(parser.source.charCodeAt(parser.cursor))) >= 0) {
++            value = (value << 4) | digit;
++            hex_count++;
++            parser.cursor++;
++        }
++
++        if (hex_count < 4) {
++            pm_regexp_parse_error(parser, escape_start, parser.cursor, "invalid Unicode escape");
++        } else if (value >= 0x80) {
++            parser.has_unicode_escape = true;
++            parser.explicit_encoding = PM_ENCODING_UTF_8_ENTRY;
++            parser.last_escape_was_unicode = true;
++            pm_regexp_hex_group_boundary(parser);
++        }
++
++        // Check for invalid Unicode range.
++        if (hex_count === 4 && (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))) {
++            parser.invalid_unicode_range = true;
++        }
++    }
++}
++
++// Parse a \x escape and return the byte value. The cursor should be pointing
++// at the character after 'x'. Returns -1 if no hex digits follow.
++function pm_regexp_parse_hex_escape(parser) {
++    let value = -1;
++
++    if (!pm_regexp_char_is_eof(parser)) {
++        let digit = pm_regexp_hex_digit_value(parser.source.charCodeAt(parser.cursor));
++        if (digit >= 0) {
++            value = digit;
++            parser.cursor++;
++
++            if (!pm_regexp_char_is_eof(parser)) {
++                digit = pm_regexp_hex_digit_value(parser.source.charCodeAt(parser.cursor));
++                if (digit >= 0) {
++                    value = (value << 4) | digit;
++                    parser.cursor++;
++                }
++            }
++        }
++    }
++
++    if (value >= 0) {
++        pm_regexp_track_hex_escape(parser, value & 0xff);
++    }
++
++    return value;
++}
++
++// Parse a backslash escape sequence in a regexp, handling \u (unicode),
++// \p/\P (property), \x (hex), and other single-character escapes. Also
++// tracks encoding state for \M-x and \C-\M-x escapes.
++function pm_regexp_parse_backslash_escape(parser) {
++    if (pm_regexp_char_is_eof(parser)) return;
++
++    switch (parser.source[parser.cursor]) {
++        case "u":
++            parser.cursor++; // skip 'u'
++            pm_regexp_parse_unicode_escape(parser);
++            break;
++        case "p":
++        case "P":
++            pm_regexp_parse_property_escape(parser);
++            break;
++        case "x":
++            parser.cursor++; // skip 'x'
++            pm_regexp_parse_hex_escape(parser);
++            break;
++        case "M":
++            // \M-x produces (x | 0x80), always >= 0x80
++            if (parser.cursor + 2 < parser.end && parser.source[parser.cursor + 1] === "-") {
++                parser.cursor += 2; // skip 'M-'
++                if (!pm_regexp_char_is_eof(parser)) {
++                    if (parser.source[parser.cursor] === "\\") {
++                        parser.cursor++;
++                        // \M-\C-x or \M-\cx - the resulting byte is always
++                        // >= 0x80; just track it as a hex escape >= 0x80.
++                        pm_regexp_parse_backslash_escape(parser);
++                    } else {
++                        parser.cursor++;
++                    }
++                    // \M-x always produces a byte >= 0x80
++                    pm_regexp_track_hex_escape(parser, 0x80);
++                }
++            } else {
++                parser.cursor++;
++            }
++            break;
++        case "C":
++            // \C-x produces (x & 0x1F)
++            if (parser.cursor + 2 < parser.end && parser.source[parser.cursor + 1] === "-") {
++                parser.cursor += 2; // skip 'C-'
++                if (!pm_regexp_char_is_eof(parser)) {
++                    if (parser.source[parser.cursor] === "\\") {
++                        parser.cursor++;
++                        pm_regexp_parse_backslash_escape(parser);
++                    } else {
++                        parser.cursor++;
++                    }
++                }
++            } else {
++                parser.cursor++;
++            }
++            break;
++        case "c":
++            // \cx produces (x & 0x1F)
++            parser.cursor++; // skip 'c'
++            if (!pm_regexp_char_is_eof(parser)) {
++                if (parser.source[parser.cursor] === "\\") {
++                    parser.cursor++;
++                    pm_regexp_parse_backslash_escape(parser);
++                } else {
++                    parser.cursor++;
++                }
++            }
++            break;
++        default:
++            pm_regexp_hex_group_boundary(parser);
++            parser.cursor++;
++            break;
++    }
++}
++
++// match-char-set : '[' '^'? (match-range | match-char)* ']'
++//                ;
++function pm_regexp_parse_character_set(parser, depth) {
++    pm_regexp_char_accept(parser, "^");
++
++    while (!pm_regexp_char_is_eof(parser) && parser.source[parser.cursor] !== "]") {
++        switch (parser.source[parser.cursor++]) {
++            case "[":
++                pm_regexp_parse_lbracket(parser, depth + 1);
++                break;
++            case "\\":
++                pm_regexp_parse_backslash_escape(parser);
++                break;
++            default:
++                // We've already advanced the cursor by one. If the character
++                // was non-ASCII, count it as a non-ASCII literal. (C also
++                // validates multibyte characters here - UNI-BUILD, dead.)
++                if (parser.source.charCodeAt(parser.cursor - 1) >= 0x80) {
++                    parser.non_ascii_literal_count++;
++                }
++                break;
++        }
++    }
++
++    return pm_regexp_char_expect(parser, "]");
++}
++
++// A left bracket can either mean a POSIX class or a character set.
++function pm_regexp_parse_lbracket(parser, depth) {
++    if (depth >= PM_REGEXP_PARSE_DEPTH_MAX) {
++        pm_regexp_parse_error(parser, parser.start, parser.end, "parse depth limit over");
++        return false;
++    }
++
++    if ((parser.cursor < parser.end) && parser.source[parser.cursor] === "]") {
++        parser.cursor++;
++        pm_regexp_parse_error(parser, parser.cursor - 1, parser.cursor, "empty char-class");
++        return true;
++    }
++
++    const reset = parser.cursor;
++
++    if ((parser.cursor + 2 < parser.end) && parser.source[parser.cursor] === "[" && parser.source[parser.cursor + 1] === ":") {
++        parser.cursor++;
++        if (pm_regexp_parse_posix_class(parser)) return true;
++
++        parser.cursor = reset;
++    }
++
++    return pm_regexp_parse_character_set(parser, depth);
++}
++
++// Initialize a new set of options to their default values.
++function pm_regexp_options_init(options) {
++    options.values.fill(PM_REGEXP_OPTION_STATE_INVALID);
++    options.values["i".charCodeAt(0) - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM] = PM_REGEXP_OPTION_STATE_TOGGLEABLE;
++    options.values["m".charCodeAt(0) - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM] = PM_REGEXP_OPTION_STATE_TOGGLEABLE;
++    options.values["x".charCodeAt(0) - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM] = PM_REGEXP_OPTION_STATE_TOGGLEABLE;
++    options.values["d".charCodeAt(0) - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM] = PM_REGEXP_OPTION_STATE_ADDABLE;
++    options.values["a".charCodeAt(0) - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM] = PM_REGEXP_OPTION_STATE_ADDABLE;
++    options.values["u".charCodeAt(0) - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM] = PM_REGEXP_OPTION_STATE_ADDABLE;
++}
++
++// Attempt to add the given option to the set of options. Returns true if it was
++// added, false if it was already present.
++function pm_regexp_options_add(options, key) {
++    if (key >= PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM && key <= PRISM_REGEXP_OPTION_STATE_SLOT_MAXIMUM) {
++        key = key - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM;
++
++        switch (options.values[key]) {
++            case PM_REGEXP_OPTION_STATE_INVALID:
++            case PM_REGEXP_OPTION_STATE_REMOVED:
++                return false;
++            case PM_REGEXP_OPTION_STATE_TOGGLEABLE:
++            case PM_REGEXP_OPTION_STATE_ADDABLE:
++                options.values[key] = PM_REGEXP_OPTION_STATE_ADDED;
++                return true;
++            case PM_REGEXP_OPTION_STATE_ADDED:
++                return true;
++        }
++    }
++
++    return false;
++}
++
++// Attempt to remove the given option from the set of options. Returns true if
++// it was removed, false if it was already absent.
++function pm_regexp_options_remove(options, key) {
++    if (key >= PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM && key <= PRISM_REGEXP_OPTION_STATE_SLOT_MAXIMUM) {
++        key = key - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM;
++
++        switch (options.values[key]) {
++            case PM_REGEXP_OPTION_STATE_INVALID:
++            case PM_REGEXP_OPTION_STATE_ADDABLE:
++                return false;
++            case PM_REGEXP_OPTION_STATE_TOGGLEABLE:
++            case PM_REGEXP_OPTION_STATE_ADDED:
++                options.values[key] = PM_REGEXP_OPTION_STATE_REMOVED;
++                return true;
++        }
++    }
++
++    return false;
++}
++
++// True if the given key is set in the options.
++function pm_regexp_options_state(options, key) {
++    if (key >= PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM && key <= PRISM_REGEXP_OPTION_STATE_SLOT_MAXIMUM) {
++        key = key - PRISM_REGEXP_OPTION_STATE_SLOT_MINIMUM;
++        return options.values[key];
++    }
++
++    return false;
++}
++
++// Groups can have quite a few different patterns for syntax. They basically
++// just wrap a set of expressions, but they can potentially have options after a
++// question mark. If there _isn't_ a question mark, then it's just a set of
++// expressions. If there _is_, then here are the options:
++//
++// * (?#...)                       - inline comments
++// * (?:subexp)                    - non-capturing group
++// * (?=subexp)                    - positive lookahead
++// * (?!subexp)                    - negative lookahead
++// * (?>subexp)                    - atomic group
++// * (?~subexp)                    - absence operator
++// * (?<=subexp)                   - positive lookbehind
++// * (?<!subexp)                   - negative lookbehind
++// * (?<name>subexp)               - named capturing group
++// * (?'name'subexp)               - named capturing group
++// * (?(cond)yes-subexp)           - conditional expression
++// * (?(cond)yes-subexp|no-subexp) - conditional expression
++// * (?imxdau-imx)                 - turn on and off configuration
++// * (?imxdau-imx:subexp)          - turn on and off configuration for an expression
++function pm_regexp_parse_group(parser, depth) {
++    if (depth >= PM_REGEXP_PARSE_DEPTH_MAX) {
++        pm_regexp_parse_error(parser, parser.start, parser.end, "parse depth limit over");
++        return false;
++    }
++
++    const group_start = parser.cursor;
++
++    const options = { values: new Uint8Array(PRISM_REGEXP_OPTION_STATE_SLOTS) };
++    pm_regexp_options_init(options);
++
++    // First, parse any options for the group.
++    if (pm_regexp_char_accept(parser, "?")) {
++        if (pm_regexp_char_is_eof(parser)) {
++            pm_regexp_parse_error(parser, group_start, parser.cursor, "end pattern in group");
++            return false;
++        }
++
++        switch (parser.source[parser.cursor]) {
++            case "#": { // inline comments
++                parser.cursor++;
++                if (pm_regexp_char_is_eof(parser)) {
++                    pm_regexp_parse_error(parser, group_start, parser.cursor, "end pattern in group");
++                    return false;
++                }
++
++                // UNI-BUILD: C has a slow path here for when
++                // parser.encoding_changed && parser.encoding.multibyte, iterating
++                // character-by-character because \ can be a trailing byte in some
++                // multibyte encodings. encoding_changed is never set in this
++                // build (single encoding, no encoding-change callback fires), so
++                // that slow path is dropped; this fast path (safe to check
++                // backward for \ since it cannot be a trailing character here)
++                // always runs.
++                let found = pm_regexp_char_find(parser, ")");
++
++                while (found && (parser.start <= parser.cursor - 2) && (parser.source[parser.cursor - 2] === "\\")) {
++                    found = pm_regexp_char_find(parser, ")");
++                }
++
++                return found;
++            }
++            case ":": // non-capturing group
++            case "=": // positive lookahead
++            case "!": // negative lookahead
++            case ">": // atomic group
++            case "~": // absence operator
++                parser.cursor++;
++                break;
++            case "<":
++                parser.cursor++;
++                if (pm_regexp_char_is_eof(parser)) {
++                    pm_regexp_parse_error(parser, group_start, parser.cursor, "end pattern with unmatched parenthesis");
++                    return false;
++                }
++
++                switch (parser.source[parser.cursor]) {
++                    case "=": // positive lookbehind
++                    case "!": // negative lookbehind
++                        parser.cursor++;
++                        break;
++                    default: { // named capture group
++                        const start = parser.cursor;
++                        if (!pm_regexp_char_find(parser, ">")) {
++                            return false;
++                        }
++
++                        if (parser.cursor - start === 1) {
++                            pm_regexp_parse_error(parser, start, parser.cursor, "group name is empty");
++                        }
++
++                        if (parser.name_callback != null) {
++                            pm_regexp_parser_named_capture(parser, start, parser.cursor - 1);
++                        }
++
++                        break;
++                    }
++                }
++                break;
++            case "'": { // named capture group
++                parser.cursor++;
++                const start = parser.cursor;
++                if (!pm_regexp_char_find(parser, "'")) {
++                    return false;
++                }
++
++                if (parser.name_callback != null) {
++                    pm_regexp_parser_named_capture(parser, start, parser.cursor - 1);
++                }
++
++                break;
++            }
++            case "(": // conditional expression
++                if (!pm_regexp_char_find(parser, ")")) {
++                    return false;
++                }
++                break;
++            case "i": case "m": case "x": case "d": case "a": case "u": // options
++                while (!pm_regexp_char_is_eof(parser) && parser.source[parser.cursor] !== "-" && parser.source[parser.cursor] !== ":" && parser.source[parser.cursor] !== ")") {
++                    if (!pm_regexp_options_add(options, (parser.source.charCodeAt(parser.cursor) || 0))) {
++                        return false;
++                    }
++                    parser.cursor++;
++                }
++
++                if (pm_regexp_char_is_eof(parser)) {
++                    return false;
++                }
++
++                // If we are at the end of the group of options and there is no
++                // subexpression, then we are going to be setting the options
++                // for the parent group. In this case we are safe to return now.
++                if (parser.source[parser.cursor] === ")") {
++                    if (pm_regexp_options_state(options, "x".charCodeAt(0)) === PM_REGEXP_OPTION_STATE_ADDED) {
++                        parser.extended_mode = true;
++                    }
++
++                    parser.cursor++;
++                    return true;
++                }
++
++                // If we hit a -, then we're done parsing options.
++                if (parser.source[parser.cursor] !== "-") break;
++
++                // falls through
++            case "-":
++                parser.cursor++;
++                while (!pm_regexp_char_is_eof(parser) && parser.source[parser.cursor] !== ":" && parser.source[parser.cursor] !== ")") {
++                    if (!pm_regexp_options_remove(options, (parser.source.charCodeAt(parser.cursor) || 0))) {
++                        return false;
++                    }
++                    parser.cursor++;
++                }
++
++                if (pm_regexp_char_is_eof(parser)) {
++                    return false;
++                }
++
++                // If we are at the end of the group of options and there is no
++                // subexpression, then we are going to be setting the options
++                // for the parent group. In this case we are safe to return now.
++                if (parser.source[parser.cursor] === ")") {
++                    switch (pm_regexp_options_state(options, "x".charCodeAt(0))) {
++                        case PM_REGEXP_OPTION_STATE_ADDED:
++                            parser.extended_mode = true;
++                            break;
++                        case PM_REGEXP_OPTION_STATE_REMOVED:
++                            parser.extended_mode = false;
++                            break;
++                    }
++
++                    parser.cursor++;
++                    return true;
++                }
++
++                break;
++            default:
++                parser.cursor++;
++                pm_regexp_parse_error(parser, parser.cursor - 1, parser.cursor, "undefined group option");
++                break;
++        }
++    }
++
++    const extended_mode = parser.extended_mode;
++    switch (pm_regexp_options_state(options, "x".charCodeAt(0))) {
++        case PM_REGEXP_OPTION_STATE_ADDED:
++            parser.extended_mode = true;
++            break;
++        case PM_REGEXP_OPTION_STATE_REMOVED:
++            parser.extended_mode = false;
++            break;
++    }
++
++    // Now, parse the expressions within this group.
++    while (!pm_regexp_char_is_eof(parser) && parser.source[parser.cursor] !== ")") {
++        if (!pm_regexp_parse_expression(parser, depth + 1)) {
++            parser.extended_mode = extended_mode;
++            return false;
++        }
++        pm_regexp_char_accept(parser, "|");
++    }
++
++    // Finally, make sure we have a closing parenthesis.
++    parser.extended_mode = extended_mode;
++    if (pm_regexp_char_expect(parser, ")")) return true;
++
++    pm_regexp_parse_error(parser, group_start, parser.cursor, "end pattern with unmatched parenthesis");
++    return false;
++}
++
++// item : anchor
++//      | match-posix-class
++//      | match-char-set
++//      | match-char-class
++//      | match-char-prop
++//      | match-char
++//      | match-any
++//      | group
++//      | quantified
++//      ;
++function pm_regexp_parse_item(parser, depth) {
++    switch (parser.source[parser.cursor]) {
++        case "^":
++        case "$":
++            parser.cursor++;
++            return pm_regexp_parse_quantifier(parser);
++        case "\\":
++            parser.cursor++;
++            pm_regexp_parse_backslash_escape(parser);
++            return pm_regexp_parse_quantifier(parser);
++        case "(":
++            parser.cursor++;
++            return pm_regexp_parse_group(parser, depth) && pm_regexp_parse_quantifier(parser);
++        case "[":
++            parser.cursor++;
++            return pm_regexp_parse_lbracket(parser, depth) && pm_regexp_parse_quantifier(parser);
++        case "*":
++        case "?":
++        case "+":
++            parser.cursor++;
++            pm_regexp_parse_error(parser, parser.cursor - 1, parser.cursor, "target of repeat operator is not specified");
++            return true;
++        case ")":
++            parser.cursor++;
++            pm_regexp_parse_error(parser, parser.cursor - 1, parser.cursor, "unmatched close parenthesis");
++            return true;
++        case "#":
++            if (parser.extended_mode) {
++                if (!pm_regexp_char_find(parser, "\n")) parser.cursor = parser.end;
++                return true;
++            }
++        // falls through
++        default: {
++            // UNI-BUILD: C falls back to parser.encoding.char_width when
++            // parser.encoding_changed; that flag is never set in this build
++            // (see the group-comment case above), so this always uses the
++            // plain UTF-8 char width. C's single-byte-encoding arm of the
++            // width === 0 case (count the byte as a non-ASCII literal) is
++            // dead with encoding_changed false.
++            const width = pm_encoding_utf_8_char_width(parser.source, parser.cursor, parser.end - parser.cursor);
++
++            if (width === 0) return false; // TODO: add appropriate error
++
++            // Count non-ASCII literal characters.
++            for (let i = 0; i < width; i++) {
++                if (parser.source.charCodeAt(parser.cursor + i) >= 0x80) parser.non_ascii_literal_count++;
++            }
++
++            parser.cursor += width;
++
++            return pm_regexp_parse_quantifier(parser);
++        }
++    }
++}
++
++// expression : item+
++//            ;
++function pm_regexp_parse_expression(parser, depth) {
++    if (depth >= PM_REGEXP_PARSE_DEPTH_MAX) {
++        pm_regexp_parse_error(parser, parser.start, parser.end, "parse depth limit over");
++        return false;
++    }
++
++    if (!pm_regexp_parse_item(parser, depth)) {
++        return false;
++    }
++
++    while (!pm_regexp_char_is_eof(parser) && parser.source[parser.cursor] !== ")" && parser.source[parser.cursor] !== "|") {
++        if (!pm_regexp_parse_item(parser, depth)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++// pattern : EOF
++//         | expression EOF
++//         | expression '|' pattern
++//         ;
++function pm_regexp_parse_pattern(parser) {
++    do {
++        if (pm_regexp_char_is_eof(parser)) return true;
++        if (!pm_regexp_parse_expression(parser, 0)) return false;
++    } while (pm_regexp_char_accept(parser, "|"));
++
++    return pm_regexp_char_is_eof(parser);
++}
++
++// Defense in depth: PM_REGEXP_PARSE_DEPTH_MAX is tuned empirically
++// against this build's actual stack usage (see its definition above),
++// not derived from a portable guarantee. If some other environment
++// still overflows the stack before that counted limit is reached,
++// degrade to a normal parse error instead of crashing the process.
++function pm_regexp_parse_pattern_guarded(parser) {
++    try {
++        pm_regexp_parse_pattern(parser);
++    } catch (error) {
++        if (error instanceof RangeError) {
++            pm_regexp_parse_error(parser, parser.start, parser.end, "parse depth limit over");
++            return;
++        }
++        throw error;
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Encoding validation
++// ---------------------------------------------------------------------------
++
++// UTF-8's char_width from encoding.c, run over the *byte values* stored in
++// the hex escape buffer (each entry is the 0..255 value of one \x/\M escape).
++function pm_utf_8_byte_width(buffer, index, limit) {
++    const b = buffer[index];
++    if (b < 0x80) return 1;
++    if (
++        index + 1 < limit && b >= 0xc2 && b <= 0xdf &&
++        buffer[index + 1] >= 0x80 && buffer[index + 1] <= 0xbf
++    ) return 2;
++    if (
++        index + 2 < limit &&
++        ((b === 0xe0 && buffer[index + 1] >= 0xa0 && buffer[index + 1] <= 0xbf) ||
++         (b >= 0xe1 && b <= 0xec) ||
++         (b === 0xed && buffer[index + 1] >= 0x80 && buffer[index + 1] <= 0x9f) ||
++         (b >= 0xee && b <= 0xef)) &&
++        buffer[index + 1] >= 0x80 && buffer[index + 1] <= 0xbf &&
++        buffer[index + 2] >= 0x80 && buffer[index + 2] <= 0xbf
++    ) return 3;
++    if (
++        index + 3 < limit &&
++        ((b === 0xf0 && buffer[index + 1] >= 0x90 && buffer[index + 1] <= 0xbf) ||
++         (b >= 0xf1 && b <= 0xf3) ||
++         (b === 0xf4 && buffer[index + 1] >= 0x80 && buffer[index + 1] <= 0x8f)) &&
++        buffer[index + 1] >= 0x80 && buffer[index + 1] <= 0xbf &&
++        buffer[index + 2] >= 0x80 && buffer[index + 2] <= 0xbf &&
++        buffer[index + 3] >= 0x80 && buffer[index + 3] <= 0xbf
++    ) return 4;
++    return 0;
++}
++
++// Validate that groups of hex escape bytes in the buffer form valid multibyte
++// characters in the source encoding (UNI-BUILD: the emulated UTF-8). Groups
++// are separated by 0x00 sentinels. UNI-BUILD model gap: C validates against
++// the *modifier* encoding (/e, /s) or the explicit encoding; this build only
++// emulates UTF-8, so every validation here uses UTF-8 byte-width rules.
++function pm_regexp_validate_hex_escapes(buffer) {
++    let i = 0;
++
++    while (i < buffer.length) {
++        const group_start = i;
++        while (i < buffer.length && buffer[i] !== 0x00) i++;
++
++        for (let j = group_start; j < i; ) {
++            const width = pm_utf_8_byte_width(buffer, j, i);
++            if (width === 0) return false;
++            j += width;
++        }
++
++        if (i < buffer.length) i++; // skip sentinel
++    }
++
++    return true;
++}
++
++// The error text the encoding diagnostics quote: C passes the *unescaped*
++// content (where Ruby escapes like \M-\C-? are resolved to bytes but regexp
++// escapes like \u{80} are preserved as text) and its length as %.*s args.
++// Stored on the state by pm_regexp_validate_encoding below.
++
++// The name the encoding diagnostics quote for the *source* encoding. C reads
++// parser->encoding->name; in this UNI-BUILD every parser.encoding is the one
++// emulated entry (named "UTF-16" for its char-width model), so the declared
++// name from the magic comment / encoding option is the faithful one.
++function pm_regexp_source_encoding_name(parser) {
++    return parser.parser.encoding_comment_name ?? parser.encoding.name;
++}
++
++// Validate encoding for a regexp with an encoding modifier ('e', 's', 'u',
++// 'n') and compute the encoding flags to set on the node.
++function pm_regexp_validate_encoding_modifier(parser, ascii_only, flags, modifier) {
++    // There's special validation logic if a string does not contain any
++    // character escape sequences.
++    if (parser.explicit_encoding === null) {
++        if (ascii_only) {
++            // Check property escapes against the modifier's encoding tier.
++            // /n (ASCII-8BIT): only POSIX properties are valid.
++            // /e, /s: POSIX and script properties are valid.
++            // /u: all properties are valid.
++            if (modifier === "n" && parser.property_name !== null) {
++                pm_regexp_encoding_error(parser, PM_ERR_REGEXP_INVALID_CHAR_PROPERTY,
++                    parser.property_name_length, parser.source.slice(parser.property_name, parser.property_name + parser.property_name_length),
++                    parser.error_length, parser.error_source);
++            } else if (modifier !== "u" && parser.has_unicode_property_escape) {
++                pm_regexp_encoding_error(parser, PM_ERR_REGEXP_INVALID_CHAR_PROPERTY,
++                    parser.unicode_property_name_length, parser.source.slice(parser.unicode_property_name, parser.unicode_property_name + parser.unicode_property_name_length),
++                    parser.error_length, parser.error_source);
++            }
++            return modifier === "n" ? PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING : flags;
++        }
++
++        // UNI-BUILD: C errors here on US-ASCII *source* with non-ASCII
++        // literals (one invalid-multibyte-char error per literal); the source
++        // encoding is the emulated UTF-8 entry, so that arm is dropped.
++        // C's `parser->encoding != modifier_encoding` reduces to "the
++        // modifier is not 'u'", since 'n'/'e'/'s' select encodings that
++        // differ from the UTF-8 source encoding.
++        if (modifier !== "u") {
++            pm_regexp_encoding_error(parser, PM_ERR_REGEXP_ENCODING_OPTION_MISMATCH, modifier, pm_regexp_source_encoding_name(parser));
++
++            // (modifier === 'n' && !ascii_only): !ascii_only holds here.
++            if (modifier === "n") {
++                // C formats the content through pm_regexp_format_for_error;
++                // that fast-paths the UTF-8 source encoding to verbatim text.
++                pm_regexp_encoding_error(parser, PM_ERR_REGEXP_NON_ESCAPED_MBC, parser.error_length, parser.error_source);
++            }
++        }
++
++        return flags;
++    }
++
++    // Mixed unicode + hex escapes.
++    if (parser.has_unicode_escape && parser.has_hex_escape) {
++        if (modifier === "n") {
++            if (parser.last_escape_was_unicode) {
++                pm_regexp_encoding_error(parser, PM_ERR_REGEXP_UTF8_CHAR_NON_UTF8_REGEXP, parser.error_length, parser.error_source);
++            } else {
++                pm_regexp_encoding_error(parser, PM_ERR_REGEXP_ESCAPED_NON_ASCII_IN_UTF8, parser.error_length, parser.error_source);
++            }
++        } else {
++            if (!pm_regexp_validate_hex_escapes(parser.hex_escape_buffer)) {
++                pm_regexp_encoding_error(parser, PM_ERR_INVALID_MULTIBYTE_ESCAPE, parser.error_length, parser.error_source);
++            }
++        }
++
++        return flags;
++    }
++
++    if (modifier !== "u" && parser.explicit_encoding === PM_ENCODING_UTF_8_ENTRY) {
++        if (parser.last_escape_was_unicode) {
++            pm_regexp_encoding_error(parser, PM_ERR_REGEXP_INCOMPAT_CHAR_ENCODING, parser.error_length, parser.error_source);
++        // UNI-BUILD: else-if (encoding != UTF-8 entry) is false: the source
++        // encoding is that very entry.
++        }
++    }
++
++    if (modifier !== "n" && !pm_regexp_validate_hex_escapes(parser.hex_escape_buffer)) {
++        pm_regexp_encoding_error(parser, PM_ERR_INVALID_MULTIBYTE_ESCAPE, parser.error_length, parser.error_source);
++    }
++
++    return flags;
++}
++
++// Validate encoding for a regexp without a modifier and compute the encoding
++// flags to set on the node.
++function pm_regexp_validate_encoding(parser, ascii_only, flags, error_source, error_source_length) {
++    parser.error_source = error_source;
++    parser.error_length = error_source_length;
++
++    // Invalid multibyte characters suppress further validation.
++    // UNI-BUILD: those errors can never be emitted here, so this flag stays
++    // false; the check is kept for shape.
++    if (parser.has_invalid_multibyte) {
++        return flags;
++    }
++
++    if (parser.invalid_unicode_range) {
++        pm_regexp_encoding_error(parser, PM_ERR_REGEXP_INVALID_UNICODE_RANGE, error_source_length, error_source);
++        return flags;
++    }
++
++    // Check modifier flags first.
++    if (flags & PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT) {
++        return pm_regexp_validate_encoding_modifier(parser, ascii_only, flags, "n");
++    }
++    if (flags & PM_REGULAR_EXPRESSION_FLAGS_UTF_8) {
++        return pm_regexp_validate_encoding_modifier(parser, ascii_only, flags, "u");
++    }
++    if (flags & PM_REGULAR_EXPRESSION_FLAGS_EUC_JP) {
++        return pm_regexp_validate_encoding_modifier(parser, ascii_only, flags, "e");
++    }
++    if (flags & PM_REGULAR_EXPRESSION_FLAGS_WINDOWS_31J) {
++        return pm_regexp_validate_encoding_modifier(parser, ascii_only, flags, "s");
++    }
++
++    // UNI-BUILD: non-ASCII literals in a US-ASCII *source* (per-byte errors)
++    // can never occur, dropped with the US-ASCII arm.
++
++    // ASCII-only regexps get downgraded to US-ASCII, unless property escapes
++    // force UTF-8.
++    if (ascii_only) {
++        if (parser.has_property_escape) {
++            return PM_REGULAR_EXPRESSION_FLAGS_FORCED_UTF8_ENCODING;
++        }
++        return PM_REGULAR_EXPRESSION_FLAGS_FORCED_US_ASCII_ENCODING;
++    }
++
++    // Check explicit encoding from escape sequences.
++    if (parser.explicit_encoding !== null) {
++        // Mixed unicode + hex escapes without modifier.
++        // UNI-BUILD: `parser.encoding != PM_ENCODING_UTF_8_ENTRY` is false
++        // (the source encoding is that very entry), so C's mixed-escape arm
++        // above is dropped; and since an explicit encoding is always set to
++        // `parser.encoding` (hex) or the UTF-8 entry (\u), the UTF-8 arm
++        // below always runs - C's US-ASCII FORCED_BINARY and plain-else arms
++        // are unreachable here.
++        if (!pm_regexp_validate_hex_escapes(parser.hex_escape_buffer)) {
++            pm_regexp_encoding_error(parser, PM_ERR_INVALID_MULTIBYTE_ESCAPE, error_source_length, error_source);
++        }
++
++        return PM_REGULAR_EXPRESSION_FLAGS_FORCED_UTF8_ENCODING;
++    }
++
++    return 0;
++}
++
++// New regexp-parser state (C's pm_regexp_parser_t initialization). `source`
++// is the JS string being scanned; `base` is its offset within parser.source
++// when it is a shared view of the source (C's pointers did that implicitly).
++function pm_regexp_parser_state(parser, source, start, end, extended_mode, shared, base, node_start, node_end) {
++    return {
++        parser,
++        source,
++        start,
++        cursor: start,
++        end,
++        extended_mode,
++        encoding_changed: parser != null ? parser.encoding_changed : false,
++        encoding: parser != null ? parser.encoding : null,
++        name_callback: null,
++        name_data: null,
++        shared,
++        base,
++        node_start,
++        node_end,
++        has_unicode_escape: false,
++        has_hex_escape: false,
++        last_escape_was_unicode: false,
++        explicit_encoding: null,
++        has_property_escape: false,
++        has_unicode_property_escape: false,
++        property_name: null,
++        property_name_length: 0,
++        unicode_property_name: null,
++        unicode_property_name_length: 0,
++        non_ascii_literal_count: 0,
++        invalid_unicode_range: false,
++        hex_escape_buffer: [],
++        hex_group_active: false,
++        has_invalid_multibyte: false,
++    };
++}
++
++/**
++ * Parse a regular expression, validate its encoding, and optionally extract
++ * named capture groups. Encoding validation walks the raw source (content_loc)
++ * to distinguish escape-produced bytes from literal bytes. Named capture
++ * extraction walks the unescaped content since escape sequences in group names
++ * (e.g., line continuations) have already been processed by the lexer.
++ * Returns the encoding flags to set on the node.
++ */
++export function pm_regexp_parse(parser, node, name_callback, name_data) {
++    const extended_mode = PM_NODE_FLAG_P(node, PM_REGULAR_EXPRESSION_FLAGS_EXTENDED);
++
++    // First pass: walk raw source for encoding validation (no name extraction).
++    const regexp_parser = pm_regexp_parser_state(
++        parser, parser.source, node.content_loc.start, node.content_loc.end,
++        extended_mode, true, 0, node.location.start, node.location.end
++    );
++
++    pm_regexp_parse_pattern_guarded(regexp_parser);
++
++    // Compute ascii_only from the regexp parser's tracked state. We cannot
++    // use node->unescaped for this because regexp unescaped content preserves
++    // escape text (e.g., \x80 is 4 ASCII chars), not the binary values.
++    const ascii_only = !regexp_parser.has_hex_escape && !regexp_parser.has_unicode_escape && regexp_parser.non_ascii_literal_count === 0;
++    // Use the unescaped content for error messages to match CRuby's format,
++    // where Ruby escapes like \M-\C-? are resolved to bytes but regexp escapes
++    // like \u{80} are preserved as text.
++    const error_source = node.unescaped || "";
++    const flags = pm_regexp_validate_encoding(regexp_parser, ascii_only, node.flags, error_source, error_source.length);
++
++    // Second pass: walk unescaped content for named capture extraction.
++    if (name_callback != null) {
++        // C checks `unescaped.type == PM_STRING_SHARED`; the lexer records
++        // the same distinction on the node (string primitives cannot carry tags).
++        const shared = node.unescaped_shared === true;
++        const name_parser = pm_regexp_parser_state(
++            parser, error_source, 0, error_source.length,
++            extended_mode, shared, shared ? node.content_loc.start : 0,
++            node.location.start, node.location.end
++        );
++        name_parser.name_callback = name_callback;
++        name_parser.name_data = name_data;
++        pm_regexp_parse_pattern_guarded(name_parser);
++    }
++
++    return flags;
++}
++
++/**
++ * Parse a regular expression for named capture groups only. This is used for
++ * the =~ operator with interpolated regexp literals where we don't have a
++ * RegularExpressionNode to validate. No encoding validation is performed.
++ *
++ * UNI-BUILD: C sets node_start/node_end to the arena buffer holding the
++ * joined content, which would compute nonsense error locations from pointer
++ * differences; this port keeps taking the receiver node's location from the
++ * caller (what the pre-2.1 error callback used).
++ */
++export function pm_regexp_parse_named_captures(parser, source, size, shared, extended_mode, name_callback, name_data, error_start, error_end) {
++    const regexp_parser = pm_regexp_parser_state(
++        parser, source || "", 0, size,
++        extended_mode, shared, 0, error_start, error_end
++    );
++    regexp_parser.name_callback = name_callback;
++    regexp_parser.name_data = name_data;
++
++    pm_regexp_parse_pattern_guarded(regexp_parser);
++}
+diff --git a/lib/opal/parser/source_buffer.rb b/lib/opal/parser/source_buffer.rb
+deleted file mode 100644
+index 249f5ad37..000000000
+--- a/lib/opal/parser/source_buffer.rb
++++ /dev/null
+@@ -1,11 +0,0 @@
+-# frozen_string_literal: true
+-
+-module Opal
+-  module Parser
+-    class SourceBuffer < ::Parser::Source::Buffer
+-      def self.recognize_encoding(string)
+-        super || Encoding::UTF_8
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/parser/static_literals.mjs b/lib/opal/parser/static_literals.mjs
+new file mode 100644
+index 000000000..882930a67
+--- /dev/null
++++ b/lib/opal/parser/static_literals.mjs
+@@ -0,0 +1,389 @@
++// static_literals.c converted to JavaScript (ES2022).
++//
++// WARNING/DIAGNOSTIC HOOK: NOT NEEDED IN THIS MODULE.
++// This C file never emits diagnostics itself. pm_static_literals_add() merely
++// RETURNS the previously-inserted duplicate node (or NULL); it is the caller
++// (prism.c: parse_static_literals_hash_key / parse_static_literals_when_clause
++// style functions) that inspects the returned node and calls
++// pm_parser_warn()/pm_parser_error(). Since we must not import from parser.js
++// anyway (cycle), there is no warnFn indirection here at all: the integrator
++// wires all warning emission in parser.js where those duplicates are handled.
++//
++// DEVIATIONS from the C original (all forced by the pointer→offset mapping):
++// - C reads the first byte of a node's location directly (`*node->location.start
++//   == '-'`) when inspecting float Infinity/zero. Locations are numeric offsets
++//   in JS, so pm_static_literal_inspect() takes one EXTRA optional trailing
++//   parameter `source` (a plain JS string) which is threaded into the
++//   internal metadata object. Integrator: pass `parser.source` as the 6th arg.
++//   When omitted, the byte is treated as non-'-'.
++// - INT64_MAX/INT64_MIN sentinels in pm_int64_value are represented as the
++//   doubles 2**63 / -(2**63). Only small line numbers and the clamp sentinels
++//   themselves ever flow through them, so every comparison result matches C.
++// - uint32 arithmetic in murmur hashing uses Math.imul/>>>0 to preserve wrap.
++// - pm_integer_t (node.value / node.numerator / node.denominator on
++//   Integer/Rational/Imaginary nodes) is a plain bigint (see
++//   util/pm_integer.js); dedup keys and the positive-literal check below
++//   compare/stringify it directly instead of walking a multi-word struct.
++
++import {
++    PM_FALSE_NODE,
++    PM_FLOAT_NODE,
++    PM_IMAGINARY_NODE,
++    PM_INTEGER_NODE,
++    PM_NIL_NODE,
++    PM_RATIONAL_NODE,
++    PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT,
++    PM_REGULAR_EXPRESSION_FLAGS_EXTENDED,
++    PM_REGULAR_EXPRESSION_FLAGS_IGNORE_CASE,
++    PM_REGULAR_EXPRESSION_FLAGS_MULTI_LINE,
++    PM_REGULAR_EXPRESSION_NODE,
++    PM_SOURCE_ENCODING_NODE,
++    PM_SOURCE_FILE_NODE,
++    PM_SOURCE_LINE_NODE,
++    PM_STRING_FLAGS_FORCED_BINARY_ENCODING,
++    PM_STRING_FLAGS_FORCED_UTF8_ENCODING,
++    PM_STRING_NODE,
++    PM_SYMBOL_NODE,
++    PM_TRUE_NODE
++} from "./ast.mjs";
++import {
++    PM_BUFFER_ESCAPING_RUBY,
++    pm_buffer_append_byte,
++    pm_buffer_append_source,
++    pm_buffer_append_string,
++    pm_buffer_index,
++    pm_buffer_insert,
++    pm_buffer_length
++} from "./util/pm_buffer.mjs";
++import { pm_integer_string } from "./util/pm_integer.mjs";
++import { pm_newline_list_line_column } from "./util/pm_newline_list.mjs";
++
++// pm_static_literals_t: {
++//     integer_nodes: Map<key, node>,       // IntegerNode + SourceLineNode
++//     float_nodes: Map<key, node>,         // FloatNode
++//     number_nodes: Map<key, node>,        // RationalNode + ImaginaryNode
++//     string_nodes: Map<key, node>,        // StringNode + SourceFileNode
++//     regexp_nodes: Map<key, node>,        // RegularExpressionNode
++//     symbol_nodes: Map<key, node>,        // SymbolNode
++//     true_node: node | null,
++//     false_node: node | null,
++//     nil_node: node | null,
++//     source_encoding_node: node | null
++// }
++// Deviation: C's open-addressing hash table (a pm_node_hash_t per literal
++// kind) is a plain `Map` here, keyed by the canonical value strings computed
++// below; see pm_literals_map_add.
++
++// pm_static_literals_metadata_t: {
++//     newline_list, start_line, encoding_name,
++//     source: string | null                // extra field, see deviation note
++// }
++
++// ---------------------------------------------------------------------------
++// Duplicate detection (C: murmur-hash open addressing; here Maps keyed by
++// canonical values that reproduce C's hash + equality fusion exactly)
++// ---------------------------------------------------------------------------
++
++// INT64_MAX/INT64_MIN as doubles; see the deviation note at the top of the file.
++const INT64_MAX = 2 ** 63;
++const INT64_MIN = -(2 ** 63);
++
++// The int64-clamped value of an integer or line node. (C's pm_int64_value.)
++//
++// Deviation: `node.value` is a plain bigint (see util/pm_integer.js); the
++// C original's "does it fit in a single 32-bit word" check becomes a
++// magnitude comparison against 2**32, and the exact value is just its
++// decimal string (bigint stringifies exactly at any magnitude).
++function pm_int64_key_part(metadata, node) {
++    switch (node.type) {
++        case PM_INTEGER_NODE: {
++            const integer = node.value;
++            if (integer >= 4294967296n || integer <= -4294967296n) {
++                return integer < 0n ? String(INT64_MIN) : String(INT64_MAX);
++            }
++            return String(integer);
++        }
++        case PM_SOURCE_LINE_NODE:
++            return String(pm_newline_list_line_column(metadata.newline_list, node.location.start, metadata.start_line).line);
++        default:
++            return "0";
++    }
++}
++
++// Integer and line nodes share one table in C and compare through the clamped
++// int64 value, so a small integer and a line number of the same value are
++// duplicates; the key unifies them. (Multi-word integers are astronomically
++// larger than any line number, so the clamp and the exact value agree where
++// it matters.)
++function pm_integer_or_line_key(metadata, node) {
++    if (node.type === PM_INTEGER_NODE) {
++        // C clamps to INT64_MIN/MAX only when comparing against a line;
++        // between integers the comparison is exact. Emitting the exact
++        // value keeps both directions consistent for every line value that
++        // can actually occur. A bigint's String() is always exact, at any
++        // magnitude, so no clamp is needed here.
++        return "n" + String(node.value);
++    }
++    return "n" + pm_int64_key_part(metadata, node);
++}
++
++// Floats duplicate only on equal raw double bits (C hashes the bit pattern,
++// so -0.0 and 0.0 land in different buckets and are never duplicates).
++function pm_float_key(metadata, node) {
++    return "f" + node.value + (Object.is(node.value, -0) ? "N" : "");
++}
++
++// Rationals compare (denominator, numerator) exactly; imaginaries recurse
++// into their numeric node.
++function pm_number_key(metadata, node) {
++    switch (node.type) {
++        case PM_IMAGINARY_NODE:
++            return "I" + pm_number_key(metadata, node.numeric);
++        case PM_RATIONAL_NODE:
++            return "R" + String(node.denominator) + ":" + String(node.numerator);
++        case PM_INTEGER_NODE:
++            return "n" + String(node.value);
++        case PM_FLOAT_NODE:
++            return pm_float_key(metadata, node);
++        default:
++            return "x" + node.type;
++    }
++}
++
++// Strings, symbols and source files share one table in C. String nodes mix
++// their encoding mask into the hash, symbols mix their raw flags, source
++// files mix nothing — the key mirrors each case. (C compares the string
++// values only, so equal values with equal hashes are duplicates.)
++function pm_string_like_key(metadata, node) {
++    switch (node.type) {
++        case PM_STRING_NODE:
++            return "s" + (node.flags & (PM_STRING_FLAGS_FORCED_BINARY_ENCODING | PM_STRING_FLAGS_FORCED_UTF8_ENCODING)) + ":" + (node.unescaped || "");
++        case PM_SYMBOL_NODE:
++            return "y" + node.flags + ":" + (node.unescaped || "");
++        case PM_SOURCE_FILE_NODE:
++            return "s0:" + (node.filepath || "");
++        default:
++            return "x" + node.type;
++    }
++}
++
++function pm_regexp_key(metadata, node) {
++    return "r" + node.flags + ":" + (node.unescaped || "");
++}
++
++// Insert into one of the per-type Maps: return the previously-inserted
++// duplicate (or null), and replace the entry when asked.
++function pm_literals_map_add(map, key, node, replace) {
++    const duplicated = map.get(key) ?? null;
++    if (duplicated === null || replace) map.set(key, node);
++    return duplicated;
++}
++
++// Add a node to the set of static literals.
++export function pm_static_literals_add(newline_list, start_line, literals, node, replace) {
++    const metadata = { newline_list: newline_list, start_line: start_line, encoding_name: null };
++
++    switch (node.type) {
++        case PM_INTEGER_NODE:
++        case PM_SOURCE_LINE_NODE:
++            return pm_literals_map_add(literals.integer_nodes, pm_integer_or_line_key(metadata, node), node, replace);
++        case PM_FLOAT_NODE:
++            return pm_literals_map_add(literals.float_nodes, pm_float_key(metadata, node), node, replace);
++        case PM_RATIONAL_NODE:
++        case PM_IMAGINARY_NODE:
++            return pm_literals_map_add(literals.number_nodes, pm_number_key(metadata, node), node, replace);
++        case PM_STRING_NODE:
++        case PM_SOURCE_FILE_NODE:
++        case PM_SYMBOL_NODE:
++            return pm_literals_map_add(literals.string_nodes, pm_string_like_key(metadata, node), node, replace);
++        case PM_REGULAR_EXPRESSION_NODE:
++            return pm_literals_map_add(literals.regexp_nodes, pm_regexp_key(metadata, node), node, replace);
++        case PM_TRUE_NODE: {
++            const duplicated = literals.true_node;
++            if ((duplicated === null) || replace) literals.true_node = node;
++            return duplicated;
++        }
++        case PM_FALSE_NODE: {
++            const duplicated = literals.false_node;
++            if ((duplicated === null) || replace) literals.false_node = node;
++            return duplicated;
++        }
++        case PM_NIL_NODE: {
++            const duplicated = literals.nil_node;
++            if ((duplicated === null) || replace) literals.nil_node = node;
++            return duplicated;
++        }
++        case PM_SOURCE_ENCODING_NODE: {
++            const duplicated = literals.source_encoding_node;
++            if ((duplicated === null) || replace) literals.source_encoding_node = node;
++            return duplicated;
++        }
++        default:
++            return null;
++    }
++}
++
++// Free the internal memory associated with the given static literals set.
++// A helper to determine if the given node is a static literal that is positive.
++// This is used for formatting imaginary nodes.
++function pm_static_literal_positive_p(node) {
++    switch (node.type) {
++        case PM_FLOAT_NODE:
++            return node.value > 0;
++        case PM_INTEGER_NODE:
++            return node.value >= 0n;
++        case PM_RATIONAL_NODE:
++            return node.numerator >= 0n;
++        case PM_IMAGINARY_NODE:
++            return pm_static_literal_positive_p(node.numeric);
++        default:
++            // assert(false && "unreachable"); unreachable in the C original.
++            return false;
++    }
++}
++
++// Read the first byte of the node's location from the source, i.e. the C
++// expression `*node->location.start`. See the deviation note at the top.
++function location_start_byte(metadata, node) {
++    return metadata.source === null || metadata.source === undefined ? 0 : (metadata.source.charCodeAt(node.location.start) || 0);
++}
++
++// printf's "%g" conversion for a FloatNode's value: the shortest of fixed or
++// exponential notation at 6 significant digits, switching to exponential
++// outside the [1e-4, 1e6) range (matching glibc/C's printf, which is what the
++// pre-uni build relied on via a real printf call). This one conversion is
++// kept as a standalone helper (rather than a general-purpose printf engine)
++// since it's the only place left in this codebase that still needs it.
++function pm_format_g(value) {
++    const precision = 6;
++    const num = Number(value);
++    if (num === 0) return (Object.is(num, -0) ? "-" : "") + "0";
++    if (!isFinite(num)) return num > 0 ? "inf" : "-inf";
++    const exponent = Math.floor(Math.log10(Math.abs(num)));
++    if (exponent < -4 || exponent >= precision) {
++        const text = num.toExponential(Math.max(0, precision - 1));
++        return text.replace(/(\.\d*?)0+e/, "$1e").replace(/\.e/, "e");
++    }
++    let text = num.toPrecision(precision);
++    if (text.includes(".")) text = text.replace(/(\.\d*?)0+(?=e|$)/, "$1").replace(/\.$/, "");
++    return text;
++}
++
++// Create a string-based representation of the given static literal.
++function pm_static_literal_inspect_node(buffer, metadata, node) {
++    switch (node.type) {
++        case PM_FALSE_NODE:
++            pm_buffer_append_string(buffer, "false");
++            break;
++        case PM_FLOAT_NODE: {
++            const value = node.value;
++
++            if (value === Infinity || value === -Infinity) {
++                if (location_start_byte(metadata, node) === 45 /* '-' */) {
++                    pm_buffer_append_byte(buffer, 45);
++                }
++                pm_buffer_append_string(buffer, "Infinity");
++            } else if (value === 0.0) {
++                if (location_start_byte(metadata, node) === 45 /* '-' */) {
++                    pm_buffer_append_byte(buffer, 45);
++                }
++                pm_buffer_append_string(buffer, "0.0");
++            } else {
++                pm_buffer_append_string(buffer, pm_format_g(value));
++
++                // %g will not insert a .0 for 1e100 (we'll get back 1e+100). So
++                // we check for the decimal point and add it in here if it's not
++                // present.
++                if (pm_buffer_index(buffer, ".") === -1) {
++                    const exponent_index = pm_buffer_index(buffer, "e");
++                    const index = exponent_index === -1 ? pm_buffer_length(buffer) : exponent_index;
++                    pm_buffer_insert(buffer, index, ".0");
++                }
++            }
++
++            break;
++        }
++        case PM_IMAGINARY_NODE: {
++            const numeric = node.numeric;
++            pm_buffer_append_string(buffer, "(0");
++            if (pm_static_literal_positive_p(numeric)) pm_buffer_append_byte(buffer, 43 /* '+' */);
++            pm_static_literal_inspect_node(buffer, metadata, numeric);
++            if (numeric.type === PM_RATIONAL_NODE) {
++                pm_buffer_append_byte(buffer, 42 /* '*' */);
++            }
++            pm_buffer_append_string(buffer, "i)");
++            break;
++        }
++        case PM_INTEGER_NODE:
++            pm_integer_string(buffer, node.value);
++            break;
++        case PM_NIL_NODE:
++            pm_buffer_append_string(buffer, "nil");
++            break;
++        case PM_RATIONAL_NODE: {
++            const rational = node;
++            pm_buffer_append_byte(buffer, 40 /* '(' */);
++            pm_integer_string(buffer, rational.numerator);
++            pm_buffer_append_byte(buffer, 47 /* '/' */);
++            pm_integer_string(buffer, rational.denominator);
++            pm_buffer_append_byte(buffer, 41 /* ')' */);
++            break;
++        }
++        case PM_REGULAR_EXPRESSION_NODE: {
++            const unescaped = node.unescaped;
++            pm_buffer_append_byte(buffer, 47 /* '/' */);
++            pm_buffer_append_source(buffer, (unescaped || ""), (unescaped ? unescaped.length : 0), PM_BUFFER_ESCAPING_RUBY);
++            pm_buffer_append_byte(buffer, 47 /* '/' */);
++
++            if ((node.flags & PM_REGULAR_EXPRESSION_FLAGS_MULTI_LINE) !== 0) pm_buffer_append_string(buffer, "m");
++            if ((node.flags & PM_REGULAR_EXPRESSION_FLAGS_IGNORE_CASE) !== 0) pm_buffer_append_string(buffer, "i");
++            if ((node.flags & PM_REGULAR_EXPRESSION_FLAGS_EXTENDED) !== 0) pm_buffer_append_string(buffer, "x");
++            if ((node.flags & PM_REGULAR_EXPRESSION_FLAGS_ASCII_8BIT) !== 0) pm_buffer_append_string(buffer, "n");
++
++            break;
++        }
++        case PM_SOURCE_ENCODING_NODE:
++            pm_buffer_append_string(buffer, `#<Encoding:${metadata.encoding_name}>`);
++            break;
++        case PM_SOURCE_FILE_NODE: {
++            const filepath = node.filepath;
++            pm_buffer_append_byte(buffer, 34 /* '"' */);
++            pm_buffer_append_source(buffer, (filepath || ""), (filepath ? filepath.length : 0), PM_BUFFER_ESCAPING_RUBY);
++            pm_buffer_append_byte(buffer, 34 /* '"' */);
++            break;
++        }
++        case PM_SOURCE_LINE_NODE:
++            pm_buffer_append_string(buffer, `${Math.trunc(Number(pm_newline_list_line_column(metadata.newline_list, node.location.start, metadata.start_line).line))}`);
++            break;
++        case PM_STRING_NODE: {
++            const unescaped = node.unescaped;
++            pm_buffer_append_byte(buffer, 34 /* '"' */);
++            pm_buffer_append_source(buffer, (unescaped || ""), (unescaped ? unescaped.length : 0), PM_BUFFER_ESCAPING_RUBY);
++            pm_buffer_append_byte(buffer, 34 /* '"' */);
++            break;
++        }
++        case PM_SYMBOL_NODE: {
++            const unescaped = node.unescaped;
++            pm_buffer_append_byte(buffer, 58 /* ':' */);
++            pm_buffer_append_source(buffer, (unescaped || ""), (unescaped ? unescaped.length : 0), PM_BUFFER_ESCAPING_RUBY);
++            break;
++        }
++        case PM_TRUE_NODE:
++            pm_buffer_append_string(buffer, "true");
++            break;
++        default:
++            // assert(false && "unreachable"); unreachable in the C original.
++            break;
++    }
++}
++
++// Create a string-based representation of the given static literal.
++// Deviation: extra optional trailing `source` parameter (the parser's
++// Uint8Array) needed for the C `*node->location.start` byte reads above.
++export function pm_static_literal_inspect(buffer, newline_list, start_line, encoding_name, node, source = null) {
++    pm_static_literal_inspect_node(
++        buffer,
++        { newline_list: newline_list, start_line: start_line, encoding_name: encoding_name, source: source },
++        node
++    );
++}
+diff --git a/lib/opal/parser/token_type.d.ts b/lib/opal/parser/token_type.d.ts
+new file mode 100644
+index 000000000..e93b6734d
+--- /dev/null
++++ b/lib/opal/parser/token_type.d.ts
+@@ -0,0 +1,9 @@
++// Token-type translation for @opal/parser (hand-maintained beside the
++// committed token_type.mjs). Envelopes spell token types as names
++// ("PM_TOKEN_PLUS"); @opal/parser/ast carries the numbers.
++
++/** The grammar name of a token id ("PLUS"); "" for an unknown id. */
++export function pm_token_type_name(tokenType: number): string;
++
++/** prism's human form ("'+'" for PLUS); "" for an unknown id. */
++export function pm_token_type_human(tokenType: number): string;
+diff --git a/lib/opal/parser/token_type.mjs b/lib/opal/parser/token_type.mjs
+new file mode 100644
+index 000000000..03d0e080b
+--- /dev/null
++++ b/lib/opal/parser/token_type.mjs
+@@ -0,0 +1,191 @@
++// Ported from src/token_type.c.
++
++import * as ast from "./ast.mjs";
++
++// token number -> the PM_TOKEN_* identifier with its prefix stripped. C's
++// pm_token_type_name was a switch that returned exactly this name, so a
++// reverse map built from the ast exports reproduces it.
++const PM_TOKEN_TYPE_NAMES = {};
++for (const [key, value] of Object.entries(ast)) {
++    if (key.startsWith("PM_TOKEN_") && typeof value === "number") {
++        PM_TOKEN_TYPE_NAMES[value] = key.slice("PM_TOKEN_".length);
++    }
++}
++
++export function pm_token_type_name(token_type) {
++    return PM_TOKEN_TYPE_NAMES[token_type] ?? "";
++}
++
++// Human-readable name for each token type (C: token_type.c's big switch;
++// here a table keyed by the token constants). Unknown values and
++// PM_TOKEN_MAXIMUM fall back to "" as the C default does.
++const PM_TOKEN_TYPE_HUMAN = {
++    [ast.PM_TOKEN_EOF]: "end-of-input",
++    [ast.PM_TOKEN_MISSING]: "missing token",
++    [ast.PM_TOKEN_NOT_PROVIDED]: "not provided token",
++    [ast.PM_TOKEN_AMPERSAND]: "'&'",
++    [ast.PM_TOKEN_AMPERSAND_AMPERSAND]: "'&&'",
++    [ast.PM_TOKEN_AMPERSAND_AMPERSAND_EQUAL]: "'&&='",
++    [ast.PM_TOKEN_AMPERSAND_DOT]: "'&.'",
++    [ast.PM_TOKEN_AMPERSAND_EQUAL]: "'&='",
++    [ast.PM_TOKEN_BACKTICK]: "'`'",
++    [ast.PM_TOKEN_BACK_REFERENCE]: "back reference",
++    [ast.PM_TOKEN_BANG]: "'!'",
++    [ast.PM_TOKEN_BANG_EQUAL]: "'!='",
++    [ast.PM_TOKEN_BANG_TILDE]: "'!~'",
++    [ast.PM_TOKEN_BRACE_LEFT]: "'{'",
++    [ast.PM_TOKEN_BRACE_RIGHT]: "'}'",
++    [ast.PM_TOKEN_BRACKET_LEFT]: "'['",
++    [ast.PM_TOKEN_BRACKET_LEFT_ARRAY]: "'['",
++    [ast.PM_TOKEN_BRACKET_LEFT_RIGHT]: "'[]'",
++    [ast.PM_TOKEN_BRACKET_LEFT_RIGHT_EQUAL]: "'[]='",
++    [ast.PM_TOKEN_BRACKET_RIGHT]: "']'",
++    [ast.PM_TOKEN_CARET]: "'^'",
++    [ast.PM_TOKEN_CARET_EQUAL]: "'^='",
++    [ast.PM_TOKEN_CHARACTER_LITERAL]: "character literal",
++    [ast.PM_TOKEN_CLASS_VARIABLE]: "class variable",
++    [ast.PM_TOKEN_COLON]: "':'",
++    [ast.PM_TOKEN_COLON_COLON]: "'::'",
++    [ast.PM_TOKEN_COMMA]: "','",
++    [ast.PM_TOKEN_COMMENT]: "comment",
++    [ast.PM_TOKEN_CONSTANT]: "constant",
++    [ast.PM_TOKEN_DOT]: "'.'",
++    [ast.PM_TOKEN_DOT_DOT]: "..",
++    [ast.PM_TOKEN_DOT_DOT_DOT]: "...",
++    [ast.PM_TOKEN_EMBDOC_BEGIN]: "'=begin'",
++    [ast.PM_TOKEN_EMBDOC_END]: "'=end'",
++    [ast.PM_TOKEN_EMBDOC_LINE]: "embedded documentation line",
++    [ast.PM_TOKEN_EMBEXPR_BEGIN]: "'#{'",
++    [ast.PM_TOKEN_EMBEXPR_END]: "'}'",
++    [ast.PM_TOKEN_EMBVAR]: "'#'",
++    [ast.PM_TOKEN_EQUAL]: "'='",
++    [ast.PM_TOKEN_EQUAL_EQUAL]: "'=='",
++    [ast.PM_TOKEN_EQUAL_EQUAL_EQUAL]: "'==='",
++    [ast.PM_TOKEN_EQUAL_GREATER]: "'=>'",
++    [ast.PM_TOKEN_EQUAL_TILDE]: "'=~'",
++    [ast.PM_TOKEN_FLOAT]: "float",
++    [ast.PM_TOKEN_FLOAT_IMAGINARY]: "imaginary",
++    [ast.PM_TOKEN_FLOAT_RATIONAL]: "rational",
++    [ast.PM_TOKEN_FLOAT_RATIONAL_IMAGINARY]: "imaginary",
++    [ast.PM_TOKEN_GLOBAL_VARIABLE]: "global variable",
++    [ast.PM_TOKEN_GREATER]: "'>'",
++    [ast.PM_TOKEN_GREATER_EQUAL]: "'>='",
++    [ast.PM_TOKEN_GREATER_GREATER]: ">>",
++    [ast.PM_TOKEN_GREATER_GREATER_EQUAL]: ">>=",
++    [ast.PM_TOKEN_HEREDOC_END]: "heredoc ending",
++    [ast.PM_TOKEN_HEREDOC_START]: "heredoc beginning",
++    [ast.PM_TOKEN_IDENTIFIER]: "local variable or method",
++    [ast.PM_TOKEN_IGNORED_NEWLINE]: "ignored newline",
++    [ast.PM_TOKEN_INSTANCE_VARIABLE]: "instance variable",
++    [ast.PM_TOKEN_INTEGER]: "integer",
++    [ast.PM_TOKEN_INTEGER_IMAGINARY]: "imaginary",
++    [ast.PM_TOKEN_INTEGER_RATIONAL]: "rational",
++    [ast.PM_TOKEN_INTEGER_RATIONAL_IMAGINARY]: "imaginary",
++    [ast.PM_TOKEN_KEYWORD_ALIAS]: "'alias'",
++    [ast.PM_TOKEN_KEYWORD_AND]: "'and'",
++    [ast.PM_TOKEN_KEYWORD_BEGIN]: "'begin'",
++    [ast.PM_TOKEN_KEYWORD_BEGIN_UPCASE]: "'BEGIN'",
++    [ast.PM_TOKEN_KEYWORD_BREAK]: "'break'",
++    [ast.PM_TOKEN_KEYWORD_CASE]: "'case'",
++    [ast.PM_TOKEN_KEYWORD_CLASS]: "'class'",
++    [ast.PM_TOKEN_KEYWORD_DEF]: "'def'",
++    [ast.PM_TOKEN_KEYWORD_DEFINED]: "'defined?'",
++    [ast.PM_TOKEN_KEYWORD_DO]: "'do'",
++    [ast.PM_TOKEN_KEYWORD_DO_LOOP]: "'do'",
++    [ast.PM_TOKEN_KEYWORD_ELSE]: "'else'",
++    [ast.PM_TOKEN_KEYWORD_ELSIF]: "'elsif'",
++    [ast.PM_TOKEN_KEYWORD_END]: "'end'",
++    [ast.PM_TOKEN_KEYWORD_END_UPCASE]: "'END'",
++    [ast.PM_TOKEN_KEYWORD_ENSURE]: "'ensure'",
++    [ast.PM_TOKEN_KEYWORD_FALSE]: "'false'",
++    [ast.PM_TOKEN_KEYWORD_FOR]: "'for'",
++    [ast.PM_TOKEN_KEYWORD_IF]: "'if'",
++    [ast.PM_TOKEN_KEYWORD_IF_MODIFIER]: "'if'",
++    [ast.PM_TOKEN_KEYWORD_IN]: "'in'",
++    [ast.PM_TOKEN_KEYWORD_MODULE]: "'module'",
++    [ast.PM_TOKEN_KEYWORD_NEXT]: "'next'",
++    [ast.PM_TOKEN_KEYWORD_NIL]: "'nil'",
++    [ast.PM_TOKEN_KEYWORD_NOT]: "'not'",
++    [ast.PM_TOKEN_KEYWORD_OR]: "'or'",
++    [ast.PM_TOKEN_KEYWORD_REDO]: "'redo'",
++    [ast.PM_TOKEN_KEYWORD_RESCUE]: "'rescue'",
++    [ast.PM_TOKEN_KEYWORD_RESCUE_MODIFIER]: "'rescue' modifier",
++    [ast.PM_TOKEN_KEYWORD_RETRY]: "'retry'",
++    [ast.PM_TOKEN_KEYWORD_RETURN]: "'return'",
++    [ast.PM_TOKEN_KEYWORD_SELF]: "'self'",
++    [ast.PM_TOKEN_KEYWORD_SUPER]: "'super'",
++    [ast.PM_TOKEN_KEYWORD_THEN]: "'then'",
++    [ast.PM_TOKEN_KEYWORD_TRUE]: "'true'",
++    [ast.PM_TOKEN_KEYWORD_UNDEF]: "'undef'",
++    [ast.PM_TOKEN_KEYWORD_UNLESS]: "'unless'",
++    [ast.PM_TOKEN_KEYWORD_UNLESS_MODIFIER]: "'unless'",
++    [ast.PM_TOKEN_KEYWORD_UNTIL]: "'until'",
++    [ast.PM_TOKEN_KEYWORD_UNTIL_MODIFIER]: "'until'",
++    [ast.PM_TOKEN_KEYWORD_WHEN]: "'when'",
++    [ast.PM_TOKEN_KEYWORD_WHILE]: "'while'",
++    [ast.PM_TOKEN_KEYWORD_WHILE_MODIFIER]: "'while'",
++    [ast.PM_TOKEN_KEYWORD_YIELD]: "'yield'",
++    [ast.PM_TOKEN_KEYWORD___ENCODING__]: "'__ENCODING__'",
++    [ast.PM_TOKEN_KEYWORD___FILE__]: "'__FILE__'",
++    [ast.PM_TOKEN_KEYWORD___LINE__]: "'__LINE__'",
++    [ast.PM_TOKEN_LABEL]: "label",
++    [ast.PM_TOKEN_LABEL_END]: "label terminator",
++    [ast.PM_TOKEN_LAMBDA_BEGIN]: "'{'",
++    [ast.PM_TOKEN_LESS]: "'<'",
++    [ast.PM_TOKEN_LESS_EQUAL]: "'<='",
++    [ast.PM_TOKEN_LESS_EQUAL_GREATER]: "'<=>'",
++    [ast.PM_TOKEN_LESS_LESS]: "<<",
++    [ast.PM_TOKEN_LESS_LESS_EQUAL]: "<<=",
++    [ast.PM_TOKEN_METHOD_NAME]: "method name",
++    [ast.PM_TOKEN_MINUS]: "'-'",
++    [ast.PM_TOKEN_MINUS_EQUAL]: "'-='",
++    [ast.PM_TOKEN_MINUS_GREATER]: "'->'",
++    [ast.PM_TOKEN_NEWLINE]: "newline",
++    [ast.PM_TOKEN_NUMBERED_REFERENCE]: "numbered reference",
++    [ast.PM_TOKEN_PARENTHESIS_LEFT]: "'('",
++    [ast.PM_TOKEN_PARENTHESIS_LEFT_PARENTHESES]: "'('",
++    [ast.PM_TOKEN_PARENTHESIS_RIGHT]: "')'",
++    [ast.PM_TOKEN_PERCENT]: "'%'",
++    [ast.PM_TOKEN_PERCENT_EQUAL]: "'%='",
++    [ast.PM_TOKEN_PERCENT_LOWER_I]: "'%i'",
++    [ast.PM_TOKEN_PERCENT_LOWER_W]: "'%w'",
++    [ast.PM_TOKEN_PERCENT_LOWER_X]: "'%x'",
++    [ast.PM_TOKEN_PERCENT_UPPER_I]: "'%I'",
++    [ast.PM_TOKEN_PERCENT_UPPER_W]: "'%W'",
++    [ast.PM_TOKEN_PIPE]: "'|'",
++    [ast.PM_TOKEN_PIPE_EQUAL]: "'|='",
++    [ast.PM_TOKEN_PIPE_PIPE]: "'||'",
++    [ast.PM_TOKEN_PIPE_PIPE_EQUAL]: "'||='",
++    [ast.PM_TOKEN_PLUS]: "'+'",
++    [ast.PM_TOKEN_PLUS_EQUAL]: "'+='",
++    [ast.PM_TOKEN_QUESTION_MARK]: "'?'",
++    [ast.PM_TOKEN_REGEXP_BEGIN]: "regular expression beginning",
++    [ast.PM_TOKEN_REGEXP_END]: "regular expression ending",
++    [ast.PM_TOKEN_SEMICOLON]: "';'",
++    [ast.PM_TOKEN_SLASH]: "'/'",
++    [ast.PM_TOKEN_SLASH_EQUAL]: "'/='",
++    [ast.PM_TOKEN_STAR]: "'*'",
++    [ast.PM_TOKEN_STAR_EQUAL]: "'*='",
++    [ast.PM_TOKEN_STAR_STAR]: "'**'",
++    [ast.PM_TOKEN_STAR_STAR_EQUAL]: "'**='",
++    [ast.PM_TOKEN_STRING_BEGIN]: "string literal",
++    [ast.PM_TOKEN_STRING_CONTENT]: "string content",
++    [ast.PM_TOKEN_STRING_END]: "string ending",
++    [ast.PM_TOKEN_SYMBOL_BEGIN]: "symbol literal",
++    [ast.PM_TOKEN_TILDE]: "'~'",
++    [ast.PM_TOKEN_UAMPERSAND]: "'&'",
++    [ast.PM_TOKEN_UCOLON_COLON]: "'::'",
++    [ast.PM_TOKEN_UDOT_DOT]: "'..'",
++    [ast.PM_TOKEN_UDOT_DOT_DOT]: "'...'",
++    [ast.PM_TOKEN_UMINUS]: "'-'",
++    [ast.PM_TOKEN_UMINUS_NUM]: "'-'",
++    [ast.PM_TOKEN_UPLUS]: "'+'",
++    [ast.PM_TOKEN_USTAR]: "*",
++    [ast.PM_TOKEN_USTAR_STAR]: "**",
++    [ast.PM_TOKEN_WORDS_SEP]: "string separator",
++    [ast.PM_TOKEN___END__]: "'__END__'",
++};
++
++export function pm_token_type_human(token_type) {
++    return PM_TOKEN_TYPE_HUMAN[token_type] ?? "";
++}
+diff --git a/lib/opal/parser/util/pm_buffer.mjs b/lib/opal/parser/util/pm_buffer.mjs
+new file mode 100644
+index 000000000..f7f4732a4
+--- /dev/null
++++ b/lib/opal/parser/util/pm_buffer.mjs
+@@ -0,0 +1,263 @@
++// pm_buffer.js (uni) - a growable STRING builder.
++//
++// In the UTF-16 port every byte buffer becomes a buffer of UTF-16 code units.
++// The public API mirrors the C pm_buffer_t functions so the converted parser
++// code is unchanged; the stored payload however is text, and pm_buffer_value
++// returns a real JavaScript string.
++//
++// Object shape: { capacity: number, length: number, bytes: string[] }
++// ("bytes" keeps the historical field name; it holds string chunks.)
++
++
++// Escaping modes (kept for API parity with the C buffer; used by dump_json).
++export const PM_BUFFER_ESCAPING_RUBY = 1;
++export const PM_BUFFER_ESCAPING_JSON = 2;
++
++export function pm_buffer_init_capacity(buffer, capacity) {
++	buffer.capacity = typeof capacity === "number" ? Math.max(capacity, 16) : 16;
++	buffer.length = 0;
++	buffer.bytes = [];
++	return true;
++}
++
++export function pm_buffer_init(buffer) {
++	return pm_buffer_init_capacity(buffer, 1024);
++}
++
++// The full accumulated text.
++export function pm_buffer_value(buffer) {
++	const value = buffer.bytes.join("");
++	// normalize back to a single chunk so repeated joins stay cheap
++	buffer.bytes = [value];
++	return value;
++}
++
++export function pm_buffer_length(buffer) {
++	return buffer.length;
++}
++
++function ensure(buffer) {
++	if (!Array.isArray(buffer.bytes)) buffer.bytes = [];
++}
++
++function appendChunk(buffer, chunk, unitLength) {
++	ensure(buffer);
++	buffer.bytes.push(chunk);
++	buffer.length += unitLength;
++}
++
++export function pm_buffer_append_length() {
++	// C returns false on allocation failure; strings cannot fail.
++	return true;
++}
++
++// Append raw text (or a single numeric char code for convenience).
++export function pm_buffer_append(buffer, text) {
++	if (typeof text === "number") {
++		appendChunk(buffer, String.fromCharCode(text), 1);
++	} else {
++		appendChunk(buffer, text, text.length);
++	}
++}
++
++export function pm_buffer_append_zeroes(buffer, count) {
++	appendChunk(buffer, "\u0000".repeat(count), count);
++}
++
++// Append a JS string (C: pm_buffer_append_str / append_cstr).
++export function pm_buffer_append_string(buffer, text) {
++	const str = String(text);
++	appendChunk(buffer, str, str.length);
++}
++
++// Append a string, optionally truncated: append_bytes(buffer, text[, length]).
++// Matches the C convention where the third argument is a byte count.
++export function pm_buffer_append_bytes(buffer, source, startOrLength, end) {
++	if (typeof source === "string") {
++		if (startOrLength === undefined) {
++			appendChunk(buffer, source, source.length);
++		} else if (end === undefined) {
++			const n = typeof startOrLength === "number" ? startOrLength : source.length;
++			const piece = source.slice(0, Math.min(n, source.length));
++			appendChunk(buffer, piece, piece.length);
++		} else {
++			const piece = source.slice(startOrLength, end);
++			appendChunk(buffer, piece, piece.length);
++		}
++		return;
++	}
++	// Arrays of char codes (e.g. breakpoint tables) are appended as chars.
++	let out = "";
++	for (let i = 0; i < source.length; i++) out += String.fromCharCode(source[i]);
++	appendChunk(buffer, out, out.length);
++}
++
++export function pm_buffer_append_byte(buffer, byte) {
++	appendChunk(buffer, String.fromCharCode(byte), 1);
++}
++
++// The printf-style format-string engine that used to live here has been
++// removed: every one of its real call sites (the diagnostic message table,
++// and a handful of one-off %s/%d/%02X uses elsewhere) has been converted to
++// a direct JS expression or closure. The one non-trivial conversion ("%g",
++// used to inspect Float literal values) now lives as pm_format_g in
++// static_literals.js, its sole remaining consumer.
++
++// Alias used by some converted call sites.
++export const pm_buffer_append_str = pm_buffer_append_string;
++
++export function pm_buffer_prepend_string(buffer, text) {
++	ensure(buffer);
++	const str = String(text);
++	buffer.bytes.unshift(str);
++	buffer.length += str.length;
++}
++
++export function pm_buffer_concat(buffer, other) {
++	const text = typeof other === "string" ? other : pm_buffer_value(other);
++	appendChunk(buffer, text, text.length);
++}
++
++export function pm_buffer_clear(buffer) {
++	buffer.bytes = [];
++	buffer.length = 0;
++}
++
++export function pm_buffer_rstrip(buffer) {
++	const text = pm_buffer_value(buffer);
++	let end = text.length;
++	while (end > 0) {
++		const c = text.charCodeAt(end - 1);
++		if (c === 32 || c === 9 || c === 10 || c === 11 || c === 12 || c === 13) end--;
++		else break;
++	}
++	if (end !== text.length) {
++		const trimmed = text.slice(0, end);
++		buffer.bytes = [trimmed];
++		buffer.length = end;
++	}
++}
++
++export function pm_buffer_index(buffer, needle) {
++	return pm_buffer_value(buffer).indexOf(needle);
++}
++
++export function pm_buffer_insert(buffer, index, text) {
++	const value = pm_buffer_value(buffer);
++	const next = value.slice(0, index) + text + value.slice(index);
++	buffer.bytes = [next];
++	buffer.length = next.length;
++}
++
++// Append the UTF-16 code units of the given code point. Astral characters
++// contribute two code units (surrogate pair). Returns false for invalid
++// code points, mirroring the C bool return.
++export function pm_buffer_append_unicode_codepoint(buffer, value) {
++	if (typeof value !== "number" || Number.isNaN(value) || value < 0 || value > 0x10ffff) {
++		return false;
++	}
++	const text = String.fromCodePoint(value);
++	appendChunk(buffer, text, text.length);
++	return true;
++}
++
++// Append a source-derived string with C-compatible escaping. C's
++// pm_buffer_append_source iterates UTF-8 bytes; here `source` is a JS string,
++// so non-ASCII code points are re-encoded to UTF-8 bytes to match C's \xNN
++// output, while ASCII code units follow C's byte switch exactly.
++function utf8Bytes(codePoint) {
++	if (codePoint < 0x80) return [codePoint];
++	if (codePoint < 0x800) return [0xc0 | (codePoint >> 6), 0x80 | (codePoint & 0x3f)];
++	if (codePoint < 0x10000) return [0xe0 | (codePoint >> 12), 0x80 | ((codePoint >> 6) & 0x3f), 0x80 | (codePoint & 0x3f)];
++	return [0xf0 | (codePoint >> 18), 0x80 | ((codePoint >> 12) & 0x3f), 0x80 | ((codePoint >> 6) & 0x3f), 0x80 | (codePoint & 0x3f)];
++}
++
++export function pm_buffer_append_source(buffer, source, length, escaping) {
++	const text = typeof source === "string" ? source : String(source ?? "");
++	const n = Math.min(typeof length === "number" ? length : text.length, text.length);
++	let out = "";
++	for (let index = 0; index < n; ) {
++		const codePoint = text.codePointAt(index);
++		index += codePoint > 0xffff ? 2 : 1;
++		if (codePoint < 0x80) {
++			if ((codePoint <= 0x06) || (codePoint >= 0x0e && codePoint <= 0x1f) || codePoint === 0x7f) {
++				out += escaping === PM_BUFFER_ESCAPING_JSON
++					? `\\u${codePoint.toString(16).toUpperCase().padStart(4, "0")}`
++					: `\\x${codePoint.toString(16).toUpperCase().padStart(2, "0")}`;
++			} else {
++				switch (codePoint) {
++					case 0x07: out += escaping === PM_BUFFER_ESCAPING_RUBY ? "\\a" : "\\u0007"; break;
++					case 0x08: out += "\\b"; break;
++					case 0x09: out += "\\t"; break;
++					case 0x0a: out += "\\n"; break;
++					case 0x0b: out += escaping === PM_BUFFER_ESCAPING_RUBY ? "\\v" : "\\u000b"; break;
++					case 0x0c: out += "\\f"; break;
++					case 0x0d: out += "\\r"; break;
++					case 0x22: out += "\\\""; break;
++					case 0x23: {
++						if (escaping === PM_BUFFER_ESCAPING_RUBY && index < n) {
++							const next = text.charCodeAt(index);
++							if (next === 0x7b /* { */ || next === 0x40 /* @ */ || next === 0x24 /* $ */) out += "\\";
++						}
++						out += "#";
++						break;
++					}
++					case 0x5c: out += "\\\\"; break;
++					default: out += String.fromCharCode(codePoint);
++				}
++			}
++		} else {
++			for (const byte of utf8Bytes(codePoint)) {
++				out += `\\x${byte.toString(16).toUpperCase().padStart(2, "0")}`;
++			}
++		}
++	}
++	pm_buffer_append_string(buffer, out);
++}
++
++// Recompose a Latin-1 style code-unit string (where values 0x80..0xFF were
++// individual UTF-8 *bytes* produced by \xNN / \ONN escapes) into proper
++// Unicode text. Invalid sequences become U+FFFD, mirroring how decoding the
++// byte-oriented build's output behaves.
++export function composeLatin1Utf8(text) {
++	let out = "";
++	const n = text.length;
++	for (let i = 0; i < n; ) {
++		const c = text.charCodeAt(i);
++		if (c < 0x80 || c > 0xff) {
++			out += text[i];
++			i++;
++			continue;
++		}
++		const len = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
++		let ok = len > 1;
++		if (ok && i + len > n) ok = false;
++		const u = [c];
++		if (ok) {
++			for (let k = 1; k < len; k++) {
++				const cc = text.charCodeAt(i + k);
++				u.push(cc);
++				if ((cc & 0xc0) !== 0x80) { ok = false; break; }
++			}
++		}
++		let cp = 0;
++		if (ok) {
++			cp = len === 2
++				? ((u[0] & 0x1f) << 6) | (u[1] & 0x3f)
++				: len === 3
++					? ((u[0] & 0x0f) << 12) | ((u[1] & 0x3f) << 6) | (u[2] & 0x3f)
++					: ((u[0] & 0x07) << 18) | ((u[1] & 0x3f) << 12) | ((u[2] & 0x3f) << 6) | (u[3] & 0x3f);
++			if (cp >= 0xd800 && cp <= 0xdfff) ok = false;
++			const min = len === 2 ? 0x80 : len === 3 ? 0x800 : 0x10000;
++			if (cp < min || cp > 0x10ffff) ok = false;
++		}
++		if (!ok) {
++			out += "\uFFFD";
++			i++;
++			continue;
++		}
++		out += String.fromCodePoint(cp);
++		i += len;
++	}
++	return out;
++}
+diff --git a/lib/opal/parser/util/pm_char.mjs b/lib/opal/parser/util/pm_char.mjs
+new file mode 100644
+index 000000000..c9adb7864
+--- /dev/null
++++ b/lib/opal/parser/util/pm_char.mjs
+@@ -0,0 +1,286 @@
++import { pm_newline_list_append } from "./pm_newline_list.mjs";
++
++// Character kinds (pm_byte_table bit flags)
++const PRISM_CHAR_BIT_WHITESPACE = 1 << 0;
++const PRISM_CHAR_BIT_INLINE_WHITESPACE = 1 << 1;
++const PRISM_CHAR_BIT_REGEXP_OPTION = 1 << 2;
++
++// Number kinds (pm_number_table bit flags)
++const PRISM_NUMBER_BIT_BINARY_DIGIT = 1 << 0;
++const PRISM_NUMBER_BIT_BINARY_NUMBER = 1 << 1;
++const PRISM_NUMBER_BIT_OCTAL_DIGIT = 1 << 2;
++const PRISM_NUMBER_BIT_OCTAL_NUMBER = 1 << 3;
++const PRISM_NUMBER_BIT_DECIMAL_DIGIT = 1 << 4;
++const PRISM_NUMBER_BIT_DECIMAL_NUMBER = 1 << 5;
++const PRISM_NUMBER_BIT_HEXADECIMAL_DIGIT = 1 << 6;
++const PRISM_NUMBER_BIT_HEXADECIMAL_NUMBER = 1 << 7;
++
++const pm_byte_table = [
++//  0  1  2  3  4  5  6  7  8  9  A  B  C  D  E  F
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 3, 3, 3, 0, 0, // 0x
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 1x
++    3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 2x
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 3x
++    0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, // 4x
++    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, // 5x
++    0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, // 6x
++    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, // 7x
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 8x
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 9x
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Ax
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Bx
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Cx
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Dx
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Ex
++    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Fx
++];
++
++const pm_number_table = [
++    // 0     1     2     3     4     5     6     7     8     9     A     B     C     D     E     F
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 0x
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 1x
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 2x
++    0xff, 0xff, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xf0, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 3x
++    0x00, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 4x
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xaa, // 5x
++    0x00, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 6x
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 7x
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 8x
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 9x
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Ax
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Bx
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Cx
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Dx
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Ex
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Fx
++];
++
++/**
++ * Returns the number of characters at the start of the string that match the
++ * given kind. Disallows searching past the given maximum number of characters.
++ */
++function pm_strspn_char_kind(buffer, offset, length, kind) {
++    if (length <= 0) return 0;
++
++    let size = 0;
++    const maximum = length;
++
++    while (size < maximum && (pm_byte_table[buffer.charCodeAt(offset + size)] & kind)) size++;
++    return size;
++}
++
++/**
++ * Returns the number of characters at the start of the string that are
++ * whitespace. Disallows searching past the given maximum number of characters.
++ */
++export function pm_strspn_whitespace(buffer, offset, length) {
++    return pm_strspn_char_kind(buffer, offset, length, PRISM_CHAR_BIT_WHITESPACE);
++}
++
++/**
++ * Returns the number of characters at the start of the string that are
++ * whitespace while also tracking the location of each newline. Disallows
++ * searching past the given maximum number of characters.
++ */
++export function pm_strspn_whitespace_newlines(buffer, offset, length, newline_list) {
++    if (length <= 0) return 0;
++
++    let size = 0;
++    const maximum = length;
++
++    while (size < maximum && (pm_byte_table[buffer.charCodeAt(offset + size)] & PRISM_CHAR_BIT_WHITESPACE)) {
++        if (buffer.charCodeAt(offset + size) === 0x0a /* \n */) {
++            pm_newline_list_append(newline_list, offset + size);
++        }
++
++        size++;
++    }
++
++    return size;
++}
++
++/**
++ * Returns the number of characters at the start of the string that are inline
++ * whitespace. Disallows searching past the given maximum number of characters.
++ */
++export function pm_strspn_inline_whitespace(buffer, offset, length) {
++    return pm_strspn_char_kind(buffer, offset, length, PRISM_CHAR_BIT_INLINE_WHITESPACE);
++}
++
++/**
++ * Returns the number of characters at the start of the string that are regexp
++ * options. Disallows searching past the given maximum number of characters.
++ */
++export function pm_strspn_regexp_option(buffer, offset, length) {
++    return pm_strspn_char_kind(buffer, offset, length, PRISM_CHAR_BIT_REGEXP_OPTION);
++}
++
++/**
++ * Returns true if the given character matches the given kind.
++ */
++function pm_char_is_char_kind(b, kind) {
++    return (pm_byte_table[b] & kind) !== 0;
++}
++
++/**
++ * Returns true if the given character is a whitespace character.
++ */
++export function pm_char_is_whitespace(b) {
++    return pm_char_is_char_kind(b, PRISM_CHAR_BIT_WHITESPACE);
++}
++
++/**
++ * Returns true if the given character is an inline whitespace character.
++ */
++export function pm_char_is_inline_whitespace(b) {
++    return pm_char_is_char_kind(b, PRISM_CHAR_BIT_INLINE_WHITESPACE);
++}
++
++/**
++ * Scan through the string and return the number of characters at the start of
++ * the string that match the given kind. Disallows searching past the given
++ * maximum number of characters.
++ */
++function pm_strspn_number_kind(buffer, offset, length, kind) {
++    if (length <= 0) return 0;
++
++    let size = 0;
++    const maximum = length;
++
++    while (size < maximum && (pm_number_table[buffer.charCodeAt(offset + size)] & kind)) size++;
++    return size;
++}
++
++/**
++ * Scan through the string and return the number of characters at the start of
++ * the string that match the given kind. Disallows searching past the given
++ * maximum number of characters.
++ *
++ * Additionally, report the location of the last invalid underscore character
++ * found in the string through the out invalid parameter.
++ */
++function pm_strspn_number_kind_underscores(buffer, offset, length, kind) {
++    if (length <= 0) return { size: 0, invalid: null };
++
++    let size = 0;
++    let underscore = false;
++    let invalid = null;
++
++    while (size < length && (pm_number_table[buffer.charCodeAt(offset + size)] & kind)) {
++        if (buffer.charCodeAt(offset + size) === 0x5f /* _ */) {
++            if (underscore) invalid = offset + size;
++            underscore = true;
++        } else {
++            underscore = false;
++        }
++
++        size++;
++    }
++
++    if (size > 0 && buffer.charCodeAt(offset + size - 1) === 0x5f /* _ */) invalid = offset + size - 1;
++    return { size, invalid };
++}
++
++/**
++ * Returns the number of characters at the start of the string that are binary
++ * digits or underscores. Disallows searching past the given maximum number of
++ * characters.
++ *
++ * If multiple underscores are found in a row or if an underscore is
++ * found at the end of the number, then the invalid pointer is set to the index
++ * of the first invalid underscore.
++ */
++export function pm_strspn_binary_number(buffer, offset, length) {
++    return pm_strspn_number_kind_underscores(buffer, offset, length, PRISM_NUMBER_BIT_BINARY_NUMBER);
++}
++
++/**
++ * Returns the number of characters at the start of the string that are octal
++ * digits or underscores. Disallows searching past the given maximum number of
++ * characters.
++ *
++ * If multiple underscores are found in a row or if an underscore is
++ * found at the end of the number, then the invalid pointer is set to the index
++ * of the first invalid underscore.
++ */
++export function pm_strspn_octal_number(buffer, offset, length) {
++    return pm_strspn_number_kind_underscores(buffer, offset, length, PRISM_NUMBER_BIT_OCTAL_NUMBER);
++}
++
++/**
++ * Returns the number of characters at the start of the string that are decimal
++ * digits. Disallows searching past the given maximum number of characters.
++ */
++export function pm_strspn_decimal_digit(buffer, offset, length) {
++    return pm_strspn_number_kind(buffer, offset, length, PRISM_NUMBER_BIT_DECIMAL_DIGIT);
++}
++
++/**
++ * Returns the number of characters at the start of the string that are decimal
++ * digits or underscores. Disallows searching past the given maximum number of
++ * characters.
++ *
++ * If multiple underscores are found in a row or if an underscore is
++ * found at the end of the number, then the invalid pointer is set to the index
++ * of the first invalid underscore
++ */
++export function pm_strspn_decimal_number(buffer, offset, length) {
++    return pm_strspn_number_kind_underscores(buffer, offset, length, PRISM_NUMBER_BIT_DECIMAL_NUMBER);
++}
++
++/**
++ * Returns the number of characters at the start of the string that are
++ * hexadecimal digits. Disallows searching past the given maximum number of
++ * characters.
++ */
++export function pm_strspn_hexadecimal_digit(buffer, offset, length) {
++    return pm_strspn_number_kind(buffer, offset, length, PRISM_NUMBER_BIT_HEXADECIMAL_DIGIT);
++}
++
++/**
++ * Returns the number of characters at the start of the string that are
++ * hexadecimal digits or underscores. Disallows searching past the given maximum
++ * number of characters.
++ *
++ * If multiple underscores are found in a row or if an underscore is
++ * found at the end of the number, then the invalid pointer is set to the index
++ * of the first invalid underscore.
++ */
++export function pm_strspn_hexadecimal_number(buffer, offset, length) {
++    return pm_strspn_number_kind_underscores(buffer, offset, length, PRISM_NUMBER_BIT_HEXADECIMAL_NUMBER);
++}
++
++/**
++ * Returns true if the given character matches the given kind.
++ */
++function pm_char_is_number_kind(b, kind) {
++    return (pm_number_table[b] & kind) !== 0;
++}
++
++/**
++ * Returns true if the given character is a binary digit.
++ */
++export function pm_char_is_binary_digit(b) {
++    return pm_char_is_number_kind(b, PRISM_NUMBER_BIT_BINARY_DIGIT);
++}
++
++/**
++ * Returns true if the given character is an octal digit.
++ */
++export function pm_char_is_octal_digit(b) {
++    return pm_char_is_number_kind(b, PRISM_NUMBER_BIT_OCTAL_DIGIT);
++}
++
++/**
++ * Returns true if the given character is a decimal digit.
++ */
++export function pm_char_is_decimal_digit(b) {
++    return pm_char_is_number_kind(b, PRISM_NUMBER_BIT_DECIMAL_DIGIT);
++}
++
++/**
++ * Returns true if the given character is a hexadecimal digit.
++ */
++export function pm_char_is_hexadecimal_digit(b) {
++    return pm_char_is_number_kind(b, PRISM_NUMBER_BIT_HEXADECIMAL_DIGIT);
++}
+diff --git a/lib/opal/parser/util/pm_constant_pool.mjs b/lib/opal/parser/util/pm_constant_pool.mjs
+new file mode 100644
+index 000000000..b3d876a44
+--- /dev/null
++++ b/lib/opal/parser/util/pm_constant_pool.mjs
+@@ -0,0 +1,68 @@
++// pm_constant_pool.js (uni) - interner over JS string keys.
++//
++// Same id semantics as the C implementation: each distinct key gets one
++// sequential id starting at 1; re-inserting an existing key returns its id.
++// Hashing walks UTF-16 code units instead of bytes.
++
++export const PM_CONSTANT_ID_UNSET = 0;
++
++// A list of constant ids (a pm_constant_id_list_t) is a plain JS array.
++//
++// Deviation: the C implementation hand-rolls a growable `{ size, capacity,
++// ids }` array with capacity-doubling reallocation, because C arrays don't
++// grow themselves. A JS array already grows, so no init/capacity machinery
++// is needed - callers just start from `[]`.
++
++export function pm_constant_id_list_append(list, id) {
++	list.push(id);
++}
++
++export function pm_constant_id_list_includes(list, id) {
++	return list.includes(id);
++}
++
++
++// ---------------------------------------------------------------------------
++// Pool
++// ---------------------------------------------------------------------------
++
++// The C pool is an open-addressing table with a djb2 hash; a Map keyed by the
++// interned string does the same job with exact semantics. Ids remain
++// sequential starting at 1, and the id -> constant table stays indexed by
++// id - 1 for the C API shape.
++export function pm_constant_pool_init(pool, capacity) {
++	pool = pool ?? {};
++	pool.size = 0;
++	pool.constants = []; // indexed by id - 1
++	pool.map = new Map();
++	return pool;
++}
++
++function intern(pool, key) {
++	let id = pool.map.get(key);
++	if (id === undefined) {
++		id = ++pool.size;
++		pool.map.set(key, id);
++		pool.constants.push({ length: key.length, start: key });
++	}
++	return id;
++}
++
++export function pm_constant_pool_insert_shared(pool, buffer, start, end) {
++	return intern(pool, buffer.slice(start, end));
++}
++
++export function pm_constant_pool_insert_owned(pool, bytes, length) {
++	const key = typeof bytes === "string" ? bytes.slice(0, length ?? bytes.length) : String(bytes);
++	return intern(pool, key);
++}
++
++export function pm_constant_pool_insert_constant(pool, text, length) {
++	const key = typeof text === "string" ? text.slice(0, length ?? text.length) : String(text);
++	return intern(pool, key);
++}
++
++export function pm_constant_pool_id_to_constant(pool, id) {
++	return pool.constants[id - 1];
++}
++
+diff --git a/lib/opal/parser/util/pm_integer.mjs b/lib/opal/parser/util/pm_integer.mjs
+new file mode 100644
+index 000000000..cd53b0461
+--- /dev/null
++++ b/lib/opal/parser/util/pm_integer.mjs
+@@ -0,0 +1,126 @@
++import { pm_buffer_append_string } from "./pm_buffer.mjs";
++
++// pm_integer_base_t
++export const PM_INTEGER_BASE_DEFAULT = 0;
++export const PM_INTEGER_BASE_BINARY = 1;
++export const PM_INTEGER_BASE_OCTAL = 2;
++export const PM_INTEGER_BASE_DECIMAL = 3;
++export const PM_INTEGER_BASE_HEXADECIMAL = 4;
++export const PM_INTEGER_BASE_UNKNOWN = 5;
++
++// A pm_integer_t is represented as a plain JS `bigint`.
++//
++// Deviation: the C implementation represents an arbitrary-precision integer
++// as a manually-managed array of 32-bit words (with Karatsuba multiplication,
++// manual long addition/subtraction, and manual base conversion for
++// stringification) because C has no native arbitrary-precision integer type.
++// JS's `bigint` already provides exact, arbitrary-precision arithmetic
++// natively, so none of that machinery is needed here: parsing, comparing,
++// reducing a ratio, and stringifying are all native bigint operations.
++
++// Parse an integer from a string. This assumes that the format of the integer
++// has already been validated, as internal validation checks are not performed
++// here. Returns the parsed value as a bigint (always non-negative: unary `-`
++// is parsed separately and applied afterward by the caller).
++//
++// Adaptation: the C version takes a pointer to a zeroed pm_integer_t
++// out-parameter; here the parsed value is returned directly.
++export function pm_integer_parse(base, buffer, start, end) {
++    // Ignore unary +. Unary - is parsed differently and will not end up here.
++    // Instead, it will modify the parsed integer later.
++    if (buffer.charCodeAt(start) === 43 /* '+' */) start++;
++
++    // Determine the multiplier from the base, and skip past any prefixes.
++    let multiplier = 10;
++    switch (base) {
++        case PM_INTEGER_BASE_DEFAULT:
++            while (buffer.charCodeAt(start) === 48 /* '0' */) start++; // 01 -> 1
++            break;
++        case PM_INTEGER_BASE_BINARY:
++            start += 2; // 0b
++            multiplier = 2;
++            break;
++        case PM_INTEGER_BASE_OCTAL:
++            start++; // 0
++            if (buffer.charCodeAt(start) === 95 /* '_' */ || buffer.charCodeAt(start) === 111 /* 'o' */ || buffer.charCodeAt(start) === 79 /* 'O' */) start++;
++            multiplier = 8;
++            break;
++        case PM_INTEGER_BASE_DECIMAL:
++            if (buffer.charCodeAt(start) === 48 /* '0' */ && (end - start) > 1) start += 2; // 0d
++            break;
++        case PM_INTEGER_BASE_HEXADECIMAL:
++            start += 2; // 0x
++            multiplier = 16;
++            break;
++        case PM_INTEGER_BASE_UNKNOWN:
++            if (buffer.charCodeAt(start) === 48 /* '0' */ && (end - start) > 1) {
++                switch (buffer.charCodeAt(start + 1)) {
++                    case 95 /* '_' */: start += 2; multiplier = 8; break;
++                    case 48: case 49: case 50: case 51: case 52: case 53: case 54: case 55: /* '0'-'7' */ start += 1; multiplier = 8; break;
++                    case 98: case 66: /* 'b' 'B' */ start += 2; multiplier = 2; break;
++                    case 111: case 79: /* 'o' 'O' */ start += 2; multiplier = 8; break;
++                    case 100: case 68: /* 'd' 'D' */ start += 2; break;
++                    case 120: case 88: /* 'x' 'X' */ start += 2; multiplier = 16; break;
++                    default: break;
++                }
++            }
++            break;
++    }
++
++    // It's possible that we've consumed everything at this point if there is an
++    // invalid integer. If this is the case, we'll just return 0.
++    if (start >= end) return 0n;
++
++    // Strip underscores from the remaining digit text and parse the rest with
++    // BigInt, using the radix prefix that matches `multiplier` (always 2, 8,
++    // 10, or 16 per the switch above). BigInt's own parser already accepts
++    // mixed-case hex digits, so no digit-value lookup table is needed.
++    let digits = "";
++    for (let cursor = start; cursor < end; cursor++) {
++        if (buffer.charCodeAt(cursor) !== 95 /* '_' */) digits += buffer[cursor];
++    }
++
++    const prefix = multiplier === 2 ? "0b" : multiplier === 8 ? "0o" : multiplier === 16 ? "0x" : "";
++    return BigInt(prefix + digits);
++}
++
++// Compare two integers. This function returns -1 if the left integer is less
++// than the right integer, 0 if they are equal, and 1 if the left integer is
++// greater than the right integer.
++export function pm_integer_compare(left, right) {
++    if (left < right) return -1;
++    if (left > right) return 1;
++    return 0;
++}
++
++// Reduce a ratio of integers to its simplest form. Returns the reduced
++// [numerator, denominator] pair (bigints are immutable, so the C version's
++// in-place out-parameter mutation becomes a return value here).
++export function pm_integers_reduce(numerator, denominator) {
++    // Mirrors the C original's guard, which only reduces when both values fit
++    // into a single 32-bit word (i.e. this is a no-op for larger integers).
++    // Both inputs are always non-negative here: rational literals never carry
++    // a sign at this point (unary `-` is applied afterward by the caller).
++    if (
++        numerator >= 4294967296n ||
++        denominator >= 4294967296n ||
++        numerator === 0n ||
++        denominator === 1n
++    ) return [numerator, denominator];
++
++    // Find the greatest common divisor of the numerator and denominator.
++    let divisor = numerator;
++    let remainder = denominator;
++
++    while (remainder !== 0n) {
++        [divisor, remainder] = [remainder, divisor % remainder];
++    }
++
++    // Divide the numerator and denominator by the greatest common divisor.
++    return [numerator / divisor, denominator / divisor];
++}
++
++// Convert an integer to a decimal string.
++export function pm_integer_string(buffer, integer) {
++    pm_buffer_append_string(buffer, integer.toString());
++}
+diff --git a/lib/opal/parser/util/pm_newline_list.mjs b/lib/opal/parser/util/pm_newline_list.mjs
+new file mode 100644
+index 000000000..5193bd976
+--- /dev/null
++++ b/lib/opal/parser/util/pm_newline_list.mjs
+@@ -0,0 +1,79 @@
++// A list of byte offsets of newlines in a string.
++// Deviation from C: there is no out-param convention here; pm_newline_list_init
++// allocates the list itself when called without one and always returns the list
++// (the C function returns a bool). The C `const uint8_t *start` pointer into the
++// source is stored as the numeric offset in the `start` field.
++
++// Initialize a new newline list with the given capacity. Returns the list.
++// (UNI-BUILD: allocation cannot fail, so the C bool return is gone.)
++export function pm_newline_list_init(list = {}, start = 0, capacity = 4) {
++    list.offsets = new Array(capacity).fill(0);
++    list.start = start;
++
++    // This is 1 instead of 0 because we want to include the first line of the
++    // file as having offset 0, which is set because of calloc.
++    list.size = 1;
++    list.capacity = capacity;
++
++    return list;
++}
++
++// Clear out the newlines that have been appended to the list.
++export function pm_newline_list_clear(list) {
++    list.size = 1;
++}
++
++// Append a new offset to the newline list. Returns true if the reallocation of
++// the offsets succeeds (if one was necessary), otherwise returns false.
++// `cursor` is the numeric offset of the newline character within the source
++// (in C it is a pointer into the source).
++export function pm_newline_list_append(list, cursor) {
++    // assert(*cursor == '\n');
++    // assert(cursor >= list->start);
++    // (UNI-BUILD: JS arrays grow on demand; C's realloc-and-copy is gone.)
++    list.offsets[list.size++] = cursor - list.start + 1;
++
++    return true;
++}
++
++// Returns the line of the given offset. If the offset is not in the list, the
++// line of the closest offset less than the given offset is returned.
++//
++// Deviation: shares its binary search with pm_newline_list_line_column below
++// (they were previously two copies of the same search differing only in
++// return shape) - the column half of the computation is harmless to do here
++// too, since it's a pure, already-bounds-safe expression with no side effects.
++export function pm_newline_list_line(list, cursor, start_line) {
++    return pm_newline_list_line_column(list, cursor, start_line).line;
++}
++
++// Returns the line and column of the given offset. If the offset is not in the
++// list, the line and column of the closest offset less than the given offset
++// are returned.
++export function pm_newline_list_line_column(list, cursor, start_line) {
++    // assert(cursor >= list->start);
++    const offset = cursor - list.start;
++
++    let left = 0;
++    let right = list.size - 1;
++
++    while (left <= right) {
++        const mid = left + Math.floor((right - left) / 2);
++
++        if (list.offsets[mid] === offset) {
++            return { line: mid + start_line, column: 0 };
++        }
++
++        if (list.offsets[mid] < offset) {
++            left = mid + 1;
++        } else {
++            right = mid - 1;
++        }
++    }
++
++    return {
++        line: left + start_line - 1,
++        column: offset - list.offsets[left - 1]
++    };
++}
++

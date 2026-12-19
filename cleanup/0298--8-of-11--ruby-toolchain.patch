@@ -1,0 +1,3776 @@
+# opal-integration cleanup/ruby-toolchain - part 8 of 11
+# apply with: git apply --index <patch>
+
+diff --git a/lib/opal/cli_runners/source-map-support.js b/lib/opal/cli_runners/source-map-support.js
+deleted file mode 100644
+index 14a6ddad2..000000000
+--- a/lib/opal/cli_runners/source-map-support.js
++++ /dev/null
+@@ -1,687 +0,0 @@
+-// IMPORTANT NOTICE:
+-// Remember to update the browser version whenever this file is changed,
+-// to do so, `run bin/build-browser-source-map-support`
+-
+-// The following is taken and adapted from the work of Evan Wallace
+-// https://github.com/evanw/node-source-map-support v0.5.19
+-
+-// The MIT License (MIT)
+-//
+-// Copyright (c) 2014 Evan Wallace
+-//
+-// Permission is hereby granted, free of charge, to any person obtaining a copy
+-// of this software and associated documentation files (the "Software"), to deal
+-// in the Software without restriction, including without limitation the rights
+-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+-// copies of the Software, and to permit persons to whom the Software is
+-// furnished to do so, subject to the following conditions:
+-//
+-// The above copyright notice and this permission notice shall be included in all
+-// copies or substantial portions of the Software.
+-//
+-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+-// SOFTWARE.
+-
+-var SourceMapConsumer = require('source-map').SourceMapConsumer;
+-var path = require('path');
+-
+-var fs;
+-try {
+-  fs = require('fs');
+-  if (!fs.existsSync || !fs.readFileSync) {
+-    // fs doesn't have all methods we need
+-    fs = null;
+-  }
+-} catch (err) {
+-  /* nop */
+-}
+-
+-var bufferFrom = require('buffer-from');
+-
+-/**
+- * Requires a module which is protected against bundler minification.
+- *
+- * @param {NodeModule} mod
+- * @param {string} request
+- */
+-function dynamicRequire(mod, request) {
+-  return mod.require(request);
+-}  
+-
+-// Only install once if called multiple times
+-var errorFormatterInstalled = false;
+-var uncaughtShimInstalled = false;
+-
+-// If true, the caches are reset before a stack trace formatting operation
+-var emptyCacheBetweenOperations = false;
+-
+-// Supports {browser, node, auto}
+-var environment = "auto";
+-
+-// Maps a file path to a string containing the file contents
+-var fileContentsCache = {};
+-
+-// Maps a file path to a source map for that file
+-var sourceMapCache = {};
+-
+-// Regex for detecting source maps
+-var reSourceMap = /^data:application\/json[^,]+base64,/;
+-
+-// Priority list of retrieve handlers
+-var retrieveFileHandlers = [];
+-var retrieveMapHandlers = [];
+-
+-function isInBrowser() {
+-  if (environment === "browser")
+-    return true;
+-  if (environment === "node")
+-    return false;
+-  return ((typeof window !== 'undefined') && (typeof XMLHttpRequest === 'function') && !(window.require && window.module && window.process && window.process.type === "renderer"));
+-}
+-
+-function hasGlobalProcessEventEmitter() {
+-  return ((typeof process === 'object') && (process !== null) && (typeof process.on === 'function'));
+-}
+-
+-function handlerExec(list) {
+-  return function(arg) {
+-    for (var i = 0; i < list.length; i++) {
+-      var ret = list[i](arg);
+-      if (ret) {
+-        return ret;
+-      }
+-    }
+-    return null;
+-  };
+-}
+-
+-var retrieveFile = handlerExec(retrieveFileHandlers);
+-
+-retrieveFileHandlers.push(function(path) {
+-  // Trim the path to make sure there is no extra whitespace.
+-  path = path.trim();
+-  if (/^file:/.test(path)) {
+-    // existsSync/readFileSync can't handle file protocol, but once stripped, it works
+-    path = path.replace(/file:\/\/\/(\w:)?/, function(protocol, drive) {
+-      return drive ?
+-        '' : // file:///C:/dir/file -> C:/dir/file
+-        '/'; // file:///root-dir/file -> /root-dir/file
+-    });
+-  }
+-  if (path in fileContentsCache) {
+-    return fileContentsCache[path];
+-  }
+-
+-  var contents = '';
+-  try {
+-    if (!fs) {
+-      // Use SJAX if we are in the browser
+-      var xhr = new XMLHttpRequest();
+-      xhr.open('GET', path, /** async */ false);
+-      xhr.send(null);
+-      if (xhr.readyState === 4 && xhr.status === 200) {
+-        contents = xhr.responseText;
+-      }
+-    } else if (fs.existsSync(path)) {
+-      // Otherwise, use the filesystem
+-      contents = fs.readFileSync(path, 'utf8');
+-    }
+-  } catch (er) {
+-    /* ignore any errors */
+-  }
+-
+-  return fileContentsCache[path] = contents;
+-});
+-
+-// Support URLs relative to a directory, but be careful about a protocol prefix
+-// in case we are in the browser (i.e. directories may start with "http://" or "file:///")
+-function supportRelativeURL(file, url) {
+-  // Force file to null otherwise it will relativize locations to the current file
+-  file = null
+-
+-  if (!file) return url;
+-  var dir = path.dirname(file);
+-  var match = /^\w+:\/\/[^\/]*/.exec(dir);
+-  var protocol = match ? match[0] : '';
+-  var startPath = dir.slice(protocol.length);
+-  if (protocol && /^\/\w\:/.test(startPath)) {
+-    // handle file:///C:/ paths
+-    protocol += '/';
+-    return protocol + path.resolve(dir.slice(protocol.length), url).replace(/\\/g, '/');
+-  }
+-  return protocol + path.resolve(dir.slice(protocol.length), url);
+-}
+-
+-function retrieveSourceMapURL(source) {
+-  var fileData;
+-
+-  if (isInBrowser()) {
+-     try {
+-       var xhr = new XMLHttpRequest();
+-       xhr.open('GET', source, false);
+-       xhr.send(null);
+-       fileData = xhr.readyState === 4 ? xhr.responseText : null;
+-
+-       // Support providing a sourceMappingURL via the SourceMap header
+-       var sourceMapHeader = xhr.getResponseHeader("SourceMap") ||
+-                             xhr.getResponseHeader("X-SourceMap");
+-       if (sourceMapHeader) {
+-         return sourceMapHeader;
+-       }
+-     } catch (e) {
+-     }
+-  }
+-
+-  // Get the URL of the source map
+-  fileData = retrieveFile(source);
+-  var re = /(?:\/\/[@#][\s]*sourceMappingURL=([^\s'"]+)[\s]*$)|(?:\/\*[@#][\s]*sourceMappingURL=([^\s*'"]+)[\s]*(?:\*\/)[\s]*$)/mg;
+-  // Keep executing the search to find the *last* sourceMappingURL to avoid
+-  // picking up sourceMappingURLs from comments, strings, etc.
+-  var lastMatch, match;
+-  while (match = re.exec(fileData)) lastMatch = match;
+-  if (!lastMatch) return null;
+-  return lastMatch[1];
+-};
+-
+-// Can be overridden by the retrieveSourceMap option to install. Takes a
+-// generated source filename; returns a {map, optional url} object, or null if
+-// there is no source map.  The map field may be either a string or the parsed
+-// JSON object (ie, it must be a valid argument to the SourceMapConsumer
+-// constructor).
+-var retrieveSourceMap = handlerExec(retrieveMapHandlers);
+-retrieveMapHandlers.push(function(source) {
+-  var sourceMappingURL = retrieveSourceMapURL(source);
+-  if (!sourceMappingURL) return null;
+-
+-  // Read the contents of the source map
+-  var sourceMapData;
+-  if (reSourceMap.test(sourceMappingURL)) {
+-    // Support source map URL as a data url
+-    var rawData = sourceMappingURL.slice(sourceMappingURL.indexOf(',') + 1);
+-    sourceMapData = bufferFrom(rawData, "base64").toString();
+-    sourceMappingURL = source;
+-  } else {
+-    // Support source map URLs relative to the source URL
+-    sourceMappingURL = supportRelativeURL(source, sourceMappingURL);
+-    sourceMapData = retrieveFile(sourceMappingURL);
+-  }
+-
+-  if (!sourceMapData) {
+-    return null;
+-  }
+-
+-  return {
+-    url: sourceMappingURL,
+-    map: sourceMapData
+-  };
+-});
+-
+-function mapSourcePosition(position) {
+-  var sourceMap = sourceMapCache[position.source];
+-  if (!sourceMap) {
+-    // Call the (overrideable) retrieveSourceMap function to get the source map.
+-    var urlAndMap = retrieveSourceMap(position.source);
+-    if (urlAndMap) {
+-      sourceMap = sourceMapCache[position.source] = {
+-        url: urlAndMap.url,
+-        map: new SourceMapConsumer(urlAndMap.map)
+-      };
+-
+-      // Load all sources stored inline with the source map into the file cache
+-      // to pretend like they are already loaded. They may not exist on disk.
+-      if (sourceMap.map.sourcesContent) {
+-        sourceMap.map.sources.forEach(function(source, i) {
+-          var contents = sourceMap.map.sourcesContent[i];
+-          if (contents) {
+-            var url = supportRelativeURL(sourceMap.url, source);
+-            fileContentsCache[url] = contents;
+-          }
+-        });
+-      }
+-    } else {
+-      sourceMap = sourceMapCache[position.source] = {
+-        url: null,
+-        map: null
+-      };
+-    }
+-  }
+-
+-  // Resolve the source URL relative to the URL of the source map
+-  if (sourceMap && sourceMap.map && typeof sourceMap.map.originalPositionFor === 'function') {
+-    var originalPosition = sourceMap.map.originalPositionFor(position);
+-
+-    // Only return the original position if a matching line was found. If no
+-    // matching line is found then we return position instead, which will cause
+-    // the stack trace to print the path and line for the compiled file. It is
+-    // better to give a precise location in the compiled file than a vague
+-    // location in the original file.
+-    if (originalPosition.source !== null) {
+-      originalPosition.source = supportRelativeURL(
+-        sourceMap.url, originalPosition.source);
+-      return originalPosition;
+-    }
+-  }
+-
+-  return position;
+-}
+-
+-// Parses code generated by FormatEvalOrigin(), a function inside V8:
+-// https://code.google.com/p/v8/source/browse/trunk/src/messages.js
+-function mapEvalOrigin(origin) {
+-  // Most eval() calls are in this format
+-  var match = /^eval from ([^(]+) \((.+):(\d+):(\d+)\)$/.exec(origin);
+-  if (match) {
+-    var position = mapSourcePosition({
+-      source: match[2],
+-      line: +match[3],
+-      column: match[4] - 1
+-    });
+-    return 'eval from ' + match[1] + ' (' + position.source + ':' +
+-      position.line + ':' + (position.column + 1) + ')';
+-  }
+-
+-  // Parse nested eval() calls using recursion
+-  match = /^eval from ([^(]+) \((.+)\)$/.exec(origin);
+-  if (match) {
+-    return 'eval from ' + match[1] + ' (' + mapEvalOrigin(match[2]) + ')';
+-  }
+-
+-  // Make sure we still return useful information if we didn't find anything
+-  return origin;
+-}
+-
+-// This is copied almost verbatim from the V8 source code at
+-// https://code.google.com/p/v8/source/browse/trunk/src/messages.js. The
+-// implementation of wrapCallSite() used to just forward to the actual source
+-// code of CallSite.prototype.toString but unfortunately a new release of V8
+-// did something to the prototype chain and broke the shim. The only fix I
+-// could find was copy/paste.
+-function CallSiteToString() {
+-  var fileName;
+-  var fileLocation = "";
+-  if (this.isNative()) {
+-    fileLocation = "native";
+-  } else {
+-    fileName = this.getScriptNameOrSourceURL();
+-    if (!fileName && this.isEval()) {
+-      fileLocation = this.getEvalOrigin();
+-      fileLocation += ", ";  // Expecting source position to follow.
+-    }
+-
+-    if (fileName) {
+-      fileLocation += fileName;
+-    } else {
+-      // Source code does not originate from a file and is not native, but we
+-      // can still get the source position inside the source string, e.g. in
+-      // an eval string.
+-      fileLocation += "<anonymous>";
+-    }
+-
+-    if (fileLocation.startsWith("corelib/") || fileLocation.startsWith("runtime/")) {
+-      fileLocation = "<internal:" + fileLocation + ">";
+-    } else if (fileLocation.endsWith(".js")) {
+-      fileLocation = "<js:" + fileLocation + ">";
+-    }
+-
+-    var lineNumber = this.getLineNumber();
+-    if (lineNumber != null) {
+-      fileLocation += ":" + lineNumber;
+-      var columnNumber = this.getColumnNumber();
+-      if (columnNumber) {
+-        fileLocation += ":" + columnNumber;
+-      }
+-    }
+-  }
+-
+-  var line = "";
+-  var functionName = this.getFunctionName();
+-  var addSuffix = true;
+-  var isConstructor = this.isConstructor();
+-  var isMethodCall = !(this.isToplevel() || isConstructor);
+-  if (isMethodCall) {
+-    var typeName = this.getTypeName();
+-    // Fixes shim to be backward compatable with Node v0 to v4
+-    if (typeName === "[object Object]") {
+-      typeName = "null";
+-    }
+-    var methodName = this.getMethodName();
+-    if (functionName) {
+-      if (functionName.startsWith("$$")) {
+-        functionName = functionName.slice(2);
+-      } else if (functionName.startsWith("$")) {
+-        functionName = functionName.slice(1);
+-      }
+-      if (typeName && functionName.indexOf(typeName) != 0) {
+-        line += typeName + ".";
+-      }
+-      line += functionName;
+-      if (methodName && functionName.indexOf("." + methodName) != functionName.length - methodName.length - 1) {
+-        line += " [as " + methodName + "]";
+-      }
+-    } else {
+-      line += typeName + "." + (methodName || "<anonymous>");
+-    }
+-  } else if (isConstructor) {
+-    line += "new " + (functionName || "<anonymous>");
+-  } else if (functionName) {
+-    line += functionName;
+-  } else {
+-    line += fileLocation;
+-    addSuffix = false;
+-  }
+-  if (addSuffix) {
+-    line += " (" + fileLocation + ")";
+-  }
+-  line = fileLocation + ":in `" + (functionName || methodName) + "'"
+-  return line;
+-}
+-
+-function cloneCallSite(frame) {
+-  var object = {};
+-  Object.getOwnPropertyNames(Object.getPrototypeOf(frame)).forEach(function(name) {
+-    object[name] = /^(?:is|get)/.test(name) ? function() { return frame[name].call(frame); } : frame[name];
+-  });
+-  object.toString = CallSiteToString;
+-  return object;
+-}
+-
+-function wrapCallSite(frame, state) {
+-  // provides interface backward compatibility
+-  if (state === undefined) {
+-    state = { nextPosition: null, curPosition: null }
+-  }
+-  if(frame.isNative()) {
+-    state.curPosition = null;
+-    return frame;
+-  }
+-
+-  // Most call sites will return the source file from getFileName(), but code
+-  // passed to eval() ending in "//# sourceURL=..." will return the source file
+-  // from getScriptNameOrSourceURL() instead
+-  var source = frame.getFileName() || frame.getScriptNameOrSourceURL();
+-  if (source) {
+-    var line = frame.getLineNumber();
+-    var column = frame.getColumnNumber() - 1;
+-
+-    // Fix position in Node where some (internal) code is prepended.
+-    // See https://github.com/evanw/node-source-map-support/issues/36
+-    // Header removed in node at ^10.16 || >=11.11.0
+-    // v11 is not an LTS candidate, we can just test the one version with it.
+-    // Test node versions for: 10.16-19, 10.20+, 12-19, 20-99, 100+, or 11.11
+-    var noHeader = /^v(10\.1[6-9]|10\.[2-9][0-9]|10\.[0-9]{3,}|1[2-9]\d*|[2-9]\d|\d{3,}|11\.11)/;
+-    var headerLength = noHeader.test(process.version) ? 0 : 62;
+-    if (line === 1 && column > headerLength && !isInBrowser() && !frame.isEval()) {
+-      column -= headerLength;
+-    }
+-
+-    var position = mapSourcePosition({
+-      source: source,
+-      line: line,
+-      column: column
+-    });
+-    state.curPosition = position;
+-    frame = cloneCallSite(frame);
+-    var originalFunctionName = frame.getFunctionName;
+-    frame.getFunctionName = function() {
+-      if (state.nextPosition == null) {
+-        return originalFunctionName();
+-      }
+-      return state.nextPosition.name || originalFunctionName();
+-    };
+-    frame.getFileName = function() { return position.source; };
+-    frame.getLineNumber = function() { return position.line; };
+-    frame.getColumnNumber = function() { return position.column + 1; };
+-    frame.getScriptNameOrSourceURL = function() { return position.source; };
+-    return frame;
+-  }
+-
+-  // Code called using eval() needs special handling
+-  var origin = frame.isEval() && frame.getEvalOrigin();
+-  if (origin) {
+-    origin = mapEvalOrigin(origin);
+-    frame = cloneCallSite(frame);
+-    frame.getEvalOrigin = function() { return origin; };
+-    return frame;
+-  }
+-
+-  // If we get here then we were unable to change the source position
+-  return frame;
+-}
+-
+-// This function is part of the V8 stack trace API, for more info see:
+-// https://v8.dev/docs/stack-trace-api
+-function prepareStackTrace(error, stack) {
+-  if (emptyCacheBetweenOperations) {
+-    fileContentsCache = {};
+-    sourceMapCache = {};
+-  }
+-
+-  var name = error.name || 'Error';
+-  var message = error.message || '';
+-  var errorString = name + ": " + message;
+-
+-  var state = { nextPosition: null, curPosition: null };
+-  var processedStack = [];
+-  for (var i = stack.length - 1; i >= 0; i--) {
+-    processedStack.push('\n  from ' + wrapCallSite(stack[i], state));
+-    state.nextPosition = state.curPosition;
+-  }
+-  state.curPosition = state.nextPosition = null;
+-  return errorString + processedStack.reverse().join('');
+-}
+-
+-// Generate position and snippet of original source with pointer
+-function getErrorSource(error) {
+-  var match = /\n  from [^(]+ \((.*):(\d+):(\d+)\)/.exec(error.stack);
+-  if (match) {
+-    var source = match[1];
+-    var line = +match[2];
+-    var column = +match[3];
+-
+-    // Support the inline sourceContents inside the source map
+-    var contents = fileContentsCache[source];
+-
+-    // Support files on disk
+-    if (!contents && fs && fs.existsSync(source)) {
+-      try {
+-        contents = fs.readFileSync(source, 'utf8');
+-      } catch (er) {
+-        contents = '';
+-      }
+-    }
+-
+-    // Format the line from the original source code like node does
+-    if (contents) {
+-      var code = contents.split(/(?:\r\n|\r|\n)/)[line - 1];
+-      if (code) {
+-        return source + ':' + line + '\n' + code + '\n' +
+-          new Array(column).join(' ') + '^';
+-      }
+-    }
+-  }
+-  return null;
+-}
+-
+-function printErrorAndExit (error) {
+-  var source = getErrorSource(error);
+-
+-  // Ensure error is printed synchronously and not truncated
+-  if (process.stderr._handle && process.stderr._handle.setBlocking) {
+-    process.stderr._handle.setBlocking(true);
+-  }
+-
+-  if (typeof error.$full_message === 'function') {
+-    var full_message = error.$full_message();
+-    while (full_message[full_message.length - 1] == "\n") {
+-      full_message = full_message.slice(0, full_message.length - 1);
+-    }
+-    console.error(full_message);
+-  }
+-  else {
+-    if (source) {
+-      console.error();
+-      console.error(source);
+-    }
+-
+-    console.error(error.stack);
+-  }
+-  process.exit(1);
+-}
+-
+-function shimEmitUncaughtException () {
+-  var origEmit = process.emit;
+-
+-  process.emit = function (type) {
+-    if (type === 'uncaughtException') {
+-      var hasStack = (arguments[1] && arguments[1].stack);
+-      var hasListeners = (this.listeners(type).length > 0);
+-
+-      if (hasStack && !hasListeners) {
+-        return printErrorAndExit(arguments[1]);
+-      }
+-    }
+-
+-    return origEmit.apply(this, arguments);
+-  };
+-}
+-
+-var originalRetrieveFileHandlers = retrieveFileHandlers.slice(0);
+-var originalRetrieveMapHandlers = retrieveMapHandlers.slice(0);
+-
+-exports.wrapCallSite = wrapCallSite;
+-exports.getErrorSource = getErrorSource;
+-exports.mapSourcePosition = mapSourcePosition;
+-exports.retrieveSourceMap = retrieveSourceMap;
+-
+-exports.install = function(options) {
+-  options = options || {};
+-
+-  if (options.environment) {
+-    environment = options.environment;
+-    if (["node", "browser", "auto"].indexOf(environment) === -1) {
+-      throw new Error("environment " + environment + " was unknown. Available options are {auto, browser, node}")
+-    }
+-  }
+-
+-  // Allow sources to be found by methods other than reading the files
+-  // directly from disk.
+-  if (options.retrieveFile) {
+-    if (options.overrideRetrieveFile) {
+-      retrieveFileHandlers.length = 0;
+-    }
+-
+-    retrieveFileHandlers.unshift(options.retrieveFile);
+-  }
+-
+-  // Allow source maps to be found by methods other than reading the files
+-  // directly from disk.
+-  if (options.retrieveSourceMap) {
+-    if (options.overrideRetrieveSourceMap) {
+-      retrieveMapHandlers.length = 0;
+-    }
+-
+-    retrieveMapHandlers.unshift(options.retrieveSourceMap);
+-  }
+-
+-  // Support runtime transpilers that include inline source maps
+-  if (options.hookRequire && !isInBrowser()) {
+-    // Use dynamicRequire to avoid including in browser bundles
+-    var Module = dynamicRequire(module, 'module');
+-    var $compile = Module.prototype._compile;
+-
+-    if (!$compile.__sourceMapSupport) {
+-      Module.prototype._compile = function(content, filename) {
+-        fileContentsCache[filename] = content;
+-        sourceMapCache[filename] = undefined;
+-        return $compile.call(this, content, filename);
+-      };
+-
+-      Module.prototype._compile.__sourceMapSupport = true;
+-    }
+-  }
+-
+-  // Configure options
+-  if (!emptyCacheBetweenOperations) {
+-    emptyCacheBetweenOperations = 'emptyCacheBetweenOperations' in options ?
+-      options.emptyCacheBetweenOperations : false;
+-  }
+-
+-  // Install the error reformatter
+-  if (!errorFormatterInstalled) {
+-    errorFormatterInstalled = true;
+-    Error.prepareStackTrace = prepareStackTrace;
+-  }
+-
+-  if (!uncaughtShimInstalled) {
+-    var installHandler = 'handleUncaughtExceptions' in options ?
+-      options.handleUncaughtExceptions : true;
+-
+-    // Do not override 'uncaughtException' with our own handler in Node.js
+-    // Worker threads. Workers pass the error to the main thread as an event,
+-    // rather than printing something to stderr and exiting.
+-    try {
+-      // We need to use `dynamicRequire` because `require` on it's own will be optimized by WebPack/Browserify.
+-      var worker_threads = dynamicRequire(module, 'worker_threads');
+-      if (worker_threads.isMainThread === false) {
+-        installHandler = false;
+-      }
+-    } catch(e) {}      
+-
+-    // Provide the option to not install the uncaught exception handler. This is
+-    // to support other uncaught exception handlers (in test frameworks, for
+-    // example). If this handler is not installed and there are no other uncaught
+-    // exception handlers, uncaught exceptions will be caught by node's built-in
+-    // exception handler and the process will still be terminated. However, the
+-    // generated JavaScript code will be shown above the stack trace instead of
+-    // the original source code.
+-    if (installHandler && hasGlobalProcessEventEmitter()) {
+-      uncaughtShimInstalled = true;
+-      shimEmitUncaughtException();
+-    }
+-  }
+-};
+-
+-exports.resetRetrieveHandlers = function() {
+-  retrieveFileHandlers.length = 0;
+-  retrieveMapHandlers.length = 0;
+-
+-  retrieveFileHandlers = originalRetrieveFileHandlers.slice(0);
+-  retrieveMapHandlers = originalRetrieveMapHandlers.slice(0);
+-
+-  retrieveSourceMap = handlerExec(retrieveMapHandlers);
+-  retrieveFile = handlerExec(retrieveFileHandlers);
+-}
+-
+-// Autoinstall.
+-exports.install();
+-
+-// Regenerate the browser version with:
+-// browserify lib/opal/cli_runners/source-map-support.js -s sourceMapSupport | uglifyjs -c > lib/opal/cli_runners/source-map-support-browser.js
+-
+-// = Stacktrace Examples:
+-//
+-// == Traditional Ruby stacktrace:
+-//
+-// /Users/elia/Code/opal/lib/opal/cli_runners/system_runner.rb:43:in `call': unhandled exception
+-//   from /Users/elia/Code/opal/lib/opal/cli_runners/nodejs.rb:14:in `call'
+-//   from /Users/elia/Code/opal/lib/opal/cli_runners.rb:50:in `block in register_runner'
+-//   from /Users/elia/Code/opal/lib/opal/cli.rb:62:in `run'
+-//   from /Users/elia/Code/opal/exe/opal:24:in `<top (required)>'
+-//   from bin/opal:4:in `load'
+-//   from bin/opal:4:in `<main>'
+-//
+-// == Traceback style:
+-//
+-// Traceback (most recent call last):
+-//   6: from bin/opal:4:in `<main>'
+-//   5: from bin/opal:4:in `load'
+-//   4: from /Users/elia/Code/opal/exe/opal:24:in `<top (required)>'
+-//   3: from /Users/elia/Code/opal/lib/opal/cli.rb:62:in `run'
+-//   2: from /Users/elia/Code/opal/lib/opal/cli_runners.rb:50:in `block in register_runner'
+-//   1: from /Users/elia/Code/opal/lib/opal/cli_runners/nodejs.rb:14:in `call'
+-// /Users/elia/Code/opal/lib/opal/cli_runners/system_runner.rb:43:in `call': unhandled exception
+diff --git a/lib/opal/cli_runners/system_runner.rb b/lib/opal/cli_runners/system_runner.rb
+deleted file mode 100644
+index 670d196a3..000000000
+--- a/lib/opal/cli_runners/system_runner.rb
++++ /dev/null
+@@ -1,69 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'tempfile'
+-require 'tmpdir'
+-require 'fileutils'
+-
+-module Opal
+-  VirtualFileObject = Struct.new(:path, keyword_init: true)
+-
+-  # Generic runner that will resort to calling an external program.
+-  #
+-  # @option :options [Hash,nil] :env a hash of options to be used as env in the
+-  #   call to system.
+-  # @option :options [true,false] :debug enabling debug mode will write the
+-  #   compiled JavaScript file in the current working directory.
+-  # @yield tempfile [File] Gives a file to the block, its #path can be used to
+-  #   construct the command
+-  # @yieldreturn command [Array<String>] the command to be used in the system call
+-  SystemRunner = ->(data, &block) do
+-    options  = data[:options] || {}
+-    builder  = data.fetch(:builder).call
+-    output   = data.fetch(:output)
+-
+-    env      = options.fetch(:env, {})
+-    debug    = options.fetch(:debug, false) || RUBY_ENGINE == 'opal'
+-
+-    ext = builder.output_extension
+-
+-    if options[:directory]
+-      tempdir = Dir.mktmpdir('opal-system-runner-')
+-      builder.compile_to_directory(tempdir, with_source_map: !options[:no_source_map])
+-      cmd = block.call(
+-        VirtualFileObject.new(path: File.join(tempdir, "index.#{ext}"))
+-      )
+-    else
+-      # Temporary issue with UTF-8, Base64, source maps and opalopal
+-      code = builder.compiled_source(
+-        with_source_map: !(options[:no_source_map] || RUBY_ENGINE == 'opal')
+-      )
+-
+-      tempfile =
+-        if debug
+-          File.new("opal-system-runner.#{ext}", 'wb')
+-        else
+-          Tempfile.new(['opal-system-runner', ".#{ext}"], mode: File::BINARY)
+-        end
+-
+-      tempfile.write code
+-      cmd = block.call tempfile
+-    end
+-
+-    if RUBY_PLATFORM == 'opal'
+-      # Opal doesn't support neither `out:` nor `IO.try_convert` nor `open3`
+-      system(env, *cmd)
+-      $?.exitstatus
+-    elsif IO.try_convert(output)
+-      system(env, *cmd, out: output)
+-      $?.exitstatus
+-    else
+-      require 'open3'
+-      captured_output, status = Open3.capture2(env, *cmd)
+-      output.write captured_output
+-      status.exitstatus
+-    end
+-  ensure
+-    tempfile.close if tempfile
+-    FileUtils.remove_entry(tempdir) if tempdir && !debug
+-  end
+-end
+diff --git a/lib/opal/compiler.rb b/lib/opal/compiler.rb
+deleted file mode 100644
+index 8ba69efee..000000000
+--- a/lib/opal/compiler.rb
++++ /dev/null
+@@ -1,702 +0,0 @@
+-# frozen_string_literal: true
+-
+-if RUBY_ENGINE == 'opal'
+-  require 'corelib/string/unpack'
+-end
+-require 'set'
+-require 'opal/parser'
+-require 'opal/fragment'
+-require 'opal/nodes'
+-require 'opal/eof_content'
+-require 'opal/errors'
+-require 'opal/magic_comments'
+-require 'opal/nodes/closure'
+-require 'opal/source_map'
+-
+-module Opal
+-  # Compile a string of ruby code into javascript.
+-  #
+-  # @example
+-  #
+-  #     Opal.compile "ruby_code"
+-  #     # => "string of javascript code"
+-  #
+-  # @see Opal::Compiler.new for compiler options
+-  #
+-  # @param source [String] ruby source
+-  # @param options [Hash] compiler options
+-  # @return [String] javascript code
+-  #
+-  def self.compile(source, options = {})
+-    Compiler.new(source, options).compile
+-  end
+-
+-  singleton_class.alias_method :opal_compile, :compile
+-
+-  # {Opal::Compiler} is the main class used to compile ruby to javascript code.
+-  # This class uses {Opal::Parser} to gather the sexp syntax tree for the ruby
+-  # code, and then uses {Opal::Node} to step through the sexp to generate valid
+-  # javascript.
+-  #
+-  # @example
+-  #   Opal::Compiler.new("ruby code").compile
+-  #   # => "javascript code"
+-  #
+-  # @example Accessing result
+-  #   compiler = Opal::Compiler.new("ruby_code")
+-  #   compiler.compile
+-  #   compiler.result # => "javascript code"
+-  #
+-  # @example Source Maps
+-  #   compiler = Opal::Compiler.new("")
+-  #   compiler.compile
+-  #   compiler.source_map # => #<SourceMap:>
+-  #
+-  class Compiler
+-    include Nodes::Closure::CompilerSupport
+-
+-    # Generated code gets indented with two spaces on each scope
+-    INDENT = '  '
+-
+-    # All compare method nodes - used to optimize performance of
+-    # math comparisons
+-    COMPARE = %w[< > <= >=].freeze
+-
+-    def self.module_name(path)
+-      path = File.join(File.dirname(path), File.basename(path).split('.').first)
+-      Pathname(path).cleanpath.to_s
+-    end
+-
+-    # Defines a compiler option.
+-    # @option as: [Symbol] uses a different method name, e.g. with a question mark for booleans
+-    # @option default: [Object] the default value for the option
+-    # @option magic_comment: [Bool] allows magic-comments to override the option value
+-    def self.compiler_option(name, config = {})
+-      method_name = config.fetch(:as, name)
+-      define_method(method_name) { option_value(name, config) }
+-    end
+-
+-    # Fetches and memoizes the value for an option.
+-    def option_value(name, config)
+-      return @option_values[name] if @option_values.key? name
+-
+-      default_value = config[:default]
+-      valid_values  = config[:valid_values]
+-      magic_comment = config[:magic_comment]
+-
+-      value = @options.fetch(name, default_value)
+-
+-      if magic_comment && @magic_comments.key?(name)
+-        value = @magic_comments.fetch(name)
+-      end
+-
+-      if valid_values && !valid_values.include?(value)
+-        raise(
+-          ArgumentError,
+-          "invalid value #{value.inspect} for option #{name.inspect} " \
+-          "(valid values: #{valid_values.inspect})"
+-        )
+-      end
+-
+-      @option_values[name] = value
+-    end
+-
+-    # @!method file
+-    #
+-    # The filename to use for compiling this code. Used for __FILE__ directives
+-    # as well as finding relative require()
+-    #
+-    # @return [String]
+-    compiler_option :file, default: '(file)'
+-
+-    # @!method method_missing?
+-    #
+-    # adds method stubs for all used methods in file
+-    #
+-    # @return [Boolean]
+-    compiler_option :method_missing, default: true, as: :method_missing?
+-
+-    # @!method arity_check?
+-    #
+-    # adds an arity check to every method definition
+-    #
+-    # @return [Boolean]
+-    compiler_option :arity_check, default: false, as: :arity_check?
+-
+-    # @deprecated
+-    # @!method freezing?
+-    #
+-    # stubs out #freeze and #frozen?
+-    #
+-    # @return [Boolean]
+-    compiler_option :freezing, default: true, as: :freezing?
+-
+-    # @!method irb?
+-    #
+-    # compile top level local vars with support for irb style vars
+-    compiler_option :irb, default: false, as: :irb?
+-
+-    # @!method dynamic_require_severity
+-    #
+-    # how to handle dynamic requires (:error, :warning, :ignore)
+-    compiler_option :dynamic_require_severity, default: :ignore, valid_values: %i[error warning ignore]
+-
+-    # @!method requirable?
+-    #
+-    # Prepare the code for future requires
+-    compiler_option :requirable, default: false, as: :requirable?
+-
+-    # @!method load?
+-    #
+-    # Instantly load a requirable module
+-    compiler_option :load, default: false, as: :load?
+-
+-    # @!method esm?
+-    #
+-    # Encourage ESM semantics, eg. exporting run result
+-    compiler_option :esm, default: false, as: :esm?
+-
+-    # @!method no_export?
+-    #
+-    # Don't export this compile, even if ESM mode is enabled. We use
+-    # this internally in CLI, so that even if ESM output is desired,
+-    # we would only have one default export.
+-    compiler_option :no_export, default: false, as: :no_export?
+-
+-    # @!method inline_operators?
+-    #
+-    # are operators compiled inline
+-    compiler_option :inline_operators, default: true, as: :inline_operators?
+-
+-    compiler_option :eval, default: false, as: :eval?
+-
+-    # @!method enable_source_location?
+-    #
+-    # Adds source_location for every method definition
+-    compiler_option :enable_source_location, default: false, as: :enable_source_location?
+-
+-    # @!method enable_file_source_embed?
+-    #
+-    # Embeds source code along compiled files
+-    compiler_option :enable_file_source_embed, default: false, as: :enable_file_source_embed?
+-
+-    # @!method use_strict?
+-    #
+-    # Enables JavaScript's strict mode (i.e., adds 'use strict'; statement)
+-    compiler_option :use_strict, default: false, as: :use_strict?, magic_comment: true
+-
+-    # @!method directory?
+-    #
+-    # Builds a JavaScript file that is aimed to reside as part of a directory
+-    # for an import map build or something similar.
+-    compiler_option :directory, default: false, as: :directory?
+-
+-    # @!method parse_comments?
+-    #
+-    # Adds comments for every method definition
+-    compiler_option :parse_comments, default: false, as: :parse_comments?
+-
+-    # @!method backtick_javascript?
+-    #
+-    # Allows use of a backtick operator (and `%x{}`) to embed verbatim JavaScript.
+-    # If false, backtick operator will
+-    compiler_option :backtick_javascript, default: nil, as: :backtick_javascript?, magic_comment: true
+-
+-    # @!method runtime_mode?
+-    #
+-    # Generates code for runtime use, only suitable for early runtime functions.
+-    compiler_option :opal_runtime_mode, default: false, as: :runtime_mode?, magic_comment: true
+-
+-    # @!method cache_fragments?
+-    #
+-    # Caches fragments. This enables postprocessing, but makes cache
+-    # a lot larger and slower for typical operation. This should be
+-    # enabled by builder.
+-    compiler_option :cache_fragments, default: false, as: :cache_fragments?
+-
+-    # Warn about impending compatibility break
+-    def backtick_javascript_or_warn?
+-      case backtick_javascript?
+-      when true
+-        true
+-      when nil
+-        @backtick_javascript_warned ||= begin
+-          warning 'Backtick operator usage interpreted as intent to embed JavaScript; this code will ' \
+-                  'break in Opal 2.0; add a magic comment: `# backtick_javascript: true`'
+-          true
+-        end
+-
+-        true
+-      when false
+-        false
+-      end
+-    end
+-
+-    compiler_option :scope_variables, default: []
+-
+-    # @!method async_await
+-    #
+-    # Enable async/await support and optionally enable auto-await.
+-    #
+-    # Use either true, false, an Array of Symbols, a String containing names
+-    # to auto-await separated by a comma or a Regexp.
+-    #
+-    # Auto-await awaits provided methods by default as if .__await__ was added to
+-    # them automatically.
+-    #
+-    # By default, the support is disabled (set to false).
+-    #
+-    # If the config value is not set to false, any calls to #__await__ will be
+-    # translated to ES8 await keyword which makes the scope return a Promise
+-    # and a containing scope will be async (instead of a value, it will return
+-    # a Promise).
+-    #
+-    # If the config value is an array, or a String separated by a comma,
+-    # auto-await is also enabled.
+-    #
+-    # A member of this collection can contain a wildcard character * in which
+-    # case all methods containing a given substring will be awaited.
+-    #
+-    # It can be used as a magic comment, examples:
+-    # ```
+-    # # await: true
+-    # # await: *await*
+-    # # await: *await*, sleep, gets
+-    compiler_option :await, default: false, as: :async_await, magic_comment: true
+-
+-    # Current scope
+-    attr_accessor :scope
+-
+-    # Top scope
+-    attr_accessor :top_scope
+-
+-    # Current case_stmt
+-    attr_reader :case_stmt
+-
+-    # Any content in __END__ special construct
+-    attr_reader :eof_content
+-
+-    # Comments from the source code
+-    attr_reader :comments
+-
+-    # Method calls made in this file
+-    attr_reader :method_calls
+-
+-    # Magic comment flags extracted from the leading comments
+-    attr_reader :magic_comments
+-
+-    # Access the source code currently processed
+-    attr_reader :source
+-
+-    # Set if some rewritter caused a dynamic cache result, meaning it's not
+-    # fit to be cached
+-    attr_accessor :dynamic_cache_result
+-
+-    def initialize(source, options = {})
+-      @source = source
+-      @indent = ''
+-      @unique = 0
+-      @options = options
+-      @comments = Hash.new([])
+-      @case_stmt = nil
+-      @method_calls = Set.new
+-      @option_values = {}
+-      @magic_comments = {}
+-      @dynamic_cache_result = false
+-    end
+-
+-    def fragments
+-      return @fragments if @fragments
+-
+-      unless @indent
+-        raise ArgumentError, <<~ERROR.tr("\n", ' ').strip
+-          This compiler arrived from cache and is unusable for
+-          postprocessing. Ensure you enable a compiler option
+-          "cache_fragments".
+-        ERROR
+-      end
+-
+-      parse
+-
+-      @fragments = re_raise_with_location { process(@sexp).flatten }
+-      @fragments << fragment("\n", nil, s(:newline)) unless @fragments.last.code.end_with?("\n")
+-
+-      @fragments
+-    end
+-
+-    # Method for postprocessors replacing fragments.
+-    # Uncache what we need.
+-    def fragments=(fragments)
+-      @result, @source_map = nil
+-      @fragments = fragments
+-    end
+-
+-    # rubocop:disable Naming/MemoizedInstanceVariableName
+-
+-    # Compile some ruby code to a string.
+-    #
+-    # @return [String] javascript code
+-    def compile
+-      @result ||= fragments.map(&:code).join('')
+-    end
+-
+-    # rubocop:enable Naming/MemoizedInstanceVariableName
+-
+-    alias result compile
+-
+-    def parse
+-      @buffer = ::Opal::Parser::SourceBuffer.new(file, 1)
+-      @buffer.source = @source
+-
+-      @parser = Opal::Parser.default_parser
+-
+-      sexp, comments, tokens = re_raise_with_location { @parser.tokenize(@buffer) }
+-
+-      kind = case
+-             when requirable?
+-               :require
+-             when eval?
+-               :eval
+-             else
+-               :main
+-             end
+-
+-      @sexp = sexp.tap { |i| i.meta[:kind] = kind }
+-
+-      first_node = sexp.children.first if sexp.children.first.location
+-
+-      @comments = ::Parser::Source::Comment.associate_locations(first_node, comments)
+-      @magic_comments = MagicComments.parse(first_node, comments)
+-      @eof_content = EofContent.new(tokens, @source).eof
+-    end
+-
+-    # Returns a source map that can be used in the browser to map back to
+-    # original ruby code.
+-    #
+-    # @param source_file [String] optional source_file to reference ruby source
+-    # @return [Opal::SourceMap]
+-    def source_map
+-      # We only use @source_map if compiler is cached.
+-      @source_map || ::Opal::SourceMap::File.new(fragments, file, @source, result)
+-    end
+-
+-    # Any helpers required by this file. Used by {Opal::Nodes::Top} to reference
+-    # runtime helpers that are needed. These are used to minify resulting
+-    # javascript by keeping a reference to helpers used.
+-    #
+-    # @return [Set<Symbol>]
+-    def helpers
+-      @helpers ||= Set.new(
+-        magic_comments[:helpers].to_s.split(',').map { |h| h.strip.to_sym }
+-      )
+-    end
+-
+-    def record_method_call(mid)
+-      @method_calls << mid
+-    end
+-
+-    alias async_await_before_typecasting async_await
+-    def async_await
+-      if defined? @async_await
+-        @async_await
+-      else
+-        original = async_await_before_typecasting
+-        @async_await = case original
+-                       when String
+-                         async_await_set_to_regexp(original.split(',').map { |h| h.strip.to_sym })
+-                       when Array, Set
+-                         async_await_set_to_regexp(original.to_a.map(&:to_sym))
+-                       when Regexp, true, false
+-                         original
+-                       else
+-                         raise 'A value of await compiler option can be either ' \
+-                               'a Set, an Array, a String or a Boolean.'
+-                       end
+-      end
+-    end
+-
+-    def async_await_set_to_regexp(set)
+-      set = set.map { |name| Regexp.escape(name.to_s).gsub('\*', '.*?') }
+-      set = set.join('|')
+-      /^(#{set})$/
+-    end
+-
+-    # This is called when a parsing/processing error occurs. This
+-    # method simply appends the filename and curent line number onto
+-    # the message and raises it.
+-    def error(msg, line = nil)
+-      error = ::Opal::SyntaxError.new(msg)
+-      error.location = Opal::OpalBacktraceLocation.new(file, line)
+-      raise error
+-    end
+-
+-    def re_raise_with_location
+-      yield
+-    rescue StandardError, ::Opal::SyntaxError => error
+-      opal_location = ::Opal.opal_location_from_error(error)
+-      opal_location.path = file
+-      opal_location.label ||= @source.lines[opal_location.line.to_i - 1].strip
+-      new_error = ::Opal::SyntaxError.new(error.message)
+-      new_error.set_backtrace error.backtrace
+-      ::Opal.add_opal_location_to_error(opal_location, new_error)
+-      raise new_error
+-    end
+-
+-    # This is called when a parsing/processing warning occurs. This
+-    # method simply appends the filename and curent line number onto
+-    # the message and issues a warning.
+-    def warning(msg, line = nil)
+-      warn "warning: #{msg} -- #{file}:#{line}"
+-    end
+-
+-    # Instances of `Scope` can use this to determine the current
+-    # scope indent. The indent is used to keep generated code easily
+-    # readable.
+-    def parser_indent
+-      @indent
+-    end
+-
+-    # Create a new sexp using the given parts.
+-    def s(type, *children)
+-      ::Opal::AST::Node.new(type, children)
+-    end
+-
+-    def fragment(str, scope, sexp = nil)
+-      Fragment.new(str, scope, sexp)
+-    end
+-
+-    # Used to generate a unique id name per file. These are used
+-    # mainly to name method bodies for methods that use blocks.
+-    def unique_temp(name)
+-      name = name.to_s
+-      if name && !name.empty?
+-        name = name
+-               .to_s
+-               .gsub('<=>', '$lt_eq_gt')
+-               .gsub('===', '$eq_eq_eq')
+-               .gsub('==', '$eq_eq')
+-               .gsub('=~', '$eq_tilde')
+-               .gsub('!~', '$excl_tilde')
+-               .gsub('!=', '$not_eq')
+-               .gsub('<=', '$lt_eq')
+-               .gsub('>=', '$gt_eq')
+-               .gsub('=', '$eq')
+-               .gsub('?', '$ques')
+-               .gsub('!', '$excl')
+-               .gsub('/', '$slash')
+-               .gsub('%', '$percent')
+-               .gsub('+', '$plus')
+-               .gsub('-', '$minus')
+-               .gsub('<', '$lt')
+-               .gsub('>', '$gt')
+-               .gsub(/[^\w\$]/, '$')
+-      end
+-      unique = (@unique += 1)
+-      "#{'$' unless name.start_with?('$')}#{name}$#{unique}"
+-    end
+-
+-    # Use the given helper
+-    def helper(name)
+-      helpers << name
+-    end
+-
+-    # To keep code blocks nicely indented, this will yield a block after
+-    # adding an extra layer of indent, and then returning the resulting
+-    # code after reverting the indent.
+-    def indent
+-      indent = @indent
+-      @indent += INDENT
+-      @space = "\n#{@indent}"
+-      res = yield
+-      @indent = indent
+-      @space = "\n#{@indent}"
+-      res
+-    end
+-
+-    # Temporary varibales will be needed from time to time in the
+-    # generated code, and this method will assign (or reuse) on
+-    # while the block is yielding, and queue it back up once it is
+-    # finished. Variables are queued once finished with to save the
+-    # numbers of variables needed at runtime.
+-    def with_temp
+-      tmp = @scope.new_temp
+-      res = yield tmp
+-      @scope.queue_temp tmp
+-      res
+-    end
+-
+-    # Used when we enter a while statement. This pushes onto the current
+-    # scope's while stack so we know how to handle break, next etc.
+-    def in_while
+-      return unless block_given?
+-      @while_loop = @scope.push_while
+-      result = yield
+-      @scope.pop_while
+-      result
+-    end
+-
+-    def in_case
+-      return unless block_given?
+-      old = @case_stmt
+-      @case_stmt = {}
+-      yield
+-      @case_stmt = old
+-    end
+-
+-    # Returns true if the parser is curently handling a while sexp,
+-    # false otherwise.
+-    def in_while?
+-      @scope.in_while?
+-    end
+-
+-    # Process the given sexp by creating a node instance, based on its type,
+-    # and compiling it to fragments.
+-    def process(sexp, level = :expr)
+-      return fragment('', scope) if sexp.nil?
+-
+-      if handler = handlers[sexp.type]
+-        return handler.new(sexp, level, self).compile_to_fragments
+-      else
+-        error "Unsupported sexp: #{sexp.type}"
+-      end
+-    end
+-
+-    def handlers
+-      @handlers ||= Opal::Nodes::Base.handlers
+-    end
+-
+-    # An array of requires used in this file
+-    def requires
+-      @requires ||= []
+-    end
+-
+-    # An array of trees required in this file
+-    # (typically by calling #require_tree)
+-    def required_trees
+-      @required_trees ||= []
+-    end
+-
+-    # An array of things (requires, trees) which don't need to success in
+-    # loading compile-time.
+-    def autoloads
+-      @autoloads ||= []
+-    end
+-
+-    # The last sexps in method bodies, for example, need to be returned
+-    # in the compiled javascript. Due to syntax differences between
+-    # javascript any ruby, some sexps need to be handled specially. For
+-    # example, `if` statemented cannot be returned in javascript, so
+-    # instead the "truthy" and "falsy" parts of the if statement both
+-    # need to be returned instead.
+-    #
+-    # Sexps that need to be returned are passed to this method, and the
+-    # alterned/new sexps are returned and should be used instead. Most
+-    # sexps can just be added into a `s(:return) sexp`, so that is the
+-    # default action if no special case is required.
+-    def returns(sexp)
+-      return returns s(:nil) unless sexp
+-
+-      case sexp.type
+-      when :undef
+-        # undef :method_name always returns nil
+-        returns sexp.updated(:begin, [sexp, s(:nil)])
+-      when :break, :next, :redo, :retry
+-        sexp
+-      when :yield
+-        sexp.updated(:returnable_yield, nil)
+-      when :when
+-        *when_sexp, then_sexp = *sexp
+-        sexp.updated(nil, [*when_sexp, returns(then_sexp)])
+-      when :rescue
+-        body_sexp, *resbodies, else_sexp = *sexp
+-
+-        resbodies = resbodies.map do |resbody|
+-          returns(resbody)
+-        end
+-
+-        if else_sexp
+-          else_sexp = returns(else_sexp)
+-        end
+-
+-        sexp.updated(
+-          nil, [
+-            returns(body_sexp),
+-            *resbodies,
+-            else_sexp
+-          ]
+-        )
+-      when :resbody
+-        klass, lvar, body = *sexp
+-        sexp.updated(nil, [klass, lvar, returns(body)])
+-      when :ensure
+-        rescue_sexp, ensure_body = *sexp
+-        sexp = sexp.updated(nil, [returns(rescue_sexp), ensure_body])
+-        sexp.updated(:js_return, [sexp])
+-      when :begin, :kwbegin
+-        # Wrapping last expression with s(:js_return, ...)
+-        *rest, last = *sexp
+-        sexp.updated(nil, [*rest, returns(last)])
+-      when :while, :until, :while_post, :until_post
+-        sexp
+-      when :return, :js_return, :returnable_yield
+-        sexp
+-      when :xstr
+-        if backtick_javascript_or_warn?
+-          sexp.updated(nil, [s(:js_return, *sexp.children)])
+-        else
+-          sexp
+-        end
+-      when :if
+-        cond, true_body, false_body = *sexp
+-        sexp.updated(
+-          nil, [
+-            cond,
+-            returns(true_body),
+-            returns(false_body)
+-          ]
+-        ).tap { |s| s.meta[:returning] = true }
+-      else
+-        if sexp.type == :send && sexp.children[1] == :debugger
+-          # debugger is a statement, so it doesn't return a value
+-          # and returning it is invalid. Therefore we update it
+-          # to do `debugger; return nil`.
+-          sexp.updated(:begin, [sexp, s(:js_return, s(:nil))])
+-        else
+-          sexp.updated(:js_return, [sexp])
+-        end
+-      end
+-    end
+-
+-    def handle_block_given_call(sexp)
+-      @scope.uses_block!
+-      if @scope.block_name
+-        fragment("(#{@scope.block_name} !== nil)", scope, sexp)
+-      elsif (scope = @scope.find_parent_def) && scope.block_name
+-        fragment("(#{scope.block_name} !== nil)", scope, sexp)
+-      else
+-        fragment('false', scope, sexp)
+-      end
+-    end
+-
+-    # Track a module as required, so that builder will know to process it
+-    def track_require(mod)
+-      requires << mod
+-    end
+-
+-    # Marshalling for cache shortpath
+-    def marshal_dump
+-      [@options, @option_values, @source_map ||= source_map.cache,
+-       @magic_comments, @result,
+-       @required_trees, @requires, @autoloads,
+-       (@fragments if cache_fragments?),
+-       (@source if cache_fragments?)]
+-    end
+-
+-    def marshal_load(src)
+-      @options, @option_values, @source_map,
+-      @magic_comments, @result,
+-      @required_trees, @requires, @autoloads,
+-      @fragments, @source = src
+-    end
+-  end
+-end
+diff --git a/lib/opal/config.rb b/lib/opal/config.rb
+deleted file mode 100644
+index fef3e74dd..000000000
+--- a/lib/opal/config.rb
++++ /dev/null
+@@ -1,164 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'set'
+-
+-module Opal
+-  module Config
+-    extend self
+-
+-    private
+-
+-    def config_options
+-      @config_options ||= {}
+-    end
+-
+-    # Defines a new configuration option
+-    #
+-    # @param [String] name the option name
+-    # @param [Object] default_value the option's default value
+-    # @!macro [attach] property
+-    #   @!attribute [rw] $1
+-    def config_option(name, default_value, options = {})
+-      compiler      = options.fetch(:compiler_option, nil)
+-      valid_values  = options.fetch(:valid_values, [true, false])
+-
+-      config_options[name] = {
+-        default: default_value,
+-        compiler: compiler
+-      }
+-
+-      define_singleton_method(name) { config.fetch(name, default_value) }
+-      define_singleton_method("#{name}=") do |value|
+-        unless valid_values.any? { |valid_value| valid_value === value }
+-          raise ArgumentError, "Not a valid value for option #{self}.#{name}, provided #{value.inspect}. "\
+-                               "Must be #{valid_values.inspect} === #{value.inspect}"
+-        end
+-
+-        config[name] = value
+-      end
+-    end
+-
+-    public
+-
+-    # @return [Hash] the default configuration
+-    def default_config
+-      default_config = {}
+-      config_options.each do |name, options|
+-        default_value = options.fetch(:default)
+-        default_value = Proc === default_value ? default_value.call : default_value
+-        default_config[name] = default_value
+-      end
+-      default_config
+-    end
+-
+-    # @return [Hash] the configuration for Opal::Compiler
+-    def compiler_options
+-      compiler_options = {}
+-      config_options.each do |name, options|
+-        compiler_option_name = options.fetch(:compiler)
+-        compiler_options[compiler_option_name] = config.fetch(name)
+-      end
+-      compiler_options
+-    end
+-
+-    # @return [Hash] the current configuration, defaults to #default_config
+-    def config
+-      @config ||= default_config
+-    end
+-
+-    # Resets the config to its default value
+-    #
+-    # @return [void]
+-    def reset!
+-      @config = nil
+-    end
+-
+-    # Enable method_missing support.
+-    #
+-    # @return [true, false]
+-    config_option :method_missing_enabled, true, compiler_option: :method_missing
+-
+-    # Enable const_missing support.
+-    #
+-    # @return [true, false]
+-    config_option :const_missing_enabled, true, compiler_option: :const_missing
+-
+-    # Enable arity check on the arguments passed to methods, procs and lambdas.
+-    #
+-    # @return [true, false]
+-    config_option :arity_check_enabled, false, compiler_option: :arity_check
+-
+-    # Add stubs for methods related to freezing objects (for compatibility).
+-    #
+-    # @return [true, false]
+-    config_option :freezing_stubs_enabled, true, compiler_option: :freezing
+-
+-    # Build ECMAScript modules, instead of legacy JS
+-    #
+-    # @return [true, false]
+-    config_option :esm, false, compiler_option: :esm
+-
+-    # Build a program as a directory; don't bundle
+-    #
+-    # @return [true, false]
+-    config_option :directory, false, compiler_option: :directory
+-
+-    # Set the error severity for when a require can't be parsed at compile time.
+-    #
+-    # @example
+-    #   # Opal code
+-    #   require "foo" + some_dynamic_value
+-    #
+-    # - `:error` will raise an error at compile time
+-    # - `:warning` will print a warning on stderr at compile time
+-    # - `:ignore` will skip the require silently at compile time
+-    #
+-    # @return [:error, :warning, :ignore]
+-    config_option :dynamic_require_severity, :warning, compiler_option: :dynamic_require_severity, valid_values: %i[error warning ignore]
+-
+-    # Set the error severity for when a required file can't be found at build time.
+-    #
+-    # @example
+-    #   # Opal code
+-    #   require "some_non_existen_file"
+-    #
+-    # - `:error` will raise an error at compile time
+-    # - `:warning` will print a warning on stderr at compile time
+-    # - `:ignore` will skip the require silently at compile time
+-    #
+-    # @return [:error, :warning, :ignore]
+-    config_option :missing_require_severity, :error, valid_values: %i[error warning ignore]
+-
+-    # Enable IRB support for making local variables across multiple compilations.
+-    #
+-    # @return [true, false]
+-    config_option :irb_enabled, false, compiler_option: :irb
+-
+-    # Enable for inline operators optimizations.
+-    #
+-    # @return [true, false]
+-    config_option :inline_operators_enabled, true, compiler_option: :inline_operators
+-
+-    # Enable source maps support.
+-    #
+-    # @return [true, false]
+-    config_option :source_map_enabled, true
+-
+-    # Enable source location embedded for methods and procs.
+-    #
+-    # @return [true, false]
+-    config_option :enable_source_location, false, compiler_option: :enable_source_location
+-
+-    # Enable embedding source code to be read by applications.
+-    #
+-    # @return [true, false]
+-    config_option :enable_file_source_embed, false, compiler_option: :enable_file_source_embed
+-
+-    # A set of stubbed files that will be marked as loaded and skipped during
+-    # compilation. The value is expected to be mutated but it's ok to replace
+-    # it.
+-    #
+-    # @return [Set]
+-    config_option :stubbed_files, -> { Set.new }, valid_values: [Set]
+-  end
+-end
+diff --git a/lib/opal/deprecations.rb b/lib/opal/deprecations.rb
+deleted file mode 100644
+index efec3e5cb..000000000
+--- a/lib/opal/deprecations.rb
++++ /dev/null
+@@ -1,19 +0,0 @@
+-# frozen_string_literal: true
+-
+-module Opal
+-  module Deprecations
+-    attr_accessor :raise_on_deprecation
+-
+-    def deprecation(message)
+-      message = "DEPRECATION WARNING: #{message}"
+-      if defined?(@raise_on_deprecation) && @raise_on_deprecation
+-        raise message
+-      else
+-        warn message
+-      end
+-    end
+-  end
+-
+-  extend Deprecations
+-  self.raise_on_deprecation = false
+-end
+diff --git a/lib/opal/eof_content.rb b/lib/opal/eof_content.rb
+deleted file mode 100644
+index b9673d052..000000000
+--- a/lib/opal/eof_content.rb
++++ /dev/null
+@@ -1,39 +0,0 @@
+-# frozen_string_literal: true
+-
+-module Opal
+-  class EofContent
+-    DATA_SEPARATOR = "__END__\n"
+-
+-    def initialize(tokens, source)
+-      @tokens = tokens
+-      @source = source
+-    end
+-
+-    def eof
+-      return nil if @tokens.empty?
+-
+-      eof_content = @source[last_token_position..-1]
+-      return nil unless eof_content
+-
+-      # On Windows token position is off a bit, because Parser does not seem to compensate for \r\n
+-      # The first eof_content line on Windows may be for example "end\r\n"
+-      # Must match for it and \r\n and \n
+-      eof_content = eof_content.lines.drop_while { |line| /\A.*\r?\n?\z/.match?(line) && !line.start_with?('__END__') }
+-
+-      if /\A__END__\r?\n?\z/.match?(eof_content[0])
+-        eof_content = eof_content[1..-1] || []
+-        eof_content.join
+-      elsif eof_content == ['__END__']
+-        ''
+-      end
+-    end
+-
+-    private
+-
+-    def last_token_position
+-      _, last_token_info = @tokens.last
+-      _, last_token_range = last_token_info
+-      last_token_range.end_pos
+-    end
+-  end
+-end
+diff --git a/lib/opal/erb.rb b/lib/opal/erb.rb
+deleted file mode 100644
+index ef0195353..000000000
+--- a/lib/opal/erb.rb
++++ /dev/null
+@@ -1,87 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/compiler'
+-
+-module Opal
+-  module ERB
+-    # Compile ERB code into javascript.
+-    #
+-    # [Opal::ERB] can be used to compile [ERB] templates into javascript code.
+-    # This module uses the [Opal::Compiler] internally.
+-    #
+-    # Compiled templates, when run in a javascript environment, will appear
+-    # under the `Template` namespace, and can be accessed as:
+-    #
+-    #     Template['template_name'] # => template instance
+-    #
+-    # @example
+-    #
+-    #     source = "<div><%= @content %></div>"
+-    #
+-    #     Opal::ERB.compile source, "my_template.erb"
+-    #
+-    # @param source [String] erb content
+-    # @param file_name [String] filename for reference in template
+-    # @return [String] javascript code
+-    #
+-    def self.compile(source, file_name = '(erb)')
+-      Compiler.new(source, file_name).compile
+-    end
+-
+-    class Compiler
+-      BLOCK_EXPR = /\s+(do|\{)(\s*\|[^|]*\|)?\s*\Z/.freeze
+-
+-      def initialize(source, file_name = '(erb)')
+-        @source, @file_name, @result = source, file_name, source
+-      end
+-
+-      def prepared_source
+-        @prepared_source ||= begin
+-          source = @source
+-          source = fix_quotes(source)
+-          source = find_contents(source)
+-          source = find_code(source)
+-          source = wrap_compiled(source)
+-          source = require_erb(source)
+-          source
+-        end
+-      end
+-
+-      def compile
+-        Opal.compile prepared_source
+-      end
+-
+-      def fix_quotes(result)
+-        result.gsub '"', '\\"'
+-      end
+-
+-      def require_erb(result)
+-        'require "erb";' + result
+-      end
+-
+-      def find_contents(result)
+-        result.gsub(/<%=([\s\S]+?)%>/) do
+-          inner = Regexp.last_match(1).gsub(/\\'/, "'").gsub(/\\"/, '"')
+-
+-          if inner =~ BLOCK_EXPR
+-            "\")\noutput_buffer.append= #{inner}\noutput_buffer.append(\""
+-          else
+-            "\")\noutput_buffer.append=(#{inner})\noutput_buffer.append(\""
+-          end
+-        end
+-      end
+-
+-      def find_code(result)
+-        result.gsub(/<%([\s\S]+?)%>/) do
+-          inner = Regexp.last_match(1).gsub(/\\"/, '"')
+-          "\")\n#{inner}\noutput_buffer.append(\""
+-        end
+-      end
+-
+-      def wrap_compiled(result)
+-        path = @file_name.sub(/\.opalerb#{REGEXP_END}/, '')
+-        "Template.new('#{path}') do |output_buffer|\noutput_buffer.append(\"#{result}\")\noutput_buffer.join\nend\n"
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/errors.rb b/lib/opal/errors.rb
+deleted file mode 100644
+index 7b6366f05..000000000
+--- a/lib/opal/errors.rb
++++ /dev/null
+@@ -1,88 +0,0 @@
+-# frozen_string_literal: true
+-
+-module Opal
+-  # Generic Opal error
+-  class Error < StandardError
+-  end
+-
+-  # raised if Gem not found in Opal#use_gem
+-  class GemNotFound < Error
+-    # name of gem that not found
+-    attr_reader :gem_name
+-
+-    # @param gem_name [String] name of gem that not found
+-    def initialize(gem_name)
+-      @gem_name = gem_name
+-      super("can't find gem #{gem_name}")
+-    end
+-  end
+-
+-  class CompilationError < Error
+-    attr_accessor :location
+-  end
+-
+-  class ParsingError < CompilationError
+-  end
+-
+-  class RewritingError < ParsingError
+-  end
+-
+-  class SyntaxError < ::SyntaxError
+-    attr_accessor :location
+-  end
+-
+-  class OpalfileUnknownDirective < Error
+-  end
+-
+-  def self.opal_location_from_error(error)
+-    opal_location = OpalBacktraceLocation.new
+-    opal_location.location = error.location if error.respond_to?(:location)
+-    opal_location.diagnostic = error.diagnostic if error.respond_to?(:diagnostic)
+-    opal_location
+-  end
+-
+-  def self.add_opal_location_to_error(opal_location, error)
+-    backtrace = error.backtrace.to_a
+-    backtrace.unshift opal_location.to_s
+-    error.set_backtrace backtrace
+-    error
+-  end
+-
+-  # Loosely compatible with Thread::Backtrace::Location
+-  class OpalBacktraceLocation
+-    attr_accessor :path, :lineno, :label
+-
+-    def initialize(path = nil, lineno = nil, label = nil)
+-      @path, @lineno, @label = path, lineno, label
+-    end
+-
+-    def to_s
+-      string = path
+-      string += ":#{lineno}" if lineno
+-      string += ':in '
+-      if label
+-        string += "`#{label}'"
+-      else
+-        string += 'unknown'
+-      end
+-      string
+-    end
+-
+-    alias line lineno
+-
+-    def diagnostic=(diagnostic)
+-      return unless diagnostic
+-      self.location = diagnostic.location
+-    end
+-
+-    def location=(location)
+-      return unless location
+-      self.lineno = location.line
+-      if location.respond_to?(:source_line)
+-        self.label = location.source_line
+-      elsif location.respond_to?(:expression)
+-        self.label = location.expression.source_line
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/exe_compiler.rb b/lib/opal/exe_compiler.rb
+deleted file mode 100644
+index 9c60d5d94..000000000
+--- a/lib/opal/exe_compiler.rb
++++ /dev/null
+@@ -1,124 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'fileutils'
+-require 'tmpdir'
+-require 'opal/os'
+-
+-module Opal
+-  class ExeCompiler
+-    RUNTIMES = -> {
+-      types = %w[bun deno node quickjs]
+-      types << 'osascript' if OS.macos?
+-      types.freeze
+-    }.call
+-
+-    def self.compile_exe(type, src_out)
+-      new(type, src_out).compile_exe
+-    end
+-
+-    def initialize(type, src_out)
+-      raise "Cannot compile exe: unsupported runtime type '#{type}'" unless RUNTIMES.include?(type)
+-      if src_out.instance_of?(IO)
+-        @out_path = "opal_#{type}_exe"
+-      elsif src_out.is_a?(File)
+-        @out_path = src_out.path
+-      else
+-        raise 'Cannot compile exe: source must be a file.'
+-      end
+-      @type, @source = type, src_out
+-    end
+-
+-    def compile_exe
+-      puts "Creating #{@out_path}:"
+-      res = true
+-      Dir.mktmpdir('opal-compile-exe-') do |dir|
+-        src_path = File.join(dir, "#{File.basename(@out_path)}.js")
+-        @source.flush
+-        @source.fsync
+-        @source.close
+-        File.write(src_path, File.read(@source.path))
+-        File.unlink(@source.path)
+-        res = send("compile_#{@type}_exe".to_sym, src_path, dir)
+-      end
+-      puts 'Done.'
+-      res ? 0 : 1
+-    end
+-
+-    private
+-
+-    def append_exe_to_out_path_on_windows
+-      if OS.windows? && !@out_path.downcase.end_with?('.exe')
+-        @out_path << '.exe'
+-      end
+-    end
+-
+-    def compile_bun_exe(src_path, _dir)
+-      system('bun', 'build', src_path, '--compile', '--outfile', @out_path)
+-    end
+-
+-    def compile_deno_exe(src_path, _dir)
+-      system('deno', 'compile',
+-             '--allow-env',
+-             '--allow-read',
+-             '--allow-sys',
+-             '--allow-write',
+-             '--output', @out_path, src_path
+-            )
+-    end
+-
+-    def compile_node_exe(src_path, dir)
+-      # Very new, experimental and complicated.
+-      # See https://nodejs.org/api/single-executable-applications.html
+-      Dir.chdir(dir) do
+-        # 1. Create a JavaScript file - already done above
+-        # 2. Create a configureation file
+-        File.write('sea-config.json', "{\"main\":\"#{src_path}\",\"output\":\"sea-prep.blob\"}")
+-        # 3. Generate the blob to be injected:
+-        system('node', '--experimental-sea-config', 'sea-config.json')
+-        # 4. Create a copy of the node executable
+-        # What could possibly go wrong?
+-        system('node', '-e', 'require("node:fs").copyFileSync(process.execPath, "node_copy.exe")')
+-        # 4.1. Adjust file permissions
+-        File.chmod(0o775, 'node_copy.exe')
+-        # 5. Remove the signature of the binary
+-        if OS.macos?
+-          system('codesign --remove-signature node_copy.exe')
+-        elsif OS.windows?
+-          system('signtool remove /s node_copy.exe')
+-        end
+-        # 6. Inject the blob into the copied binary
+-        if OS.macos?
+-          system('npx', 'postject', 'node_copy.exe', 'NODE_SEA_BLOB', 'sea-prep.blob',
+-                 '--sentinel-fuse', 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2',
+-                 '--macho-segment-name', 'NODE_SEA' # Thats not a 'macho', thats Mach-O, the Mach Object File Format
+-                )
+-        else
+-          system('npx', 'postject', 'node_copy.exe', 'NODE_SEA_BLOB', 'sea-prep.blob',
+-                 '--sentinel-fuse', 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2'
+-                )
+-        end
+-        # 7. Sign the binary
+-        if OS.macos?
+-          system('codesign --sign - node_copy.exe')
+-        elsif OS.windows?
+-          system('signtool sign /fd SHA256 node_copy.exe')
+-        end
+-      end
+-      # 8. Copy binary to target
+-      append_exe_to_out_path_on_windows
+-      FileUtils.cp(File.join(dir, 'node_copy.exe'), @out_path)
+-      true
+-    end
+-
+-    def compile_osascript_exe(src_path, _dir)
+-      @out_path << '.app' unless @out_path.end_with?('.app')
+-      system('osacompile', '-l', 'JavaScript', '-o', @out_path, '-s', src_path)
+-    end
+-
+-    def compile_quickjs_exe(src_path, _dir)
+-      append_exe_to_out_path_on_windows
+-      # '-flto', '-fbignum' might be useful options, depending on quickjs version/build
+-      system('qjsc', '-o', @out_path, src_path)
+-    end
+-  end
+-end
+diff --git a/lib/opal/fragment.rb b/lib/opal/fragment.rb
+deleted file mode 100644
+index 3ef465472..000000000
+--- a/lib/opal/fragment.rb
++++ /dev/null
+@@ -1,137 +0,0 @@
+-# frozen_string_literal: true
+-
+-module Opal
+-  # A fragment holds a string of generated javascript that will be written
+-  # to the destination. It also keeps hold of the original sexp from which
+-  # it was generated. Using this sexp, when writing fragments in order, a
+-  # mapping can be created of the original location => target location,
+-  # aka, source-maps!
+-  #
+-  # These are generated by nodes, so will not have to create directly.
+-  class Fragment
+-    # String of javascript this fragment holds
+-    # @return [String]
+-    attr_reader :code
+-
+-    attr_reader :scope, :sexp
+-
+-    # Create fragment with javascript code and optional original [Opal::Sexp].
+-    #
+-    # @param code [String] javascript code
+-    # @param sexp [Opal::Sexp] sexp used for creating fragment
+-    def initialize(code, scope, sexp = nil)
+-      @code = code.to_s
+-      @sexp = sexp
+-      @scope = scope
+-    end
+-
+-    # Inspect the contents of this fragment, f("fooo")
+-    def inspect
+-      "f(#{@code.inspect})"
+-    end
+-
+-    def source_map_name_for(sexp)
+-      case sexp.type
+-      when :top
+-        case sexp.meta[:kind]
+-        when :require
+-          '<top (required)>'
+-        when :eval
+-          '(eval)'
+-        when :main
+-          '<main>'
+-        end
+-      when :begin, :newline, :js_return
+-        source_map_name_for(@scope.sexp) if @scope
+-      when :iter
+-        scope = @scope
+-        iters = 1
+-        while scope
+-          if scope.class == Nodes::IterNode
+-            iters += 1
+-            scope = scope.parent
+-          else
+-            break
+-          end
+-        end
+-        level = " (#{iters} levels)" if iters > 1
+-        "block#{level} in #{source_map_name_for(scope.sexp)}"
+-      when :self
+-        'self'
+-      when :module
+-        const, = *sexp
+-        "<module:#{source_map_name_for(const)}>"
+-      when :class
+-        const, = *sexp
+-        "<class:#{source_map_name_for(const)}>"
+-      when :const
+-        scope, name = *sexp
+-        if !scope || scope.type == :cbase
+-          name.to_s
+-        else
+-          "#{source_map_name_for(scope)}::#{name}"
+-        end
+-      when :int
+-        sexp.children.first
+-      when :def
+-        sexp.children.first
+-      when :defs
+-        sexp.children[1]
+-      when :send
+-        sexp.children[1]
+-      when :lvar, :lvasgn, :lvdeclare, :ivar, :ivasgn, :gvar, :cvar, :cvasgn, :gvars, :gvasgn, :arg
+-        sexp.children.first
+-      when :str, :xstr # Inside xstr - JS calls
+-        source_map_name_for(@scope.sexp)
+-      else
+-        # nil
+-      end
+-    end
+-
+-    def source_map_name
+-      return nil unless @sexp
+-
+-      source_map_name_for(@sexp)
+-    end
+-
+-    def location
+-      case
+-      when !@sexp
+-        nil
+-      when @sexp.type == :send
+-        loc = @sexp.loc
+-        if loc.respond_to? :dot # a>.b || a>+b / >a / a>[b]
+-          loc.dot || loc.selector
+-        elsif loc.respond_to? :operator # a >|= b
+-          loc.operator
+-        else
+-          @sexp
+-        end
+-      when @sexp.type == :iter
+-        if loc.respond_to? :begin
+-          @sexp.loc.begin # [1,2].each >{ }
+-        else
+-          @sexp
+-        end
+-      else
+-        @sexp
+-      end
+-    end
+-
+-    # Original line this fragment was created from
+-    # @return [Integer, nil]
+-    def line
+-      location&.line
+-    end
+-
+-    # Original column this fragment was created from
+-    # @return [Integer, nil]
+-    def column
+-      location&.column
+-    end
+-
+-    def skip_source_map?
+-      @sexp == false
+-    end
+-  end
+-end
+diff --git a/lib/opal/hike.rb b/lib/opal/hike.rb
+deleted file mode 100644
+index 68dd50398..000000000
+--- a/lib/opal/hike.rb
++++ /dev/null
+@@ -1,305 +0,0 @@
+-# frozen_string_literal: true
+-
+-# Copyright (c) 2011 Sam Stephenson
+-#
+-# Permission is hereby granted, free of charge, to any person obtaining
+-# a copy of this software and associated documentation files (the
+-# "Software"), to deal in the Software without restriction, including
+-# without limitation the rights to use, copy, modify, merge, publish,
+-# distribute, sublicense, and/or sell copies of the Software, and to
+-# permit persons to whom the Software is furnished to do so, subject to
+-# the following conditions:
+-#
+-# The above copyright notice and this permission notice shall be
+-# included in all copies or substantial portions of the Software.
+-#
+-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+-# EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+-# MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+-# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+-# LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+-# OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+-# WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+-
+-require 'pathname'
+-
+-module Opal
+-  # Taken from hike v1.2.3
+-  module Hike
+-    # `Index` is an internal cached variant of `Trail`. It assumes the
+-    # file system does not change between `find` calls. All `stat` and
+-    # `entries` calls are cached for the lifetime of the `Index` object.
+-    class Index
+-      # `Index#paths` is an immutable collection of `Pathname`s.
+-      attr_reader :paths
+-
+-      # `Index#extensions` is an immutable collection of extensions.
+-      attr_reader :extensions
+-
+-      # `Index.new` is an internal method. Instead of constructing it
+-      # directly, create a `Trail` and call `Trail#index`.
+-      def initialize(root, paths, extensions)
+-        @root = root
+-
+-        # Freeze is used here so an error is throw if a mutator method
+-        # is called on the array. Mutating `@paths`, `@extensions`
+-        # would have unpredictable results.
+-        @paths      = paths.dup.freeze
+-        @extensions = extensions.dup.freeze
+-        @pathnames  = paths.map { |path| Pathname.new(path) }
+-
+-        @stats    = {}
+-        @entries  = {}
+-        @patterns = {}
+-      end
+-
+-      # `Index#root` returns root path as a `String`. This attribute is immutable.
+-      def root
+-        @root.to_s
+-      end
+-
+-      # `Index#index` returns `self` to be compatable with the `Trail` interface.
+-      def index
+-        self
+-      end
+-
+-      # The real implementation of `find`. `Trail#find` generates a one
+-      # time index and delegates here.
+-      #
+-      # See `Trail#find` for usage.
+-      def find(logical_path)
+-        base_path = Pathname.new(@root)
+-        logical_path = Pathname.new(logical_path.sub(/^\//, ''))
+-
+-        if logical_path.to_s =~ %r{^\.\.?/}
+-          find_in_base_path(logical_path, base_path) { |path| return path }
+-        else
+-          find_in_paths(logical_path) { |path| return path }
+-        end
+-
+-        nil
+-      end
+-
+-      # A cached version of `Dir.entries` that filters out `.` files and
+-      # `~` swap files. Returns an empty `Array` if the directory does
+-      # not exist.
+-      def entries(path)
+-        @entries[path.to_s] ||= begin
+-          pathname = Pathname.new(path)
+-          if pathname.directory?
+-            pathname.entries.reject { |entry| entry.to_s =~ /^\.|~$|^\#.*\#$/ }.sort
+-          else
+-            []
+-          end
+-        end
+-      end
+-
+-      # A cached version of `File.stat`. Returns nil if the file does
+-      # not exist.
+-      def stat(path)
+-        key = path.to_s
+-        if @stats.key?(key)
+-          @stats[key]
+-        elsif File.exist?(path)
+-          @stats[key] = File.stat(path)
+-        else
+-          @stats[key] = nil
+-        end
+-      end
+-
+-      protected
+-
+-      def extract_options!(arguments)
+-        arguments.last.is_a?(Hash) ? arguments.pop.dup : {}
+-      end
+-
+-      # Finds logical path across all `paths`
+-      def find_in_paths(logical_path, &block)
+-        dirname, basename = logical_path.split
+-        @pathnames.each do |base_path|
+-          match(base_path.join(dirname), basename, &block)
+-        end
+-      end
+-
+-      # Finds relative logical path, `../test/test_trail`. Requires a
+-      # `base_path` for reference.
+-      def find_in_base_path(logical_path, base_path, &block)
+-        candidate = base_path.join(logical_path)
+-        dirname, basename = candidate.split
+-        match(dirname, basename, &block) if paths_contain?(dirname)
+-      end
+-
+-      # Checks if the path is actually on the file system and performs
+-      # any syscalls if necessary.
+-      def match(dirname, basename)
+-        # Potential `entries` syscall
+-        matches = entries(dirname)
+-
+-        pattern = pattern_for(basename)
+-        matches = matches.select { |m| m.to_s =~ pattern }
+-
+-        sort_matches(matches, basename).each do |path|
+-          pathname = dirname.join(path)
+-
+-          # Potential `stat` syscall
+-          stat = stat(pathname)
+-
+-          # Exclude directories
+-          if stat && stat.file?
+-            yield pathname.to_s
+-          end
+-        end
+-      end
+-
+-      # Returns true if `dirname` is a subdirectory of any of the `paths`
+-      def paths_contain?(dirname)
+-        paths.any? { |path| dirname.to_s[0, path.length] == path }
+-      end
+-
+-      # Cache results of `build_pattern_for`
+-      def pattern_for(basename)
+-        @patterns[basename] ||= build_pattern_for(basename)
+-      end
+-
+-      # Returns a `Regexp` that matches the allowed extensions.
+-      #
+-      #     pattern_for("index.html") #=> /^index(.html|.htm)(.builder|.erb)*$/
+-      def build_pattern_for(basename)
+-        extension_pattern = extensions.map { |e| Regexp.escape(e) }.join('|')
+-        /^#{basename}(?:#{extension_pattern})*$/
+-      end
+-
+-      # Sorts candidate matches by their extension
+-      # priority. Extensions in the front of the `extensions` carry
+-      # more weight.
+-      def sort_matches(matches, basename)
+-        matches.sort_by do |match|
+-          extnames = match.sub(basename.to_s, '').to_s.scan(/\.[^.]+/)
+-          extnames.inject(0) do |sum, ext|
+-            index = extensions.index(ext)
+-            if index
+-              sum + index + 1
+-            else
+-              sum
+-            end
+-          end
+-        end
+-      end
+-    end
+-
+-    # `Trail` is the public container class for holding paths and extensions.
+-    class Trail
+-      # `Trail#paths` is a mutable `Paths` collection.
+-      #
+-      #     trail = Hike::Trail.new
+-      #     trail.paths.push "~/Projects/hike/lib", "~/Projects/hike/test"
+-      #
+-      # The order of the paths is significant. Paths in the beginning of
+-      # the collection will be checked first. In the example above,
+-      # `~/Projects/hike/lib/hike.rb` would shadow the existent of
+-      # `~/Projects/hike/test/hike.rb`.
+-      attr_reader :paths
+-
+-      # `Trail#extensions` is a mutable `Extensions` collection.
+-      #
+-      #     trail = Hike::Trail.new
+-      #     trail.paths.push "~/Projects/hike/lib"
+-      #     trail.extensions.push ".rb"
+-      #
+-      # Extensions allow you to find files by just their name omitting
+-      # their extension. Is similar to Ruby's require mechanism that
+-      # allows you to require files with specifiying `foo.rb`.
+-      attr_reader :extensions
+-
+-      # A Trail accepts an optional root path that defaults to your
+-      # current working directory. Any relative paths added to
+-      # `Trail#paths` will expanded relative to the root.
+-      def initialize(root = '.')
+-        @root       = Pathname.new(root).expand_path
+-        @paths      = []
+-        @extensions = []
+-      end
+-
+-      # `Trail#root` returns root path as a `String`. This attribute is immutable.
+-      def root
+-        @root.to_s
+-      end
+-
+-      # Append `path` to `Paths` collection
+-      def append_paths(*paths)
+-        @paths.concat(paths.map { |p| normalize_path(p) })
+-      end
+-
+-      # Append `extension` to `Extensions` collection
+-      def append_extensions(*extensions)
+-        @extensions.concat(extensions.map { |e| normalize_extension(e) })
+-      end
+-
+-      # `Trail#find` returns a the expand path for a logical path in the
+-      # path collection.
+-      #
+-      #     trail = Hike::Trail.new "~/Projects/hike"
+-      #     trail.extensions.push ".rb"
+-      #     trail.paths.push "lib", "test"
+-      #
+-      #     trail.find "hike/trail"
+-      #     # => "~/Projects/hike/lib/hike/trail.rb"
+-      #
+-      #     trail.find "test_trail"
+-      #     # => "~/Projects/hike/test/test_trail.rb"
+-      #
+-      def find(*args, &block)
+-        index.find(*args, &block)
+-      end
+-
+-      # `Trail#index` returns an `Index` object that has the same
+-      # interface as `Trail`. An `Index` is a cached `Trail` object that
+-      # does not update when the file system changes. If you are
+-      # confident that you are not making changes the paths you are
+-      # searching, `index` will avoid excess system calls.
+-      #
+-      #     index = trail.index
+-      #     index.find "hike/trail"
+-      #     index.find "test_trail"
+-      #
+-      def index
+-        Index.new(root, paths, extensions)
+-      end
+-
+-      # `Trail#entries` is equivalent to `Dir#entries`. It is not
+-      # recommend to use this method for general purposes. It exists for
+-      # parity with `Index#entries`.
+-      def entries(path)
+-        pathname = Pathname.new(path)
+-        if pathname.directory?
+-          pathname.entries.reject { |entry| entry.to_s =~ /^\.|~$|^\#.*\#$/ }.sort
+-        else
+-          []
+-        end
+-      end
+-
+-      # `Trail#stat` is equivalent to `File#stat`. It is not
+-      # recommend to use this method for general purposes. It exists for
+-      # parity with `Index#stat`.
+-      def stat(path)
+-        if File.exist?(path)
+-          File.stat(path.to_s)
+-        else
+-          # nil
+-        end
+-      end
+-
+-      private
+-
+-      def normalize_extension(ext)
+-        ext.start_with?('.') ? ext : ".#{ext}"
+-      end
+-
+-      def normalize_path(path)
+-        path = Pathname.new(path)
+-        path = @root.join(path) if path.relative?
+-        path.expand_path.to_s
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/magic_comments.rb b/lib/opal/magic_comments.rb
+deleted file mode 100644
+index 24dca408d..000000000
+--- a/lib/opal/magic_comments.rb
++++ /dev/null
+@@ -1,34 +0,0 @@
+-# frozen_string_literal: true
+-
+-module Opal::MagicComments
+-  MAGIC_COMMENT_RE = /\A# *(\w+) *: *(\S+.*?) *\z/.freeze
+-  EMACS_MAGIC_COMMENT_RE = /\A# *-\*- *(\w+) *: *(\S+.*?) *-\*- *\z/.freeze
+-
+-  def self.parse(sexp, comments)
+-    flags = {}
+-
+-    # We have an upper limit at the first line of code
+-    if sexp
+-      first_line = sexp.loc.line
+-      comments = comments.take(first_line)
+-    end
+-
+-    comments.each do |comment|
+-      next if first_line && comment.loc.line >= first_line
+-
+-      if (parts = comment.text.scan(MAGIC_COMMENT_RE)).any? ||
+-         (parts = comment.text.scan(EMACS_MAGIC_COMMENT_RE)).any?
+-        parts.each do |key, value|
+-          flags[key.to_sym] =
+-            case value
+-            when 'true' then true
+-            when 'false' then false
+-            else value
+-            end
+-        end
+-      end
+-    end
+-
+-    flags
+-  end
+-end
+diff --git a/lib/opal/nodes.rb b/lib/opal/nodes.rb
+deleted file mode 100644
+index cf6ea3201..000000000
+--- a/lib/opal/nodes.rb
++++ /dev/null
+@@ -1,37 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/closure'
+-require 'opal/nodes/base'
+-require 'opal/nodes/literal'
+-require 'opal/nodes/variables'
+-require 'opal/nodes/constants'
+-require 'opal/nodes/call'
+-require 'opal/nodes/call/eval'
+-require 'opal/nodes/call/match3'
+-require 'opal/nodes/call/js_property'
+-require 'opal/nodes/call/reflection'
+-require 'opal/nodes/call/require'
+-require 'opal/nodes/call/dce'
+-require 'opal/nodes/module'
+-require 'opal/nodes/class'
+-require 'opal/nodes/singleton_class'
+-require 'opal/nodes/args'
+-require 'opal/nodes/args/arity_check'
+-require 'opal/nodes/iter'
+-require 'opal/nodes/def'
+-require 'opal/nodes/defs'
+-require 'opal/nodes/if'
+-require 'opal/nodes/logic'
+-require 'opal/nodes/definitions'
+-require 'opal/nodes/yield'
+-require 'opal/nodes/rescue'
+-require 'opal/nodes/super'
+-require 'opal/nodes/top'
+-require 'opal/nodes/while'
+-require 'opal/nodes/hash'
+-require 'opal/nodes/array'
+-require 'opal/nodes/defined'
+-require 'opal/nodes/masgn'
+-require 'opal/nodes/arglist'
+-require 'opal/nodes/x_string'
+-require 'opal/nodes/lambda'
+diff --git a/lib/opal/nodes/arglist.rb b/lib/opal/nodes/arglist.rb
+deleted file mode 100644
+index 6cbb9656d..000000000
+--- a/lib/opal/nodes/arglist.rb
++++ /dev/null
+@@ -1,56 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    # FIXME: needs rewrite
+-    class ArglistNode < Base
+-      handle :arglist
+-
+-      def compile
+-        code, work = [], []
+-
+-        children.each do |current|
+-          splat = current.type == :splat
+-          arg = expr(current)
+-
+-          if splat
+-            if work.empty?
+-              if code.empty?
+-                code << arg
+-              else
+-                code << fragment('.concat(') << arg << fragment(')')
+-              end
+-            else
+-              if code.empty?
+-                code << fragment('[') << work << fragment(']')
+-              else
+-                code << fragment('.concat([') << work << fragment('])')
+-              end
+-
+-              code << fragment('.concat(') << arg << fragment(')')
+-            end
+-
+-            work = []
+-          else
+-            work << fragment(', ') unless work.empty?
+-            work << arg
+-          end
+-        end
+-
+-        unless work.empty?
+-          join = work
+-
+-          if code.empty?
+-            code = join
+-          else
+-            code << fragment('.concat([') << join << fragment('])')
+-          end
+-        end
+-
+-        push(*code)
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args.rb b/lib/opal/nodes/args.rb
+deleted file mode 100644
+index 475e2abd0..000000000
+--- a/lib/opal/nodes/args.rb
++++ /dev/null
+@@ -1,36 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-require 'opal/nodes/args/arg'
+-require 'opal/nodes/args/arity_check'
+-require 'opal/nodes/args/ensure_kwargs_are_kwargs'
+-require 'opal/nodes/args/extract_block_arg'
+-require 'opal/nodes/args/extract_kwarg'
+-require 'opal/nodes/args/extract_kwargs'
+-require 'opal/nodes/args/extract_kwoptarg'
+-require 'opal/nodes/args/extract_kwrestarg'
+-require 'opal/nodes/args/extract_optarg'
+-require 'opal/nodes/args/extract_post_arg'
+-require 'opal/nodes/args/extract_post_optarg'
+-require 'opal/nodes/args/extract_restarg'
+-require 'opal/nodes/args/fake_arg'
+-require 'opal/nodes/args/initialize_iterarg'
+-require 'opal/nodes/args/initialize_shadowarg'
+-require 'opal/nodes/args/parameters'
+-require 'opal/nodes/args/prepare_post_args'
+-
+-module Opal
+-  module Nodes
+-    class ArgsNode < Base
+-      handle :args
+-
+-      def compile
+-        children.each_with_index do |arg, idx|
+-          push ', ' if idx != 0
+-          push process(arg)
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/arg.rb b/lib/opal/nodes/args/arg.rb
+deleted file mode 100644
+index ded9f16a0..000000000
+--- a/lib/opal/nodes/args/arg.rb
++++ /dev/null
+@@ -1,22 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # Compiles a single inline required argument
+-      # def m(a); end
+-      #       ^
+-      class ArgNode < Base
+-        handle :arg
+-        children :name
+-
+-        def compile
+-          scope.add_arg name
+-          push name.to_s
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/arity_check.rb b/lib/opal/nodes/args/arity_check.rb
+deleted file mode 100644
+index 557a24fef..000000000
+--- a/lib/opal/nodes/args/arity_check.rb
++++ /dev/null
+@@ -1,159 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-require 'opal/rewriters/arguments'
+-
+-module Opal
+-  module Nodes
+-    class ArityCheckNode < Base
+-      handle :arity_check
+-      children :args_node
+-
+-      def initialize(*)
+-        super
+-
+-        arguments = Rewriters::Arguments.new(args_node.children)
+-
+-        @args      = arguments.args
+-        @optargs   = arguments.optargs
+-        @restarg   = arguments.restarg
+-        @postargs  = arguments.postargs
+-        @kwargs    = arguments.kwargs
+-        @kwoptargs = arguments.kwoptargs
+-        @kwrestarg = arguments.kwrestarg
+-        @kwnilarg  = arguments.kwnilarg
+-      end
+-
+-      def compile
+-        return if compiler.runtime_mode?
+-
+-        scope.arity = arity
+-
+-        return unless compiler.arity_check?
+-
+-        unless arity_checks.empty?
+-          helper :ac
+-          meth = scope.mid.to_s.inspect
+-          line 'var $arity = arguments.length;'
+-          push " if (#{arity_checks.join(' || ')}) { $ac($arity, #{arity}, this, #{meth}); }"
+-        end
+-      end
+-
+-      def kwargs
+-        [*@kwargs, *@kwoptargs, @kwrestarg].compact
+-      end
+-
+-      def all_args
+-        @all_args ||= [*@args, *@optargs, @restarg, *@postargs, *kwargs].compact
+-      end
+-
+-      # Returns an array of JS conditions for raising and argument
+-      # error caused by arity check
+-      def arity_checks
+-        return @arity_checks if defined?(@arity_checks)
+-
+-        arity = all_args.size
+-        arity -= @optargs.size
+-
+-        arity -= 1 if @restarg
+-
+-        arity -= kwargs.size
+-
+-        arity = -arity - 1 if !@optargs.empty? || !kwargs.empty? || @restarg
+-
+-        @arity_checks = []
+-
+-        if arity < 0 # splat or opt args
+-          min_arity = -(arity + 1)
+-          max_arity = all_args.size
+-          @arity_checks << "$arity < #{min_arity}" if min_arity > 0
+-          @arity_checks << "$arity > #{max_arity}" unless @restarg
+-        else
+-          @arity_checks << "$arity !== #{arity}"
+-        end
+-
+-        @arity_checks
+-      end
+-
+-      def arity
+-        if @restarg || @optargs.any? || has_only_optional_kwargs?
+-          negative_arity
+-        else
+-          positive_arity
+-        end
+-      end
+-
+-      def negative_arity
+-        required_plain_args = all_args.select do |arg|
+-          %i[arg mlhs].include?(arg.type)
+-        end
+-
+-        result = required_plain_args.size
+-
+-        if has_required_kwargs?
+-          result += 1
+-        end
+-
+-        result = -result - 1
+-
+-        result
+-      end
+-
+-      def positive_arity
+-        result = all_args.size
+-
+-        result -= kwargs.size
+-        result += 1 if kwargs.any?
+-
+-        result
+-      end
+-
+-      def has_only_optional_kwargs?
+-        kwargs.any? && kwargs.all? { |arg| %i[kwoptarg kwrestarg].include?(arg.type) }
+-      end
+-
+-      def has_required_kwargs?
+-        kwargs.any? { |arg| arg.type == :kwarg }
+-      end
+-    end
+-
+-    class IterArityCheckNode < ArityCheckNode
+-      handle :iter_arity_check
+-
+-      def compile
+-        return if compiler.runtime_mode?
+-
+-        scope.arity = arity
+-
+-        return unless compiler.arity_check?
+-
+-        unless arity_checks.empty?
+-          parent_scope = scope
+-          until parent_scope.def? || parent_scope.class_scope? || parent_scope.top?
+-            parent_scope = parent_scope.parent
+-          end
+-
+-          context =
+-            if parent_scope.top?
+-              "'<main>'"
+-            elsif parent_scope.def?
+-              "'#{parent_scope.mid}'"
+-            elsif parent_scope.class?
+-              "'<class:#{parent_scope.name}>'"
+-            elsif parent_scope.module?
+-              "'<module:#{parent_scope.name}>'"
+-            end
+-
+-          identity = scope.identity
+-
+-          helper :block_ac
+-
+-          line "if (#{identity}.$$is_lambda || #{identity}.$$define_meth) {"
+-          line '  var $arity = arguments.length;'
+-          line "  if (#{arity_checks.join(' || ')}) { $block_ac($arity, #{arity}, #{context}); }"
+-          line '}'
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/ensure_kwargs_are_kwargs.rb b/lib/opal/nodes/args/ensure_kwargs_are_kwargs.rb
+deleted file mode 100644
+index a470b0020..000000000
+--- a/lib/opal/nodes/args/ensure_kwargs_are_kwargs.rb
++++ /dev/null
+@@ -1,24 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # A utility node responsible for compiling
+-      # a runtime validation for kwargs.
+-      #
+-      # This node is used for both inline and post-kwargs
+-      #
+-      class EnsureKwargsAreKwargs < Base
+-        handle :ensure_kwargs_are_kwargs
+-
+-        def compile
+-          helper :ensure_kwargs
+-
+-          push '$kwargs = $ensure_kwargs($kwargs)'
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/extract_block_arg.rb b/lib/opal/nodes/args/extract_block_arg.rb
+deleted file mode 100644
+index 4814532f6..000000000
+--- a/lib/opal/nodes/args/extract_block_arg.rb
++++ /dev/null
+@@ -1,27 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # Compiles extraction of the block argument
+-      # def m(&block); end
+-      #       ^^^^^^
+-      #
+-      # This node doesn't exist in the original AST,
+-      # InlineArgs rewriter creates it to simplify compilation
+-      class ExtractBlockarg < Base
+-        handle :extract_blockarg
+-        children :name
+-
+-        def compile
+-          scope.uses_block!
+-          scope.add_arg name
+-
+-          scope.prepare_block(name)
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/extract_kwarg.rb b/lib/opal/nodes/args/extract_kwarg.rb
+deleted file mode 100644
+index 59e0b1e07..000000000
+--- a/lib/opal/nodes/args/extract_kwarg.rb
++++ /dev/null
+@@ -1,31 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # This node is responsible for extracting a single
+-      # required keyword argument from $kwargs
+-      #
+-      # $kwargs always exist (as argument when inlining is possible
+-      # and as a local variable when it's not)
+-      #
+-      class ExtractKwarg < Base
+-        handle :extract_kwarg
+-        children :lvar_name
+-
+-        def compile
+-          key_name = @sexp.meta[:arg_name]
+-          scope.used_kwargs << key_name
+-
+-          add_temp lvar_name
+-
+-          helper :get_kwarg
+-
+-          push "#{lvar_name} = $get_kwarg($kwargs, #{key_name.to_s.inspect})"
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/extract_kwargs.rb b/lib/opal/nodes/args/extract_kwargs.rb
+deleted file mode 100644
+index 9c3d160f7..000000000
+--- a/lib/opal/nodes/args/extract_kwargs.rb
++++ /dev/null
+@@ -1,30 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # A utility node responsible for extracting
+-      # post-kwargs from post-arguments.
+-      #
+-      # This node is used when kwargs cannot be inlined:
+-      #   def m(a = 1, kw:); end
+-      #
+-      # This node is NOT used when kwargs can be inlined:
+-      #   def m(a, kw:); end
+-      #
+-      class ExtractKwargs < Base
+-        handle :extract_kwargs
+-
+-        def compile
+-          add_temp '$kwargs'
+-
+-          helper :extract_kwargs
+-
+-          push '$kwargs = $extract_kwargs($post_args)'
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/extract_kwoptarg.rb b/lib/opal/nodes/args/extract_kwoptarg.rb
+deleted file mode 100644
+index 72e02b23f..000000000
+--- a/lib/opal/nodes/args/extract_kwoptarg.rb
++++ /dev/null
+@@ -1,34 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # This node is responsible for extracting a single
+-      # optional keyword argument from $kwargs
+-      #
+-      # $kwargs always exist (as argument when inlining is possible
+-      # and as a local variable when it's not)
+-      #
+-      class ExtractKwoptarg < Base
+-        handle :extract_kwoptarg
+-        children :lvar_name, :default_value
+-
+-        def compile
+-          helper :hash_get
+-          key_name = @sexp.meta[:arg_name]
+-          scope.used_kwargs << key_name
+-
+-          add_temp lvar_name
+-
+-          line "#{lvar_name} = $hash_get($kwargs, #{key_name.to_s.inspect});"
+-
+-          return if default_value.children[1] == :undefined
+-
+-          push "if (#{lvar_name} == null) #{lvar_name} = ", expr(default_value)
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/extract_kwrestarg.rb b/lib/opal/nodes/args/extract_kwrestarg.rb
+deleted file mode 100644
+index 08cc278be..000000000
+--- a/lib/opal/nodes/args/extract_kwrestarg.rb
++++ /dev/null
+@@ -1,40 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # This node is responsible for extracting a single
+-      # splat keyword argument from $kwargs
+-      #
+-      # $kwargs always exist (as argument when inlining is possible
+-      # and as a local variable when it's not)
+-      #
+-      class ExtractKwrestarg < Base
+-        handle :extract_kwrestarg
+-        children :name
+-
+-        def compile
+-          # def m(**)
+-          # arguments are assigned to `$kw_rest_arg` for super call
+-          name = self.name || '$kw_rest_arg'
+-
+-          add_temp name
+-
+-          helper :kwrestargs
+-
+-          push "#{name} = $kwrestargs($kwargs, #{used_kwargs})"
+-        end
+-
+-        def used_kwargs
+-          args = scope.used_kwargs.map do |arg_name|
+-            "'#{arg_name}': true"
+-          end
+-
+-          "{#{args.join ','}}"
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/extract_optarg.rb b/lib/opal/nodes/args/extract_optarg.rb
+deleted file mode 100644
+index 52e7bc13e..000000000
+--- a/lib/opal/nodes/args/extract_optarg.rb
++++ /dev/null
+@@ -1,33 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # Compiles extraction of a single inline optional argument
+-      # def m(a = 1); end
+-      #       ^^^^^
+-      #
+-      # This node doesn't exist in the original AST,
+-      # InlineArgs rewriter creates it to simplify compilation
+-      #
+-      # Sometimes the argument can't be inlined.
+-      # In such cases InlineArgs rewriter replaces
+-      #   s(:optarg, :arg_name, ...default value...)
+-      # to:
+-      #   s(:fakearg) + s(:extract_post_optarg, :arg_name, ...default value...)
+-      #
+-      class ExtractOptargNode < Base
+-        handle :extract_optarg
+-        children :name, :default_value
+-
+-        def compile
+-          return if default_value.children[1] == :undefined
+-
+-          push "if (#{name} == null) #{name} = ", expr(default_value)
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/extract_post_arg.rb b/lib/opal/nodes/args/extract_post_arg.rb
+deleted file mode 100644
+index 11da2610f..000000000
+--- a/lib/opal/nodes/args/extract_post_arg.rb
++++ /dev/null
+@@ -1,25 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # This node is responsible for extracting a single
+-      # required post-argument from $post_args
+-      #
+-      class ExtractPostArg < Base
+-        handle :extract_post_arg
+-        children :name
+-
+-        def compile
+-          add_temp name
+-
+-          line "#{name} = $post_args.shift();"
+-
+-          push "if (#{name} == null) #{name} = nil"
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/extract_post_optarg.rb b/lib/opal/nodes/args/extract_post_optarg.rb
+deleted file mode 100644
+index e4d6edb9a..000000000
+--- a/lib/opal/nodes/args/extract_post_optarg.rb
++++ /dev/null
+@@ -1,36 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # This node is responsible for extracting a single
+-      # optional post-argument
+-      #
+-      # args_to_keep is the number of required post-arguments
+-      #
+-      #   def m(a = 1, b, c, d); end
+-      # becomes something like:
+-      #   if post_args.length > 3
+-      #     a = post_args[0]
+-      #     post_args = post_args[1..-1]
+-      #   end
+-      #
+-      class ExtractPostOptarg < Base
+-        handle :extract_post_optarg
+-        children :name, :default_value, :args_to_keep
+-
+-        def compile
+-          add_temp name
+-
+-          line "if ($post_args.length > #{args_to_keep}) #{name} = $post_args.shift();"
+-
+-          return if default_value.children[1] == :undefined
+-
+-          push "if (#{name} == null) #{name} = ", expr(default_value)
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/extract_restarg.rb b/lib/opal/nodes/args/extract_restarg.rb
+deleted file mode 100644
+index af0382d72..000000000
+--- a/lib/opal/nodes/args/extract_restarg.rb
++++ /dev/null
+@@ -1,38 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # This node is responsible for extracting a splat argument from post-arguments
+-      #
+-      # args_to_keep is the number of required post-arguments
+-      #
+-      #   def m(*a, b, c, d); end
+-      # becomes something like:
+-      #   a = post_args[0..-3]
+-      #   post_args = post_args[-3..-1]
+-      #
+-      class ExtractRestarg < Base
+-        handle :extract_restarg
+-        children :name, :args_to_keep
+-
+-        def compile
+-          # def m(*)
+-          # arguments are assigned to `$rest_arg` for super call
+-          name = self.name || '$rest_arg'
+-
+-          add_temp name
+-
+-          if args_to_keep == 0
+-            # no post-args, we are free to grab everything
+-            push "#{name} = $post_args"
+-          else
+-            push "#{name} = $post_args.splice(0, $post_args.length - #{args_to_keep})"
+-          end
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/fake_arg.rb b/lib/opal/nodes/args/fake_arg.rb
+deleted file mode 100644
+index 9117a6ca5..000000000
+--- a/lib/opal/nodes/args/fake_arg.rb
++++ /dev/null
+@@ -1,26 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # Compiles a fake argument produced by the InlineArgs rewriter.
+-      #
+-      # This argument represents an argument from the
+-      # Ruby code that gets initialized later in the function body.
+-      #
+-      # def m(a = 1, b); end
+-      #              ^
+-      class FakeArgNode < Base
+-        handle :fake_arg
+-
+-        def compile
+-          name = scope.next_temp
+-          scope.add_arg name
+-          push name
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/initialize_iterarg.rb b/lib/opal/nodes/args/initialize_iterarg.rb
+deleted file mode 100644
+index d3ee4e670..000000000
+--- a/lib/opal/nodes/args/initialize_iterarg.rb
++++ /dev/null
+@@ -1,26 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # This node is responsible for initializing a single
+-      # required block arg
+-      #
+-      #   proc { |a| }
+-      #
+-      # Procs don't have arity checking and code like
+-      #   proc { |a| }.call
+-      # must return nil
+-      class InitializeIterarg < Base
+-        handle :initialize_iter_arg
+-        children :name
+-
+-        def compile
+-          push "if (#{name} == null) #{name} = nil"
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/initialize_shadowarg.rb b/lib/opal/nodes/args/initialize_shadowarg.rb
+deleted file mode 100644
+index 8e6da6676..000000000
+--- a/lib/opal/nodes/args/initialize_shadowarg.rb
++++ /dev/null
+@@ -1,24 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # This node is responsible for initializing a shadow arg
+-      #
+-      # proc { |;a| }
+-      #
+-      class InitializeShadowarg < Base
+-        handle :initialize_shadowarg
+-        children :name
+-
+-        def compile
+-          scope.locals << name
+-          scope.add_arg(name)
+-          push "#{name} = nil"
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/parameters.rb b/lib/opal/nodes/args/parameters.rb
+deleted file mode 100644
+index dba12057a..000000000
+--- a/lib/opal/nodes/args/parameters.rb
++++ /dev/null
+@@ -1,76 +0,0 @@
+-# frozen_string_literal: true
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      class Parameters
+-        def initialize(args)
+-          @args = args.children
+-        end
+-
+-        def to_code
+-          stringified_parameters = @args.map do |arg|
+-            public_send(:"on_#{arg.type}", arg)
+-          end
+-
+-          "[#{stringified_parameters.compact.join(', ')}]"
+-        end
+-
+-        def on_arg(arg)
+-          arg_name = arg.meta[:arg_name]
+-          %{['req', '#{arg_name}']}
+-        end
+-
+-        def on_mlhs(_arg)
+-          %{['req']}
+-        end
+-
+-        def on_optarg(arg)
+-          arg_name = arg.meta[:arg_name]
+-          %{['opt', '#{arg_name}']}
+-        end
+-
+-        def on_restarg(arg)
+-          arg_name = arg.meta[:arg_name]
+-          if arg_name
+-            arg_name = :* if arg_name == :fwd_rest_arg
+-            %{['rest', '#{arg_name}']}
+-          else
+-            %{['rest']}
+-          end
+-        end
+-
+-        def on_kwarg(arg)
+-          arg_name = arg.meta[:arg_name]
+-          %{['keyreq', '#{arg_name}']}
+-        end
+-
+-        def on_kwoptarg(arg)
+-          arg_name = arg.meta[:arg_name]
+-          %{['key', '#{arg_name}']}
+-        end
+-
+-        def on_kwrestarg(arg)
+-          arg_name = arg.meta[:arg_name]
+-          if arg_name
+-            %{['keyrest', '#{arg_name}']}
+-          else
+-            %{['keyrest']}
+-          end
+-        end
+-
+-        def on_blockarg(arg)
+-          arg_name = arg.meta[:arg_name]
+-          arg_name = :& if arg_name == :fwd_block_arg
+-          %{['block', '#{arg_name}']}
+-        end
+-
+-        def on_kwnilarg(_arg)
+-          %{['nokey']}
+-        end
+-
+-        def on_shadowarg(_arg); end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/args/prepare_post_args.rb b/lib/opal/nodes/args/prepare_post_args.rb
+deleted file mode 100644
+index 89c956707..000000000
+--- a/lib/opal/nodes/args/prepare_post_args.rb
++++ /dev/null
+@@ -1,28 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    module Args
+-      # A utility node responsible for preparing
+-      # post-argument for :extract_post_* nodes
+-      class PreparePostArgs < Base
+-        handle :prepare_post_args
+-        children :offset
+-
+-        def compile
+-          add_temp '$post_args'
+-
+-          helper :slice
+-
+-          if offset == 0
+-            push "$post_args = $slice(arguments)"
+-          else
+-            push "$post_args = $slice(arguments, #{offset})"
+-          end
+-        end
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/array.rb b/lib/opal/nodes/array.rb
+deleted file mode 100644
+index 1c7ff8883..000000000
+--- a/lib/opal/nodes/array.rb
++++ /dev/null
+@@ -1,56 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/base'
+-
+-module Opal
+-  module Nodes
+-    class ArrayNode < Base
+-      handle :array
+-
+-      def compile
+-        return push('[]') if children.empty?
+-
+-        code, work = [], []
+-
+-        children.each do |child|
+-          splat = child.type == :splat
+-          part  = expr(child)
+-
+-          if splat
+-            if work.empty?
+-              if code.empty?
+-                code << fragment('[].concat(') << part << fragment(')')
+-              else
+-                code << fragment('.concat(') << part << fragment(')')
+-              end
+-            else
+-              if code.empty?
+-                code << fragment('[') << work << fragment(']')
+-              else
+-                code << fragment('.concat([') << work << fragment('])')
+-              end
+-
+-              code << fragment('.concat(') << part << fragment(')')
+-            end
+-            work = []
+-          else
+-            work << fragment(', ') unless work.empty?
+-            work << part
+-          end
+-        end
+-
+-        unless work.empty?
+-          join = [fragment('['), work, fragment(']')]
+-
+-          if code.empty?
+-            code = join
+-          else
+-            code.push([fragment('.concat('), join, fragment(')')])
+-          end
+-        end
+-
+-        push code
+-      end
+-    end
+-  end
+-end
+diff --git a/lib/opal/nodes/base.rb b/lib/opal/nodes/base.rb
+deleted file mode 100644
+index 595e97f7d..000000000
+--- a/lib/opal/nodes/base.rb
++++ /dev/null
+@@ -1,250 +0,0 @@
+-# frozen_string_literal: true
+-
+-require 'opal/nodes/helpers'
+-require 'opal/nodes/closure'
+-require 'opal/builder/post_processor'
+-
+-module Opal
+-  module Nodes
+-    class Base
+-      include Helpers
+-      include Closure::NodeSupport
+-      include Builder::PostProcessor::NodeSupport
+-      include Builder::PostProcessor::DCE::NodeSupport
+-
+-      def self.handlers
+-        @handlers ||= {}
+-      end
+-
+-      def self.handle(*types)
+-        types.each do |type|
+-          Base.handlers[type] = self
+-        end
+-      end
+-
+-      def self.children(*names)
+-        names.each_with_index do |name, idx|
+-          define_method(name) do
+-            @sexp.children[idx]
+-          end
+-        end
+-      end
+-
+-      def self.truthy_optimize?
+-        false
+-      end
+-
+-      attr_reader :compiler, :type, :sexp
+-
+-      def initialize(sexp, level, compiler)
+-        @sexp = sexp
+-        @type = sexp.type
+-        @level = level
+-        @compiler = compiler
+-        @compiler.top_scope ||= self
+-      end
+-
+-      def children
+-        @sexp.children
+-      end
+-
+-      def compile_to_fragments
+-        return @fragments if defined?(@fragments)
+-
+-        @fragments = []
+-        compile
+-        @fragments
+-      end
+-
+-      def compile
+-        raise 'Not Implemented'
+-      end
+-
+-      def push(*strs)
+-        strs.each do |str|
+-          str = fragment(str) if str.is_a?(String)
+-          @fragments << str
+-        end
+-      end
+-
+-      def unshift(*strs)
+-        strs.reverse_each do |str|
+-          str = fragment(str) if str.is_a?(String)
+-          @fragments.unshift str
+-        end
+-      end
+-
+-      def wrap(pre, post)
+-        unshift pre
+-        push post
+-      end
+-
+-      def fragment(str, loc: true)
+-        Opal::Fragment.new str, scope, loc && @sexp
+-      end
+-
+-      def error(msg)
+-        @compiler.error msg
+-      end
+-
+-      def scope
+-        @compiler.scope
+-      end
+-
+-      def top_scope
+-        @compiler.top_scope
+-      end
+-
+-      def s(type, *children)
+-        ::Opal::AST::Node.new(type, children, location: @sexp.loc)
+-      end
+-
+-      def expr?
+-        @level == :expr
+-      end
+-
+-      def recv?
+-        @level == :recv
+-      end
+-
+-      def stmt?
+-        @level == :stmt
+-      end
+-
+-      def process(sexp, level = :expr)
+-        @compiler.process sexp, level
+-      end
+-
+-      def expr(sexp)
+-        @compiler.process sexp, :expr
+-      end
+-
+-      def recv(sexp)
+-        @compiler.process sexp, :recv
+-      end
+-
+-      def stmt(sexp)
+-        @compiler.process sexp, :stmt
+-      end
+-
+-      def expr_or_nil(sexp)
+-        sexp ? expr(sexp) : 'nil'
+-      end
+-
+-      def expr_or_empty(sexp)
+-        sexp && sexp.type != :nil ? expr(sexp) : ''
+-      end
+-
+-      def add_local(name)
+-        scope.add_scope_local name.to_sym
+-      end
+-
+-      def add_ivar(name)
+-        scope.add_scope_ivar name
+-      end
+-
+-      def add_gvar(name)
+-        scope.add_scope_gvar name
+-      end
+-
+-      def add_temp(temp)
+-        scope.add_scope_temp temp
+-      end
+-
+-      def helper(name)
+-        push dce_use(name, type: :*)
+-        @compiler.helper name
+-      end
+-
+-      def with_temp(&block)
+-        @compiler.with_temp(&block)
+-      end
+-
+-      def in_while?
+-        @compiler.in_while?
+-      end
+-
+-      def while_loop
+-        @compiler.instance_variable_get(:@while_loop)
+-      end
+-
+-      def has_rescue_else?
+-        scope.has_rescue_else?
+-      end
+-
+-      def in_ensure(&block)
+-        scope.in_ensure(&block)
+-      end
+-
+-      def in_ensure?
+-        scope.in_ensure?
+-      end
+-
+-      def in_resbody(&block)
+-        scope.in_resbody(&block)
+-      end
+-
+-      def in_resbody?
+-        scope.in_resbody?
+-      end
+-
+-      def in_rescue(node, &block)
+-        scope.in_rescue(node, &block)
+-      end
+-
+-      def class_variable_owner_nesting_level
+-        cvar_scope = scope
+-        nesting_level = 0
+-
+-        while cvar_scope && !cvar_scope.class_scope?
+-          # Needs only `class << self`, `module`, and `class`
+-          # can increase nesting, but `class` & `module` are
+-          # covered by `class_scope?`.
+-          nesting_level += 1 if cvar_scope.sclass?
+-
+-          cvar_scope = cvar_scope.parent
+-        end
+-
+-        nesting_level
+-      end
+-
+-      def class_variable_owner
+-        if scope
+-          "#{scope.nesting}[#{class_variable_owner_nesting_level}]"
+-        else
+-          'Opal.Object'
+-        end
+-      end
+-
+-      def comments
+-        compiler.comments[@sexp.loc]
+-      end
+-
+-      def source_location
+-        expr = @sexp.loc.expression
+-        if expr.respond_to? :source_buffer
+-          file = expr.source_buffer.name
+-          file = "<internal:#{file}>" if file.start_with?("corelib/")
+-          file = "<js:#{file}>" if file.end_with?(".js")
+-        else
+-          file = "(eval)"
+-        end
+-        line = @sexp.loc.line
+-        "['#{file}', #{line}]"
+-      end
+-
+-      def node_has?(node, type)
+-        # look ahead if a child with specified type is in the tree
+-        if node
+-          node.children.each do |child|
+-            if child.is_a?(::AST::Node) || child.is_a?(::Opal::Nodes::Base)
+-              return true if child.type == type
+-              return true if node_has?(child, type)
+-            end
+-          end
+-        end
+-        false
+-      end
+-    end
+-  end
+-end

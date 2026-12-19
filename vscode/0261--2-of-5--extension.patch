@@ -1,0 +1,2253 @@
+# opal-integration vscode/extension - part 2 of 5
+# apply with: git apply --index <patch>
+
+diff --git a/vscode/client/executables.js b/vscode/client/executables.js
+new file mode 100644
+index 000000000..f0f987473
+--- /dev/null
++++ b/vscode/client/executables.js
+@@ -0,0 +1,259 @@
++// The pure half of `Opal: Build Executable` (VS CODE.md §5 T2): finding a
++// Node.js that can build a single-file executable, the consent/download plan
++// for the official Node.js, and the argv for the vendored opal-build bundle.
++// The order mirrors lib/opal/compiler/cli/node_download.mjs (the CLI's own
++// resolver): the extension resolves *first* because the CLI answers exit 69
++// without a prompt when it is not a TTY, and its re-run path never fires for
++// a `.mjs` entry - exactly what vendor/opal-build.mjs is. Everything here is
++// vscode-API-free and injected, so `node --test` pins every decision; the
++// parity test imports the CLI module and compares the shared shapes.
++"use strict";
++
++const { createHash } = require("node:crypto");
++const { join } = require("node:path");
++const os = require("node:os");
++
++// The Node.js majors (exe_compiler.mjs): 20+ can carry a single executable
++// application (it needs the fuse), 26+ builds it in one step (--build-sea,
++// no postject/npx); the offered download is always 26.
++const SEA_MIN_MAJOR = 20;
++const SEA_BUILD_MAJOR = 26;
++const SEA_NODE_MAJOR = 26;
++const DIST_URL = "https://nodejs.org/dist";
++
++// The SEA fuse sentinel, assembled at run time like the CLI's: keep the
++// split, the same invariant exe_compiler.mjs states.
++function seaFuse() {
++  return "NODE_SEA_" + "FUSE_" + "fce680ab2cc467b6e072b8b5df1996b2";
++}
++
++// Whether the Node.js at `path` can become a single-file executable: null if
++// it can, else why not (the seaUnsupported decision, over injected reads).
++function seaCapable(path, { version, readFile = (p) => require("node:fs").readFileSync(p) } = {}) {
++  if (typeof version !== "string" || parseInt(version.replace(/^v/, ""), 10) < SEA_MIN_MAJOR) {
++    return `${path} is older than Node.js ${SEA_MIN_MAJOR} (single executable applications need it)`;
++  }
++  let bytes;
++  try {
++    bytes = readFile(path);
++  } catch (e) {
++    return `${path} can't be read (${e.message})`;
++  }
++  if (Buffer.from(bytes).includes(Buffer.from(seaFuse()))) return null;
++  return `${path} has no single executable application fuse (some Linux distributions build Node.js without it)`;
++}
++
++// "v26.1.0" from `node --version`, or null when the candidate won't answer.
++function nodeVersionOf(path, { execFileSync = require("node:child_process").execFileSync } = {}) {
++  try {
++    return String(execFileSync(path, ["--version"], { encoding: "utf8" })).trim();
++  } catch {
++    return null;
++  }
++}
++
++// nodejs.org's platform name ("win", not "win32") - mirrors node_download.mjs.
++function distPlatform(platform = process.platform, arch = process.arch) {
++  return `${platform === "win32" ? "win" : platform}-${arch}`;
++}
++
++function archiveName(version, platform = process.platform, arch = process.arch) {
++  const base = `node-${version}-${distPlatform(platform, arch)}`;
++  return platform === "win32" ? `${base}.zip` : `${base}.tar.gz`;
++}
++
++// The newest `major` release line in a nodejs.org dist index.
++function pickVersion(index, major = SEA_NODE_MAJOR) {
++  const re = new RegExp(`^v${major}\\.\\d+\\.\\d+$`);
++  for (const entry of Array.isArray(index) ? index : []) {
++    if (re.test(entry.version)) return entry.version;
++  }
++  return null;
++}
++
++// Where downloaded Node.js builds live - the same directory the CLI reads
++// (~/.cache/opal-node, OPAL_NODE_CACHE overrides).
++function nodeCacheDir(env = process.env, homedir = os.homedir) {
++  return env.OPAL_NODE_CACHE || join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "opal-node");
++}
++
++// nvm's installs (newest first), then the download cache - both newest first,
++// as node_download.mjs enumerates them. The injected readdir may throw for a
++// missing directory (fs.readdirSync does); that reads as "no candidates".
++function listDir(dir, readdir) {
++  try {
++    return readdir(dir);
++  } catch {
++    return [];
++  }
++}
++
++function nvmNodePaths({ env = {}, readdir = () => [], platform = process.platform, homedir = os.homedir } = {}) {
++  const nvmDir = env.NVM_DIR || join(env.HOME || homedir(), ".nvm");
++  const dir = join(nvmDir, "versions", "node");
++  const binary = platform === "win32" ? "node.exe" : "node";
++  return listDir(dir, readdir).filter((v) => /^v\d+\./.test(v)).sort().reverse().map((v) => join(dir, v, "bin", binary));
++}
++
++function cachedNodePaths({ env = {}, readdir = () => [], platform = process.platform, homedir = os.homedir } = {}) {
++  const dir = nodeCacheDir(env, homedir);
++  const binary = platform === "win32" ? "node.exe" : "node";
++  return listDir(dir, readdir).filter((name) => /^v\d/.test(name)).sort().reverse().map((name) => join(dir, name, binary));
++}
++
++// The whole search, in the CLI's order: the explicit setting, OPAL_SEA_NODE,
++// the host's own Node.js (the editor's, or node on PATH), the nvm installs,
++// the download cache. Answers { node, version, source } or { node: null,
++// searched, cacheDir } - the message then names what was tried.
++function resolveSeaNode({
++  seaPath = "", env = {}, execPath = process.execPath, execPathVersion = process.versions.node,
++  probe = (path) => nodeVersionOf(path), capable = seaCapable, exists = (p) => require("node:fs").existsSync(p),
++  readdir = (d) => require("node:fs").readdirSync(d), readFile, platform = process.platform, homedir = os.homedir,
++} = {}) {
++  const cacheDir = nodeCacheDir(env, homedir);
++  const candidates = [
++    [seaPath || null, "opal.node.seaPath"],
++    [env.OPAL_SEA_NODE || null, "OPAL_SEA_NODE"],
++    [execPath, "the editor's Node.js"],
++    ...nvmNodePaths({ env, readdir, platform, homedir }).map((p) => [p, "an nvm install"]),
++    ...cachedNodePaths({ env, readdir, platform, homedir }).map((p) => [p, `${cacheDir}/<version>`]),
++  ];
++  const searched = [];
++  for (const [path, source] of candidates) {
++    if (!path) continue;
++    if (!exists(path)) {
++      searched.push(`${source}: ${path} (not found)`);
++      continue;
++    }
++    const version = path === execPath ? execPathVersion : probe(path);
++    const why = capable(path, { version, readFile });
++    if (why === null) return { node: path, version, source, searched, cacheDir };
++    searched.push(why);
++  }
++  return { node: null, searched, cacheDir };
++}
++
++// The download plan the consent box shows and the download follows: what
++// version, from where, into where.
++function downloadPlan(index, { platform = process.platform, arch = process.arch, cacheDir, major = SEA_NODE_MAJOR } = {}) {
++  const version = pickVersion(index, major);
++  if (!version) return null;
++  const archive = archiveName(version, platform, arch);
++  const cache = cacheDir || nodeCacheDir();
++  return {
++    version,
++    archive,
++    cacheDir: cache,
++    url: `${DIST_URL}/${version}/${archive}`,
++    shasumsUrl: `${DIST_URL}/${version}/SHASUMS256.txt`,
++    target: join(cache, `${version}-${distPlatform(platform, arch)}`),
++    oneStep: parseInt(version.replace(/^v/, ""), 10) >= SEA_BUILD_MAJOR,
++  };
++}
++
++// SHASUMS256.txt lines are "<sha>  <name>".
++function expectedSha(shasumsText, archive) {
++  for (const line of String(shasumsText).split("\n")) {
++    const parts = line.trim().split(/\s+/);
++    if (parts[1] === archive) return parts[0];
++  }
++  return null;
++}
++
++// The verify before anything is unpacked: a digest mismatch or a missing
++// entry both refuse ("did not match SHASUMS256.txt", the CLI's wording).
++function verifyDigest(bytes, shasumsText, archive) {
++  const digest = createHash("sha256").update(bytes).digest("hex");
++  const expected = expectedSha(shasumsText, archive);
++  return { ok: Boolean(expected) && digest === expected, digest, expected };
++}
++
++// The unpack commands (the CLI's extract, as argv so tests pin them).
++function unpackArgv(archivePath, into, platform = process.platform) {
++  if (platform === "win32") {
++    return ["powershell", ["-NoProfile", "-Command", `Expand-Archive -LiteralPath '${archivePath}' -DestinationPath '${into}'`]];
++  }
++  return ["tar", ["xzf", archivePath, "-C", into]];
++}
++
++// The archive's top directory inside the unpack dir, and the cache entry the
++// rename lands (downloadNode's layout: <cache>/<version>-<distPlatform>/node).
++function innerDirName(archive) {
++  return archive.replace(/\.(zip|tar\.gz)$/, "");
++}
++
++function cacheEntry(version, { cacheDir, platform = process.platform } = {}) {
++  const dir = join(cacheDir, `${version}-${distPlatform(platform)}`);
++  return { dir, node: join(dir, platform === "win32" ? "node.exe" : "node") };
++}
++
++// The download, as the CLI's downloadNode but async (progress reporting):
++// fetch the archive, verify against SHASUMS256.txt *before* unpacking,
++// unpack into a temporary directory, and only move the whole entry into the
++// cache. Refuses on a digest mismatch or a missing SHASUMS entry. fetch and
++// the process spawn are injectable so the whole path is testable offline.
++async function downloadSeaNode(plan, {
++  fetchFn = fetch, run = require("node:child_process").spawnSync,
++  fs = require("node:fs"), onProgress = () => {}, tmpRoot = os.tmpdir(),
++} = {}) {
++  // the plan's target directory, exactly as downloadPlan named it
++  const entry = { dir: plan.target, node: join(plan.target, process.platform === "win32" ? "node.exe" : "node") };
++  if (fs.existsSync(entry.node)) return entry.node;
++  fs.mkdirSync(plan.cacheDir, { recursive: true });
++  const work = fs.mkdtempSync(join(tmpRoot, "opal-node-dl-"));
++  try {
++    const archiveRes = await fetchFn(plan.url);
++    if (!archiveRes.ok) throw new Error(`${plan.url} answered ${archiveRes.status}`);
++    const total = Number(archiveRes.headers.get("content-length")) || 0;
++    const bytes = Buffer.from(await archiveRes.arrayBuffer());
++    onProgress({ stage: "downloaded", bytes: bytes.length, total });
++    const shasumsRes = await fetchFn(plan.shasumsUrl);
++    if (!shasumsRes.ok) throw new Error(`${plan.shasumsUrl} answered ${shasumsRes.status}`);
++    const verdict = verifyDigest(bytes, await shasumsRes.text(), plan.archive);
++    if (!verdict.ok) {
++      throw new Error(`the download of ${plan.archive} did not match SHASUMS256.txt${verdict.expected ? ` (${verdict.digest} != ${verdict.expected})` : " (no entry for it)"}`);
++    }
++    const archivePath = join(work, plan.archive);
++    fs.writeFileSync(archivePath, bytes);
++    const [cmd, args] = unpackArgv(archivePath, work, process.platform);
++    if (run(cmd, args, { stdio: "inherit" }).status !== 0) throw new Error(`the archive could not be unpacked (${cmd} failed)`);
++    const inner = join(work, innerDirName(plan.archive));
++    const binary = process.platform === "win32" ? "node.exe" : "node";
++    if (!fs.existsSync(join(inner, binary))) throw new Error(`the archive has no node binary where expected (${inner})`);
++    try {
++      fs.renameSync(inner, entry.dir);
++    } catch (e) {
++      if (!fs.existsSync(entry.node)) throw e; // a concurrent download won; its copy is just as good
++    }
++    return fs.existsSync(entry.node) ? entry.node : null;
++  } finally {
++    fs.rmSync(work, { recursive: true, force: true });
++  }
++}
++
++// The executable's path: the CLI appends .exe on Windows itself, so the
++// extension asks for the name it wants to see and displays the same.
++function exeOutputPath(file, { dir = null, platform = process.platform } = {}) {
++  const path = require("node:path");
++  const base = path.basename(file).replace(/\.rb$/, "") + (platform === "win32" ? ".exe" : "");
++  return path.join(dir || path.dirname(file), base);
++}
++
++// The build argv for the vendored opal-build bundle: exe flags plus the
++// shared compiler options. -o names the executable (the CLI writes the
++// compiled JS there, then compileExe replaces it with the standalone
++// program - and drops the source map on this path itself). Program
++// arguments cross the parser behind `--` as in Run File.
++function buildExeArgv({ bundle, file, out, args = [], settings = {} }) {
++  const { compileFlags } = require("./toolchain.js");
++  const argv = [bundle, ...compileFlags(settings), "--compile-to-exe", "node", "-o", out, file];
++  return argv.concat(args.length ? ["--", ...args] : []);
++}
++
++module.exports = {
++  SEA_MIN_MAJOR, SEA_BUILD_MAJOR, SEA_NODE_MAJOR, DIST_URL, seaFuse,
++  seaCapable, nodeVersionOf, distPlatform, archiveName, pickVersion, nodeCacheDir,
++  nvmNodePaths, cachedNodePaths, resolveSeaNode, downloadPlan, expectedSha,
++  verifyDigest, unpackArgv, innerDirName, cacheEntry, downloadSeaNode,
++  exeOutputPath, buildExeArgv,
++};
+diff --git a/vscode/client/extension.js b/vscode/client/extension.js
+new file mode 100644
+index 000000000..5b2b96ee5
+--- /dev/null
++++ b/vscode/client/extension.js
+@@ -0,0 +1,1269 @@
++// The Opal extension: activation gating (the first-run compatibility notice
++// and the recorded choice), the language server over the bundled payload, the
++// status bar, and the restart plumbing. The decisions that can go wrong -
++// which Node.js hosts the toolchain, which environment it gets, and whether
++// the server may run at all - live in ./host.js and ./state.js, away from the
++// vscode API, so they are unit-tested without an editor.
++"use strict";
++
++const vscode = require("vscode");
++const fs = require("node:fs");
++const path = require("node:path");
++const { execFile, spawn } = require("node:child_process");
++const os = require("node:os");
++const extensionPackage = require("../package.json");
++const { LanguageClient, Trace } = require("vscode-languageclient/node");
++const { nodeHost, toolchainEnv, whichExecutable } = require("./host.js");
++const {
++  effectiveChoice, shouldAskFirstRun, NOTICE_ACTIONS, COMPATIBILITY_TEXT, detectOpalHome, statusText, statusTooltip, debugStatus,
++} = require("./state.js");
++const {
++  syntaxTreeDocument, compileToJsDocument, lintCheckArgs, parseLintPayload, lintEntries, lintSummaryText, unsavedDocument,
++} = require("./features.js");
++const {
++  runArgv, compileArgv, sexpArgv, compiledPath, browserFound, BROWSER_ENV,
++} = require("./toolchain.js");
++const {
++  resolveSeaNode, downloadPlan, downloadSeaNode, exeOutputPath, buildExeArgv, DIST_URL, SEA_NODE_MAJOR,
++} = require("./executables.js");
++const {
++  GEM_COMMANDS, BUNDLER_COMMANDS, gemArgv, bundlerArgv, irbArgv, serveArgv, serveUrl, waitForPort, resolveConfigPath,
++} = require("./projects.js");
++const {
++  scanTestFile, minitestArgv, mspecArgv, coverageArgv,
++  parseMinitestReport, parseMspecReport, mergeCoverage, coverageTotals, coverageSummaryHtml,
++} = require("./tests.js");
++const { debugBuildArgv, debugOutPath, launchConfig, opalLaunchConfig } = require("./debug.js");
++
++const ENABLED_KEY = "opal.server.enabled";
++const ASKED_KEY = "opal.firstRunAsked";
++
++let client = null;
++let status = null;
++let debugStatusItem = null; // the B6 entry marking an active `opal` debug session
++let output = null;
++let serverEngineVersion = null; // serverInfo.version of the running server
++let restartCount = 0; // restarts since activation (S4: settings bursts)
++let lastNotice = null; // { text, detail, items } of the first-run notice
++let lintCollection = null; // the `Opal: Lint Workspace` findings
++let lastRun = null; // the last Run command's spawn, for Run Again
++let lastDebug = null; // the last debug entry { file }, for `Opal: Debug Again`
++let debugOutput = null; // the "Opal Debug" output channel, created on first failure
++let watchTerminal = null; // one watch at a time
++let extensionContext = null; // activate()'s context, for the vendored bundles
++let serveTerminal = null; // one `Opal: Serve` at a time
++let lastServe = null; // { port }, for `Opal: Open Preview`
++let testController = null; // the Test Explorer controller
++const testMeta = new Map(); // TestItem.id -> { fileUri, name, kind }
++let coverageTypes = null; // the coverage decoration types
++let coverageStatusItem = null; // status-bar entry after a --coverage run
++let lastCoverage = null; // mergeCoverage result of the last coverage run
++let coverageDir = null; // this session's OPAL_COVERAGE_OUTPUT directory
++let restarting = null; // the in-flight restart, so settings bursts restart once
++
++function config() {
++  return vscode.workspace.getConfiguration();
++}
++
++function choice() {
++  const enabled = config().inspect(ENABLED_KEY);
++  return effectiveChoice({ user: enabled && enabled.globalValue, workspace: enabled && enabled.workspaceValue });
++}
++
++function serverSettings() {
++  const get = (key) => config().get(key);
++  return {
++    // An explicit opal.server.opalHome wins; otherwise a workspace that *is*
++    // an Opal checkout initializes with it set, so navigation lands in the
++    // checkout and a drifted corelib re-indexes (§5, global_state.mjs).
++    opalHome: get("opal.server.opalHome") ||
++      detectOpalHome((vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath), fs.existsSync),
++    formatter: get("opal.server.formatter") || "",
++    formatterWidth: get("opal.server.formatterWidth") || 0,
++    trace: get("opal.server.trace") || "off",
++    nodePath: get("opal.node.path") || "",
++    nodeDownload: get("opal.node.download") || "ask",
++    seaPath: get("opal.node.seaPath") || "",
++    gemPaths: get("opal.gemPaths") || [],
++  };
++}
++
++function resolveHost(settings) {
++  const host = nodeHost({ setting: settings.nodePath });
++  if (!host || host.kind === "setting-missing") {
++    vscode.window.showErrorMessage(
++      host ? `Opal: opal.node.path points at ${host.command}, which is not an executable.`
++        : "Opal: no Node.js found to run the toolchain (set opal.node.path).",
++      "Open settings",
++    ).then((answer) => {
++      if (answer === "Open settings") {
++        vscode.commands.executeCommand("workbench.action.openSettings", "opal.node.path");
++      }
++    });
++    return null;
++  }
++  return host;
++}
++
++function bundledTool(context, name) {
++  const bundle = context.asAbsolutePath(path.join("vendor", name));
++  if (!fs.existsSync(bundle)) {
++    vscode.window.showWarningMessage(
++      `Opal: the toolchain payload is missing (vendor/${name}). In a development checkout, build it with \`npm run build-vscode\`.`,
++    );
++    return null;
++  }
++  return bundle;
++}
++
++function bundledServer(context) {
++  return bundledTool(context, "opal-lsp.mjs");
++}
++
++// The opal.compiler.* / opal.compile.* / opal.run.* / opal.browser.* settings
++// as one flat record for toolchain.js (the argv mapping itself is pure and
++// unit-tested there).
++function toolchainSettings() {
++  const get = (key) => config().get(key);
++  return {
++    arityCheck: !!get("opal.compiler.arityCheck"),
++    await: !!get("opal.compiler.await"),
++    sourceLocation: !!get("opal.compiler.sourceLocation"),
++    dynamicRequire: get("opal.compiler.dynamicRequire") || "error",
++    missingRequire: get("opal.compiler.missingRequire") || "error",
++    gems: get("opal.compiler.gems") || [],
++    minify: !!get("opal.compile.minify"),
++    mangle: !!get("opal.compile.mangle"),
++    dce: !!get("opal.compile.dce"),
++    esm: !!get("opal.compile.esm"),
++    library: !!get("opal.compile.library"),
++    noOpal: !!get("opal.compile.noOpal"),
++    outputDirectory: get("opal.compile.outputDirectory") || "build",
++    runArguments: get("opal.run.arguments") || [],
++    browserChrome: get("opal.browser.chrome") || "",
++    browserFirefox: get("opal.browser.firefox") || "",
++  };
++}
++
++// opal.browser.* answer the runner's own env seams (AGENTS.md: the browser
++// runners find the system binary in PATH, these vars point elsewhere).
++function browserEnv(settings) {
++  const env = {};
++  if (settings.browserChrome) env[BROWSER_ENV.chrome] = settings.browserChrome;
++  if (settings.browserFirefox) env[BROWSER_ENV.firefox] = settings.browserFirefox;
++  return env;
++}
++
++function toolchainEnvFor(settings, host) {
++  return toolchainEnv(host, {
++    gemPaths: settings.gemPaths,
++    nodeDownload: settings.nodeDownload,
++    extra: browserEnv(settings),
++  });
++}
++
++function updateSetting(key, value, target) {
++  return config().update(key, value, target);
++}
++
++function refreshStatus(running) {
++  const current = choice();
++  status.text = statusText({ choice: current, running });
++  status.tooltip = statusTooltip(current, serverEngineVersion);
++  status.show();
++}
++
++// Start the language client over the bundled server (vendor/opal-lsp.mjs,
++// assembled by tasks/vscode.mjs). Answers true when it connected. The guard
++// matters: a settings write and the command that made it both reach here (the
++// onDidChangeConfiguration arm above and the command's .then), and a second
++// client would mean a second server process and doubled diagnostics.
++let starting = null;
++
++async function startServer(context) {
++  if (client) return true;
++  if (starting) return starting;
++  starting = startServerOnce(context).finally(() => { starting = null; });
++  return starting;
++}
++
++async function startServerOnce(context) {
++  const settings = serverSettings();
++  const bundle = bundledServer(context);
++  if (!bundle) return false;
++  const host = resolveHost(settings);
++  if (!host) return false;
++  const env = toolchainEnv(host, { gemPaths: settings.gemPaths, nodeDownload: settings.nodeDownload });
++  const initializationOptions = {
++    opalHome: settings.opalHome || undefined,
++    formatter: settings.formatter || undefined,
++    formatterWidth: settings.formatterWidth || undefined,
++  };
++  client = new LanguageClient("opal", "Opal Language Server",
++    { run: { command: host.command, args: [bundle, "--stdio"], options: { env } }, debug: { command: host.command, args: [bundle, "--stdio"], options: { env } } },
++    {
++      documentSelector: [{ scheme: "file", language: "ruby" }, { scheme: "untitled", language: "ruby" }],
++      synchronize: { fileEvents: vscode.workspace.createFileSystemWatcher("**/*.rb") },
++      initializationOptions,
++      outputChannelName: "Opal",
++    });
++  try {
++    await client.start();
++  } catch (e) {
++    vscode.window.showErrorMessage(`Opal: the language server failed to start: ${e && e.message ? e.message : e}`);
++    client = null;
++    return false;
++  }
++  applyTrace(settings.trace);
++  output = client.outputChannel || output;
++  // The version the bundled server reports (serverInfo.version, from the same
++  // version.mjs the extension's own version tracks - VS CODE.md §7 M7).
++  serverEngineVersion = (client.initializeResult && client.initializeResult.serverInfo && client.initializeResult.serverInfo.version) || null;
++  refreshStatus(true);
++  return true;
++}
++
++function applyTrace(trace) {
++  if (!client) return;
++  const level = trace === "verbose" ? Trace.Verbose : trace === "messages" ? Trace.Messages : Trace.Off;
++  client.setTrace?.(level);
++}
++
++async function stopServer() {
++  if (starting) {
++    // A start in flight must finish before it can be stopped (the settings
++    // burst and the disable command both land here).
++    try {
++      await starting;
++    } catch {
++      // its own message already reached the user
++    }
++  }
++  if (client) {
++    try {
++      await client.stop(2000);
++    } catch {
++      // a dead server needs no ceremony
++    }
++    client = null;
++  }
++  serverEngineVersion = null;
++  refreshStatus(false);
++}
++
++async function restartServer(context) {
++  if (restarting) return restarting;
++  restartCount += 1;
++  restarting = (async () => {
++    await stopServer();
++    if (choice().enabled === true) await startServer(context);
++  })().finally(() => { restarting = null; });
++  return restarting;
++}
++
++// The one non-modal notice (the plan's §8.2 text): buttons record the choice
++// where each says, and the asked flag keeps it to a single appearance. The
++// text and its buttons are kept in `lastNotice` so the editor leg can assert
++// on what the user was told without reaching into the notification UI.
++function askFirstRun(context) {
++  context.globalState.update(ASKED_KEY, true);
++  const text = "Opal: enable Opal's analysis of Ruby files here?";
++  const items = ["Enable everywhere", "Enable here", "Not now"];
++  lastNotice = { text, detail: COMPATIBILITY_TEXT, items };
++  return vscode.window
++    .showInformationMessage(
++      text,
++      { detail: COMPATIBILITY_TEXT, modal: false },
++      ...items,
++    )
++    .then((answer) => {
++      const action = answer === "Enable everywhere" ? NOTICE_ACTIONS.everywhere
++        : answer === "Enable here" ? NOTICE_ACTIONS.here
++          : NOTICE_ACTIONS.notNow;
++      if (action.scope) {
++        updateSetting(ENABLED_KEY, action.value,
++          action.scope === "user" ? vscode.ConfigurationTarget.Global : vscode.ConfigurationTarget.Workspace)
++          .then(() => { if (action.value === true) startServer(context); });
++      } else {
++        refreshStatus(false);
++      }
++    });
++}
++
++function maybeAskFirstRun(context) {
++  if (!shouldAskFirstRun({ choice: choice(), asked: context.globalState.get(ASKED_KEY) })) return;
++  askFirstRun(context);
++}
++
++function showMenu(context) {
++  const current = choice();
++  vscode.window.showQuickPick([
++    { label: "$(check) Enable everywhere", description: "opal.server.enabled = true", id: "everywhere" },
++    { label: "$(check) Enable for this workspace", description: "opal.server.enabled [workspace] = true", id: "here" },
++    { label: "$(diffRemoved) Disable for this workspace", description: "opal.server.enabled [workspace] = false", id: "disable",
++      picked: current.enabled === false && current.scope === "workspace" },
++    { label: "$(debug-restart) Restart the language server", id: "restart", enabled: current.enabled === true },
++    { label: "$(output) Show language server output", id: "output", enabled: current.enabled === true },
++  ], { placeHolder: `Opal: ${current.enabled === true ? "on" : current.enabled === false ? "off" : "no choice recorded yet"}` })
++    .then((item) => {
++      if (!item) return;
++      switch (item.id) {
++        case "everywhere":
++          updateSetting(ENABLED_KEY, true, vscode.ConfigurationTarget.Global).then(() => startServer(context));
++          break;
++        case "here":
++          updateSetting(ENABLED_KEY, true, vscode.ConfigurationTarget.Workspace).then(() => startServer(context));
++          break;
++        case "disable":
++          updateSetting(ENABLED_KEY, false, vscode.ConfigurationTarget.Workspace).then(() => stopServer());
++          break;
++        case "restart": restartServer(context); break;
++        case "output":
++          if (output) output.show();
++          break;
++      }
++    });
++}
++
++// ---- T0 commands (M3): the custom requests and the headless lint gate ----
++
++function messageOf(e) {
++  return e && e.message ? e.message : String(e);
++}
++
++function rubyEditor() {
++  const editor = vscode.window.activeTextEditor;
++  return editor && editor.document.languageId === "ruby" ? editor : null;
++}
++
++function serverNotRunning() {
++  vscode.window.showInformationMessage(
++    "Opal: the language server is not running - record the choice first (`Opal: Enable for this workspace`).",
++  );
++}
++
++function execFileP(command, commandArgs, options) {
++  return new Promise((resolve, reject) => {
++    execFile(command, commandArgs, options, (error, stdout, stderr) => {
++      if (!error) resolve({ stdout, stderr });
++      else {
++        error.stdout = stdout; // a non-zero exit is the gate's answer, not a crash
++        error.stderr = stderr;
++        reject(error);
++      }
++    });
++  });
++}
++
++function toDiagnostic(d) {
++  const diagnostic = new vscode.Diagnostic(
++    new vscode.Range(d.range.start.line, d.range.start.character, d.range.end.line, d.range.end.character),
++    d.message,
++    d.severity - 1, // LSP severities 1..4, VS Code's enum 0..3
++  );
++  if (d.code) diagnostic.code = d.code;
++  if (d.source) diagnostic.source = d.source;
++  return diagnostic;
++}
++
++async function showSyntaxTree() {
++  if (!client) { serverNotRunning(); return; }
++  const editor = rubyEditor();
++  if (!editor) { vscode.window.showInformationMessage("Opal: open a Ruby file to see its syntax tree."); return; }
++  try {
++    const answer = await client.sendRequest("opalLsp/showSyntaxTree", { textDocument: { uri: editor.document.uri.toString() } });
++    const doc = syntaxTreeDocument(answer.ast, answer.errors);
++    const opened = await vscode.workspace.openTextDocument({ language: doc.language, content: doc.content });
++    await vscode.window.showTextDocument(opened, { preview: true });
++  } catch (e) {
++    vscode.window.showErrorMessage(`Opal: the syntax tree request failed: ${messageOf(e)}`);
++  }
++}
++
++async function compileToJs() {
++  if (!client) { serverNotRunning(); return; }
++  const editor = rubyEditor();
++  if (!editor) { vscode.window.showInformationMessage("Opal: open a Ruby file to compile."); return; }
++  try {
++    const answer = compileToJsDocument(await client.sendRequest("opalLsp/compileToJs", { textDocument: { uri: editor.document.uri.toString() } }));
++    if (answer.kind === "error") {
++      vscode.window.showErrorMessage(`Opal: ${answer.message}`);
++      return;
++    }
++    const opened = await vscode.workspace.openTextDocument({ language: answer.language, content: answer.content });
++    await vscode.window.showTextDocument(opened, { preview: true });
++  } catch (e) {
++    vscode.window.showErrorMessage(`Opal: the compile request failed: ${messageOf(e)}`);
++  }
++}
++
++// One gate run over a folder (`--check DIR --json`, S3): the same parse +
++// x-string JavaScript gates the editor shows per file, published to the
++// Problems view. The bundle answers exit 1 when it found errors - that is
++// the payload, not a failure.
++async function lintWorkspace(context) {
++  const folders = vscode.workspace.workspaceFolders || [];
++  if (!folders.length) { vscode.window.showInformationMessage("Opal: open a folder to lint its Ruby files."); return; }
++  let folder = folders[0];
++  if (folders.length > 1) {
++    const picked = await vscode.window.showQuickPick(
++      folders.map((f) => ({ label: f.name, description: f.uri.fsPath, folder: f })),
++      { placeHolder: "Opal: which folder to lint" },
++    );
++    if (!picked) return;
++    folder = picked.folder;
++  }
++  const settings = serverSettings();
++  const bundle = bundledServer(context);
++  if (!bundle) return;
++  const host = resolveHost(settings);
++  if (!host) return;
++  const env = toolchainEnv(host, { gemPaths: settings.gemPaths, nodeDownload: settings.nodeDownload });
++  try {
++    await vscode.window.withProgress(
++      { location: vscode.ProgressLocation.Window, title: "Opal: linting workspace" },
++      async () => {
++        let stdout;
++        try {
++          stdout = (await execFileP(host.command, lintCheckArgs(bundle, folder.uri.fsPath), { env, maxBuffer: 64 * 1024 * 1024 })).stdout;
++        } catch (e) {
++          if (!e.stdout) throw e;
++          stdout = e.stdout;
++        }
++        const payload = parseLintPayload(stdout);
++        if (!lintCollection) {
++          lintCollection = vscode.languages.createDiagnosticCollection("opal");
++          context.subscriptions.push(lintCollection);
++        }
++        lintCollection.clear();
++        for (const [uri, diagnostics] of lintEntries(payload, (file) => vscode.Uri.file(file))) {
++          lintCollection.set(uri, diagnostics.map(toDiagnostic));
++        }
++        if (payload.summary.errors) {
++          vscode.window.showWarningMessage(`${lintSummaryText(payload.summary)}`, "Show problems")
++            .then((answer) => { if (answer === "Show problems") vscode.commands.executeCommand("workbench.action.problems.focus"); });
++        } else {
++          vscode.window.showInformationMessage(lintSummaryText(payload.summary));
++        }
++      },
++    );
++  } catch (e) {
++    vscode.window.showErrorMessage(`Opal: the workspace lint failed: ${messageOf(e)}`);
++  }
++}
++
++// ---- T1 commands (M4): run, compile, watch, over the vendored bundles ----
++
++function workspaceCwd(file) {
++  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
++  return folder ? folder.uri.fsPath : path.dirname(file);
++}
++
++function activeRubyDocument() {
++  const editor = rubyEditor();
++  if (!editor) { vscode.window.showInformationMessage("Opal: open a Ruby file first."); return null; }
++  const doc = editor.document;
++  if (unsavedDocument(doc)) {
++    vscode.window.showInformationMessage("Opal: save the file before running or compiling it.");
++    return null;
++  }
++  return doc;
++}
++
++// Run a toolchain command in a dedicated terminal: the editor binary (or the
++// configured Node) is the shell, argv goes through shellArgs untouched (no
++// quoting layer), and the env is the S12 policy.
++function spawnToolTerminal(label, argv, cwd) {
++  const settings = serverSettings();
++  const host = resolveHost(settings);
++  if (!host) return null;
++  const terminal = vscode.window.createTerminal({
++    name: label, shell: host.command, shellArgs: argv, cwd, env: toolchainEnvFor(settings, host),
++  });
++  terminal.show(true);
++  return { label, argv, cwd, terminal };
++}
++
++function runFile(runner = null) {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-run.cjs");
++  if (!bundle) return;
++  const settings = toolchainSettings();
++  if (runner && !browserFound(runner, { env: browserEnv(settings), which: whichExecutable })) {
++    vscode.window.showWarningMessage(
++      `Opal: no ${runner} browser found to run the program - install it or point opal.browser.${runner} at it.`,
++    );
++    return;
++  }
++  const label = `Opal: run${runner ? ` (${runner})` : ""} ${path.basename(doc.uri.fsPath)}`;
++  lastRun = spawnToolTerminal(label,
++    runArgv({ bundle, runner, file: doc.uri.fsPath, args: settings.runArguments, settings }),
++    workspaceCwd(doc.uri.fsPath));
++}
++
++function runSelection() {
++  const editor = rubyEditor();
++  if (!editor) { vscode.window.showInformationMessage("Opal: open a Ruby file first."); return; }
++  const code = editor.document.getText(editor.selection);
++  if (!code) { vscode.window.showInformationMessage("Opal: select the code to run."); return; }
++  const bundle = bundledTool(extensionContext, "opal-run.cjs");
++  if (!bundle) return;
++  const file = editor.document.uri.scheme === "file" ? editor.document.uri.fsPath : null;
++  lastRun = spawnToolTerminal("Opal: run selection",
++    runArgv({ bundle, code, settings: toolchainSettings() }),
++    file ? workspaceCwd(file) : undefined);
++}
++
++function runAgain() {
++  if (!lastRun) { vscode.window.showInformationMessage("Opal: nothing to run again yet."); return; }
++  lastRun = spawnToolTerminal(lastRun.label, lastRun.argv, lastRun.cwd);
++}
++
++// The opal.debug.* settings for the debug flow (the argv/config decisions
++// are pure and unit-tested in client/debug.js, VSDEBUG.md §10).
++function debugSettings() {
++  const get = (key) => config().get(key);
++  return {
++    stopOnEntry: get("opal.debug.stopOnEntry") !== false,
++    xstringSourceMaps: get("opal.debug.xstringSourceMaps") !== false,
++    skipCorelib: get("opal.debug.skipCorelib") !== false,
++    outputDir: get("opal.debug.outputDir") || ".opal-debug",
++  };
++}
++
++// The build is headless - unlike the Compile commands, a typed terminal
++// would race the debugger launch against the build. On failure the previous
++// artifact stays and the CLI's own output lands in the Opal Debug channel.
++async function buildDebugArtifact({ file, out }) {
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return false;
++  const server = serverSettings();
++  const host = resolveHost(server);
++  if (!host) return false;
++  const debug = debugSettings();
++  const argv = debugBuildArgv({
++    bundle, file, out,
++    settings: { ...toolchainSettings(), debugXstringSourceMaps: debug.xstringSourceMaps },
++  });
++  try {
++    await vscode.window.withProgress(
++      { location: vscode.ProgressLocation.Notification, title: `Opal: building ${path.basename(file)} for debugging` },
++      () => execFileP(host.command, argv, {
++        cwd: workspaceCwd(file), env: toolchainEnvFor(server, host), maxBuffer: 32 * 1024 * 1024,
++      }),
++    );
++    return true;
++  } catch (e) {
++    const channel = debugOutput || (debugOutput = vscode.window.createOutputChannel("Opal Debug"));
++    channel.clear();
++    channel.appendLine([host.command, ...argv].join(" "));
++    channel.appendLine(String(e.stdout || "").trim());
++    channel.appendLine(String(e.stderr || "").trim());
++    channel.show(true);
++    vscode.window.showWarningMessage("Opal: the debug build failed - the Opal Debug output shows why. The previous artifact stays.");
++    return false;
++  }
++}
++
++async function debugFileAt(file, adapter = "js-debug") {
++  if (!fs.existsSync(file)) {
++    vscode.window.showInformationMessage(`Opal: ${path.basename(file)} is gone - open a Ruby file to debug instead.`);
++    return;
++  }
++  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
++  const out = debugOutPath({
++    workspaceFolder: folder ? folder.uri.fsPath : path.dirname(file),
++    outputDir: debugSettings().outputDir,
++    file,
++  });
++  if (!(await buildDebugArtifact({ file, out }))) return;
++  lastDebug = { file, adapter }; // recorded even when the launch itself fails: Debug Again retries
++  const debug = debugSettings();
++  // Same dir artifact for both adapters (VSDEBUG.md §11): js-debug for the
++  // JS view of the program, the `opal` adapter for the Ruby one.
++  const config = adapter === "opal"
++    ? opalLaunchConfig({
++      name: `Opal Ruby: ${path.basename(file)}`,
++      out,
++      stopOnEntry: debug.stopOnEntry,
++      skipCorelib: debug.skipCorelib,
++    })
++    : launchConfig({
++      name: `Opal: debug ${path.basename(file)}`,
++      out,
++      stopOnEntry: debug.stopOnEntry,
++      skipCorelib: debug.skipCorelib,
++    });
++  const started = await vscode.debug.startDebugging(folder, config);
++  if (!started) {
++    vscode.window.showWarningMessage(adapter === "opal"
++      ? "Opal: the Ruby debugger did not start - the Opal Debug output shows the adapter's answer."
++      : "Opal: the debugger did not start - js-debug reports the reason (it needs a node on PATH for the debug session).");
++  }
++}
++
++function debugFile() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  return debugFileAt(doc.uri.fsPath);
++}
++
++// The M-B variant (VSDEBUG.md §11 B1): the same build, launched through the
++// contributed `opal` adapter - Ruby-positioned frames, adapter-side map math.
++function debugFileRuby() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  return debugFileAt(doc.uri.fsPath, "opal");
++}
++
++function debugAgain() {
++  if (!lastDebug) { vscode.window.showInformationMessage("Opal: nothing to debug again yet."); return; }
++  return debugFileAt(lastDebug.file, lastDebug.adapter);
++}
++
++function compileFile() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return;
++  const settings = toolchainSettings();
++  const file = doc.uri.fsPath;
++  lastRun = spawnToolTerminal(`Opal: compile ${path.basename(file)}`,
++    compileArgv({ bundle, file, out: compiledPath(file), settings }), workspaceCwd(file));
++}
++
++function compileApp() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return;
++  const settings = toolchainSettings();
++  const file = doc.uri.fsPath;
++  const root = outputRoot(file, settings);
++  fs.mkdirSync(root, { recursive: true }); // the CLI opens the output path as given
++  lastRun = spawnToolTerminal(`Opal: compile app ${path.basename(file)}`,
++    compileArgv({
++      bundle, file,
++      out: compiledPath(file, { dir: root }),
++      mapFile: compiledPath(file, { dir: root, extension: ".js.map" }),
++      settings,
++    }), workspaceCwd(file));
++}
++
++function watchFile() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return;
++  const settings = toolchainSettings();
++  const file = doc.uri.fsPath;
++  if (watchTerminal) watchTerminal.dispose(); // one watch at a time
++  const run = spawnToolTerminal(`Opal: watch ${path.basename(file)}`,
++    compileArgv({ bundle, file, out: compiledPath(file), watch: true, settings }), workspaceCwd(file));
++  watchTerminal = run ? run.terminal : null;
++}
++
++async function showSexp() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return;
++  const settings = serverSettings();
++  const host = resolveHost(settings);
++  if (!host) return;
++  try {
++    let stdout;
++    try {
++      stdout = (await execFileP(host.command, sexpArgv({ bundle, file: doc.uri.fsPath }),
++        { env: toolchainEnvFor(settings, host), maxBuffer: 32 * 1024 * 1024 })).stdout;
++    } catch (e) {
++      if (!e.stdout) throw e; // the tree prints even when the parse has errors
++      stdout = e.stdout;
++    }
++    const opened = await vscode.workspace.openTextDocument({ language: "plaintext", content: stdout });
++    await vscode.window.showTextDocument(opened, { preview: true });
++  } catch (e) {
++    vscode.window.showErrorMessage(`Opal: the s-expression view failed: ${messageOf(e)}`);
++  }
++}
++
++// ---- T2 commands (M5): building standalone executables ----
++
++// The Compile App / Build Executable output root: opal.compile.outputDirectory,
++// relative to the workspace folder or absolute.
++function outputRoot(file, settings) {
++  return path.isAbsolute(settings.outputDirectory)
++    ? settings.outputDirectory
++    : path.join(workspaceCwd(file), settings.outputDirectory);
++}
++
++// The Node.js to build with, in executables.js's order (setting, env, host,
++// nvm, download cache). Nothing capable and the policy allows it: offer the
++// official download - version, size and destination named *before* anything
++// is fetched, the consent S12 set for the CLI and this the editor's shape
++// (the CLI never prompts a non-TTY, and its re-run path skips .mjs entries).
++async function seaNodeForBuild(settings) {
++  const host = resolveHost(settings);
++  if (!host) return null;
++  const found = resolveSeaNode({
++    seaPath: settings.seaPath,
++    execPath: host.command,
++    // (only the editor's own binary has its version already known here; any
++    // other candidate is probed with --version by the resolver)
++    ...(host.command === process.execPath ? { execPathVersion: process.versions.node } : {}),
++  });
++  if (found.node) return found;
++  const tried = found.searched.join("; ");
++  if (settings.nodeDownload === "never") {
++    vscode.window.showWarningMessage(
++      `Opal: no Node.js that can build a single-file executable was found (${tried}). Set opal.node.seaPath to one, or allow the download with opal.node.download.`,
++    );
++    return null;
++  }
++  let plan;
++  try {
++    const res = await fetch(`${DIST_URL}/index.json`);
++    if (!res.ok) throw new Error(`${DIST_URL}/index.json answered ${res.status}`);
++    plan = downloadPlan(await res.json());
++  } catch (e) {
++    vscode.window.showWarningMessage(`Opal: ${messageOf(e)}; no Node.js ${SEA_NODE_MAJOR} release could be found to download.`);
++    return null;
++  }
++  if (!plan) {
++    vscode.window.showWarningMessage(`Opal: no Node.js ${SEA_NODE_MAJOR} release at ${DIST_URL} to download.`);
++    return null;
++  }
++  if (settings.nodeDownload === "ask") {
++    const answer = await vscode.window.showInformationMessage(
++      `Opal: building the executable needs a Node.js with the single-executable-application fuse (tried: ${tried}). ` +
++      `Download the official Node.js ${plan.version} (about 50 MB, ${plan.url}, verified against SHASUMS256.txt) into ${plan.cacheDir}?`,
++      { modal: false }, "Download", "Cancel",
++    );
++    if (answer !== "Download") return null;
++  }
++  try {
++    const node = await vscode.window.withProgress(
++      { location: vscode.ProgressLocation.Notification, title: `Opal: downloading Node.js ${plan.version}`, cancellable: false },
++      (progress) => downloadSeaNode(plan, {
++        onProgress: (p) => { if (p.stage === "downloaded") progress.report({ message: `${Math.round(p.bytes / 1048576)} MB, verifying` }); },
++      }),
++    );
++    if (!node) throw new Error("the download produced no usable node");
++    return { node, version: plan.version, source: "downloaded" };
++  } catch (e) {
++    vscode.window.showErrorMessage(`Opal: the Node.js download failed: ${messageOf(e)}`);
++    return null;
++  }
++}
++
++function offerToRunExecutable(out, settings) {
++  vscode.window.showInformationMessage(`Opal: executable built at ${out}`, "Run").then((answer) => {
++    if (answer !== "Run") return;
++    const terminal = vscode.window.createTerminal({
++      name: `Opal: ${path.basename(out)}`, shell: out, shellArgs: settings.runArguments,
++    });
++    terminal.show(true);
++  });
++}
++
++// `Opal: Build Executable`: the build runs in a terminal whose *shell* is the
++// resolved SEA-capable Node, so the CLI's own fuse gate passes immediately
++// and nothing resolves twice; OPAL_NODE_DOWNLOAD=never keeps the CLI from
++// offering a download of its own behind the editor's back. On a clean exit
++// the finished executable is offered for a run.
++async function buildExe() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return;
++  const settings = { ...toolchainSettings(), ...serverSettings() };
++  const file = doc.uri.fsPath;
++  const sea = await seaNodeForBuild(settings);
++  if (!sea) return;
++  const root = outputRoot(file, settings);
++  fs.mkdirSync(root, { recursive: true }); // the CLI opens the output path as given
++  const out = exeOutputPath(file, { dir: root });
++  const argv = buildExeArgv({ bundle, file, out, args: settings.runArguments, settings });
++  const terminal = vscode.window.createTerminal({
++    name: `Opal: build exe ${path.basename(file)}`,
++    shell: sea.node,
++    shellArgs: argv,
++    cwd: workspaceCwd(file),
++    env: {
++      ...toolchainEnvFor({ ...settings, nodeDownload: "never" }, { kind: "setting", command: sea.node }),
++      OPAL_SEA_NODE: sea.node,
++    },
++  });
++  const watchClose = vscode.window.onDidCloseTerminal((t) => {
++    if (t !== terminal) return;
++    watchClose.dispose();
++    if (t.exitStatus === 0 && fs.existsSync(out)) offerToRunExecutable(out, settings);
++    else if (t.exitStatus !== 0) vscode.window.showWarningMessage(`Opal: the executable build exited with ${t.exitStatus}; see the terminal.`);
++  });
++  terminal.show(true);
++}
++
++// ---- T3 commands (M6): gems, Bundler, the console, serve ----
++
++function cwdForTool() {
++  const folders = vscode.workspace.workspaceFolders || [];
++  return folders.length ? folders[0].uri.fsPath : undefined;
++}
++
++function splitArgs(text) {
++  return text.trim().length ? text.trim().split(/\s+/) : [];
++}
++
++// A known subcommand or free arguments - the quick pick keeps the whole CLI
++// reachable without a wall of commands.
++async function pickSubcommand(commands, placeHolder) {
++  const picked = await vscode.window.showQuickPick(
++    [{ label: "Other arguments\u2026", sub: null }, ...commands.map((c) => ({ label: c, sub: c }))],
++    { placeHolder },
++  );
++  if (!picked) return null;
++  if (picked.sub !== null) return picked.sub;
++  const text = await vscode.window.showInputBox({ prompt: placeHolder });
++  return text === undefined ? null : text;
++}
++
++async function toolTerminal(bundleName, commands, name, argvFor) {
++  const bundle = bundledTool(extensionContext, bundleName);
++  if (!bundle) return;
++  const choice = await pickSubcommand(commands, `Opal: ${name} command (a subcommand, or arguments of your own)`);
++  if (choice === null) return;
++  const args = splitArgs(choice);
++  spawnToolTerminal(`Opal: ${name} ${args.join(" ")}`.trim(), argvFor({ bundle, args }), cwdForTool());
++}
++
++function gemCommand() {
++  return toolTerminal("opal-gem.cjs", GEM_COMMANDS, "gem", gemArgv);
++}
++
++function bundlerCommand() {
++  return toolTerminal("opal-bundler.cjs", BUNDLER_COMMANDS, "bundle", bundlerArgv);
++}
++
++// The REPL: a terminal whose shell is the host Node running the vendored
++// irb - the editor's pty is a TTY, so reline takes its raw-mode driver.
++function openConsole() {
++  const bundle = bundledTool(extensionContext, "opal-irb.cjs");
++  if (!bundle) return;
++  spawnToolTerminal("Opal: IRB console", irbArgv({ bundle }), cwdForTool());
++}
++
++function serveSettings() {
++  return {
++    port: Number(config().get("opal.serve.port")) || 3000,
++    configPath: config().get("opal.serve.configPath") || "config.ru",
++  };
++}
++
++// `Opal: Serve`: exe/up on opal.serve.port, one server at a time. exe/up
++// prints no ready line, so waitForPort is the signal that the preview can
++// open; rack itself arrives through `Opal: bundle install` (examples/up).
++async function serve() {
++  const bundle = bundledTool(extensionContext, "opal-up.cjs");
++  if (!bundle) return;
++  const { port, configPath } = serveSettings();
++  const cwd = cwdForTool();
++  const ru = resolveConfigPath(configPath, { cwd, exists: fs.existsSync });
++  if (!fs.existsSync(ru)) {
++    vscode.window.showWarningMessage(`Opal: nothing to serve: no ${ru}. Open the application's folder or set opal.serve.configPath.`);
++    return;
++  }
++  if (serveTerminal) serveTerminal.dispose(); // one server at a time
++  const run = spawnToolTerminal(`Opal: serve :${port}`, serveArgv({ bundle, port, configPath: ru }), cwd);
++  serveTerminal = run ? run.terminal : null;
++  lastServe = { port };
++  if (await waitForPort(port)) {
++    const answer = await vscode.window.showInformationMessage(`Opal: serving ${ru} at ${serveUrl(port)}`, "Open preview");
++    if (answer === "Open preview") openPreview();
++  }
++}
++
++function openPreview() {
++  if (!lastServe) {
++    vscode.window.showInformationMessage("Opal: nothing is being served yet - run Opal: Serve.");
++    return;
++  }
++  vscode.commands.executeCommand("vscode.open", vscode.Uri.parse(serveUrl(lastServe.port)));
++}
++
++// ---- T3b (M6): the Test Explorer and the coverage overlay ----
++
++const DEFAULT_TEST_GLOBS = ["**/*_test.rb", "**/test_*.rb", "spec/opal/**/*_spec.rb"];
++const DEFAULT_TEST_EXCLUDES = ["**/node_modules/**", "**/vendor/**", "spec/ruby/**", "spec/mspec/**", "vendored-minitest/**"];
++
++function ensureTestController() {
++  if (testController) return testController;
++  testController = vscode.tests.createTestController("opalTests", "Opal");
++  extensionContext.subscriptions.push(testController);
++  testController.resolveHandler = async (item) => { if (!item) await discoverTests(); };
++  testController.refreshHandler = () => discoverTests();
++  testController.createRunProfile("Run", vscode.TestRunProfileKind.Run,
++    (request, token) => runTests(request, token, false), true);
++  testController.createRunProfile("Run with coverage", vscode.TestRunProfileKind.Run,
++    (request, token) => runTests(request, token, true), false, 10);
++  return testController;
++}
++
++async function discoverTests() {
++  const controller = ensureTestController();
++  const include = config().get("opal.test.include") || DEFAULT_TEST_GLOBS;
++  const exclude = config().get("opal.test.exclude") || DEFAULT_TEST_EXCLUDES;
++  const uris = await vscode.workspace.findFiles(`{${include.join(",")}}`, `{${exclude.join(",")}}`, 1000);
++  const folders = vscode.workspace.workspaceFolders || [];
++  controller.items.replace([]);
++  testMeta.clear();
++  for (const uri of uris) {
++    const text = Buffer.from(await vscode.workspace.fs.readFile(uri)).toString("utf8");
++    const scanned = scanTestFile(text);
++    if (!scanned.length) continue;
++    const rel = folders.length ? path.relative(folders[0].uri.fsPath, uri.fsPath) : path.basename(uri.fsPath);
++    const fileItem = controller.createTestItem(uri.toString(), rel, uri);
++    testMeta.set(fileItem.id, { fileUri: uri, kind: "file" });
++    fileItem.children.replace(scanned.map((s) => {
++      const child = controller.createTestItem(`${uri}#${s.name}`, s.name, uri);
++      child.location = new vscode.Location(uri, new vscode.Range(s.line, 0, s.line, 1e4));
++      testMeta.set(child.id, { fileUri: uri, name: s.name, kind: s.kind });
++      return child;
++    }));
++    controller.items.add(fileItem);
++  }
++}
++
++function spawnCapture(command, argv, { cwd, env, token }) {
++  return new Promise((resolve) => {
++    const child = spawn(command, argv, { env, cwd });
++    let stdout = "";
++    let stderr = "";
++    let killed = false;
++    child.stdout.on("data", (c) => { stdout += c; });
++    child.stderr.on("data", (c) => { stderr += c; });
++    const onCancel = token && token.onCancellationRequested(() => { killed = true; child.kill(); });
++    child.on("close", (code) => {
++      if (onCancel) onCancel.dispose();
++      resolve({ code, stdout, stderr, cancelled: killed });
++    });
++    child.on("error", (error) => resolve({ code: null, stdout, stderr: `${stderr}${error.message}`, cancelled: false }));
++  });
++}
++
++// Group the request's items by file: a whole file (all children) runs once
++// and reports every test; a subset runs one test per spawn (minitest -n,
++// MSpec -e).
++function groupRequest(request) {
++  const byFile = new Map();
++  const add = (item) => {
++    const meta = testMeta.get(item.id);
++    if (!meta) return;
++    if (meta.kind === "file") {
++      for (const [, child] of item.children) add(child);
++      return;
++    }
++    const key = meta.fileUri.toString();
++    if (!byFile.has(key)) byFile.set(key, { fileUri: meta.fileUri, children: [], total: 0 });
++    byFile.get(key).children.push({ item, meta });
++  };
++  const roots = request.include && request.include.length
++    ? request.include
++    : allControllerItems();
++  for (const item of roots) add(item);
++  for (const group of byFile.values()) group.total = testMetaChildren(group.fileUri).length;
++  return byFile;
++}
++
++function allControllerItems() {
++  const out = [];
++  for (const [, item] of testController.items) out.push(item);
++  return out;
++}
++
++function testMetaChildren(fileUri) {
++  const out = [];
++  for (const meta of testMeta.values()) if (meta.kind !== "file" && meta.fileUri.toString() === fileUri.toString()) out.push(meta);
++  return out;
++}
++
++async function runTests(request, token, withCoverage) {
++  const run = testController.createTestRun(request);
++  const runner = bundledTool(extensionContext, "opal-run.cjs");
++  if (!runner) { run.done(); return; }
++  const settings = serverSettings();
++  const host = resolveHost(settings);
++  if (!host) { run.done(); return; }
++  const minitestDir = extensionContext.asAbsolutePath(path.join("vendor", "minitest"));
++  const folder = (vscode.workspace.workspaceFolders || [])[0];
++  const cwd = folder ? folder.uri.fsPath : undefined;
++  const mspecDir = cwd ? path.join(cwd, "spec", "mspec") : null;
++  const envFor = () => {
++    const env = toolchainEnvFor(settings, host);
++    if (withCoverage) env.OPAL_COVERAGE_OUTPUT = coverageOutDir();
++    return env;
++  };
++  const groups = groupRequest(request);
++  for (const group of groups.values()) {
++    if (token.isCancellationRequested) break;
++    const kind = group.children[0].meta.kind;
++    const wholeFile = group.children.length === group.total;
++    const runs = wholeFile ? [null] : group.children.map((c) => c.meta.name);
++    for (const single of runs) {
++      if (token.isCancellationRequested) break;
++      const marked = wholeFile ? group.children : group.children.filter((c) => c.meta.name === single);
++      for (const c of marked) run.started(c.item);
++      const outcome = await runTestFile(group, kind, single, {
++        host, runner, minitestDir, mspecDir, cwd, envFor, withCoverage, token, run,
++      });
++      for (const c of marked) {
++        const result = outcome.get(c.meta.name);
++        if (!result) run.skipped(c.item);
++        else if (result.status === "passed") run.passed(c.item);
++        else if (result.status === "skipped") run.skipped(c.item);
++        else {
++          const message = new vscode.TestMessage(result.message || result.status);
++          if (result.file && result.line) {
++            message.location = new vscode.Location(vscode.Uri.file(result.file), new vscode.Position(result.line - 1, 0));
++          }
++          run.failed(c.item, message);
++        }
++      }
++    }
++  }
++  if (withCoverage) reportCoverage();
++  run.done();
++}
++
++async function runTestFile(group, kind, single, ctx) {
++  const file = group.fileUri.fsPath;
++  let argv;
++  if (kind === "mspec") {
++    if (!ctx.mspecDir || !fs.existsSync(path.join(ctx.mspecDir, "bin", "mspec-run"))) {
++      return new Map(group.children.map((c) => [c.meta.name, { status: "errored", message: "no spec/mspec tree in this workspace" }]));
++    }
++    argv = mspecArgv({ bundle: ctx.runner, mspecDir: ctx.mspecDir, file, example: single || undefined });
++  } else {
++    argv = minitestArgv({ bundle: ctx.runner, minitestDir: ctx.minitestDir, file, name: single || undefined });
++  }
++  if (ctx.withCoverage) argv = coverageArgv(argv);
++  const result = await spawnCapture(ctx.host.command, argv,
++    { cwd: ctx.cwd, env: ctx.envFor(), token: ctx.token });
++  const out = `${result.stdout}\n${result.stderr}`;
++  ctx.run.appendOutput(out.replace(/\n/g, "\r\n"));
++  const report = kind === "mspec" ? parseMspecReport(out) : parseMinitestReport(out);
++  if (!report.ran) {
++    const why = result.code === 0 ? "no test report" : `exit ${result.code}`;
++    return new Map(group.children.map((c) => [c.meta.name, { status: "errored", message: `the run answered ${why}` }]));
++  }
++  return new Map(report.results.map((r) => [r.name, r]));
++}
++
++function coverageOutDir() {
++  if (!coverageDir) {
++    coverageDir = fs.mkdtempSync(path.join(os.tmpdir(), "opal-vscode-coverage-"));
++  } else {
++    for (const name of fs.readdirSync(coverageDir)) fs.rmSync(path.join(coverageDir, name)); // fresh dumps per run
++  }
++  return coverageDir;
++}
++
++function workspaceCoverage(merged) {
++  const folders = vscode.workspace.workspaceFolders || [];
++  const roots = folders.map((f) => f.uri.fsPath + path.sep);
++  const inside = new Map([...merged].filter(([p]) => roots.some((r) => p.startsWith(r))));
++  return inside.size ? inside : merged;
++}
++
++function reportCoverage() {
++  const dumps = [];
++  if (coverageDir) {
++    for (const name of fs.readdirSync(coverageDir)) {
++      if (name.startsWith("dump-") && name.endsWith(".json")) {
++        try { dumps.push(JSON.parse(fs.readFileSync(path.join(coverageDir, name), "utf8"))); } catch { /* a partial dump is no coverage */ }
++      }
++    }
++  }
++  if (!dumps.length) return;
++  lastCoverage = workspaceCoverage(mergeCoverage(dumps));
++  applyCoverageDecorations(lastCoverage);
++  const totals = coverageTotals(lastCoverage);
++  if (!coverageStatusItem) {
++    coverageStatusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
++    coverageStatusItem.command = "opal.coverageSummary";
++    extensionContext.subscriptions.push(coverageStatusItem);
++  }
++  coverageStatusItem.text = `$(pass) Opal: coverage ${totals.percent}%`;
++  coverageStatusItem.tooltip = `${totals.covered}/${totals.registered} statement lines covered - click for the summary`;
++  coverageStatusItem.show();
++}
++
++function coverageTypesFor() {
++  if (!coverageTypes) {
++    coverageTypes = {
++      covered: vscode.window.createTextEditorDecorationType({
++        backgroundColor: "rgba(0, 160, 60, 0.13)",
++        overviewRulerColor: "rgba(0, 160, 60, 0.7)", overviewRulerLane: vscode.OverviewRulerLane.Left,
++      }),
++      uncovered: vscode.window.createTextEditorDecorationType({
++        backgroundColor: "rgba(220, 50, 50, 0.16)",
++        overviewRulerColor: "rgba(220, 50, 50, 0.8)", overviewRulerLane: vscode.OverviewRulerLane.Left,
++      }),
++    };
++    extensionContext.subscriptions.push({
++      dispose: () => { coverageTypes.covered.dispose(); coverageTypes.uncovered.dispose(); coverageTypes = null; },
++    });
++  }
++  return coverageTypes;
++}
++
++function applyCoverageDecorations(merged) {
++  const types = coverageTypesFor();
++  for (const editor of vscode.window.visibleTextEditors) {
++    const entry = merged.get(editor.document.uri.fsPath);
++    if (!entry) {
++      editor.setDecorations(types.covered, []);
++      editor.setDecorations(types.uncovered, []);
++      continue;
++    }
++    const covered = [];
++    const uncovered = [];
++    for (const line of entry.lines) { // dump lines are 1-based
++      (entry.covered.has(line) ? covered : uncovered).push(new vscode.Range(line - 1, 0, line - 1, 1e4));
++    }
++    editor.setDecorations(types.covered, covered);
++    editor.setDecorations(types.uncovered, uncovered);
++  }
++}
++
++let coveragePanel = null;
++function showCoverageSummary() {
++  if (!lastCoverage) {
++    vscode.window.showInformationMessage("Opal: no coverage data yet - use the Run with coverage profile in the Testing view.");
++    return;
++  }
++  if (!coveragePanel) {
++    coveragePanel = vscode.window.createWebviewPanel("opalCoverage", "Opal: Coverage", vscode.ViewColumn.One, {});
++    coveragePanel.onDidDispose(() => { coveragePanel = null; });
++  }
++  coveragePanel.webview.html = coverageSummaryHtml(lastCoverage);
++}
++
++function activate(context) {
++  extensionContext = context;
++  status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
++  status.command = "opal.menu";
++  context.subscriptions.push(status);
++  refreshStatus(false);
++
++  // B6 (VSDEBUG.md §11): an `opal`-type debug session gets its own status
++  // entry (the decision is the pure debugStatus in state.js); js-debug's
++  // own sessions never show it.
++  debugStatusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 89);
++  debugStatusItem.command = "workbench.debug.action.focusRepl";
++  context.subscriptions.push(debugStatusItem);
++  const syncDebugStatus = () => {
++    const s = vscode.debug.activeDebugSession;
++    const view = debugStatus(s && { type: s.type, name: s.name, program: s.configuration && s.configuration.program });
++    if (view) {
++      debugStatusItem.text = view.text;
++      debugStatusItem.tooltip = view.tooltip;
++      debugStatusItem.show();
++    } else debugStatusItem.hide();
++  };
++  context.subscriptions.push(
++    vscode.debug.onDidStartDebugSession(syncDebugStatus),
++    vscode.debug.onDidTerminateDebugSession(syncDebugStatus),
++    vscode.debug.onDidChangeActiveDebugSession(syncDebugStatus),
++  );
++  syncDebugStatus();
++
++  context.subscriptions.push(
++    vscode.commands.registerCommand("opal.menu", () => showMenu(context)),
++    vscode.commands.registerCommand("opal.enableWorkspace", () =>
++      updateSetting(ENABLED_KEY, true, vscode.ConfigurationTarget.Workspace).then(() => startServer(context))),
++    vscode.commands.registerCommand("opal.disable", () =>
++      updateSetting(ENABLED_KEY, false, vscode.ConfigurationTarget.Workspace).then(() => stopServer())),
++    vscode.commands.registerCommand("opal.restart", () => restartServer(context)),
++    vscode.commands.registerCommand("opal.showOutput", () => { if (output) output.show(); }),
++    vscode.commands.registerCommand("opal.syntaxTree", showSyntaxTree),
++    vscode.commands.registerCommand("opal.compileToJs", compileToJs),
++    vscode.commands.registerCommand("opal.lintWorkspace", () => lintWorkspace(context)),
++    vscode.commands.registerCommand("opal.runFile", () => runFile()),
++    vscode.commands.registerCommand("opal.runSelection", runSelection),
++    vscode.commands.registerCommand("opal.runAgain", runAgain),
++    vscode.commands.registerCommand("opal.runChrome", () => runFile("chrome")),
++    vscode.commands.registerCommand("opal.runFirefox", () => runFile("firefox")),
++    vscode.commands.registerCommand("opal.debugFile", () => debugFile()),
++    vscode.commands.registerCommand("opal.debugFileRuby", () => debugFileRuby()),
++    vscode.commands.registerCommand("opal.debugAgain", () => debugAgain()),
++    vscode.commands.registerCommand("opal.compileFile", compileFile),
++    vscode.commands.registerCommand("opal.compileApp", compileApp),
++    vscode.commands.registerCommand("opal.watchFile", watchFile),
++    vscode.commands.registerCommand("opal.showSexp", showSexp),
++    vscode.commands.registerCommand("opal.buildExe", buildExe),
++    vscode.commands.registerCommand("opal.gemCommand", gemCommand),
++    vscode.commands.registerCommand("opal.bundlerCommand", bundlerCommand),
++    vscode.commands.registerCommand("opal.openConsole", openConsole),
++    vscode.commands.registerCommand("opal.serve", serve),
++    vscode.commands.registerCommand("opal.openPreview", openPreview),
++    vscode.commands.registerCommand("opal.coverageSummary", showCoverageSummary),
++  );
++
++  // The server never reads workspace/didChangeConfiguration (it is a stdio
++  // server, and the plan keeps it that way), so client-side restart is the
++  // one place settings can apply: restart on the keys the server reads, once
++  // per burst (S4).
++  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
++    const affectsServer = ["opal.server.opalHome", "opal.server.formatter",
++      "opal.server.formatterWidth", "opal.server.trace",
++      "opal.node.path", "opal.node.download", "opal.gemPaths"].some((k) => e.affectsConfiguration(k));
++    const before = choice();
++    if (e.affectsConfiguration(ENABLED_KEY)) {
++      const after = choice();
++      if (after.enabled === true && before.enabled !== true) { startServer(context); return; }
++      if (after.enabled !== true && client) { stopServer(); return; }
++    }
++    if (affectsServer && client) restartServer(context);
++  }));
++
++  context.subscriptions.push(vscode.workspace.onDidOpenTextDocument((doc) => {
++    if (doc.languageId === "ruby") maybeAskFirstRun(context);
++  }));
++
++  refreshStatus(false);
++  const started = choice().enabled === true ? startServer(context) : null;
++
++  // What the extension exports: read-only state, so the M7 editor leg
++  // (test/integration) - and any other extension - can see what was decided
++  // without poking at internals. Changing any of it goes through the
++  // contributed commands and settings.
++  const api = {
++    // The extension's own version and the engine version the server reports:
++    // the same core, by the version policy (tasks/vscode.mjs).
++    version: extensionPackage.version,
++    engineVersion: () => serverEngineVersion,
++    serverRunning: () => !!client,
++    // ...and connected: the client has its initializeResult (the handshake the
++    // commands and the gates need).
++    serverReady: () => !!(client && client.initializeResult),
++    restarts: () => restartCount,
++    choice: () => choice(),
++    // The activation design's two flags (§8.2): the notice and its once-only
++    // asked flag.
++    lastNotice: () => lastNotice,
++    askedFirstRun: () => !!context.globalState.get(ASKED_KEY),
++  };
++
++  if (started) {
++    return started.then(() => api);
++  }
++  if (vscode.window.visibleTextEditors.some((editor) => editor.document.languageId === "ruby")) maybeAskFirstRun(context);
++  return api;
++}
++
++function deactivate() {
++  return stopServer();
++}
++
++module.exports = { activate, deactivate };
+diff --git a/vscode/client/features.js b/vscode/client/features.js
+new file mode 100644
+index 000000000..5cec8e7d5
+--- /dev/null
++++ b/vscode/client/features.js
+@@ -0,0 +1,75 @@
++// The pure half of the T0 commands (VS CODE.md §5/§7 M3): what the server's
++// custom requests become in the editor, and how `--check --json` (S3) becomes
++// diagnostics. The vscode API stays in extension.js - the request results
++// come in as plain data and the answers go out as plain data, which is what
++// lets node --test pin every decision here.
++"use strict";
++
++// `Opal: Show Syntax Tree`. opalLsp/showSyntaxTree answers the Prism AST and
++// the parse errors as JSON *strings* (raw compiler data - features/
++// syntax_tree.mjs). The editor document is one pretty-printed JSON object:
++// the errors ride first, and only when the parse has any, because an
++// unparseable file's tree is mostly ErrorRecoveryNode noise.
++function syntaxTreeDocument(ast, errors) {
++  const parsed = { ast: JSON.parse(ast) };
++  const parseErrors = JSON.parse(errors);
++  if (parseErrors.length) {
++    return { content: JSON.stringify({ errors: parseErrors, ast: parsed.ast }, null, 2), language: "json" };
++  }
++  return { content: JSON.stringify(parsed, null, 2), language: "json" };
++}
++
++// `Opal: Compile to JavaScript`. opalLsp/compileToJs answers {code} or
++// {error: {message}} (features/compile_to_js.mjs) - the same compiler the
++// compile-gate diagnostic runs.
++function compileToJsDocument(answer) {
++  if (answer && typeof answer.code === "string") {
++    return { kind: "code", content: answer.code, language: "javascript" };
++  }
++  if (answer && answer.error && typeof answer.error.message === "string") {
++    return { kind: "error", message: answer.error.message };
++  }
++  return { kind: "error", message: "the language server answered no JavaScript and no error" };
++}
++
++// `Opal: Lint Workspace`: the argv for one headless gate run over a folder
++// (the vendored bundle, the same parse + x-string gate as the editor).
++function lintCheckArgs(bundle, dir) {
++  return [bundle, "--check", dir, "--json"];
++}
++
++// The --check --json contract (check.mjs, pinned in lsp_cli.test.mjs): one
++// JSON document with a files array and a summary. Anything else (a crashed
++// bundle printing a stack to stdout, say) is reported, not half-parsed.
++function parseLintPayload(text) {
++  let payload;
++  try {
++    payload = JSON.parse(text);
++  } catch (e) {
++    throw new Error(`the workspace lint answered no JSON: ${e.message}`);
++  }
++  if (!payload || !Array.isArray(payload.files) || typeof payload.summary !== "object" || payload.summary === null) {
++    throw new Error("the workspace lint answered an unexpected JSON shape");
++  }
++  return payload;
++}
++
++// One entry per file for vscode.languages.DiagnosticCollection#set: empty
++// arrays included, so a re-lint clears files that became clean.
++function lintEntries(payload, toUri) {
++  return payload.files.map((file) => [toUri(file.path), file.diagnostics]);
++}
++
++function lintSummaryText(summary) {
++  return `Opal lint: ${summary.files} files, ${summary.errors} errors, ${summary.warnings} warnings`;
++}
++
++// The Run/Compile/Debug commands hand the toolchain a PATH, so the active
++// document must be a saved file. `isUntitled` is a TextDocument PROPERTY, not
++// a method (calling it as one throws a TypeError inside the command - the
++// shape this pins), and an untitled/non-file uri has no path to build.
++function unsavedDocument(doc) {
++  return Boolean(doc && (doc.isUntitled || (doc.uri && doc.uri.scheme) !== "file"));
++}
++
++module.exports = { syntaxTreeDocument, compileToJsDocument, lintCheckArgs, parseLintPayload, lintEntries, lintSummaryText, unsavedDocument };
+diff --git a/vscode/client/host.js b/vscode/client/host.js
+new file mode 100644
+index 000000000..520c5ad2b
+--- /dev/null
++++ b/vscode/client/host.js
+@@ -0,0 +1,77 @@
++// Which Node.js runs the bundled toolchain (vendor/opal-*.mjs), decided in the
++// order the plan settled (VS CODE.md §4.3): the opal.node.path setting, the
++// editor's own Node (process.execPath under ELECTRON_RUN_AS_NODE - proven for
++// lsp, drill and irb in the M0 spike), then the node on PATH. Answering null
++// means nothing was found: the caller offers the official-build download or
++// points at the setting.
++//
++// Pure module: the vscode API must not be required here, so the host probe is
++// injected (execPath/versions/platform), and the file lookups are injected too
++// - which is also what makes it testable with node --test.
++"use strict";
++
++// The environment the editor binary needs to behave as a plain Node.js.
++const EDITOR_NODE_ENV = { ELECTRON_RUN_AS_NODE: "1" };
++
++function defaultExists(path) {
++  const fs = require("node:fs");
++  try {
++    fs.accessSync(path, fs.constants.X_OK);
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++// A bare program name on PATH: probe the PATH directories for an executable.
++// Exported for the browser-presence check (toolchain.js#browserFound).
++function whichExecutable(name) {
++  const { delimiter, sep } = require("node:path");
++  const dirs = (process.env.PATH || "").split(delimiter);
++  const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
++  for (const dir of dirs) {
++    if (!dir) continue;
++    for (const ext of exts) {
++      const file = `${dir}${sep}${name}${ext}`;
++      if (defaultExists(file)) return file;
++    }
++  }
++  return null;
++}
++
++// Answer {kind, command, args, env} for spawning a bundle file, or null.
++// `file` is the vendor bundle path (argv after the binary).
++function nodeHost({ setting = "", execPath = process.execPath, versions = process.versions, platform = process.platform, exists = defaultExists, which = whichExecutable } = {}) {
++  if (setting) {
++    // (an explicit setting wins even if it is wrong, so the error lands on it)
++    return { kind: exists(setting) ? "setting" : "setting-missing", command: setting, env: {} };
++  }
++  if (versions.electron) {
++    return { kind: "editor", command: execPath, env: { ...EDITOR_NODE_ENV } };
++  }
++  const found = which("node");
++  if (found) return { kind: "path", command: found, env: {} };
++  return null;
++}
++
++// The environment policy for every toolchain spawn: the machine's CRuby gem
++// environment must never leak in (the AGENTS.md note, re-found in the M0
++// spike: an inherited GEM_HOME/GEM_PATH/IRBRC sends exe/irb to
++// Gem::MissingSpecError and steers the Gem specs at the RVM), while the host
++// and the download policy ride explicit.
++function toolchainEnv(host, { base = process.env, gemPaths = [], nodeDownload = "ask", nodeExe = null, extra = {} } = {}) {
++  const env = { ...base };
++  delete env.GEM_HOME;
++  delete env.GEM_PATH;
++  delete env.IRBRC;
++  if (gemPaths.length) env.GEM_PATH = gemPaths.join(require("node:path").delimiter);
++  Object.assign(env, host && host.env ? host.env : {});
++  // (exe/drill's node runner spawns NODE_EXE || "node" for the program: name
++  // the host binary, so program and toolchain run on the same Node.js)
++  env.NODE_EXE = nodeExe || (host ? host.command : "node");
++  env.OPAL_NODE_DOWNLOAD = nodeDownload;
++  Object.assign(env, extra);
++  return env;
++}
++
++module.exports = { nodeHost, toolchainEnv, whichExecutable, EDITOR_NODE_ENV };
+diff --git a/vscode/client/projects.js b/vscode/client/projects.js
+new file mode 100644
+index 000000000..07e1d02d0
+--- /dev/null
++++ b/vscode/client/projects.js
+@@ -0,0 +1,91 @@
++// The pure half of the T3 project commands (VS CODE.md §5): argv for the
++// vendored gem / bundler / irb / up bundles, the command tables the quick
++// picks show, and the port probe that decides when the preview can open.
++// vscode-API-free, so `node --test` pins the spellings; the subcommand lists
++// come from what exe/gem and exe/bundler answer (VS CODE.md §4.2).
++"use strict";
++
++const GEM_COMMANDS = [
++  "install", "uninstall", "list", "outdated", "search", "which", "contents",
++  "specification", "info", "sources", "dependency", "environment", "fetch",
++  "cleanup", "compile", "unpack", "build", "help",
++];
++
++const BUNDLER_COMMANDS = [
++  "install", "update", "lock", "exec", "add", "remove", "list", "show",
++  "check", "clean", "config", "platform", "init", "binstubs", "inject",
++  "update --binstubs", "help",
++];
++
++// The command words the quick pick offers ("update --binstubs" is one entry).
++function commandChoices(commands) {
++  return commands;
++}
++
++function gemArgv({ bundle, args }) {
++  return [bundle, ...args];
++}
++
++function bundlerArgv({ bundle, args }) {
++  return [bundle, ...args];
++}
++
++function irbArgv({ bundle, args = [] }) {
++  return [bundle, ...args];
++}
++
++// exe/up's own options table (-p PORT, config.ru as the positional); the
++// port always rides so the preview knows where to look.
++function serveArgv({ bundle, port, configPath }) {
++  return [bundle, "-p", String(port), ...(configPath ? [configPath] : [])];
++}
++
++function serveUrl(port, host = "localhost") {
++  return `http://${host}:${port}`;
++}
++
++// Whether something answers TCP on host:port (the preview gate: exe/up has
++// no ready line to watch, so the probe is the signal). connect and wait are
++// injectable; in the extension they are node:net and a real timer.
++function portOpen(port, { host = "127.0.0.1", connect = require("node:net").connect, timeoutMs = 500 } = {}) {
++  return new Promise((resolve) => {
++    const socket = connect(port, host, () => {
++      socket.destroy();
++      resolve(true);
++    });
++    socket.setTimeout(timeoutMs, () => {
++      socket.destroy();
++      resolve(false);
++    });
++    socket.on("error", () => resolve(false));
++  });
++}
++
++// Poll until the port answers or the deadline passes: true / false.
++async function waitForPort(port, {
++  host = "127.0.0.1", timeoutMs = 15000, intervalMs = 300,
++  probe = (p) => portOpen(p, { host }), now = () => Date.now(), sleep,
++} = {}) {
++  const wait = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
++  const deadline = now() + timeoutMs;
++  for (;;) {
++    if (await probe(port)) return true;
++    if (now() >= deadline) return false;
++    await wait(Math.min(intervalMs, Math.max(0, deadline - now())));
++  }
++}
++
++// The serve settings resolve against the workspace: a relative
++// opal.serve.configPath belongs to the first workspace folder (the rack
++// convention), an absolute one is taken as given.
++function resolveConfigPath(configPath, { cwd = null, exists = () => false } = {}) {
++  const path = require("node:path");
++  if (path.isAbsolute(configPath)) return configPath;
++  if (!cwd) return configPath;
++  return path.join(cwd, configPath);
++}
++
++module.exports = {
++  GEM_COMMANDS, BUNDLER_COMMANDS, commandChoices, gemArgv, bundlerArgv, irbArgv,
++  serveArgv, serveUrl, portOpen, waitForPort, resolveConfigPath,
++};
+diff --git a/vscode/client/state.js b/vscode/client/state.js
+new file mode 100644
+index 000000000..b8c9d73b8
+--- /dev/null
++++ b/vscode/client/state.js
+@@ -0,0 +1,89 @@
++// The enablement decision (the plan's settled activation design, VS CODE.md
++// §8.2): the extension activates with Ruby, but the language server only runs
++// once a choice is recorded in `opal.server.enabled` - a user-scope value
++// with a workspace-scope override. Until then, one non-modal notice asks.
++//
++// Pure module: the vscode API must not be required here, so the config
++// snapshot and the storage flags are injected - which also makes the whole
++// decision testable with node --test.
++"use strict";
++
++// The recorded choice: the workspace value overrides the user value, and
++// null/undefined on both means "no choice yet".
++function effectiveChoice({ user, workspace } = {}) {
++  if (workspace === true || workspace === false) return { enabled: workspace, scope: "workspace" };
++  if (user === true || user === false) return { enabled: user, scope: "user" };
++  return { enabled: null, scope: null };
++}
++
++// The first-run notice: once per user (the asked flag rides globalState), and
++// only while no choice is recorded.
++function shouldAskFirstRun({ choice, asked } = {}) {
++  return choice.enabled === null && !asked;
++}
++
++// What each button records. `enabled` is the new setting, `scope` where it
++// goes, and "not now" only marks the notice as asked (the choice stays open,
++// `Opal: Enable for this workspace` can record it later).
++const NOTICE_ACTIONS = {
++  everywhere: { scope: "user", value: true },
++  here: { scope: "workspace", value: true },
++  notNow: { scope: null, value: null, asked: true },
++};
++
++// The compatibility text the notice, the README and the Marketplace page
++// share: Opal answers a different Ruby, and the CRuby extensions answer the
++// same file at the same time.
++const COMPATIBILITY_TEXT =
++  "Opal analyzes Ruby with Opal's own semantics, not CRuby's: its diagnostics and quickfixes " +
++  "(String is immutable, there is no Thread, no fork) appear in every Ruby file. Widely installed " +
++  "extensions - Ruby LSP, rebornix Ruby, Solargraph, Sorbet - can answer the same file with CRuby " +
++  "semantics, and VS Code merges their results. Enable Opal where the project builds with Opal.";
++
++// When the workspace *is* an Opal checkout, the server initializes with
++// `opalHome` set: navigation into corelib/stdlib then lands in the checkout
++// and a drifted corelib re-indexes (indexer/global_state.mjs). The markers
++// are two trees only an Opal checkout carries together; the explicit
++// opal.server.opalHome setting always wins over this answer.
++function detectOpalHome(folders, exists) {
++  for (const folder of folders) {
++    if (exists(require("node:path").join(folder, "opal", "corelib")) &&
++        exists(require("node:path").join(folder, "lib", "opal", "language-server"))) {
++      return folder;
++    }
++  }
++  return "";
++}
++
++// The status-bar rendering: state, then the tooltip.
++function statusText({ choice, running }) {
++  if (choice.enabled === null) return "$(ruby) Opal: off (not set)";
++  if (!choice.enabled) return "$(ruby) Opal: off";
++  return running ? "$(ruby) Opal" : "$(ruby) Opal: starting";
++}
++
++function statusTooltip(choice, engineVersion) {
++  const where = choice.scope === "workspace" ? "for this workspace" : choice.scope === "user" ? "everywhere" : "not chosen yet";
++  const base = `Opal: ${choice.enabled === true ? `on (${where})` : choice.enabled === false ? `off (${where})` : `no choice recorded (${where})`} - click for the menu`;
++  // The engine version the running server reports (serverInfo.version, the one
++  // number the extension's own version tracks - tasks/vscode.mjs) so the
++  // pairing is visible where the toolchain state is shown.
++  return engineVersion ? `${base}. Server: Opal ${engineVersion}` : base;
++}
++
++// B6 (VSDEBUG.md §11): while an `opal`-type debug session runs, the status
++// bar says so (the js-debug sessions of `Opal: Debug File` are js-debug's
++// own UI and stay out of this entry). null = no entry.
++function debugStatus(session) {
++  if (!session || session.type !== "opal") return null;
++  const program = session.program;
++  return {
++    text: "$(ruby) Opal: debugging",
++    tooltip:
++      `Opal debug session${session.name ? ` (${session.name})` : ""}` +
++      (program ? `\nArtifact: ${program}` : "") +
++      " - click for the debug console",
++  };
++}
++
++module.exports = { effectiveChoice, shouldAskFirstRun, NOTICE_ACTIONS, COMPATIBILITY_TEXT, detectOpalHome, statusText, statusTooltip, debugStatus };
+diff --git a/vscode/client/tests.js b/vscode/client/tests.js
+new file mode 100644
+index 000000000..b03693e35
+--- /dev/null
++++ b/vscode/client/tests.js
+@@ -0,0 +1,212 @@
++// The pure half of the Test Explorer and the coverage overlay (VS CODE.md §5
++// T3): scanning Ruby test files for their items, the argv that runs them
++// through the vendored payload, the parsers that turn minitest's and MSpec's
++// reports into per-test verdicts, and the coverage dump merge that feeds the
++// editor decorations. vscode-API-free, so `node --test` pins them.
++"use strict";
++
++// ---- discovery (static scan) ----
++
++// Minitest: `class X < Test::Unit::TestCase` / `< Minitest::Test` plus
++// `def test_*`. MSpec: `describe "X" do` / `it "y" do` nesting. The scan is
++// line-based (a test tree only needs names and lines, not a parse).
++function scanTestFile(source) {
++  const items = [];
++  const lines = source.split(/\r?\n/);
++  let minitestClass = null;
++  const describes = [];
++  for (let i = 0; i < lines.length; i += 1) {
++    const line = lines[i];
++    let m = line.match(/^\s*class\s+([A-Z]\w*(?:::\w+)*)\s*<\s*([-\w:]+)/);
++    if (m) {
++      minitestClass = /TestCase|Minitest::Test/.test(m[2]) ? m[1] : null;
++      continue;
++    }
++    if (minitestClass && (m = line.match(/^\s*def\s+(?:self\.)?(test_\w+[?!]?)/))) {
++      items.push({ name: `${minitestClass}#${m[1]}`, line: i, kind: "minitest" });
++      continue;
++    }
++    if ((m = line.match(/^\s*describe\s+(?:"([^"]+)"|'([^']+)'|([A-Z]\w*(?:::\w+)*))/))) {
++      describes.push(m[1] ?? m[2] ?? m[3]);
++      continue;
++    }
++    if ((m = line.match(/^\s*it\s+(?:"([^"]+)"|'([^']+)')/))) {
++      items.push({ name: [...describes, m[1] ?? m[2]].join(" "), line: i, kind: "mspec" });
++    }
++  }
++  return items;
++}
++
++// ---- run argv ----
++
++// Minitest: the repo's vendored-minitest rides an -I, the same stubs the
++// repo's minitest task passes, and a single test through minitest's -n.
++// --verbose makes minitest print one verdict line per test (it hides skip
++// details otherwise), which is what gives the Test Explorer per-name states.
++function minitestArgv({ bundle, minitestDir, file, name, stubs = ["mutex_m", "monitor"] }) {
++  const argv = [bundle, "-I", minitestDir, ...stubs.flatMap((s) => ["-s", s])];
++  argv.push(file, "--", "--verbose");
++  if (name) argv.push("-n", name.replace(/^[^#]*#/, ""));
++  return argv;
++}
++
++// MSpec: the workspace's spec/mspec tree (present in this checkout and in
++// ruby/spec checkouts), specs loaded at run time through opal-parser, and
++// the summary formatter whose report parseMspecOutput reads. The stubs
++// match tasks/testing/mspec.mjs's STUBS entries the build-time scan needs.
++function mspecArgv({ bundle, mspecDir, file, example, stubs = ["fiddle", "mspec/runner/formatters/launchable"] }) {
++  const argv = [
++    bundle, "-I", `${mspecDir}/lib`, "-ropal-parser",
++    ...stubs.flatMap((s) => ["-s", s]),
++    `${mspecDir}/bin/mspec-run`, "--", "-fs",
++  ];
++  if (example) argv.push("-e", example);
++  argv.push(file);
++  return argv;
++}
++
++// Coverage: the drill --coverage entry flag, right after the bundle (before
++// the program file, so it stays a drill option); the dump directory rides
++// the OPAL_COVERAGE_OUTPUT environment, read at dump time by the at_exit
++// block.
++function coverageArgv(argv) {
++  return [argv[0], "--coverage", ...argv.slice(1)];
++}
++
++// ---- reports ----
++
++// Minitest's verbose verdict lines (`Class#test = 0.00 s = F`) plus the
++// N) Failure/Error/Skip blocks that carry the messages.
++function parseMinitestReport(out) {
++  const byName = new Map();
++  const verdict = /^(\S+)#(\S+) = [\d.]+ s = ([.FES])(?:, (.*))?$/gm;
++  let m;
++  while ((m = verdict.exec(out))) {
++    byName.set(`${m[1]}#${m[2]}`, {
++      name: `${m[1]}#${m[2]}`,
++      status: { ".": "passed", F: "failed", E: "errored", S: "skipped" }[m[3]],
++      message: m[4] || undefined,
++    });
++  }
++  const block = /^ {0,4}(\d+)\) (Failure|Error|Skip):\r?\n(\S+)#(\S+?)(?: \[([^\]:]+):(\d+)\])?:\r?\n([\s\S]*?)(?=\r?\n {0,4}\d+\) |$)/gm;
++  while ((m = block.exec(out))) {
++    const name = `${m[3]}#${m[4]}`;
++    const result = byName.get(name) || { name, status: { Failure: "failed", Error: "errored", Skip: "skipped" }[m[2]] };
++    result.message = m[7].trim().split(/\r?\n/)[0] || m[2];
++    result.file = m[5];
++    result.line = m[6] ? Number(m[6]) : undefined;
++    byName.set(name, result);
++  }
++  const s = out.match(/(\d+) runs?, (\d+) assertions?, (\d+) failures?, (\d+) errors?, (\d+) skips?/);
++  return {
++    engine: "minitest",
++    ran: Boolean(s),
++    runs: s ? Number(s[1]) : 0,
++    failures: s ? Number(s[3]) : 0,
++    errors: s ? Number(s[4]) : 0,
++    skips: s ? Number(s[5]) : 0,
++    results: [...byName.values()],
++  };
++}
++
++// MSpec's summary formatter: `describe` headers, `- example` lines marked
++// `- example (FAILED - N)` / `(ERROR - N)`, then the detail blocks (not
++// parsed here - the name marks are complete).
++function parseMspecReport(out) {
++  const results = [];
++  const context = [];
++  let failures = 0;
++  let errors = 0;
++  for (const line of out.split(/\r?\n/)) {
++    if (/^\s*\d+\s*$/.test(line) && results.length) break; // the detail section
++    let m = line.match(/^- (.+?)(?: \((FAILED|ERROR) - \d+\))?$/);
++    if (m) {
++      const failed = Boolean(m[2]);
++      if (m[2] === "FAILED") failures += 1;
++      if (m[2] === "ERROR") errors += 1;
++      results.push({
++        name: [...context, m[1]].join(" "),
++        status: m[2] === "FAILED" ? "failed" : m[2] === "ERROR" ? "errored" : "passed",
++        message: failed ? m[2] : undefined,
++      });
++      continue;
++    }
++    if (/^(Finished|\d+ files?,|\d+ file,)/.test(line)) break;
++    if (line.trim() && !line.startsWith("opal ")) {
++      context.length = 0;
++      context.push(line.trim());
++    }
++  }
++  const s = out.match(/(\d+) files?, (\d+) examples?, (\d+) expectations?, (\d+) failures?, (\d+) errors?/);
++  return {
++    engine: "mspec",
++    ran: Boolean(s),
++    runs: s ? Number(s[2]) : 0,
++    failures: s ? Number(s[4]) : 0,
++    errors: s ? Number(s[5]) : 0,
++    skips: 0,
++    results,
++  };
++}
++
++// ---- coverage ----
++
++// Merge the dump-<pid>.json files (tasks/coverage.mjs's model: per file the
++// registered statement lines and a hit count per line index).
++function mergeCoverage(dumps) {
++  const files = new Map(); // path -> { lines: Set, hits: Map }
++  for (const dump of dumps) {
++    for (const [path, entry] of Object.entries(dump)) {
++      let file = files.get(path);
++      if (!file) files.set(path, file = { lines: new Set(), hits: new Map() });
++      for (const line of entry.lines) file.lines.add(line);
++      for (let i = 0; i < entry.hits.length; i += 1) {
++        if (entry.hits[i] > 0) file.hits.set(i, (file.hits.get(i) ?? 0) + entry.hits[i]);
++      }
++    }
++  }
++  const out = new Map();
++  for (const [path, file] of files) {
++    const covered = [...file.lines].filter((line) => (file.hits.get(line) ?? 0) > 0);
++    out.set(path, {
++      lines: [...file.lines].sort((a, b) => a - b),
++      covered: new Set(covered),
++      registered: file.lines.size,
++      percent: file.lines.size ? Math.round((covered.length / file.lines.size) * 100) : 0,
++    });
++  }
++  return out;
++}
++
++// The whole-run numbers for the status bar: covered/registered over every
++// file the overlay covers.
++function coverageTotals(merged) {
++  let registered = 0;
++  let covered = 0;
++  for (const file of merged.values()) {
++    registered += file.registered;
++    covered += file.covered.size;
++  }
++  return { registered, covered, percent: registered ? Math.round((covered / registered) * 100) : 0 };
++}
++
++function escapeHtml(text) {
++  return String(text).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
++}
++
++// The coverage summary webview's table: every file, its covered lines and
++// the percentage, worst last.
++function coverageSummaryHtml(merged) {
++  const rows = [...merged.entries()]
++    .sort((a, b) => b[1].percent - a[1].percent)
++    .map(([path, f]) => `<tr><td>${escapeHtml(path)}</td><td>${f.covered.size}/${f.registered}</td><td>${f.percent}%</td></tr>`)
++    .join("");
++  return `<!doctype html><html><head><meta charset="utf-8"></head><body>`
++    + `<table><thead><tr><th>File</th><th>Lines</th><th>Covered</th></tr></thead>`
++    + `<tbody>${rows}</tbody></table></body></html>`;
++}
++
++module.exports = {
++  scanTestFile, minitestArgv, mspecArgv, coverageArgv,
++  parseMinitestReport, parseMspecReport, mergeCoverage, coverageTotals, coverageSummaryHtml,
++};
+diff --git a/vscode/client/toolchain.js b/vscode/client/toolchain.js
+new file mode 100644
+index 000000000..15f14f161
+--- /dev/null
++++ b/vscode/client/toolchain.js
+@@ -0,0 +1,106 @@
++// The pure half of the T1 run/compile commands (VS CODE.md §5): settings ->
++// argv for the two vendored bundles (opal-run.cjs = exe/drill, opal-build.mjs
++// = exe/opal-bundle), and the browser-presence probe the -R chrome/firefox
++// runners would otherwise answer at run time. The flag spellings mirror
++// lib/opal/compiler/cli/options.mjs and lib/opal/drill/options.mjs; keeping
++// the mapping here (no vscode API) is what makes every shape unit-testable.
++"use strict";
++
++// The -D / --missing-require levels (cli/options.mjs SEVERITIES).
++const LEVELS = ["error", "warning", "ignore"];
++
++function level(value, key) {
++  if (!LEVELS.includes(value)) throw new Error(`${key} must be one of ${LEVELS.join(", ")}, got ${JSON.stringify(value)}`);
++  return value;
++}
++
++// The compiler-option settings both CLIs take (the run side keeps what
++// changes the program: drill's table carries -A/-D/--missing-require/
++// --enable-source-location/--await/-g too).
++function compilerFlags(settings) {
++  const argv = [];
++  if (settings.arityCheck) argv.push("-A");
++  argv.push("-D", level(settings.dynamicRequire || "error", "opal.compiler.dynamicRequire"));
++  argv.push("--missing-require", level(settings.missingRequire || "error", "opal.compiler.missingRequire"));
++  if (settings.sourceLocation) argv.push("--enable-source-location");
++  if (settings.await) argv.push("--await");
++  for (const gem of settings.gems || []) argv.push("-g", gem);
++  return argv;
++}
++
++// The output-shaping switches, compile side only (--minify --mangle --dce
++// --esm --library --no-opal live in opal's table; drill answers them with
++// the "use exe/opal" pointer).
++function compileFlags(settings) {
++  const argv = compilerFlags(settings);
++  if (settings.minify) argv.push("--minify");
++  if (settings.mangle) argv.push("--mangle");
++  if (settings.dce) argv.push("--dce");
++  if (settings.esm) argv.push("--esm");
++  if (settings.library) argv.push("--library");
++  if (settings.noOpal) argv.push("--no-opal");
++  return argv;
++}
++
++// Program arguments ride after `--`: the CLI parser otherwise reads a `-x`
++// program argument as its own option (parseOptions ends option parsing at
++// the `--` and the rest reaches the program's ARGV).
++function programSeparator(args) {
++  return args.length ? ["--", ...args] : [];
++}
++
++// `Opal: Run File` (the default nodejs runner), `Run in Chrome/Firefox`, and
++// `Run Selection` (-e, which drill owns).
++function runArgv({ bundle, runner = null, file = null, code = null, args = [], settings = {} }) {
++  const argv = [bundle];
++  if (runner && runner !== "nodejs") argv.push("-R", runner);
++  argv.push(...compilerFlags(settings));
++  if (code !== null) argv.push("-e", code);
++  if (file) argv.push(file, ...programSeparator(args));
++  return argv;
++}
++
++// Compile File (-o, the inline source-map comment stays by default), Compile
++// App (external map with -P) and Watch (--watch keeps the terminal alive).
++// --minify/--mangle drop source maps (the CLI says so), so -P goes only when
++// the answer can carry one.
++function compileArgv({ bundle, file, out, mapFile = null, watch = false, settings = {} }) {
++  const argv = [bundle, ...compileFlags(settings)];
++  if (watch) argv.push("--watch");
++  argv.push("-o", out);
++  if (mapFile && !settings.minify && !settings.mangle) argv.push("-P", mapFile);
++  argv.push(file);
++  return argv;
++}
++
++// The `--sexp` view: the compiler's syntax tree on stdout, no -o.
++function sexpArgv({ bundle, file }) {
++  return [bundle, "--sexp", file];
++}
++
++// answer.rb -> build/app.js / app.js.map, the compiled output beside its
++// source for Compile File, under the output directory for Compile App.
++function compiledPath(file, { dir = null, extension = ".js" } = {}) {
++  const path = require("node:path");
++  const base = path.basename(file).replace(/\.rb$/, extension);
++  return path.join(dir || path.dirname(file), base);
++}
++
++// The browser-presence check: the drill runners find the system browser by
++// these names in PATH (AGENTS.md), and GOOGLE_CHROME_BINARY /
++// MOZILLA_FIREFOX_BINARY point them at another one - the opal.browser.*
++// settings become exactly those environment entries.
++const BROWSER_ENV = { chrome: "GOOGLE_CHROME_BINARY", firefox: "MOZILLA_FIREFOX_BINARY" };
++const BROWSER_NAMES = {
++  chrome: ["google-chrome-stable", "chromium", "chromium-freeworld", "chromium-browser"],
++  firefox: ["firefox", "firefox-esr"],
++};
++
++// Answers the found binary path, or null: the command then says so *before*
++// starting a terminal that would die at the runner's own error.
++function browserFound(runner, { env = {}, which = () => null } = {}) {
++  if (env[BROWSER_ENV[runner]]) return env[BROWSER_ENV[runner]];
++  return BROWSER_NAMES[runner].map(which).find(Boolean) || null;
++}
++
++module.exports = { compilerFlags, compileFlags, runArgv, compileArgv, sexpArgv, compiledPath, browserFound, BROWSER_ENV, LEVELS };
+diff --git a/vscode/images/README.md b/vscode/images/README.md
+new file mode 100644
+index 000000000..4f726f4d0
+--- /dev/null
++++ b/vscode/images/README.md
+@@ -0,0 +1,18 @@
++# Extension images
++
++`icon.png` is **the Opal logo** - the same image the repository README shows
++("Opal logo by Elia Schito"), fetched from the URL that README publishes:
++
++```sh
++curl -o vscode/images/icon.png "https://secure.gravatar.com/avatar/88298620949a6534d403da2e356c9339?s=420"
++```
++
++It is a 420x420 PNG (RGBA), which satisfies the Marketplace rule for the manifest
++`icon` field: a relative PNG of at least 128x128px, not an SVG. The extension
++deliberately ships no other artwork: no separate logo, no banner image, no
++product icons - the Marketplace banner is a background colour
++(`galleryBanner` in `package.json`) plus this logo, and the README header uses
++the same upstream URL the repository README uses.
++
++Replace it by re-fetching the upstream logo (and keep the attribution), never by
++drawing a new one.

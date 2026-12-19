@@ -1,0 +1,2769 @@
+# opal-integration gems/gems-specs - part 1 of 2
+# apply with: git apply --index <patch>
+
+diff --git a/spec/lib/gems/bundler_cli.test.mjs b/spec/lib/gems/bundler_cli.test.mjs
+new file mode 100644
+index 000000000..9bd4273a3
+--- /dev/null
++++ b/spec/lib/gems/bundler_cli.test.mjs
+@@ -0,0 +1,669 @@
++// The `bundle` command over the port's own repository (M8.2): exe/bundler
++// locks, installs (--local, the remote sources wait for M8.4), lists and
++// checks a fixture application against the gems exe/gem installed in a
++// temporary repository, with a path gem beside the Gemfile. The runs stay
++// hermetic: a private HOME, GEM_HOME and GEM_SPEC_CACHE, GEM_SOURCES empty,
++// and every run gets its own application directory so a written
++// Gemfile.lock never leaks between tests.
++import { test, describe, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { spawn, spawnSync } from "node:child_process";
++import { createServer } from "node:http";
++import { createHash } from "node:crypto";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const GEM = join(OPAL_ROOT, "exe", "gem");
++const RUBY = join(OPAL_ROOT, "exe", "ruby");
++const BUNDLE = join(OPAL_ROOT, "exe", "bundler");
++const DIR = mkdtempSync(join(tmpdir(), "opal-bundler-cli-"));
++
++function env(extra = {}) {
++  return {
++    ...process.env,
++    HOME: join(DIR, "home"),
++    GEM_HOME: join(DIR, "repo"),
++    GEM_PATH: join(DIR, "repo"),
++    GEM_SPEC_CACHE: join(DIR, "specs"),
++    GEM_SOURCES: "",
++    ...extra,
++  };
++}
++
++function run(command, cwd, extra, args) {
++  const started = spawnSync(process.execPath, [command, ...args], { cwd, env: env(extra), encoding: "utf8" });
++  return { out: started.stdout, err: started.stderr, status: started.status };
++}
++
++// The same run without blocking the event loop: a test that answers the
++// command's own requests from this process needs it, or the child waits for
++// an answer that cannot arrive (cli.test.mjs says the same for exe/gem).
++function runAsync(command, cwd, extra, args) {
++  return new Promise((resolve, reject) => {
++    const child = spawn(command, args, { cwd, env: env(extra) });
++    let out = "";
++    let err = "";
++    child.stdout.on("data", (chunk) => { out += chunk; });
++    child.stderr.on("data", (chunk) => { err += chunk; });
++    child.on("error", reject);
++    child.on("close", (status) => resolve({ out, err, status }));
++  });
++}
++
++function bundle(cwd, ...args) {
++  return run(BUNDLE, cwd, {}, args);
++}
++
++// A gem source tree like bundler_local.test.mjs builds them, with optional
++// runtime dependencies spliced into the gemspec.
++function gemTree(name, version, dependencies = []) {
++  const dir = join(DIR, `build-${name}`);
++  mkdirSync(join(dir, "lib"), { recursive: true });
++  const module = name[0].toUpperCase() + name.slice(1);
++  writeFileSync(join(dir, "lib", `${name}.rb`), `module ${module}\nend\n`);
++  const deps = dependencies.map(([dep, req]) => `  s.add_dependency ${JSON.stringify(dep)}, ${JSON.stringify(req)}`).join("\n");
++  writeFileSync(join(dir, `${name}.gemspec`), `Gem::Specification.new do |s|
++  s.name = ${JSON.stringify(name)}
++  s.version = ${JSON.stringify(version)}
++  s.summary = "the ${name} gem"
++  s.authors = ["Opal"]
++  s.licenses = ["MIT"]
++  s.homepage = "https://example.com/${name}"
++  s.files = ["lib/${name}.rb"]
++  s.require_paths = ["lib"]
++${deps}
++end
++`);
++  return dir;
++}
++
++function builtGem(name, version, dependencies) {
++  const dir = gemTree(name, version, dependencies);
++  const built = run(RUBY, dir, {}, ["-e", "puts Gem::Package.build(Gem::Specification.load(ARGV[0]))", `${name}.gemspec`]);
++  assert.equal(built.status, 0, built.err);
++  return join(dir, built.out.trim().split("\n").pop());
++}
++
++// A path gem next to the application, declaring an executable so the
++// install slice has a binstub to generate.
++const PATHGEM = `Gem::Specification.new do |s|
++  s.name = "pathgem"
++  s.version = "0.1"
++  s.summary = "the pathgem gem"
++  s.authors = ["Opal"]
++  s.licenses = ["MIT"]
++  s.homepage = "https://example.com/pathgem"
++  s.files = ["lib/pathgem.rb", "bin/pathgem-bin"]
++  s.executables = ["pathgem-bin"]
++  s.require_paths = ["lib"]
++  s.add_dependency "hello", ">= 1.0"
++end
++`;
++
++const GEMFILE = "source 'https://rubygems.org'\n\ngem 'hello', '~> 1.0'\ngem 'world'\ngem 'pathgem', path: 'pathgem'\n";
++
++// every run gets its own application directory: the Gemfile.lock one test
++// writes must not satisfy or shadow the next test's
++let appCount = 0;
++function app() {
++  const dir = join(DIR, `app${appCount++}`);
++  mkdirSync(join(dir, "pathgem", "lib"), { recursive: true });
++  mkdirSync(join(dir, "pathgem", "bin"), { recursive: true });
++  writeFileSync(join(dir, "Gemfile"), GEMFILE);
++  writeFileSync(join(dir, "pathgem", "pathgem.gemspec"), PATHGEM);
++  writeFileSync(join(dir, "pathgem", "lib", "pathgem.rb"), "module Pathgem\nend\n");
++  writeFileSync(join(dir, "pathgem", "bin", "pathgem-bin"), "puts :pathgem\n");
++  return dir;
++}
++
++describe("bundle command over a local repository", () => {
++  before(() => {
++    mkdirSync(join(DIR, "home"), { recursive: true });
++    for (const gem of [builtGem("hello", "1.0.0"), builtGem("world", "0.5", [["hello", "~> 1.0"]])]) {
++      const install = run(GEM, DIR, {}, ["install", "--local", "--no-document", gem]);
++      assert.equal(install.status, 0, install.err + install.out);
++    }
++  });
++
++  after(() => rmSync(DIR, { recursive: true, force: true }));
++
++  test("--version and version answer the port's version", () => {
++    const dir = app();
++    for (const args of [["--version"], ["-v"], ["version"]]) {
++      const r = bundle(dir, ...args);
++      assert.equal(r.status, 0, r.err);
++      assert.equal(r.out.trim(), "4.1.0.opal");
++    }
++  });
++
++  test("lock --local writes a readable lockfile", () => {
++    const dir = app();
++    const r = bundle(dir, "lock", "--local");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /Writing lockfile to/);
++    const lock = readFileSync(join(dir, "Gemfile.lock"), "utf8");
++    assert.match(lock, /pathgem \(0\.1\)/);
++    assert.match(lock, /hello \(1\.0\.0\)/);
++    assert.match(lock, /world \(0\.5\)/);
++    assert.match(lock, /BUNDLED WITH\n\s+4\.1\.0\.opal/);
++    // the lock reads back: check finds everything installed
++    const check = bundle(dir, "check");
++    assert.equal(check.status, 0, check.err);
++    assert.match(check.out, /The Gemfile's dependencies are satisfied/);
++  });
++
++  test("install --local resolves, installs the path gem and writes the lock", () => {
++    const dir = app();
++    const r = bundle(dir, "install", "--local");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /Bundle complete! 3 Gemfile dependencies, 3 gems now installed/);
++    assert.ok(existsSync(join(dir, "Gemfile.lock")), "install wrote the lockfile");
++    // the path source's executable got its binstub in the repository's bin
++    assert.ok(existsSync(join(DIR, "repo", "bin", "pathgem-bin")), "the path gem got its binstub");
++    // the lockfile check and list read the install back
++    const check = bundle(dir, "check");
++    assert.equal(check.status, 0, check.err);
++    assert.match(check.out, /dependencies are satisfied/);
++  });
++
++  test("list answers the bundle in human and json form", () => {
++    const dir = app();
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++
++    const r = bundle(dir, "list");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /Gems included by the bundle:/);
++    assert.match(r.out, /\* hello \(1\.0\.0\)/);
++    assert.match(r.out, /\* pathgem \(0\.1\)/);
++
++    const json = bundle(dir, "ls", "--format", "json", "--name-only");
++    assert.equal(json.status, 0, json.err);
++    const answer = JSON.parse(json.out.split("\n").filter((line) => line.startsWith("{")).pop());
++    assert.deepEqual(answer.gems.map((g) => g.name), ["hello", "pathgem", "world"]);
++
++    const only = bundle(dir, "list", "--name-only");
++    assert.equal(only.status, 0, only.err);
++    assert.deepEqual(only.out.trim().split("\n"), ["hello", "pathgem", "world"]);
++  });
++
++  test("aliases and global flags answer the same commands", () => {
++    const dir = app();
++    const install = bundle(dir, "i", "-j", "2", "--local", "--no-color");
++    assert.equal(install.status, 0, install.err);
++    assert.match(install.out, /Bundle complete!/);
++
++    const check = bundle(dir, "c");
++    assert.equal(check.status, 0, check.err);
++    assert.match(check.out, /dependencies are satisfied/);
++  });
++
++  test("an unknown command and an unknown option answer exit 15", () => {
++    const dir = app();
++    const unknown = bundle(dir, "frobnicate");
++    assert.equal(unknown.status, 15);
++    assert.match(unknown.err, /Could not find command "frobnicate"\./);
++
++    const option = bundle(dir, "install", "--frobnicate");
++    assert.equal(option.status, 15);
++    assert.match(option.err, /Could not find command-line option --frobnicate/);
++  });
++
++  test("removed remembered flags are rejected with their config replacement", () => {
++    const dir = app();
++    const r = bundle(dir, "install", "--deployment");
++    assert.equal(r.status, 15);
++    assert.match(r.err, /The `--deployment` flag has been removed/);
++    assert.match(r.err, /bundle config set deployment true/);
++  });
++
++  test("help prints the ported command tables", () => {
++    const dir = app();
++    const r = bundle(dir, "help", "install");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /bundle install \[options\]/);
++    assert.match(r.out, /--local Do not attempt to fetch gems remotely/);
++
++    const bare = bundle(dir, "-h");
++    assert.equal(bare.status, 0, bare.err);
++    assert.match(bare.out, /4\.1\.0\.opal/);
++    assert.match(bare.out, /Bundler commands:/);
++  });
++
++  test("bundle exec loads the bundle's binstub in-process", () => {
++    // set_bundle_environment puts the repository's bin on PATH, the
++    // ruby-shebang binstub goes through the load path, and the gem's bin
++    // file compiles in this process and runs with the bundle activated.
++    const dir = app();
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++
++    const r = bundle(dir, "exec", "pathgem-bin");
++    assert.equal(r.status, 0, r.err);
++    assert.equal(r.out.trim(), "pathgem");
++  });
++
++  test("bundle exec answers missing commands like Kernel.exec reports", () => {
++    const dir = app();
++
++    const spawned = bundle(dir, "exec", "cat", "Gemfile");
++    assert.equal(spawned.status, 0, spawned.err);
++    assert.match(spawned.out, /gem 'hello'/);
++
++    const none = bundle(dir, "exec");
++    assert.equal(none.status, 128);
++    assert.match(none.err, /exec needs a command to run/);
++
++    const r = bundle(dir, "exec", "nope-xyz");
++    assert.equal(r.status, 127);
++    assert.match(r.err, /bundler: command not found: nope-xyz/);
++    assert.match(r.err, /Install missing gem executables/);
++
++    const removed = bundle(dir, "exec", "--no-keep-file-descriptors", "cat", "Gemfile");
++    assert.equal(removed.status, 15);
++    assert.match(removed.err, /--no-keep-file-descriptors.*has been removed/);
++  });
++
++  test("a source that refuses connection is reported as a network failure", () => {
++    // the remote story's offline answer: the transport's failed fetch becomes
++    // a NetworkDownError, an HTTPError subclass, so the run ends with its
++    // friendly report (status 17) rather than a lockfile or a crash.
++    const dir = join(DIR, `unreach${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    writeFileSync(join(dir, "Gemfile"), "source 'http://127.0.0.1:1/ci/'\ngem 'tiny'\n");
++    const r = run(BUNDLE, dir, { BUNDLE_RETRY: "0" }, ["lock"]);
++    assert.equal(r.status, 17);
++    // which of the three fetch probes dies first is the transport's choice,
++    // so either the compact-index/dependency HTTPError or the full-index one
++    // answers; both spellings pin the same failed loop.
++    assert.match(r.err, /Could not fetch specs from|Could not reach host/);
++    assert.ok(!existsSync(join(dir, "Gemfile.lock")), "no lockfile was written");
++  });
++
++  test("show, info and platform read the installed bundle", () => {
++    const dir = app();
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++
++    const show = bundle(dir, "show");
++    assert.equal(show.status, 0, show.err);
++    assert.match(show.out, /Gems included by the bundle:/);
++    assert.match(show.out, /\* hello \(1\.0\.0\)/);
++
++    const path = bundle(dir, "show", "pathgem");
++    assert.equal(path.status, 0, path.err);
++    assert.equal(path.out.trim(), join(dir, "pathgem"));
++
++    const info = bundle(dir, "info", "world");
++    assert.equal(info.status, 0, info.err);
++    assert.match(info.out, /world \(0\.5\)/);
++    assert.match(info.out, /Summary: the world gem/);
++
++    const depended = bundle(dir, "info", "hello");
++    assert.equal(depended.status, 0, depended.err);
++    assert.match(depended.out, /world \(0\.5\) depends on hello/);
++
++    const version = bundle(dir, "info", "world", "--version");
++    assert.equal(version.status, 0, version.err);
++    assert.equal(version.out.trim(), "0.5");
++
++    const plat = bundle(dir, "platform");
++    assert.equal(plat.status, 0, plat.err);
++    assert.match(plat.out, /Your platform is:/);
++
++    const ruby = bundle(dir, "platform", "--ruby");
++    assert.equal(ruby.status, 0, ruby.err);
++    assert.equal(ruby.out.trim(), "No ruby version specified");
++  });
++
++  test("show bundler names the executable that answers", () => {
++    // A compiled bundle carries bundler inside it and names no checkout:
++    // the program is the answer (SharedHelpers#program_path).
++    const dir = app();
++    const r = bundle(dir, "show", "bundler");
++    assert.equal(r.status, 0, r.err);
++    assert.equal(r.out.trim(), BUNDLE);
++  });
++
++  test("the bundle carries bundler and the stdlib, not a path to the checkout", () => {
++    // The exe must run with nothing beside it: every require a loaded
++    // binstub asks answers from inside, and nothing names the build tree.
++    const bundleJs = readFileSync(BUNDLE, "utf8");
++    assert.match(bundleJs, /OPAL_COMPILED_BUNDLE/);
++    assert.ok(!bundleJs.includes(OPAL_ROOT), "the bundle must not name the checkout it was built in");
++  });
++
++  test("clean --dry-run has nothing to remove after a fresh install", () => {
++    const dir = app();
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++    const r = bundle(dir, "clean", "--dry-run");
++    assert.equal(r.status, 0, r.err);
++    assert.doesNotMatch(r.out, /Removing/);
++  });
++
++  test("bundler/setup activates the bundle for exe/ruby", () => {
++    // the exit test of the M8.3a setup half: exe/ruby finds -r
++    // bundler/setup inside its own bundle (the lib/ sweep compiled it in,
++    // OPAL_HOME is gone), Bundler.setup resolves the lockfile and puts the
++    // bundle's load paths on $LOAD_PATH, and the script's requires answer
++    // from the gems.
++    const dir = app();
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++    const r = run(RUBY, dir, {}, ["-r", "bundler/setup", "-e",
++      'require "hello"; require "world"; require "pathgem"; puts "activated"']);
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /activated/);
++  });
++
++  test("bundler/setup reports a missing bundle and exits with its status", () => {
++    const dir = app();
++    const empty = join(DIR, "empty-repo");
++    mkdirSync(empty, { recursive: true });
++    const r = run(RUBY, dir, { GEM_HOME: empty, GEM_PATH: empty },
++      ["-r", "bundler/setup", "-e", 'puts "unreachable"']);
++    assert.notEqual(r.status, 0);
++    assert.match(r.err, /Could not find|install missing gems/);
++    assert.match(r.err, /exe\/bundler install|bundle install/);
++    assert.doesNotMatch(r.out, /unreachable/);
++  });
++
++  test("config set, get, list and unset round-trip the settings files", () => {
++    const dir = app();
++
++    const set = bundle(dir, "config", "set", "--local", "path", "vendor/bundle");
++    assert.equal(set.status, 0, set.err);
++    assert.match(readFileSync(join(dir, ".bundle", "config"), "utf8"), /BUNDLE_PATH.*vendor\/bundle/);
++
++    const get = bundle(dir, "config", "get", "path");
++    assert.equal(get.status, 0, get.err);
++    assert.match(get.out, /Settings for `path` in order of priority/);
++    assert.match(get.out, /vendor\/bundle/);
++
++    const list = bundle(dir, "config", "list", "--parseable");
++    assert.equal(list.status, 0, list.err);
++    assert.match(list.out, /path=vendor\/bundle/);
++
++    const global = bundle(dir, "config", "set", "--global", "dry_run", "true");
++    assert.equal(global.status, 0, global.err);
++
++    const unset = bundle(dir, "config", "unset", "--local", "path");
++    assert.equal(unset.status, 0, unset.err);
++    const gone = bundle(dir, "config", "get", "path");
++    assert.equal(gone.status, 1);
++    assert.match(gone.out, /You have not configured a value/);
++
++    const unsetGlobal = bundle(dir, "config", "unset", "--global", "dry_run");
++    assert.equal(unsetGlobal.status, 0, unsetGlobal.err);
++
++    const both = bundle(dir, "config", "set", "--global", "--local", "x", "y");
++    assert.equal(both.status, 15);
++    assert.match(both.err, /only use one of the switches/);
++  });
++
++  test("the Bundler 1 config interface answers with its deprecation", () => {
++    // the translation of upstream's hidden Thor default task `base`:
++    // `bundle config NAME VALUE` sets, with the message pointing at the
++    // subcommand form.
++    const dir = app();
++    const r = bundle(dir, "config", "without", "test");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.err, /\[DEPRECATED\].*bundle config set without test/);
++    assert.match(readFileSync(join(dir, ".bundle", "config"), "utf8"), /BUNDLE_WITHOUT.*test/);
++
++    const bare = bundle(dir, "config");
++    assert.equal(bare.status, 0, bare.err);
++    assert.match(bare.err, /\[DEPRECATED\].*bundle config list/);
++    assert.match(bare.out, /Settings are listed in order of priority/);
++  });
++
++  test("bundle update --local re-resolves against the repository", () => {
++    const dir = app();
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++
++    const r = bundle(dir, "update", "--local");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /Bundle updated!/);
++    assert.match(readFileSync(join(dir, "Gemfile.lock"), "utf8"), /hello \(1\.0\.0\)/);
++  });
++
++  test("bundle update NAME reports a version that could not move", () => {
++    const dir = app();
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++
++    const r = bundle(dir, "update", "world", "--local");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.err, /Bundler attempted to update world but its version stayed the same/);
++    assert.match(r.out, /Bundle updated!/);
++
++    const conflict = bundle(dir, "update", "world", "--all", "--local");
++    assert.equal(conflict.status, 15);
++    assert.match(conflict.err, /Cannot specify --all along with specific options/);
++  });
++
++  test("lock, install and setup ride the fetcher over a compact index", async () => {
++    // M8.4's exit loop: bare (non-local) resolution reaches Bundler::Fetcher
++    // and Gem::CompactIndexClient over the port's own transport, answered by
++    // the fixture server of the M5 specs; install then downloads the .gem and
++    // bundler/setup activates what the loop put in the repository.
++    const gemBytes = readFileSync(builtGem("tiny", "0.1.0"));
++    const info = "0.1.0 \n";
++    const routes = new Map([
++      ["/ci/names", [Buffer.from("tiny\n"), "text/plain"]],
++      ["/ci/versions", [Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`), "text/plain"]],
++      ["/ci/info/tiny", [Buffer.from(info), "text/plain"]],
++      ["/ci/gems/tiny-0.1.0.gem", [gemBytes, "application/octet-stream"]],
++    ]);
++    const server = createServer((req, res) => {
++      const route = routes.get(req.url);
++      if (!route) {
++        res.writeHead(404, { "content-type": "text/plain" });
++        res.end("no such route");
++        return;
++      }
++      const [body, contentType] = route;
++      res.writeHead(200, { "content-type": contentType });
++      res.end(body);
++    });
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    const { port } = server.address();
++    const dir = join(DIR, `remote${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    writeFileSync(join(dir, "Gemfile"), `source 'http://127.0.0.1:${port}/ci/'\ngem 'tiny'\n`);
++    const remoteEnv = { no_proxy: "127.0.0.1,localhost" };
++
++    try {
++      const lock = await runAsync(BUNDLE, dir, remoteEnv, ["lock"]);
++      assert.equal(lock.status, 0, `${lock.out}${lock.err}`);
++      assert.match(lock.out, /Writing lockfile/);
++      const lockfile = readFileSync(join(dir, "Gemfile.lock"), "utf8");
++      assert.match(lockfile, new RegExp(`remote: http://127\\.0\\.0\\.1:${port}/ci/`));
++      assert.match(lockfile, /tiny \(0\.1\.0\)/);
++
++      const install = await runAsync(BUNDLE, dir, remoteEnv, ["install"]);
++      assert.equal(install.status, 0, `${install.out}${install.err}`);
++      assert.match(install.out, /Installing tiny 0\.1\.0/);
++      assert.match(install.out, /Bundle complete!/);
++      assert.ok(existsSync(join(DIR, "repo", "gems", "tiny-0.1.0", "lib", "tiny.rb")));
++
++      const setup = run(RUBY, dir, remoteEnv,
++        ["-r", "bundler/setup", "-e", 'require "tiny"; puts "tiny activated"']);
++      assert.equal(setup.status, 0, setup.err);
++      assert.match(setup.out, /tiny activated/);
++    } finally {
++      await new Promise((resolve) => server.close(resolve));
++    }
++  });
++
++  test("the mirror setting reroutes a remote source and names the origin", async () => {
++    // Remote#initialize applies settings.mirror_for, and the Gemfile's own
++    // URI travels to the mirror in X-Gemfile-Source. The mirror routes answer
++    // only when they see that header, and the Gemfile's path answers nothing,
++    // so a successful install pins both halves of the story.
++    const gemBytes = readFileSync(builtGem("tiny", "0.1.0"));
++    const info = "0.1.0 \n";
++    const files = new Map([
++      ["/names", Buffer.from("tiny\n")],
++      ["/versions", Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`)],
++      ["/info/tiny", Buffer.from(info)],
++      ["/gems/tiny-0.1.0.gem", gemBytes],
++    ]);
++    let originSeen = null;
++    const server = createServer((req, res) => {
++      const path = req.url.replace(/^\/mirror/, "");
++      const body = files.get(path);
++      const origin = req.headers["x-gemfile-source"];
++      if (!body || !origin) {
++        res.writeHead(404, { "content-type": "text/plain" });
++        res.end("no such route");
++        return;
++      }
++      originSeen = origin;
++      res.writeHead(200, { "content-type": "text/plain" });
++      res.end(body);
++    });
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    const { port } = server.address();
++    const dir = join(DIR, `mirror${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    const ciUrl = `http://127.0.0.1:${port}/ci/`;
++    writeFileSync(join(dir, "Gemfile"), `source '${ciUrl}'\ngem 'tiny'\n`);
++    const remoteEnv = { no_proxy: "127.0.0.1,localhost" };
++
++    try {
++      const mirror = bundle(dir, "config", "set", "--local", `mirror.${ciUrl}`, `http://127.0.0.1:${port}/mirror/`);
++      assert.equal(mirror.status, 0, mirror.err);
++
++      const install = await runAsync(BUNDLE, dir, remoteEnv, ["install"]);
++      assert.equal(install.status, 0, `${install.out}${install.err}`);
++      assert.match(install.out, /Bundle complete!/);
++      assert.equal(originSeen, ciUrl);
++    } finally {
++      await new Promise((resolve) => server.close(resolve));
++    }
++  });
++
++  test("add resolves remotely and injects, and remove takes it back out", async () => {
++    // the Injector half of M8.4b: `bundle add` evaluates the current Gemfile,
++    // resolves the new dependency through the fetcher, appends the gem line
++    // with its conservative requirement and writes the lockfile; `bundle
++    // remove` then edits the Gemfile back and reinstalls. The -r spelling
++    // doubles as the pin that a command option wins the switch clash with
++    // the global retry, and renders as require: false in the Gemfile.
++    const gemBytes = readFileSync(builtGem("tiny", "0.1.0"));
++    const info = "0.1.0 \n";
++    const routes = new Map([
++      ["/ci/names", [Buffer.from("tiny\n"), "text/plain"]],
++      ["/ci/versions", [Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`), "text/plain"]],
++      ["/ci/info/tiny", [Buffer.from(info), "text/plain"]],
++      ["/ci/gems/tiny-0.1.0.gem", [gemBytes, "application/octet-stream"]],
++    ]);
++    const server = createServer((req, res) => {
++      const route = routes.get(req.url);
++      if (!route) {
++        res.writeHead(404, { "content-type": "text/plain" });
++        res.end("no such route");
++        return;
++      }
++      const [body, contentType] = route;
++      res.writeHead(200, { "content-type": contentType });
++      res.end(body);
++    });
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    const { port } = server.address();
++    const dir = join(DIR, `inject${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    writeFileSync(join(dir, "Gemfile"), `source 'http://127.0.0.1:${port}/ci/'\n`);
++    const remoteEnv = { no_proxy: "127.0.0.1,localhost" };
++
++    try {
++      const add = await runAsync(BUNDLE, dir, remoteEnv, ["add", "tiny", "-r", "false"]);
++      assert.equal(add.status, 0, `${add.out}${add.err}`);
++      const gemfile = readFileSync(join(dir, "Gemfile"), "utf8");
++      assert.match(gemfile, /gem "tiny", ">= 0\.1\.0", require: false/);
++      assert.match(readFileSync(join(dir, "Gemfile.lock"), "utf8"), /tiny \(0\.1\.0\)/);
++      assert.ok(existsSync(join(DIR, "repo", "gems", "tiny-0.1.0", "lib", "tiny.rb")));
++
++      const remove = await runAsync(BUNDLE, dir, remoteEnv, ["remove", "tiny"]);
++      assert.equal(remove.status, 0, `${remove.out}${remove.err}`);
++      assert.match(remove.out, /was removed/);
++      assert.ok(!/gem "tiny"/.test(readFileSync(join(dir, "Gemfile"), "utf8")));
++    } finally {
++      await new Promise((resolve) => server.close(resolve));
++    }
++  });
++
++  test("add's option validation answers before the Gemfile is read", () => {
++    const dir = app();
++    const none = bundle(dir, "add");
++    assert.equal(none.status, 15);
++    assert.match(none.err, /Please specify gems to add/);
++
++    const pattern = bundle(dir, "add", "tiny", "--version", "bad pattern");
++    assert.equal(pattern.status, 15);
++    assert.match(pattern.err, /Invalid gem requirement pattern/);
++
++    const branch = bundle(dir, "add", "tiny", "--branch", "x");
++    assert.equal(branch.status, 15);
++    assert.match(branch.err, /cannot specify/);
++  });
++
++  test("remove rejects its remembered --install flag and unknown gems", () => {
++    const dir = app();
++    const flag = bundle(dir, "remove", "--install", "pathgem");
++    assert.equal(flag.status, 15);
++    assert.match(flag.err, /`--install` flag has been removed/);
++
++    const missing = bundle(dir, "remove", "nosuchgem");
++    assert.equal(missing.status, 4);
++    assert.match(missing.err, /not specified in/);
++    assert.match(missing.err, /could not be removed/);
++  });
++
++  test("binstubs writes the wrapper, runs it, and needs a gem", () => {
++    const dir = app();
++    const none = bundle(dir, "binstubs");
++    assert.equal(none.status, 1);
++    assert.match(none.err, /needs at least one gem to run/);
++
++    const remembered = bundle(dir, "binstubs", "--path", "foo", "pathgem");
++    assert.equal(remembered.status, 15);
++    assert.match(remembered.err, /`--path` flag has been removed/);
++
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++    const made = bundle(dir, "binstubs", "pathgem");
++    assert.equal(made.status, 0, made.err);
++    const stub = readFileSync(join(dir, "bin", "pathgem-bin"), "utf8");
++    assert.match(stub, /ENV\["BUNDLE_GEMFILE"\] \|\|= File\.expand_path\("\.\.\/Gemfile", __dir__\)/);
++    assert.match(stub, /load Gem\.bin_path\("pathgem", "pathgem-bin"\)/);
++
++    // the ported rbconfig names this interpreter, so the stub's `#!/usr/bin/env
++    // opal` line matches the template while running it straight would need an
++    // `opal` on PATH; exe/ruby runs the file under the bundle's own setup.
++    const ran = run(RUBY, dir, {}, ["bin/pathgem-bin"]);
++    assert.equal(ran.status, 0, ran.err);
++    assert.match(ran.out, /pathgem/);
++  });
++
++  test("init writes the template once and says so", () => {
++    const dir = join(DIR, `init${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    const made = bundle(dir, "init");
++    assert.equal(made.status, 0, made.err);
++    assert.match(made.out, /Writing new Gemfile/);
++    const gemfile = readFileSync(join(dir, "Gemfile"), "utf8");
++    assert.match(gemfile, /^# frozen_string_literal: true$/m);
++    assert.match(gemfile, /^source "https:\/\/rubygems\.org"$/m);
++    assert.match(gemfile, /# gem "rails"/);
++
++    const again = bundle(dir, "init");
++    assert.equal(again.status, 1);
++    assert.match(again.err, /Gemfile already exists/);
++  });
++});
+diff --git a/spec/lib/gems/bundler_local.test.mjs b/spec/lib/gems/bundler_local.test.mjs
+new file mode 100644
+index 000000000..67f36c381
+--- /dev/null
++++ b/spec/lib/gems/bundler_local.test.mjs
+@@ -0,0 +1,322 @@
++// Bundler's local half over the port's own repository (M8.1b, M8.2): an
++// exe/ruby run requires "bundler", parses a fixture Gemfile.lock, and resolves
++// it against the gems `exe gem` installed in the temporary repository, plus a
++// path source whose .gemspec it evaluates - and now a full PubGrub resolution
++// of the Gemfile through Bundler::Definition. The run stays hermetic: a
++// private HOME, GEM_HOME and GEM_SPEC_CACHE, and GEM_SOURCES empty.
++import { test, describe, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const GEM = join(OPAL_ROOT, "exe", "gem");
++const RUBY = join(OPAL_ROOT, "exe", "ruby");
++const DIR = mkdtempSync(join(tmpdir(), "opal-bundler-"));
++
++function env(extra = {}) {
++  return {
++    ...process.env,
++    HOME: join(DIR, "home"),
++    GEM_HOME: join(DIR, "repo"),
++    GEM_PATH: join(DIR, "repo"),
++    GEM_SPEC_CACHE: join(DIR, "specs"),
++    GEM_SOURCES: "",
++    ...extra,
++  };
++}
++
++function run(command, cwd, extra, args) {
++  const started = spawnSync(process.execPath, [command, ...args], { cwd, env: env(extra), encoding: "utf8" });
++  return { out: started.stdout, err: started.stderr, status: started.status };
++}
++
++// A gem source tree like cli.test.mjs builds them, with optional runtime
++// dependencies spliced into the gemspec.
++function gemTree(name, version, dependencies = []) {
++  const dir = join(DIR, `build-${name}`);
++  mkdirSync(join(dir, "lib"), { recursive: true });
++  const module = name[0].toUpperCase() + name.slice(1);
++  writeFileSync(join(dir, "lib", `${name}.rb`), `module ${module}\nend\n`);
++  const deps = dependencies.map(([dep, req]) => `  s.add_dependency ${JSON.stringify(dep)}, ${JSON.stringify(req)}`).join("\n");
++  writeFileSync(join(dir, `${name}.gemspec`), `Gem::Specification.new do |s|
++  s.name = ${JSON.stringify(name)}
++  s.version = ${JSON.stringify(version)}
++  s.summary = "the ${name} gem"
++  s.authors = ["Opal"]
++  s.licenses = ["MIT"]
++  s.homepage = "https://example.com/${name}"
++  s.files = ["lib/${name}.rb"]
++  s.require_paths = ["lib"]
++${deps}
++end
++`);
++  return dir;
++}
++
++function builtGem(name, version, dependencies) {
++  const dir = gemTree(name, version, dependencies);
++  const built = run(RUBY, dir, {}, ["-e", "puts Gem::Package.build(Gem::Specification.load(ARGV[0]))", `${name}.gemspec`]);
++  assert.equal(built.status, 0, built.err);
++  return join(dir, built.out.trim().split("\n").pop());
++}
++
++const LOCK = `GEM
++  remote: https://rubygems.org/
++  specs:
++    hello (1.0.0)
++    world (0.5)
++      hello (~> 1.0)
++
++PLATFORMS
++  ruby
++
++CHECKSUMS
++  hello (1.0.0) sha256=${"ab".repeat(32)}
++
++DEPENDENCIES
++  hello (~> 1.0)
++  world
++
++BUNDLED WITH
++   4.1.0
++`;
++
++const PROBE = String.raw`# await: specs, dependencies, expanded_dependencies, all_requirements
++require "json"
++require "opal-parser"
++require "bundler"
++
++out = {}
++
++parser = Bundler::LockfileParser.new(File.read("Gemfile.lock"))
++out["locked"] = parser.specs.map(&:full_name).sort
++out["locked_checksums"] = !!parser.checksums
++out["bundler_version"] = parser.bundler_version.to_s
++
++sl = Bundler::SourceList.new
++src = sl.global_rubygems_source
++src.local!
++out["installed_index"] = src.specs.each.map(&:full_name).sort
++
++world = src.specs.search(["world", Gem::Version.new("0.5")]).first
++out["world_class"] = world.class.name
++out["world_deps"] = world.dependencies.map {|d| [d.name, d.requirement.to_s] }
++
++path_source = sl.add_path_source("path" => "pathgem")
++# Opal: the await list would turn a map block reading #dependencies into an
++# async arrow the iterator drops, so this walk is an index loop.
++path_specs = path_source.specs.each.to_a
++out["path_specs"] = []
++pi = 0
++while pi < path_specs.length
++  s = path_specs[pi]
++  pi += 1
++  out["path_specs"] << [s.name, s.version.to_s, s.dependencies.map {|d| d.name } ]
++end
++
++locked_index = Bundler::Index.build {|i| parser.specs.each {|s| i.add s } }
++sm = Bundler::SourceMap.new(sl, parser.dependencies.values, locked_index)
++# Opal: all_requirements joins the sources' async spec_names reads; the
++# await list joins it at this call.
++out["all_requirements"] = sm.all_requirements.map {|name, source| [name, source.class.name] }.sort
++
++lock_with_path = "PATH\n  remote: pathgem\n  specs:\n    pathgem (0.1)\n\n" \
++  "GEM\n  remote: https://rubygems.org/\n  specs:\n    hello (1.0.0)\n\n" \
++  "PLATFORMS\n  ruby\n\nDEPENDENCIES\n  pathgem!\n  hello\n"
++parser2 = Bundler::LockfileParser.new(lock_with_path)
++path_lock = parser2.sources.find {|s| s.is_a?(Bundler::Source::Path) }
++out["path_lock"] = [path_lock.class.name, path_lock.to_lock]
++
++begin
++  Bundler::LockfileParser.new(
++    "GIT\n  remote: https://github.com/hello/hello\n  revision: 0\n  specs:\n    hello (1.0.0)\n\n" \
++    "PLATFORMS\n  ruby\n\nDEPENDENCIES\n  hello\n"
++  )
++  out["git_error"] = nil
++rescue Bundler::GitError => e
++  out["git_error"] = e.message.include?("not ported")
++end
++
++puts JSON.generate(out)
++`;
++
++// A full resolution through Bundler::Definition: PubGrub solves the Gemfile
++// against the installed repository and the path gem, to_lock writes the
++// result, a Definition built from that lock needs no re-resolve, and an
++// unsatisfiable Gemfile reports the GemNotFound Bundler would.
++const RESOLVE_PROBE = String.raw`# await: resolve, specs, dependencies, to_lock, resolve_needed?
++require "json"
++require "bundler"
++
++out = {}
++Bundler.reset_settings_and_root!
++
++defn = Bundler::Definition.build("Gemfile", "Gemfile.lock", true)
++res = defn.resolve
++out["resolved"] = res.map {|s| [s.name, s.version.to_s] }.sort
++
++lock = defn.to_lock
++File.write("probe.lock", lock)
++parsed = Bundler::LockfileParser.new(lock)
++out["lock_specs"] = parsed.specs.map(&:full_name).sort
++out["lock_sections"] = lock.scan(/^(GEM|PATH|PLATFORMS|DEPENDENCIES|BUNDLED WITH)$/).flatten
++defn2 = Bundler::Definition.build("Gemfile", "probe.lock", nil)
++out["resolve_needed2"] = !!defn2.resolve_needed?
++out["resolved2"] = defn2.resolve.map {|s| [s.name, s.version.to_s] }.sort
++
++bad = Bundler::Definition.build("Gemfile.bad", "probe.lock", true)
++begin
++  bad.resolve
++  out["bad"] = "resolved?!"
++rescue Bundler::BundlerError => e
++  out["bad"] = [e.class.name, e.message.include?("Could not find gem 'hello (~> 2.0)'")]
++end
++
++puts JSON.generate(out)
++`;
++
++// `bundle install`'s run, in --local form so the sources stay off the
++// fetcher that M8.4 has not ported: the definition installs (the gem-source
++// specs are already in the repository, the path source generates its
++// binstub), writes the lockfile - here install.lock, so the fixture lock
++// stays for the other probes - and that lock reads back with no re-resolve.
++const INSTALL_PROBE = String.raw`# await: run, specs, dependencies, resolve_needed?
++require "json"
++require "bundler"
++
++out = {}
++Bundler.reset_settings_and_root!
++
++defn = Bundler::Definition.build("Gemfile", "install.lock", true)
++installer = Bundler::Installer.new(Dir.pwd, defn)
++installer.run({ local: true })
++out["post_install_messages"] = installer.post_install_messages
++
++lock = File.read("install.lock")
++parsed = Bundler::LockfileParser.new(lock)
++out["installed_lock_specs"] = parsed.specs.map(&:full_name).sort
++
++bin = File.join(Bundler.rubygems.gem_dir, "bin", "pathgem-bin")
++out["path_bin"] = File.exist?(bin)
++out["path_bin_ruby"] = out["path_bin"] ? File.read(bin).include?("ruby") : false
++# the bundle path was created and its bundler.lock is gone with the lock
++out["bundle_path"] = Dir.exist?(Bundler.bundle_path.to_s)
++out["lock_released"] = !File.exist?(File.join(Bundler.bundle_path.to_s, "bundler.lock"))
++
++defn2 = Bundler::Definition.build("Gemfile", "install.lock", nil)
++out["resolve_needed_after"] = !!defn2.resolve_needed?
++
++puts JSON.generate(out)
++`;
++
++describe("Bundler over a local repository", () => {
++  let app;
++
++  before(() => {
++    // A repository of the port's own gems, and an application directory that
++    // carries the Gemfile, the Gemfile.lock and the path gem.
++    for (const gem of [builtGem("hello", "1.0.0"), builtGem("world", "0.5", [["hello", "~> 1.0"]])]) {
++      const install = run(GEM, DIR, {}, ["install", "--local", "--no-document", gem]);
++      assert.equal(install.status, 0, install.err + install.out);
++    }
++
++    app = join(DIR, "app");
++    mkdirSync(app, { recursive: true });
++    mkdirSync(join(DIR, "home"), { recursive: true });
++    writeFileSync(join(app, "Gemfile"), "source 'https://rubygems.org'\n\ngem 'hello', '~> 1.0'\ngem 'world'\ngem 'pathgem', path: 'pathgem'\n");
++    writeFileSync(join(app, "Gemfile.bad"), "source 'https://rubygems.org'\n\ngem 'hello', '~> 2.0'\ngem 'pathgem', path: 'pathgem'\n");
++    writeFileSync(join(app, "Gemfile.lock"), LOCK);
++    // The path gem next to the application, with a dependency of its own.
++    const pathgem = gemTree("pathgem", "0.1", [["hello", ">= 1.0"]]);
++    rmSync(join(app, "pathgem"), { recursive: true, force: true });
++    mkdirSync(join(app, "pathgem"), { recursive: true });
++    for (const f of ["pathgem.gemspec", "lib/pathgem.rb"]) {
++      mkdirSync(join(app, "pathgem", "lib"), { recursive: true });
++      writeFileSync(join(app, "pathgem", f), readFileSync(join(pathgem, f)));
++    }
++    writeFileSync(join(app, "pathgem", "pathgem.gemspec"), readFileSync(join(pathgem, "pathgem.gemspec")).toString()
++      .replace(
++        '  s.files = ["lib/pathgem.rb"]',
++        '  s.files = ["lib/pathgem.rb", "bin/pathgem-bin"]\n  s.executables = ["pathgem-bin"]',
++      ));
++    // An executable for the install slice: Bundler generates a binstub for
++    // the path source, so the path gem declares one.
++    mkdirSync(join(app, "pathgem", "bin"), { recursive: true });
++    writeFileSync(join(app, "pathgem", "bin", "pathgem-bin"), "puts :pathgem\n");
++    writeFileSync(join(DIR, "bundler_probe.rb"), PROBE);
++    writeFileSync(join(DIR, "bundler_resolve_probe.rb"), RESOLVE_PROBE);
++    writeFileSync(join(DIR, "bundler_install_probe.rb"), INSTALL_PROBE);
++  });
++
++  after(() => rmSync(DIR, { recursive: true, force: true }));
++
++  test("the local rubygems source indexes the installed repository", () => {
++    const r = run(RUBY, app, {}, [join(DIR, "bundler_probe.rb")]);
++    assert.equal(r.status, 0, r.err);
++    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
++
++    assert.deepEqual(answer.locked, ["hello-1.0.0", "world-0.5"]);
++    assert.equal(answer.locked_checksums, true);
++    assert.equal(answer.bundler_version, "4.1.0");
++
++    assert.deepEqual(answer.installed_index, ["hello-1.0.0", "world-0.5"]);
++    assert.equal(answer.world_class, "Bundler::StubSpecification");
++    assert.deepEqual(answer.world_deps, [["hello", "~> 1.0"]]);
++  });
++
++  test("the path source loads its gemspec, the SourceMap wires the requirements", () => {
++    const r = run(RUBY, app, {}, [join(DIR, "bundler_probe.rb")]);
++    assert.equal(r.status, 0, r.err);
++    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
++
++    assert.deepEqual(answer.path_specs, [["pathgem", "0.1", ["hello"]]]);
++    // the path source added above is a non-default explicit source, so its
++    // names join the requirements too
++    assert.deepEqual(answer.all_requirements, [
++      ["hello", "Bundler::Source::Rubygems"],
++      ["pathgem", "Bundler::Source::Path"],
++      ["world", "Bundler::Source::Rubygems"],
++    ]);
++
++    assert.deepEqual(answer.path_lock, ["Bundler::Source::Path", "PATH\n  remote: pathgem\n  specs:\n"]);
++    assert.equal(answer.git_error, true, "the git source answers GitError");
++  });
++
++  test("PubGrub resolves the Gemfile against the repository, and the lock reads back", () => {
++    const r = run(RUBY, app, {}, [join(DIR, "bundler_resolve_probe.rb")]);
++    assert.equal(r.status, 0, r.err);
++    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
++
++    assert.deepEqual(answer.resolved, [["hello", "1.0.0"], ["pathgem", "0.1"], ["world", "0.5"]]);
++    assert.deepEqual(answer.lock_specs, ["hello-1.0.0", "pathgem-0.1", "world-0.5"]);
++    assert.deepEqual(answer.lock_sections, ["PATH", "GEM", "PLATFORMS", "DEPENDENCIES", "BUNDLED WITH"]);
++    // the written lock satisfies the Gemfile: reading it back needs no resolve
++    assert.equal(answer.resolve_needed2, false);
++    assert.deepEqual(answer.resolved2, answer.resolved);
++    // hello (~> 2.0) is not in the repository, and the solver reports it
++    assert.deepEqual(answer.bad, ["Bundler::GemNotFound", true]);
++  });
++
++  test("the installer installs, binstubs the path gem and writes a readable lock", () => {
++    // DEBUG raises the Shell UI level so the debug print_using_message lines
++    // are visible, as with upstream's bundle install runs.
++    const r = run(RUBY, app, { DEBUG: "1" }, [join(DIR, "bundler_install_probe.rb")]);
++    assert.equal(r.status, 0, r.err);
++    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
++
++    assert.equal(answer.bundle_path, true, "the installer created the bundle path");
++    assert.equal(answer.lock_released, true, "the ProcessLock lock file goes when the block ends");
++    assert.deepEqual(answer.post_install_messages, {});
++    assert.deepEqual(answer.installed_lock_specs, ["hello-1.0.0", "pathgem-0.1", "world-0.5"]);
++    assert.equal(answer.path_bin, true, "the path gem got its binstub");
++    assert.equal(answer.path_bin_ruby, true, "the binstub runs the port's ruby command");
++    // the install wrote a lock the Gemfile reads back with no re-resolve
++    assert.equal(answer.resolve_needed_after, false);
++    // the Shell UI told what it used
++    assert.match(r.out, /Using hello 1\.0\.0/);
++    assert.match(r.out, /Using pathgem 0\.1 from/);
++  });
++});
+diff --git a/spec/lib/gems/cli.test.mjs b/spec/lib/gems/cli.test.mjs
+new file mode 100644
+index 000000000..12d28d9e3
+--- /dev/null
++++ b/spec/lib/gems/cli.test.mjs
+@@ -0,0 +1,583 @@
++// The `gem` command (lib/opal/exe/gem.rb, built by tasks/gem.mjs): build the
++// bundle once, then run the commands the way a shell would.
++//
++// The runs stay off the developer's own gem repository: every one gets a
++// temporary HOME, GEM_HOME, GEM_PATH and GEM_SPEC_CACHE, and the ones that
++// resolve without a network also get GEM_SOURCES empty, which is what keeps
++// `install nosuchgem` from reaching rubygems.org.
++import { test, describe, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, copyFileSync, readdirSync } from "node:fs";
++import { createServer } from "node:http";
++import { createHash } from "node:crypto";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync, spawn } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const GEM = join(OPAL_ROOT, "exe", "gem");
++const RUBY = join(OPAL_ROOT, "exe", "ruby");
++const FIXTURE_GEM = join(OPAL_ROOT, "spec/opal/gems/fixtures/cruby-tiny-0.1.0.gem");
++const DIR = mkdtempSync(join(tmpdir(), "opal-gem-cli-"));
++
++// The environment a run gets: a repository and a home of its own, and no
++// sources unless the test hands it one.
++function env(extra = {}) {
++  return {
++    ...process.env,
++    HOME: join(DIR, "home"),
++    GEM_HOME: join(DIR, "repo"),
++    GEM_PATH: join(DIR, "repo"),
++    GEM_SPEC_CACHE: join(DIR, "specs"),
++    GEM_SOURCES: "",
++    ...extra,
++  };
++}
++
++// Runs the gem command (or another executable) in CWD with EXTRA over the
++// standard environment, and answers its output and exit status.
++function run(command, cwd, extra, args) {
++  const started = spawnSync(process.execPath, [command, ...args], { cwd, env: env(extra), encoding: "utf8" });
++  return { out: started.stdout, err: started.stderr, status: started.status };
++}
++
++const gem = (...args) => run(GEM, DIR, {}, args);
++const gemIn = (cwd, extra, ...args) => run(GEM, cwd, extra, args);
++
++// The same run without blocking the event loop. A test that answers the
++// command's own requests from this process needs it: spawnSync stops the test
++// process from serving, and the child waits for an answer that cannot come.
++function runAsync(command, cwd, extra, args) {
++  return new Promise((resolve, reject) => {
++    const child = spawn(command, args, { cwd, env: env(extra) });
++    let out = "";
++    let err = "";
++    child.stdout.on("data", (chunk) => { out += chunk; });
++    child.stderr.on("data", (chunk) => { err += chunk; });
++    child.on("error", reject);
++    child.on("close", (status) => resolve({ out, err, status }));
++  });
++}
++
++// The source tree of a gem of the port's own making, in a directory of its own
++// (exe/ruby searches the current directory last, and the runs share this tree).
++function gemTree(name, version, dirName = `build-${name}`) {
++  const dir = join(DIR, dirName);
++  mkdirSync(join(dir, "lib"), { recursive: true });
++  const module = name[0].toUpperCase() + name.slice(1);
++  writeFileSync(join(dir, "lib", `${name}.rb`), `module ${module}\n  def self.hello\n    ${JSON.stringify(name)}\n  end\nend\n`);
++  writeFileSync(join(dir, `${name}.gemspec`), `Gem::Specification.new do |s|
++  s.name = ${JSON.stringify(name)}
++  s.version = ${JSON.stringify(version)}
++  s.summary = "the ${name} gem"
++  s.authors = ["Opal"]
++  s.licenses = ["MIT"]
++  s.homepage = "https://example.com/${name}"
++  s.files = ["lib/${name}.rb"]
++  s.require_paths = ["lib"]
++end
++`);
++  return dir;
++}
++
++// The .gem that tree builds through exe/ruby's Gem::Package, so what
++// `gem install` unpacks is a package this code wrote through the API.
++function buildWithRuby(dir, name) {
++  const built = run(RUBY, dir, {}, ["-e", "puts Gem::Package.build(Gem::Specification.load(ARGV[0]))", `${name}.gemspec`]);
++  assert.equal(built.status, 0, built.err);
++  return join(dir, built.out.trim().split("\n").pop());
++}
++
++function builtGem(name, version) {
++  const dir = gemTree(name, version);
++  return { dir, path: buildWithRuby(dir, name) };
++}
++
++// The committed fixture gem, copied under the name its specification uses.
++function fixtureGem(dir) {
++  mkdirSync(dir, { recursive: true });
++  const path = join(dir, "tiny-0.1.0.gem");
++  copyFileSync(FIXTURE_GEM, path);
++  return { dir, path };
++}
++
++describe("the gem command", () => {
++  before(() => {
++    const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "gem.mjs")], { encoding: "utf8" });
++    assert.equal(build.status, 0, build.stderr);
++    mkdirSync(join(DIR, "home"), { recursive: true });
++    mkdirSync(join(DIR, "nowhere"), { recursive: true });
++  });
++  after(() => rmSync(DIR, { recursive: true, force: true }));
++
++  test("--version answers the version of the port", () => {
++    const r = gem("--version");
++    assert.match(r.out, /^\d+\.\d+\.\d+/);
++    assert.equal(r.status, 0);
++  });
++
++  test("the bundle carries no transport and bakes no checkout path", () => {
++    // The fetches run on Net::HTTP::Client over the platform seam, so the
++    // exe needs neither an embedded transport nor a tree beside it - and it
++    // must not name the build checkout either.
++    const bundle = readFileSync(GEM, "utf8");
++    assert.doesNotMatch(bundle, /OPAL_HTTP_TRANSPORT|http\.cjs/);
++    assert.ok(!bundle.includes(OPAL_ROOT), "the bundle must not name the checkout it was built in");
++  });
++
++  test("with no arguments the usage is printed and the run fails", () => {
++    const r = gem();
++    assert.match(r.out, /gem \[global options\.\.\.\] command \[arguments\.\.\.\] \[options\.\.\.\]/);
++    assert.equal(r.status, 1);
++  });
++
++  test("--help and -h print the usage of the command manager", () => {
++    for (const args of [["--help"], ["-h"]]) {
++      const r = gem(...args);
++      assert.match(r.out, /RubyGems is a package manager for Ruby/);
++      assert.match(r.out, /gem help commands/);
++      assert.equal(r.status, 0);
++    }
++  });
++
++  test("help commands lists the commands the port registers", () => {
++    const r = gem("help", "commands");
++    assert.match(r.out, /^ {4}help\s+Provide help on the 'gem' command$/m);
++    assert.match(r.out, /^ {4}install\s+Install a gem into the local repository$/m);
++    assert.match(r.out, /^ {4}uninstall\s+Uninstall gems from the local repository$/m);
++    assert.equal(r.status, 0);
++  });
++
++  test("help COMMAND renders that command's own option parser", () => {
++    const r = gem("help", "install");
++    assert.match(r.out, /Usage: gem install \[options\] GEMNAME/);
++    assert.match(r.out, /-i, --install-dir DIR/);
++    assert.match(r.out, /Install\/Update Options:/);
++    assert.match(r.out, /Local\/Remote Options:/);
++    assert.match(r.out, /Common Options:/);
++    assert.equal(r.status, 0);
++  });
++
++  test("an unknown command fails through the command manager", () => {
++    const r = gem("nosuchcommand");
++    assert.match(r.err, /ERROR: {2}While executing gem \.\.\. \(Gem::UnknownCommandError\)/);
++    assert.match(r.err, /Unknown command nosuchcommand/);
++    assert.equal(r.status, 1);
++  });
++
++  test("an option the command manager does not know is refused", () => {
++    const r = gem("--frobnicate", "install", "rake");
++    assert.match(r.err, /ERROR: {2}Invalid option: --frobnicate\. See 'gem --help'\./);
++    assert.equal(r.status, 1);
++  });
++
++  test("the options read before the command are taken off its arguments", () => {
++    // Gem::ConfigFile reads --backtrace, as upstream's handle_arguments does;
++    // left in front of the command name, the command manager answers it as an
++    // unknown switch instead of running the command.
++    const r = gem("--backtrace", "help", "commands");
++    assert.match(r.out, /GEM commands are:/);
++    assert.doesNotMatch(r.err, /Invalid option/);
++    assert.equal(r.status, 0);
++  });
++
++  test("a command name may be abbreviated when it is unambiguous", () => {
++    const r = gem("help", "uninst");
++    assert.match(r.out, /Usage: gem uninstall GEMNAME \[GEMNAME \.\.\.\]/);
++    assert.equal(r.status, 0);
++    const alias = gem("i", "--help");
++    assert.match(alias.out, /Usage: gem install \[options\]/);
++    assert.equal(alias.status, 0);
++  });
++
++  test("installs a gem the port built, which the ruby command then requires", () => {
++    // This is M4's exit test: build, install, and use - all three through the
++    // port's own executables.
++    const gem1 = builtGem("hello", "1.0.0");
++    const r = gemIn(gem1.dir, {}, "install", "./hello-1.0.0.gem", "--no-document");
++    assert.match(r.out, /1 gem installed/);
++    assert.equal(r.status, 0, r.err);
++
++    assert.ok(existsSync(join(DIR, "repo", "specifications", "hello-1.0.0.gemspec")));
++    assert.ok(existsSync(join(DIR, "repo", "gems", "hello-1.0.0", "lib", "hello.rb")));
++
++    // no -I and no require of rubygems: the ruby command's find_feature
++    // activates the installed gem
++    const required = run(RUBY, join(DIR, "nowhere"), {}, ["-e", "require 'hello'; puts Hello.hello"]);
++    assert.equal(required.out.trim(), "hello", `${required.out}${required.err}`);
++    assert.equal(required.status, 0, required.err);
++
++    // What the repository now answers to the read-only commands.
++    assert.equal(gem("list").out.trim(), "hello (1.0.0)");
++    assert.equal(gem("list", "-i", "hello").out.trim(), "true");
++
++    const notInstalled = gem("list", "-i", "nosuchgem");
++    assert.equal(notInstalled.out.trim(), "false");
++    assert.equal(notInstalled.status, 1);
++
++    const details = gem("list", "--details");
++    assert.match(details.out, /^hello \(1\.0\.0\)\n {4}Author: Opal\n {4}Homepage: https:\/\/example\.com\/hello\n {4}License: MIT\n {4}Installed at: /m, details.out);
++    assert.match(gem("info", "hello").out, /^hello \(1\.0\.0\)\n {4}Author: Opal\n/m);
++
++    const libFile = join(DIR, "repo", "gems", "hello-1.0.0", "lib", "hello.rb");
++    assert.equal(gem("which", "hello").out.trim(), libFile);
++    assert.equal(gem("contents", "hello").out.trim(), libFile);
++    assert.equal(gem("contents", "--no-prefix", "hello").out.trim(), "lib/hello.rb");
++
++    const specYaml = gem("spec", "hello");
++    assert.match(specYaml.out, /^--- !ruby\/object:Gem::Specification\nname: hello\n/, specYaml.out);
++    assert.match(gem("spec", "hello", "summary").out.trim(), /^--- the hello gem$/);
++
++    // What the repository answers about the gems it holds and how they relate.
++    assert.match(gem("dependency", "hello").out, /^Gem hello-1\.0\.0$/m, gem("dependency", "hello").out);
++    // -p is the local/remote options' --http-proxy here, as it is upstream's,
++    // so the pipe format is spelled out.
++    assert.equal(gem("dependency", "--pipe", "hello").out.trim(), "");
++    assert.equal(gem("cleanup").out.trim(), "Cleaning up installed gems...\nClean up complete");
++    const stale = gem("outdated");
++    assert.equal(stale.out.trim(), "");
++    assert.equal(stale.status, 0, stale.err);
++
++    // D7: compiling the gem ahead of time. The output lives under
++    // <gem_dir>/compiled/<full_name>/<digest>/ keeping the required paths,
++    // and an activated gem is searched from there before its sources.
++    const compiledRun = gem("compile", "hello");
++    assert.equal(compiledRun.status, 0, compiledRun.err);
++    assert.match(compiledRun.out, /^Compiling hello-1\.0\.0\.\.\.\n {2}1 file compiled$/m, compiledRun.out);
++
++    const compiledRoot = join(DIR, "repo", "gems", "hello-1.0.0", "compiled", "hello-1.0.0");
++    const digests = readdirSync(compiledRoot);
++    assert.equal(digests.length, 1, compiledRoot);
++    const jsFile = join(compiledRoot, digests[0], "hello.js");
++    assert.ok(existsSync(jsFile), jsFile);
++
++    // the same path search a require does now answers the compiled file.
++    assert.equal(gem("which", "hello").out.trim(), jsFile);
++    const compiledRequire = run(RUBY, join(DIR, "nowhere"), {}, ["-e", "require 'hello'; puts Hello.hello"]);
++    assert.equal(compiledRequire.out.trim(), "hello", `${compiledRequire.out}${compiledRequire.err}`);
++
++    // and a source edited afterwards makes that tree stale - the digest
++    // names the sources it was made from - so the loader passes it by and
++    // reads the .rb, which is the safety the digest is there for.
++    const helloRb = join(DIR, "repo", "gems", "hello-1.0.0", "lib", "hello.rb");
++    writeFileSync(helloRb, readFileSync(helloRb, "utf8").replace('"hello"', '"hello edited"'));
++    const edited = run(RUBY, join(DIR, "nowhere"), {}, ["-e", "require 'hello'; puts Hello.hello"]);
++    assert.equal(edited.out.trim(), "hello edited", `${edited.out}${edited.err}`);
++    assert.equal(gem("which", "hello").out.trim(), helloRb);
++
++    // recompiling answers a new digest directory and drops the old one.
++    const recompiled = gem("compile", "hello");
++    assert.match(recompiled.out, /1 file compiled/, `${recompiled.out}${recompiled.err}`);
++    const digestsAgain = readdirSync(compiledRoot);
++    assert.equal(digestsAgain.length, 1, "one compiled directory survives per gem");
++    assert.notDeepEqual(digestsAgain, digests);
++
++    const compileMissing = gem("compile", "nosuchgem");
++    assert.match(compileMissing.err, /Can't compile gem 'nosuchgem', probably not installed\?/, compileMissing.err);
++    assert.equal(compileMissing.status, 1);
++
++    // A remote query with no source answers nothing rather than reaching the
++    // network or dying on an empty source list.
++    const remote = gem("list", "--remote");
++    assert.equal(remote.out.trim(), "");
++    assert.equal(remote.status, 0, remote.err);
++
++    const off = gemIn(gem1.dir, {}, "uninstall", "hello", "-x", "-I");
++    assert.match(off.out, /Successfully uninstalled hello-1.0\.0/);
++    assert.equal(off.status, 0, off.err);
++    assert.ok(!existsSync(join(DIR, "repo", "specifications", "hello-1.0.0.gemspec")));
++  });
++
++  test("--install-dir installs into that repository", () => {
++    const gem2 = fixtureGem(join(DIR, "fixture-src"));
++    const target = join(DIR, "elsewhere");
++    const r = gemIn(gem2.dir, {}, "install", "./tiny-0.1.0.gem", "--no-document", "--install-dir", target);
++    assert.match(r.out, /1 gem installed/);
++    assert.equal(r.status, 0, r.err);
++    assert.ok(existsSync(join(target, "specifications", "tiny-0.1.0.gemspec")));
++    assert.ok(!existsSync(join(DIR, "repo", "specifications", "tiny-0.1.0.gemspec")));
++  });
++
++  test("-C runs the command in another directory", () => {
++    const gem3 = fixtureGem(join(DIR, "moved-src"));
++    const r = gem("-C", gem3.dir, "install", "./tiny-0.1.0.gem", "--no-document");
++    assert.match(r.out, /1 gem installed/);
++    assert.equal(r.status, 0, r.err);
++    assert.ok(existsSync(join(DIR, "repo", "gems", "tiny-0.1.0", "lib", "tiny.rb")));
++
++    const missing = gem("-C", join(DIR, "not-a-directory"), "install", "anything");
++    assert.match(missing.err, /isn't a directory\./);
++    assert.equal(missing.status, 1);
++  });
++
++  test("build writes a gem from a gemspec, and unpack takes it apart", () => {
++    const tree = gemTree("packed", "2.1.0", "packed-src");
++
++    const built = gemIn(tree, {}, "build", "packed.gemspec");
++    assert.match(built.out, /Successfully built RubyGem/, `${built.out}${built.err}`);
++    assert.equal(built.status, 0, built.err);
++    assert.ok(existsSync(join(tree, "packed-2.1.0.gem")));
++
++    const unpacked = gemIn(tree, {}, "unpack", "packed-2.1.0.gem");
++    assert.match(unpacked.out, /^Unpacked gem: /m, unpacked.out);
++    assert.equal(unpacked.status, 0, unpacked.err);
++    assert.ok(existsSync(join(tree, "packed-2.1.0", "lib", "packed.rb")));
++
++    const dumped = gemIn(tree, {}, "unpack", "--spec", "--target", "dumped", "packed-2.1.0.gem");
++    assert.equal(dumped.status, 0, dumped.err);
++    assert.ok(existsSync(join(tree, "dumped", "packed-2.1.0.gemspec")));
++
++    const noGemspec = gemIn(join(DIR, "nowhere"), {}, "build", "nosuch");
++    assert.match(noGemspec.err, /^ERROR: {2}Couldn't find a gemspec file matching 'nosuch' in /m, noGemspec.err);
++    assert.equal(noGemspec.status, 1);
++  });
++
++  test("env reports the environment the command reads", () => {
++    const r = gemIn(DIR, { GEM_SOURCES: "https://rubygems.org/" }, "env");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /^RubyGems Environment:\n {2}- RUBYGEMS VERSION: 4\.1\.0\.opal\n/m, r.out);
++    assert.ok(r.out.includes(`  - INSTALLATION DIRECTORY: ${join(DIR, "repo")}`), r.out);
++    assert.match(r.out, /^ {2}- REMOTE SOURCES:\n {5}- https:\/\/rubygems\.org\/$/m, r.out);
++    // The two lines upstream builds from RbConfig are what this port leaves
++    // out, so their absence is part of what the test pins.
++    assert.doesNotMatch(r.out, /PREFIX|SYSTEM CONFIGURATION/);
++
++    assert.equal(gem("env", "home").out.trim(), join(DIR, "repo"));
++    assert.equal(gem("env", "gemdir").out.trim(), join(DIR, "repo"));
++    assert.equal(gem("env", "version").out.trim(), "4.1.0.opal");
++
++    const unknown = gem("env", "frobnicate");
++    assert.match(unknown.err, /Gem::CommandLineError/, unknown.err);
++    assert.match(unknown.err, /Unknown environment option \[frobnicate\]/, unknown.err);
++    assert.notEqual(unknown.status, 0);
++  });
++
++  test("sources lists the sources, clears the cache and refuses what is not a source", () => {
++    const sources = { GEM_SOURCES: "https://rubygems.org/", GEM_SPEC_CACHE: join(DIR, "sources-specs") };
++
++    const listed = gemIn(DIR, sources, "sources", "-l");
++    assert.match(listed.out, /\*\*\* CURRENT SOURCES \*\*\*/, `${listed.out}${listed.err}`);
++    assert.match(listed.out, /^https:\/\/rubygems\.org\/$/m, listed.out);
++    assert.equal(listed.status, 0, listed.err);
++
++    // The default with no argument is the same listing.
++    assert.equal(gemIn(DIR, sources, "sources").out, listed.out);
++
++    const notAUri = gemIn(DIR, sources, "sources", "-a", "not a uri");
++    assert.match(notAUri.out, /is not a URI/, notAUri.out);
++    assert.notEqual(notAUri.status, 0);
++
++    const missing = gemIn(DIR, sources, "sources", "-a", "http://127.0.0.1:1/ci/");
++    assert.match(missing.out, /^Error fetching http:\/\/127\.0\.0\.1:1\/ci\/:/m, missing.out);
++    assert.notEqual(missing.status, 0);
++
++    const absent = gemIn(DIR, sources, "sources", "-r", "https://nope.example.com/");
++    assert.match(absent.out, /cannot be removed because it's not present in/, absent.out);
++
++    const cleared = gemIn(DIR, sources, "sources", "-c");
++    assert.match(cleared.out, /\*\*\* Removed specs cache \*\*\*/, `${cleared.out}${cleared.err}`);
++    assert.equal(cleared.status, 0, cleared.err);
++  });
++
++  test("a gem no source provides is reported as missing, not as a crash", () => {
++    const r = gem("install", "nosuchgem-at-all");
++    assert.match(r.err, /ERROR: {2}Could not find a valid gem 'nosuchgem-at-all' \(>= 0\) in any repository/);
++    assert.doesNotMatch(r.err, /While executing gem/);
++    assert.equal(r.status, 2);
++  });
++
++  test("installs from a compact index over HTTP", async () => {
++    // M5's exit test at the command line: a source of the port's own, in the
++    // compact index shape the M5 specs answer with, serving the fixture gem.
++    // It also checks that a bundle fetches over the async client's
++    // platform seam, with no transport and no tree beside it.
++    const gemBytes = readFileSync(FIXTURE_GEM);
++    const info = "0.1.0 \n";
++    const routes = new Map([
++      ["/ci/names", [Buffer.from("tiny\n"), "text/plain"]],
++      ["/ci/versions", [Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`), "text/plain"]],
++      ["/ci/info/tiny", [Buffer.from(info), "text/plain"]],
++      ["/ci/gems/tiny-0.1.0.gem", [gemBytes, "application/octet-stream"]],
++    ]);
++
++    const server = createServer((req, res) => {
++      const route = routes.get(req.url);
++      if (!route) {
++        res.writeHead(404, { "content-type": "text/plain" });
++        res.end("no such route");
++        return;
++      }
++      const [body, type] = route;
++      res.writeHead(200, { "content-type": type });
++      res.end(body);
++    });
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    const { port } = server.address();
++
++    try {
++      const repo = join(DIR, "remote-repo");
++      const r = await runAsync(GEM, DIR, {
++        GEM_HOME: repo, GEM_PATH: repo, GEM_SPEC_CACHE: join(DIR, "remote-specs"),
++        no_proxy: "127.0.0.1,localhost",
++      }, ["install", "tiny", "--no-document", "--clear-sources",
++        "--source", `http://127.0.0.1:${port}/ci/`]);
++      assert.match(r.out, /1 gem installed/);
++      assert.equal(r.status, 0, `${r.out}${r.err}`);
++      assert.ok(existsSync(join(repo, "gems", "tiny-0.1.0", "lib", "tiny.rb")));
++
++      // The same index answers the query commands, with a spec cache of their
++      // own so they have to fetch it rather than read what the install left.
++      const queryEnv = { GEM_SPEC_CACHE: join(DIR, "query-specs"), no_proxy: "127.0.0.1,localhost" };
++      const listed = await runAsync(GEM, DIR, queryEnv,
++        ["list", "--remote", "--clear-sources", "--source", `http://127.0.0.1:${port}/ci/`]);
++      assert.match(listed.out, /^tiny \(0\.1\.0\)$/m, `${listed.out}${listed.err}`);
++      assert.equal(listed.status, 0, `${listed.out}${listed.err}`);
++
++      const searched = await runAsync(GEM, DIR, queryEnv,
++        ["search", "tin", "--clear-sources", "--source", `http://127.0.0.1:${port}/ci/`]);
++      assert.match(searched.out, /^tiny \(0\.1\.0\)$/m, `${searched.out}${searched.err}`);
++      assert.equal(searched.status, 0, `${searched.out}${searched.err}`);
++
++      // And a name that is not there at all comes back from fetch as a
++      // lookup failure rather than as a crash.
++      const fetchedCwd = join(DIR, "fetched");
++      mkdirSync(fetchedCwd, { recursive: true });
++      const fetched = await runAsync(GEM, fetchedCwd, {
++        GEM_SPEC_CACHE: join(DIR, "fetch-specs"), no_proxy: "127.0.0.1,localhost",
++      }, ["fetch", "nosuchgem-at-all", "--clear-sources", "--source", `http://127.0.0.1:${port}/ci/`]);
++      assert.match(fetched.err, /^ERROR: {2}Could not find a valid gem 'nosuchgem-at-all' \(>= 0\)/m, `${fetched.out}${fetched.err}`);
++      assert.equal(fetched.status, 2);
++    } finally {
++      await new Promise((resolve) => server.close(resolve));
++    }
++  });
++
++  test("update moves an installed gem to the newest version of the index", async () => {
++    // the update command's loop: fetch_remote_gems asks the source for every
++    // version above the highest installed one, --explain names what would
++    // move, and the update itself leaves the old version in place. The index
++    // serves two versions: the committed fixture as 0.1.0 and one built here
++    // as 0.2.0.
++    const newer = builtGem("tiny", "0.2.0");
++    const info = "0.1.0 \n0.2.0 \n";
++    const routes = new Map([
++      ["/ci/names", [Buffer.from("tiny\n"), "text/plain"]],
++      ["/ci/versions", [Buffer.from(`tiny 0.1.0,0.2.0 ${createHash("md5").update(info).digest("hex")}\n`), "text/plain"]],
++      ["/ci/info/tiny", [Buffer.from(info), "text/plain"]],
++      ["/ci/gems/tiny-0.1.0.gem", [readFileSync(FIXTURE_GEM), "application/octet-stream"]],
++      ["/ci/gems/tiny-0.2.0.gem", [readFileSync(newer.path), "application/octet-stream"]],
++    ]);
++
++    const server = createServer((req, res) => {
++      const route = routes.get(req.url);
++      if (!route) {
++        res.writeHead(404, { "content-type": "text/plain" });
++        res.end("no such route");
++        return;
++      }
++      const [body, type] = route;
++      res.writeHead(200, { "content-type": type });
++      res.end(body);
++    });
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    const { port } = server.address();
++
++    const repo = join(DIR, "update-repo");
++    const over = {
++      GEM_HOME: repo, GEM_PATH: repo, GEM_SPEC_CACHE: join(DIR, "update-specs"),
++      no_proxy: "127.0.0.1,localhost",
++    };
++    const source = ["--clear-sources", "--source", `http://127.0.0.1:${port}/ci/`];
++
++    try {
++      const inst = await runAsync(GEM, DIR, over, ["install", "tiny", "-v", "0.1.0", "--no-document", ...source]);
++      assert.equal(inst.status, 0, `${inst.out}${inst.err}`);
++
++      const explain = await runAsync(GEM, DIR, over, ["update", "--explain", ...source]);
++      assert.equal(explain.status, 0, `${explain.out}${explain.err}`);
++      assert.match(explain.out, /^ {2}tiny-0\.2\.0$/m, explain.out);
++
++      const upd = await runAsync(GEM, DIR, over, ["update", ...source]);
++      assert.equal(upd.status, 0, `${upd.out}${upd.err}`);
++      assert.match(upd.out, /Updating tiny/);
++      assert.match(upd.out, /Gems updated: tiny/);
++      assert.ok(existsSync(join(repo, "gems", "tiny-0.2.0", "lib", "tiny.rb")));
++      assert.ok(existsSync(join(repo, "gems", "tiny-0.1.0")), "the old version stays installed");
++
++      const again = await runAsync(GEM, DIR, over, ["update", "tiny", ...source]);
++      assert.equal(again.status, 0, `${again.out}${again.err}`);
++      assert.match(again.out, /Nothing to update/);
++      assert.match(again.out, /Gems already up-to-date: tiny/);
++
++      const missing = await runAsync(GEM, DIR, over, ["update", "nosuchgem-at-all", ...source]);
++      assert.equal(missing.status, 0, `${missing.out}${missing.err}`);
++      assert.match(missing.out, /Gems not currently installed: nosuchgem-at-all/);
++    } finally {
++      await new Promise((resolve) => server.close(resolve));
++    }
++  });
++
++  test("update --system answers that this port is current", () => {
++    // the self-update arm with no rubygems-update in reach lands on
++    // upstream's own check_latest_rubygems answer: the port is the RubyGems
++    // installation, and it is already at its own version.
++    const r = gem("update", "--system");
++    assert.match(r.out, /Latest version already installed\. Done\./);
++    assert.equal(r.status, 0, `${r.out}${r.err}`);
++  });
++
++  test("the opal command reads installed gems through --gem, compiled tree first", () => {
++    const greet = builtGem("greet", "1.0.0");
++    const installed = gemIn(greet.dir, {}, "install", "./greet-1.0.0.gem", "--no-document");
++    assert.equal(installed.status, 0, `${installed.out}${installed.err}`);
++
++    // exe/opal is compiler-only: --gem joins the *build's* load paths, and
++    // the self-contained program then runs on node - the gem paths answer
++    // at compile time either way.
++    const OPAL = join(OPAL_ROOT, "exe", "opal");
++    let probeN = 0;
++    const compileAndRun = (gemArgs, source) => {
++      const src = join(DIR, `gem_probe_${probeN}.rb`);
++      const js = join(DIR, `gem_probe_${probeN}.js`);
++      probeN++;
++      writeFileSync(src, source);
++      const build = spawnSync(process.execPath, [OPAL, ...gemArgs, "-o", js, src], { cwd: DIR, env: env({}), encoding: "utf8" });
++      const program = spawnSync(process.execPath, [js], { cwd: DIR, encoding: "utf8" });
++      return { out: program.stdout, err: `${build.stderr}${program.stderr}`, status: program.status, build };
++    };
++    let r = compileAndRun(["--gem", "greet"], "require 'greet'; puts Greet.hello");
++    assert.equal(r.out.trim(), "greet", `${r.out}${r.err}`);
++    assert.equal(r.status, 0, r.err);
++
++    // With the source removed, only the compiled tree can answer - the
++    // toolchain trusts that tree (its M7 contract: gem_paths.mjs says why),
++    // so this also proves --gem put it in front and the require did not
++    // quietly find another copy.
++    assert.equal(gem("compile", "greet").status, 0);
++    rmSync(join(DIR, "repo", "gems", "greet-1.0.0", "lib", "greet.rb"));
++    r = compileAndRun(["--gem", "greet"], "require 'greet'; puts Greet.hello");
++    assert.equal(r.out.trim(), "greet", `${r.out}${r.err}`);
++    assert.equal(r.status, 0, r.err);
++
++    // A name no repository owns warns, and the build runs on.
++    const missing = compileAndRun(["--gem", "nosuchgem"], "puts 1");
++    assert.match(missing.err, /gem nosuchgem is not installed in the gem repositories/, missing.err);
++    assert.equal(missing.out.trim(), "1");
++    assert.equal(missing.status, 0, missing.err);
++  });
++
++  test("--compile writes the compiled tree while installing", () => {
++    const stamp = builtGem("stamp", "0.1.0");
++    const installed = gemIn(stamp.dir, {}, "install", "./stamp-0.1.0.gem", "--no-document", "--compile");
++    assert.match(installed.out, /1 gem installed/, `${installed.out}${installed.err}`);
++    assert.equal(installed.status, 0, installed.err);
++
++    const compiledRoot = join(DIR, "repo", "gems", "stamp-0.1.0", "compiled", "stamp-0.1.0");
++    const digests = readdirSync(compiledRoot);
++    assert.equal(digests.length, 1, compiledRoot);
++    assert.ok(existsSync(join(compiledRoot, digests[0], "stamp.js")), compiledRoot);
++
++    const required = run(RUBY, join(DIR, "nowhere"), {}, ["-e", "require 'stamp'; puts Stamp.hello"]);
++    assert.equal(required.out.trim(), "stamp", `${required.out}${required.err}`);
++  });
++});
+diff --git a/spec/opal/gems/activation_spec.rb b/spec/opal/gems/activation_spec.rb
+new file mode 100644
+index 000000000..69030f4b0
+--- /dev/null
++++ b/spec/opal/gems/activation_spec.rb
+@@ -0,0 +1,139 @@
++require 'spec_helper'
++require 'rubygems'
++require 'fileutils'
++require 'rubygems/installer'
++
++# The part of activation the runtime needs: a spec knows the files it owns,
++# activating it puts its require paths on $LOAD_PATH, and Gem.try_activate
++# answers the gem a required file belongs to - which is what exe/ruby's
++# loader calls when a path is not on the load path.
++describe 'Gem activation' do
++  before :each do
++    @dir = tmp('gem_activation')
++    @src = File.join @dir, 'src'
++    FileUtils.mkdir_p File.join(@src, 'lib')
++    File.write File.join(@src, 'lib/tiny.rb'), "module Tiny\nend\n"
++
++    spec = Gem::Specification.new('tiny', '0.1.0')
++    spec.summary       = 'A tiny gem.'
++    spec.authors       = ['Opal']
++    spec.files         = ['lib/tiny.rb']
++    spec.require_paths = ['lib']
++
++    path = File.join @src, Dir.chdir(@src) { Gem::Package.build spec }
++    Gem::Installer.at(path, install_dir: @dir).install
++
++    # the gem directory the run looks gems up in, for the duration of one
++    # example: everything the example changes is put back below
++    @paths = Gem.paths
++    Gem.paths = Gem::PathSupport.new(
++      "GEM_HOME" => @dir, "GEM_PATH" => @dir, "GEM_SPEC_CACHE" => File.join(@dir, 'specs')
++    )
++    Gem::Specification.reset
++
++    @load_path_size = $LOAD_PATH.size
++  end
++
++  after :each do
++    Gem.loaded_specs.delete 'tiny'
++    Gem.loaded_specs.delete 'dep'
++    Gem.loaded_specs.delete 'app'
++    $LOAD_PATH.pop while $LOAD_PATH.size > @load_path_size
++    Gem.paths = @paths
++    Gem::Specification.reset
++    rm_r @dir
++  end
++
++  it 'knows the file it owns by its require path' do
++    stub = Gem::Specification.stubs_for('tiny').first
++    stub.contains_requirable_file?('tiny').should == true
++    stub.contains_requirable_file?('tiny.rb').should == true
++    stub.contains_requirable_file?('other').should == false
++  end
++
++  it 'answers the gem a required file belongs to, through try_activate' do
++    Gem.try_activate('tiny').should == true
++    Gem.loaded_specs['tiny'].full_name.should == 'tiny-0.1.0'
++    Gem.try_activate('missing').should == false
++  end
++
++  it 'puts the require paths of the activated gem on the load path' do
++    Gem.try_activate 'tiny'
++
++    Gem::Specification.find_by_name('tiny').activated?.should == true
++    $LOAD_PATH.include?(File.join(@dir, 'gems/tiny-0.1.0/lib')).should == true
++  end
++
++  it 'answers the file a require asked for, once the gem is activated' do
++    Gem.try_activate 'tiny'
++
++    spec = Gem::Specification.find_by_path 'tiny'
++    spec.full_name.should == 'tiny-0.1.0'
++    spec.to_fullpath('tiny').should == File.join(@dir, 'gems/tiny-0.1.0/lib/tiny.rb')
++  end
++
++  # The three ways an activation says no, and the classes it says them with:
++  # all of them are LoadErrors, not Gem::Exceptions, as in CRuby - a script
++  # rescuing StandardError does not swallow a gem it cannot activate.
++  it 'raises a Gem::LoadError naming the gem when another version is already activated' do
++    Gem.try_activate 'tiny'
++
++    error = nil
++    begin
++      Gem::Specification.new('tiny', '0.2.0').activate
++    rescue Gem::LoadError => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.name.should == 'tiny'
++    error.message.should.include? "can't activate tiny-0.2.0, already activated tiny-0.1.0"
++  end
++
++  it 'raises a Gem::ConflictError when an activated gem fails a dependency' do
++    Gem::Specification.new('dep', '1.0.0').activate
++
++    app = Gem::Specification.new('app', '0.1.0')
++    app.add_runtime_dependency 'dep', '>= 2.0'
++
++    error = nil
++    begin
++      app.activate
++    rescue Gem::ConflictError => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.target.full_name.should == 'app-0.1.0'
++    error.conflicts.values.flatten.map(&:to_s).should == ['dep (>= 2.0)']
++    error.message.should.include? 'Unable to activate app-0.1.0'
++  end
++
++  it 'raises a Gem::MissingSpecError when the dependency names no gem at all' do
++    error = nil
++    begin
++      Gem::Dependency.new('nothing', '>= 0').to_specs
++    rescue Gem::MissingSpecError => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.name.should == 'nothing'
++    error.message.should.include? "Could not find 'nothing'"
++    error.message.should.include? "Checked in 'GEM_PATH="
++  end
++
++  it 'raises a Gem::MissingSpecVersionError when the gem is there but not that version' do
++    error = nil
++    begin
++      Gem::Dependency.new('tiny', '= 9.9.9').to_specs
++    rescue Gem::MissingSpecVersionError => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.specs.map(&:full_name).should == ['tiny-0.1.0']
++    error.message.should.include? "did find: [tiny-0.1.0]"
++  end
++end
++
+diff --git a/spec/opal/gems/bundler_definition_spec.rb b/spec/opal/gems/bundler_definition_spec.rb
+new file mode 100644
+index 000000000..3002d2dea
+--- /dev/null
++++ b/spec/opal/gems/bundler_definition_spec.rb
+@@ -0,0 +1,120 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++require 'fileutils'
++
++describe 'Bundler::Definition' do
++  def bundle_dir
++    @bundle_dir ||= begin
++      dir = File.expand_path(tmp('bundler_definition'))
++      FileUtils.mkdir_p(dir)
++      Dir.chdir(dir) do
++        File.write("Gemfile", <<~GEMFILE)
++          source "https://rubygems.org"
++
++          gem "hello", "~> 1.0"
++          gem "world", path: "vendor/world"
++        GEMFILE
++        FileUtils.mkdir_p("vendor/world")
++        File.write("vendor/world/world.gemspec", <<~GEMSPEC)
++          Gem::Specification.new do |s|
++            s.name = "world"
++            s.version = "0.3"
++            s.summary = "local world"
++            s.authors = ["t"]
++          end
++        GEMSPEC
++        File.write("Gemfile.lock", <<~LOCK)
++          PATH
++            remote: vendor/world
++            specs:
++              world (0.3)
++
++          GEM
++            remote: https://rubygems.org/
++            specs:
++              hello (1.0.0)
++
++          PLATFORMS
++            ruby
++
++          DEPENDENCIES
++            hello (~> 1.0)
++            world!
++
++          BUNDLED WITH
++             4.1.0
++        LOCK
++      end
++      dir
++    end
++  end
++
++  def build_definition(unlock = nil)
++    Dir.chdir(bundle_dir) do
++      Bundler.reset_settings_and_root!
++      Bundler::Definition.build(
++        File.join(bundle_dir, "Gemfile"),
++        File.join(bundle_dir, "Gemfile.lock"),
++        unlock
++      )
++    end
++  end
++
++  it "raises GemfileNotFound without a Gemfile" do
++    -> { Bundler::Definition.build(File.join(tmp('nope'), "Gemfile"), nil, nil) }
++      .should raise_error(Bundler::GemfileNotFound)
++  end
++
++  it "reads the Gemfile, the locked specs and the sources" do
++    defn = build_definition
++    defn.dependencies.map(&:name).sort.should == ["hello", "world"]
++    defn.locked_gems.specs.map(&:full_name).sort.should == ["hello-1.0.0", "world-0.3"]
++    defn.locked_deps.keys.sort.should == ["hello", "world"]
++    defn.sources.path_sources.size.should == 1
++    defn.sources.lock_sources.map {|s| s.identifier }.should ==
++      ["source at `vendor/world`", "rubygems repository https://rubygems.org/"]
++  end
++
++  it "needs no resolution when Gemfile and lockfile agree" do
++    defn = build_definition
++    (!!defn.resolve_needed?).should == false
++    defn.instance_variable_get(:@source_changes).should == false
++    defn.instance_variable_get(:@path_changes).should == false
++    defn.instance_variable_get(:@dependency_changes).should == false
++  end
++
++  it "needs a resolution and reports the reason when the Gemfile gains a gem" do
++    dir = bundle_dir
++    original = File.read(File.join(dir, "Gemfile"))
++    begin
++      File.write(File.join(dir, "Gemfile"), original + %{\ngem "extra"\n})
++      defn = build_definition
++      defn.resolve_needed?.should == true
++      defn.new_deps.map(&:name).should == ["extra"]
++      defn.send(:lockfile_changed_reason).should == "the dependencies in your gemfile changed"
++    ensure
++      File.write(File.join(dir, "Gemfile"), original)
++    end
++  end
++
++  it "drops the locked state when unlocking everything" do
++    defn = build_definition(true)
++    defn.resolve_needed?.should == true
++    defn.instance_variable_get(:@locked_specs).to_a.should == []
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb: the unlock
++# expansion joins SpecSet#for (async) and is deferred to
++# expand_gems_to_unlock!, which MSpec cannot await.
++
++  it "keeps the current platform in the platforms list" do
++    defn = build_definition
++    defn.platforms.map(&:to_s).should == ["ruby"]
++  end
++
++  it "answers the running Bundler version for the BUNDLED WITH section" do
++    defn = build_definition
++    defn.bundler_version_to_lock.to_s.should == Bundler::VERSION
++  end
++end
+diff --git a/spec/opal/gems/bundler_dsl_spec.rb b/spec/opal/gems/bundler_dsl_spec.rb
+new file mode 100644
+index 000000000..39e2c7b39
+--- /dev/null
++++ b/spec/opal/gems/bundler_dsl_spec.rb
+@@ -0,0 +1,115 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++
++describe 'Bundler::Dsl' do
++  def eval_gemfile(contents)
++    dsl = Bundler::Dsl.new
++    dsl.eval_gemfile("Gemfile", contents)
++    dsl
++  end
++
++  it "reads gems with their version requirements, groups and platforms" do
++    dsl = eval_gemfile(<<~GEMFILE)
++      gem "hello", "~> 1.0", group: [:a, :b]
++      group :production do
++        platforms :windows do
++          gem "world"
++        end
++      end
++      gem "plain"
++    GEMFILE
++    deps = dsl.dependencies
++    deps.map(&:name).should == ["hello", "world", "plain"]
++    deps[0].groups.should == ["a", "b"]
++    deps[1].groups.should == ["production"]
++    deps[1].platforms.should == ["windows"]
++    deps[2].groups.should == ["default"]
++    deps[2].requirement.to_s.should == ">= 0"
++  end
++
++  it "applies the source directive to a global remote and to a source block" do
++    dsl = eval_gemfile(<<~GEMFILE)
++      source "https://rubygems.org"
++      source "https://extra.example.com" do
++        gem "sourced"
++      end
++    GEMFILE
++    sources = dsl.instance_variable_get(:@sources)
++    sources.default_source.remotes.map(&:to_s).should == ["https://rubygems.org/"]
++    sources.non_default_explicit_sources.map {|s| s.remotes.map(&:to_s) }.
++      should == [["https://extra.example.com/"]]
++    dsl.dependencies.first.source.equal?(sources.non_default_explicit_sources.first).should == true
++  end
++
++  it "rejects an unknown platform" do
++    -> { eval_gemfile(%{gem "hello", platforms: [:z80]}) }.
++      should raise_error(Bundler::Dsl::DSLError)
++  end
++
++  it "applies the ruby DSL to a RubyVersion" do
++    dsl = eval_gemfile(%{ruby "3.2.0", engine: "ruby", engine_version: "3.2.0"})
++    dsl.instance_variable_get(:@ruby_version).to_s.should == "ruby 3.2.0"
++  end
++
++  it "rejects an engine without an engine version" do
++    -> { eval_gemfile(%{ruby "3.2.0", engine: "jruby"}) }.
++      should raise_error(Bundler::GemfileError)
++  end
++
++  it "makes a path option a path source rooted at the Gemfile's directory" do
++    dsl = eval_gemfile(%{gem "local", path: "vendor/local"})
++    source = dsl.dependencies.first.source
++    source.class.should == Bundler::Source::Path
++    source.path.to_s.should == "vendor/local"
++    source.root_path.to_s.should == File.expand_path(".")
++  end
++
++  it "answers GitError for git-backed gems - the git source is not ported" do
++    -> { eval_gemfile(%{gem "fromgit", github: "opal/opal"}) }.
++      should raise_error(Bundler::GitError)
++  end
++
++  it "registers git_source aliases" do
++    dsl = eval_gemfile(<<~GEMFILE)
++      git_source(:purl) {|repo| "https://git.example.com/\#{repo}.git" }
++    GEMFILE
++    dsl.instance_variable_get(:@git_sources).keys.sort.should ==
++      ["bitbucket", "gist", "github", "gitlab", "purl"]
++  end
++
++  it "wraps invalid options and unknown Gemfile methods in DSLError" do
++    -> { eval_gemfile(%{gem "x", notanoption: 1}) }.
++      should raise_error(Bundler::Dsl::DSLError)
++
++    error = nil
++    begin
++      eval_gemfile("frobnicate 1\n")
++    rescue Bundler::Dsl::DSLError => e
++      error = e
++    end
++    error.nil?.should == false
++    error.message.include?("frobnicate").should == true
++  end
++
++  it "refuses the same gem with two different requirements" do
++    -> { eval_gemfile(%{gem "dup", "1.0"\ngem "dup", "2.0"}) }.
++      should raise_error(Bundler::GemfileError)
++  end
++
++  it "collects override directives and refuses duplicate ones" do
++    dsl = eval_gemfile(%{override "bundler", version: ">= 2.2"})
++    overrides = dsl.instance_variable_get(:@overrides)
++    overrides.size.should == 1
++    overrides.first.target.should == "bundler"
++    overrides.first.field.should == :version
++
++    -> { eval_gemfile(%{override "bundler", version: ">= 2.2"\noverride "bundler", version: ">= 3"}) }.
++      should raise_error(ArgumentError)
++  end
++
++  it "refuses a bare git-source name used as a gem option collision" do
++    -> { eval_gemfile(%{git_source(:git) {|r| r}}) }.
++      should raise_error(Bundler::Dsl::DSLError)
++  end
++end
+diff --git a/spec/opal/gems/bundler_installer_spec.rb b/spec/opal/gems/bundler_installer_spec.rb
+new file mode 100644
+index 000000000..12acc4539
+--- /dev/null
++++ b/spec/opal/gems/bundler_installer_spec.rb
+@@ -0,0 +1,63 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++require 'fileutils'
++
++describe 'Bundler install layer' do
++  it "answers the default bundle location from the system gems" do
++    settings = Bundler::Settings.new
++    settings.path.use_system_gems?.should == true
++    settings.path.path.should == Bundler.rubygems.gem_dir
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb: the lock
++# joins filesystem_access and open_file_with_lock (async), so it answers a
++# Promise MSpec cannot join.
++
++  it "levels the Shell UI and drops colors" do
++    shell = Bundler::UI::Shell.new
++    shell.level("info").should == true
++    shell.level("debug").should == false
++    shell.level = "debug"
++    shell.level("debug").should == true
++    -> { shell.level = "nope" }.should raise_error(ArgumentError)
++    -> { shell.level("nope") }.should raise_error(RuntimeError)
++    shell.add_color("plain", :red).should == "plain"
++  end
++
++  it "dedups warnings by text" do
++    shell = Bundler::UI::Shell.new
++    shell.warn("only once")
++    shell.warn("only once") # the second call must not raise nor repeat
++    shell.instance_variable_get(:@warning_history).should == ["only once"]
++  end
++
++  it "backups the original environment key behind set_env" do
++    old = ENV["GEM_HOME"]
++    begin
++      ENV.delete("GEM_HOME")
++      ENV.delete("BUNDLER_ORIG_GEM_HOME")
++      Bundler::SharedHelpers.set_env("GEM_HOME", "/tmp/bundle-home")
++      ENV["GEM_HOME"].should == "/tmp/bundle-home"
++      ENV["BUNDLER_ORIG_GEM_HOME"].should ==
++        Bundler::EnvironmentPreserver::INTENTIONALLY_NIL
++      -> { Bundler::SharedHelpers.set_env("NOT_A_BUNDLER_KEY", "x") }
++        .should raise_error(ArgumentError)
++    ensure
++      ENV.delete("GEM_HOME")
++      ENV.delete("BUNDLER_ORIG_GEM_HOME")
++      ENV["GEM_HOME"] = old if old
++    end
++  end
++
++  it "wires the RGProxy over the Gem UI when Bundler.ui is set" do
++    shell = Bundler::UI::Shell.new
++    Bundler.ui = shell
++    begin
++      Bundler.ui.should == shell
++      Gem::DefaultUserInteraction.ui.class.should == Bundler::UI::RGProxy
++    ensure
++      Bundler.ui = Bundler::UI::Silent.new
++    end
++  end
++end
+diff --git a/spec/opal/gems/bundler_matching_spec.rb b/spec/opal/gems/bundler_matching_spec.rb
+new file mode 100644
+index 000000000..47ae87c33
+--- /dev/null
++++ b/spec/opal/gems/bundler_matching_spec.rb
+@@ -0,0 +1,168 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++
++describe 'Bundler::Index' do
++  before :each do
++    @index = Bundler::Index.build do |i|
++      i.add Bundler::LazySpecification.new("rake", Gem::Version.new("13.0"), "ruby")
++      i.add Bundler::LazySpecification.new("rake", Gem::Version.new("13.1"), "x86_64-linux")
++      i.add Bundler::LazySpecification.new("json", Gem::Version.new("2.6"), "ruby")
++    end
++  end
++
++  it "searches by name" do
++    @index.search("rake").map(&:full_name).sort.should == ["rake-13.0", "rake-13.1-x86_64-linux"]
++    @index["json"].map(&:full_name).should == ["json-2.6"]
++    @index.search("nothing").should == []
++  end
++
++  it "searches by name and version" do
++    @index.search(["rake", Gem::Version.new("13.0")]).map(&:full_name).should == ["rake-13.0"]
++  end
++
++  it "searches by the spec itself" do
++    spec = @index["rake"].first
++    @index[spec].map(&:full_name).should == [spec.full_name]
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb:
++# dependency_names joins the async quick fetch of a Stub's dependencies.
++
++  it "keeps the first spec and records the later one as a duplicate in use" do
++    other = Bundler::Index.build do |i|
++      i.add Bundler::LazySpecification.new("rake", Gem::Version.new("13.0"), "ruby")
++      i.add Bundler::LazySpecification.new("puma", Gem::Version.new("6.0"), "ruby")
++    end
++    @index.use(other)
++    @index["rake"].map(&:full_name).sort.should == ["rake-13.0", "rake-13.1-x86_64-linux"]
++    @index.send(:duplicates)["rake"].map(&:full_name).should == ["rake-13.0"]
++    @index.spec_names.sort.should == ["json", "puma", "rake"]
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb: merge!
++# joins dependencies_eql? (async) and answers a Promise.
++
++  it "searches the sources it was given too" do
++    remote = Bundler::Index.build do |i|
++      i.add Bundler::LazySpecification.new("seam", Gem::Version.new("1.0"), "ruby")
++    end
++    @index.add_source(remote)
++    @index.search("seam").map(&:full_name).should == ["seam-1.0"]
++    @index.size.should == 3
++    # upstream appends each source's spec_names array as-is, so a parented
++    # Index nests; leaf indexes (what source_map consumes) stay flat
++    @index.spec_names.flatten.sort.should == ["json", "rake", "seam"]
++  end
++end
++
++describe 'Bundler::LazySpecification' do
++  it "names itself the way a lockfile and a gem file do" do
++    ruby = Bundler::LazySpecification.new("rake", Gem::Version.new("13.0"), "ruby")
++    ruby.full_name.should == "rake-13.0"
++    ruby.lock_name.should == "rake (13.0)"
++    ruby.file_name.should == "rake-13.0.gem"
++
++    linux = Bundler::LazySpecification.new("rake", Gem::Version.new("13.0"), "x86_64-linux")
++    linux.full_name.should == "rake-13.0-x86_64-linux"
++    linux.lock_name.should == "rake (13.0-x86_64-linux)"
++  end
++
++  it "is equal, eql and hash by its full name" do
++    a = Bundler::LazySpecification.new("rake", Gem::Version.new("13.0"), "ruby")
++    b = Bundler::LazySpecification.new("rake", Gem::Version.new("13.0"), "ruby")
++    c = Bundler::LazySpecification.new("rake", Gem::Version.new("13.1"), "ruby")
++    (a == b).should == true
++    a.should eql(b)
++    a.hash.should == b.hash
++    (a == c).should == false
++  end
++
++  it "satisfies a dependency, letting >= 0 cover 0-series prereleases" do
++    spec = Bundler::LazySpecification.new("rake", Gem::Version.new("13.0"), "ruby")
++    spec.satisfies?(Bundler::Dependency.new("rake", ">= 11")).should == true
++    spec.satisfies?(Bundler::Dependency.new("rake", "< 11")).should == false
++    spec.satisfies?(Bundler::Dependency.new("other", ">= 0")).should == false
++
++    zero = Bundler::LazySpecification.new("tilt", Gem::Version.new("0.1r"), "ruby")
++    zero.satisfies?(Bundler::Dependency.new("tilt", ">= 0")).should == true
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb: from_spec
++# joins the async dependency validation and answers a Promise.
++
++  it "starts unmaterialized and incomplete" do
++    lazy = Bundler::LazySpecification.new("rake", Gem::Version.new("13.0"), "ruby")
++    lazy.incomplete?.should == true
++    lazy.missing?.should == false
++  end
++end
++
++describe 'Bundler::SpecSet' do
++  it "looks specs up by name newest last and keeps them sorted by name" do
++    old = Bundler::LazySpecification.new("rake", Gem::Version.new("13.0"), "ruby")
++    new = Bundler::LazySpecification.new("rake", Gem::Version.new("13.1"), "ruby")
++    json = Bundler::LazySpecification.new("json", Gem::Version.new("2.0"), "ruby")
++    set = Bundler::SpecSet.new([old, new, json])
++    set["rake"].map(&:full_name).should == ["rake-13.1", "rake-13.0"]
++    set.names.sort.should == ["json", "rake"]
++    set.to_a.map(&:name).first(2).should == ["rake", "json"]
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb:
++# what_required joins the async runtime_dependencies read.
++
++  it "refuses the removed mutation methods with the feature-removed error" do
++    set = Bundler::SpecSet.new([])
++    -> { set << Bundler::LazySpecification.new("rake", Gem::Version.new("1"), "ruby") }.
++      should raise_error(Bundler::RemovedError)
++  end
++end
++
++describe 'Bundler::Override' do
++  it "replaces a requirement" do
++    override = Bundler::Override.new("rake", :required_ruby_version, ">= 3.0")
++    override.apply_to(Gem::Requirement.new(">= 2.5")).to_s.should == ">= 3.0"
++  end
++
++  it "drops the upper bounds of a requirement" do
++    override = Bundler::Override.new("rake", :required_ruby_version, :ignore_upper)
++    override.apply_to(Gem::Requirement.new(">= 2.5", "< 4.0")).to_s.should == ">= 2.5"
++    override.apply_to(Gem::Requirement.new("~> 2.5")).to_s.should == ">= 2.5"
++    override.apply_to(Gem::Requirement.new("= 2.5")).to_s.should == "= 2.5"
++  end
++
++  it "finds the override for a target and field, with :all as fallback" do
++    rake = Bundler::Override.new("rake", :required_ruby_version, ">= 3.0")
++    all = Bundler::Override.new(:all, :required_ruby_version, ">= 2.7")
++    Bundler::Override.find_for([rake, all], "rake", :required_ruby_version).should == rake
++    Bundler::Override.find_for([rake, all], "json", :required_ruby_version).should == all
++    Bundler::Override.find_for([rake], "json", :version).should == nil
++  end
++end
++
++describe 'Bundler::RemoteSpecification and Bundler::EndpointSpecification' do
++  it "names remote specs like a locked spec does" do
++    remote = Bundler::RemoteSpecification.new("rake", "13.0", "ruby", nil)
++    remote.full_name.should == "rake-13.0"
++    remote.version.should be_kind_of(Gem::Version)
++    remote.platform.should == Gem::Platform::RUBY
++  end
++
++  it "builds dependencies from the compact-index row form" do
++    ep = Bundler::EndpointSpecification.new("cstruct", "2.1.1", "ruby", nil,
++      [["rake", ">= 0"], ["json", ">= 1.0"]])
++    ep.full_name.should == "cstruct-2.1.1"
++    ep.runtime_dependencies.map(&:to_s).sort.should == ["json (>= 1.0)", "rake (>= 0)"]
++    ep.platform.should == Gem::Platform::RUBY
++  end
++
++  it "matches the current ruby through MatchMetadata" do
++    ep = Bundler::EndpointSpecification.new("seam", "1.0", "ruby", nil, [],
++      { "ruby" => ">= 1.9" })
++    ep.matches_current_metadata?.should == true
++    other = Bundler::EndpointSpecification.new("seam", "1.0", "ruby", nil, [],
++      { "ruby" => ">= 99" })
++    other.matches_current_metadata?.should == false
++  end
++end
+diff --git a/spec/opal/gems/bundler_remote_spec.rb b/spec/opal/gems/bundler_remote_spec.rb
+new file mode 100644
+index 000000000..2182f89a5
+--- /dev/null
++++ b/spec/opal/gems/bundler_remote_spec.rb
+@@ -0,0 +1,41 @@
++require 'spec_helper'
++require 'rubygems'
++require 'rubygems/uri'
++require 'bundler'
++require 'bundler/fetcher'
++
++describe 'Bundler remote fetch slice' do
++  # the Fetcher stack itself reaches the network, and the e2e in
++  # spec/lib/gems/bundler_cli.test.mjs drives that loop over the fixture
++  # server; what sits here are the units that answer before any byte goes
++  # over the wire: Remote's URI handling, Retry's loop, and the Fetcher's
++  # class switches.
++
++  it 'keeps a remote URI and anonymizes it for display' do
++    remote = Bundler::Source::Rubygems::Remote.new(Gem::URI.parse('http://user:pw@example.com/ci/'))
++    remote.uri.to_s.should == 'http://user:pw@example.com/ci/'
++    remote.anonymized_uri.to_s.should == 'http://example.com/ci/'
++    remote.to_s.should == 'rubygems remote at http://example.com/ci/'
++    remote.original_uri.should == nil
++  end
++
++  it 'builds a cache slug from host and URI digest' do
++    slug = Bundler::Source::Rubygems::Remote.new(Gem::URI.parse('https://example.com/ci/')).cache_slug
++    !!(/example\.com\.[0-9a-f]{32}/ =~ slug).should == true
++  end
++
++  it 'answers no cooldown when no cooldown is configured' do
++    remote = Bundler::Source::Rubygems::Remote.new(Gem::URI.parse('https://example.com/ci/'))
++    remote.effective_cooldown.should == nil
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb: Retry#run
++# joins async blocks, so #attempt answers a Promise MSpec cannot join.
++
++  it 'carries the disable_endpoint switch the --full-index flag sets' do
++    previous = Bundler::Fetcher.disable_endpoint
++    Bundler::Fetcher.disable_endpoint = true
++    Bundler::Fetcher.disable_endpoint.should == true
++    Bundler::Fetcher.disable_endpoint = previous
++  end
++end
+diff --git a/spec/opal/gems/bundler_resolver_spec.rb b/spec/opal/gems/bundler_resolver_spec.rb
+new file mode 100644
+index 000000000..abf5ddd32
+--- /dev/null
++++ b/spec/opal/gems/bundler_resolver_spec.rb
+@@ -0,0 +1,61 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++
++describe 'Bundler::Resolver primitives' do
++  it "orders candidates by version first and priority second" do
++    ruby_variant = Bundler::Resolver::Candidate.new("1.0", priority: -1)
++    platform_variant = Bundler::Resolver::Candidate.new("1.0", priority: 1)
++    later = Bundler::Resolver::Candidate.new("1.1")
++    (ruby_variant <=> platform_variant).should == -1
++    (platform_variant <=> ruby_variant).should == 1
++    (ruby_variant <=> later).should == -1
++    [later, platform_variant, ruby_variant].sort.first.should == ruby_variant
++  end
++
++  it "keys candidates by version and priority" do
++    seen = { Bundler::Resolver::Candidate.new("1.0", priority: -1) => :ruby }
++    seen[Bundler::Resolver::Candidate.new("1.0", priority: -1)].should == :ruby
++    seen[Bundler::Resolver::Candidate.new("1.0", priority: 1)].should == nil
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb:
++# SpecGroup#merge joins equivalent? (the async dependencies read).
++
++  it "names packages and recognizes the metadata pseudo-gems" do
++    empty = Bundler::SpecSet.new([])
++    package = Bundler::Resolver::Package.new("hello", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: [])
++    package.name.should == "hello"
++    package.top_level?.should == false
++    package.unlock?.should == false
++
++    meta = Bundler::Resolver::Package.new("Ruby\0", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: [])
++    meta.meta?.should == true
++    meta.to_s.should == "Ruby"
++  end
++
++  it "unlocks the packages named by an array unlock" do
++    empty = Bundler::SpecSet.new([])
++    pkg = Bundler::Resolver::Package.new("g", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: ["g"])
++    pkg.unlock?.should == true
++    Bundler::Resolver::Package.new("g", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: ["h"]).unlock?.should == false
++  end
++
++  it "sorts candidate versions by the promotion level" do
++    promoter = Bundler::GemVersionPromoter.new
++    empty = Bundler::SpecSet.new([])
++    pkg = Bundler::Resolver::Package.new("g", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: [])
++    # the resolver feeds the promoter Candidates, the solution's version objects
++    candidates = ["1.0", "2.0", "1.5"].map {|v| Bundler::Resolver::Candidate.new(v) }
++    promoter.sort_versions(pkg, candidates).map {|c| c.to_s }.should ==
++      ["2.0", "1.5", "1.0"]
++    promoter.level = :minor
++    promoter.sort_versions(pkg, candidates).map {|c| c.to_s }.should ==
++      ["2.0", "1.5", "1.0"]
++  end
++end
+diff --git a/spec/opal/gems/bundler_runtime_spec.rb b/spec/opal/gems/bundler_runtime_spec.rb
+new file mode 100644
+index 000000000..a0e7cb8d7
+--- /dev/null
++++ b/spec/opal/gems/bundler_runtime_spec.rb
+@@ -0,0 +1,91 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++require 'fileutils'
++require 'ostruct'
++
++describe 'Bundler runtime setup slice' do
++  # set_bundle_environment and friends write BUNDLE_*/PATH/RUBYOPT/RUBYLIB
++  # into the process's environment; every example takes them down again so
++  # the specs around it keep running in a clean env.
++  def with_saved_env(keys)
++    prefix = Bundler::EnvironmentPreserver::BUNDLER_PREFIX
++    saved = keys.map {|key| [key, ENV[prefix + key], ENV[key]] }
++    begin
++      yield
++    ensure
++      saved.each do |key, orig, raw|
++        if orig == Bundler::EnvironmentPreserver::INTENTIONALLY_NIL || (orig.nil? && raw.nil?)
++          ENV.delete(key)
++          ENV.delete(prefix + key)
++        else
++          ENV[prefix + key] = orig
++          ENV[key] = raw
++        end
++      end
++    end
++  end
++
++  it "clones the boot environment in original_env" do
++    snapshot = Bundler.original_env
++    snapshot.is_a?(Hash).should == true
++    snapshot["BUNDLER_SPEC_PROBE"] = "copy only"
++    Bundler.original_env["BUNDLER_SPEC_PROBE"].nil?.should == true
++  end
++
++  it "writes the bundle variables through the environment preserver" do
++    Dir.chdir(File.expand_path(tmp('bundler_set_variables')).tap {|dir| FileUtils.mkdir_p(dir) }) do
++      File.write("Gemfile", "source 'https://example.com'\n")
++      keys = %w[BUNDLE_BIN_PATH BUNDLE_GEMFILE BUNDLE_LOCKFILE BUNDLER_VERSION BUNDLER_SETUP]
++      with_saved_env(keys) do
++        Bundler::SharedHelpers.set_bundle_variables
++        ENV["BUNDLER_VERSION"].should == Bundler::VERSION
++        ENV["BUNDLE_BIN_PATH"].should == File.join(Bundler::SharedHelpers.source_root, "exe", "bundler")
++        File.expand_path("Gemfile").should == ENV["BUNDLE_GEMFILE"]
++        ENV["BUNDLE_LOCKFILE"].include?("Gemfile.lock").should == true
++        ENV["BUNDLER_SETUP"].nil?.should == false
++      end
++    end
++  end
++
++  it "wraps the environment the child processes inherit" do
++    keys = %w[BUNDLE_BIN_PATH BUNDLE_GEMFILE BUNDLE_LOCKFILE BUNDLER_VERSION BUNDLER_SETUP
++              PATH RUBYOPT RUBYLIB]
++    Dir.chdir(File.expand_path(tmp('bundler_set_environment')).tap {|dir| FileUtils.mkdir_p(dir) }) do
++      File.write("Gemfile", "source 'https://example.com'\n")
++      with_saved_env(keys) do
++        Bundler::SharedHelpers.set_bundle_environment
++        ENV["PATH"].split(File::PATH_SEPARATOR).first.should == "#{Bundler.bundle_path}/bin"
++        ENV["RUBYOPT"].start_with?("-rbundler/setup").should == true
++        ENV["RUBYLIB"].include?(Bundler::SharedHelpers.bundler_ruby_lib).should == true
++        # the original PATH stays behind the prefix so the unbundling can
++        # put it back, as EnvironmentPreserver expects
++        ENV["BUNDLER_ORIG_PATH"].nil?.should == false
++      end
++    end
++  end
++
++  it "keys the bundle's specs by name and folds the default gem stubs in" do
++    specs = Bundler.rubygems.add_default_gems_to([OpenStruct.new(name: "probe_gem")])
++    specs.is_a?(Hash).should == true
++    specs["probe_gem"].nil?.should == false
++    # the defaults never displace a spec the bundle itself carries
++    Bundler.rubygems.add_default_gems_to([OpenStruct.new(name: "probe_gem")]).
++      fetch("probe_gem").name.should == "probe_gem"
++  end
++
++  it "clears the gem paths where upstream patched Kernel, patching nothing" do
++    # the port's isolation is the load path (see the deviation note in
++    # rubygems_integration.rb), so replace_entrypoints must not reach for
++    # Kernel - and it must survive the call.
++    Bundler.rubygems.replace_entrypoints([])
++    Gem.respond_to?(:discover_gems_on_require=).should == false
++  end
++
++  it "locates executables by name and path" do
++    Bundler.find_executable("/bin/sh").should == "/bin/sh"
++    Bundler.find_executable("nope-xyz-probe").nil?.should == true
++    Bundler.which("sh").nil?.should == false
++    Bundler.which("nope-xyz-probe").nil?.should == true
++  end
++end
+diff --git a/spec/opal/gems/bundler_settings_spec.rb b/spec/opal/gems/bundler_settings_spec.rb
+new file mode 100644
+index 000000000..0ae52889f
+--- /dev/null
++++ b/spec/opal/gems/bundler_settings_spec.rb
+@@ -0,0 +1,129 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++require 'fileutils'
++
++describe 'Bundler::Settings' do
++  def env_keys
++    %w[BUNDLE_FROZEN BUNDLE_JOBS BUNDLE_WITH BUNDLE_CACHE_PATH BUNDLE_APP_CONFIG]
++  end
++
++  def with_env(hash)
++    hash.each {|key, value| ENV[key] = value }
++    begin
++      yield
++    ensure
++      hash.each_key {|key| ENV.delete(key) }
++    end
++  end
++
++  before :each do
++    env_keys.each {|key| ENV.delete(key) }
++    Bundler.reset_settings_and_root!
++  end
++
++  after :each do
++    env_keys.each {|key| ENV.delete(key) }
++    Bundler.reset_settings_and_root!
++  end
++
++  it "answers the defaults of DEFAULT_CONFIG" do
++    settings = Bundler::Settings.new
++    settings[:retry].should == 3
++    settings[:timeout].should == 10
++    settings[:redirect].should == 5
++    settings[:cache_all].should == true
++    settings[:lockfile_checksums].should == true
++    settings[:prefer_patch].should == false
++    settings[:jobs].should == nil
++    settings[:frozen].should == nil
++  end
++
++  it "encodes setting names into config and ENV keys" do
++    Bundler::Settings.key_for("path.system").should == "BUNDLE_PATH__SYSTEM"
++    Bundler::Settings.key_for("system-bindir").should == "BUNDLE_SYSTEM___BINDIR"
++    Bundler::Settings.key_for("local.foo").should == "BUNDLE_LOCAL__FOO"
++    Bundler::Settings.key_for(:frozen).should == "BUNDLE_FROZEN"
++  end
++
++  it "converts configured values by key kind" do
++    with_env("BUNDLE_FROZEN" => "false", "BUNDLE_JOBS" => "3", "BUNDLE_WITH" => "test dev") do
++      settings = Bundler::Settings.new
++      settings[:frozen].should == false
++      settings[:jobs].should == 3
++      settings[:with].should == [:test, :dev]
++    end
++  end
++
++  it "answers env-set keys from #all and #locations" do
++    with_env("BUNDLE_FROZEN" => "true") do
++      settings = Bundler::Settings.new
++      settings.all.should include("frozen")
++      # locations reports the raw configured value, not the converted one.
++      settings.locations("frozen").should == {env: "true"}
++    end
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb: #temporary
++# joins its block's Promise (an awaited fetch inside the block).
++
++  it "writes, reloads and lists local settings through .bundle/config" do
++    Dir.chdir(File.expand_path(tmp('bundler_settings')).tap {|dir| FileUtils.mkdir_p(dir) }) do
++      FileUtils.mkdir_p("sub")
++      Dir.chdir("sub") do
++        # A root-less Settings never reads the local file (as upstream);
++        # Bundler.settings builds one with Bundler.root.join(".bundle").
++        root = Pathname.new(Dir.pwd).join(".bundle")
++        settings = Bundler::Settings.new(root)
++        settings.set_local(:jobs, "4")
++        File.read(".bundle/config").should include("BUNDLE_JOBS")
++        reloaded = Bundler::Settings.new(root)
++        reloaded[:jobs].should == 4
++        # raw configured value again:
++        reloaded.locations("jobs").should == {local: "4"}
++      end
++    end
++  end
++
++  it "collects local overrides without the local. prefix" do
++    Dir.chdir(File.expand_path(tmp('bundler_settings_overrides')).tap {|dir| FileUtils.mkdir_p(dir) }) do
++      root = Pathname.new(Dir.pwd).join(".bundle")
++      settings = Bundler::Settings.new(root)
++      settings.set_local("local.hello", "/tmp/hello")
++      Bundler::Settings.new(root).local_overrides.should == {"hello" => "/tmp/hello"}
++    end
++  end
++
++  it "reports unconfigured keys through pretty_values_for" do
++    settings = Bundler::Settings.new
++    settings.pretty_values_for(:retry).should ==
++      ["You have not configured a value for `retry`"]
++  end
++
++  it "obeys the env for Bundler.frozen_bundle? through the root settings" do
++    with_env("BUNDLE_FROZEN" => "true") do
++      Bundler.reset_settings_and_root!
++      Bundler.frozen_bundle?.should == true
++    end
++    with_env("BUNDLE_FROZEN" => "false", "BUNDLE_DEPLOYMENT" => "true") do
++      Bundler.reset_settings_and_root!
++      Bundler.frozen_bundle?.should == false
++    end
++    Bundler.reset_settings_and_root!
++    Bundler.frozen_bundle?.should == nil
++  end
++
++  it "answers the feature flags for the ported Bundler major" do
++    Bundler.feature_flag.bundler_4_mode?.should == true
++    Bundler.feature_flag.bundler_5_mode?.should == false
++    Bundler.feature_flag.removed_major?(3).should == true
++  end
++
++  it "answers the scoped bundle path and the cache path default" do
++    Bundler.ruby_scope.should == "#{RUBY_ENGINE}/#{RUBY_VERSION}"
++    Bundler::Settings.new.app_cache_path.should == "vendor/cache"
++    with_env("BUNDLE_CACHE_PATH" => "vendor/x") do
++      Bundler::Settings.new.app_cache_path.should == "vendor/x"
++    end
++  end
++end
+diff --git a/spec/opal/gems/bundler_sources_spec.rb b/spec/opal/gems/bundler_sources_spec.rb
+new file mode 100644
+index 000000000..33e609561
+--- /dev/null
++++ b/spec/opal/gems/bundler_sources_spec.rb
+@@ -0,0 +1,187 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++
++describe 'Bundler::LockfileParser' do
++  LOCK = <<~LOCK
++    GEM
++      remote: https://rubygems.org/
++      specs:
++        hello (1.0.0)
++        world (0.5)
++          hello (~> 1.0)
++
++    PLATFORMS
++      ruby
++      x86_64-linux
++
++    CHECKSUMS
++      hello (1.0.0) sha256=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6
++
++    DEPENDENCIES
++      hello!
++      world
++
++    RUBY VERSION
++       ruby 3.2.0p0
++
++    BUNDLED WITH
++       4.1.0
++  LOCK
++
++  before :each do
++    @parser = Bundler::LockfileParser.new(LOCK)
++  end
++
++  it "reads the locked specs, their sources and their nested dependencies" do
++    @parser.specs.map(&:full_name).sort.should == ["hello-1.0.0", "world-0.5"]
++    world = @parser.specs.find {|s| s.name == "world" }
++    world.dependencies.map {|d| [d.name, d.requirement.to_s] }.should == [["hello", "~> 1.0"]]
++    @parser.specs.map {|s| s.source.class }.uniq.should == [Bundler::Source::Rubygems]
++  end
++
++  it "reads the sources with their remotes and the platforms" do
++    source = @parser.sources.first
++    source.class.should == Bundler::Source::Rubygems
++    source.remotes.map(&:to_s).should == ["https://rubygems.org/"]
++    @parser.platforms.map(&:to_s).sort.should == ["ruby", "x86_64-linux"]
++    # Opal's local platform is the plain "ruby" one (the runtime is not tied
++    # to a machine architecture), so that is the most specific match.
++    @parser.most_specific_locked_platform.to_s.should == "ruby"
++  end
++
++  it "reads the dependencies, the versions of Bundler and Ruby, and the checksums flag" do
++    @parser.dependencies.keys.sort.should == ["hello", "world"]
++    @parser.dependencies["hello"].requirement.to_s.should == ">= 0"
++    @parser.bundler_version.to_s.should == "4.1.0"
++    @parser.ruby_version.should == "ruby 3.2.0p0"
++    @parser.checksums.should == true
++  end
++
++  it "registers the CHECKSUMS section in the checksum store of its source" do
++    store = @parser.sources.first.checksum_store
++    checksum = store.store.dig("hello-1.0.0", "sha256")
++    checksum.class.should == Bundler::Checksum
++    checksum.digest.should == "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6"
++    checksum.to_lock.should == "sha256=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6"
++  end
++
++  it "round-trips a locked GEM source through to_lock" do
++    @parser.sources.first.to_lock.should == "GEM\n  remote: https://rubygems.org/\n  specs:\n"
++  end
++
++  it "answers GitError for a lock with a GIT section" do
++    lock = "GIT\n  remote: https://github.com/hello/hello\n  revision: 0\n  specs:\n    hello (1.0)\n\n" \
++      "PLATFORMS\n  ruby\n\nDEPENDENCIES\n  hello\n"
++    -> { Bundler::LockfileParser.new(lock) }.should raise_error(Bundler::GitError)
++  end
++
++  it "answers PluginError for a lock with a PLUGIN SOURCE section" do
++    lock = "PLUGIN SOURCE\n  remote: hello\n  specs:\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n"
++    -> { Bundler::LockfileParser.new(lock) }.should raise_error(Bundler::PluginError)
++  end
++end
++
++describe 'Bundler::SourceList' do
++  before :each do
++    @list = Bundler::SourceList.new
++  end
++
++# Opal: this case moved to test/opal/test_gems_bundler_units.rb:
++# Source::Rubygems#specs joins the async fetch/merge! chain.
++
++  it "keeps explicit rubygems sources apart from the default one" do
++    explicit = @list.add_rubygems_source("remotes" => ["https://rubygems.org/"])
++    explicit.remotes.map(&:to_s).should == ["https://rubygems.org/"]
++    @list.non_global_rubygems_sources.should == [explicit]
++    @list.get(explicit).equal?(explicit).should == true
++    @list.default_source.equal?(explicit).should == false
++    @list.non_default_explicit_sources.should == [explicit]
++  end
++
++  it "adds a path source and answers it from source_list_for" do
++    path = @list.add_path_source("path" => "vendor/gems/hello", "root_path" => Dir.pwd)
++    path.class.should == Bundler::Source::Path
++    @list.path_sources.should == [path]
++    @list.source_list_for(path).should == @list.path_sources
++  end
++
++  it "answers GitError for git sources - the git source is not ported" do
++    -> { @list.add_git_source("uri" => "https://github.com/hello/hello") }.
++      should raise_error(Bundler::GitError)
++  end
++end
++
++describe 'Bundler::Source::Path' do
++  before :each do
++    @source = Bundler::Source::Path.from_lock(
++      "remote" => "vendor/gems/hello", "root_path" => Dir.pwd
++    )
++  end
++
++  it "keeps the path and identifiers from the remote it was given" do
++    # (the to_lock path is relative to Bundler.root, exercised under a Gemfile)
++    @source.path.to_s.should == "vendor/gems/hello"
++    @source.to_s.should == "source at `vendor/gems/hello`"
++  end
++
++  it "hashes and compares by path" do
++    other = Bundler::Source::Path.from_lock(
++      "remote" => "vendor/gems/hello", "root_path" => Dir.pwd
++    )
++    @source.eql?(other).should == true
++    @source.hash.should == other.hash
++  end
++
++  it "can lock specs that carry it as their source" do
++    spec = Bundler::LazySpecification.new("hello", Gem::Version.new("1.0"), "ruby", @source)
++    @source.can_lock?(spec).should == true
++  end
++end
++
++describe 'Bundler::Checksum' do
++  it "reads a lock checksum and writes it back" do
++    checksum = Bundler::Checksum.from_lock(
++      "sha256=#{'deadbeef' * 8}", "Gemfile.lock:7:17"
++    )
++    checksum.algo.should == "sha256"
++    checksum.digest.should == "deadbeef" * 8
++    checksum.to_lock.should == "sha256=#{'deadbeef' * 8}"
++  end
++
++  it "registers under the full name in the store and round-trips through to_lock" do
++    store = Bundler::Checksum::Store.new
++    tuple = Gem::NameTuple.new("hello", Gem::Version.new("1.0.0"), Gem::Platform::RUBY)
++    store.register(tuple, Bundler::Checksum.from_lock("sha256=#{'ab' * 32}", "Gemfile.lock:7:17"))
++    store.missing?(tuple).should == false
++    store.to_lock(tuple).should == "hello (1.0.0) sha256=#{'ab' * 32}"
++  end
++end
++
++describe 'Bundler::URINormalizer' do
++  it "appends a missing trailing slash to the path" do
++    Bundler::URINormalizer.normalize_suffix("https://example.com").
++      should == "https://example.com/"
++    Bundler::URINormalizer.normalize_suffix("https://example.com/api").
++      should == "https://example.com/api/"
++  end
++
++  it "does not touch a path without a final segment that already ends with a slash" do
++    Bundler::URINormalizer.normalize_suffix("https://example.com/").
++      should == "https://example.com/"
++  end
++end
++
++describe 'Bundler::URICredentialsFilter' do
++  it "removes the password from a credential-carrying URI string" do
++    filtered = Bundler::URICredentialsFilter.
++      credential_filtered_string("cloning https://user:sekret@github.com/hello/hello", "https://user:sekret@github.com/hello/hello")
++    filtered.should == "cloning https://user@github.com/hello/hello"
++  end
++
++  it "leaves a credential-less string alone" do
++    Bundler::URICredentialsFilter.
++      credential_filtered_string("cloning https://github.com/hello/hello", "https://github.com/hello/hello").
++      should == "cloning https://github.com/hello/hello"
++  end
++end

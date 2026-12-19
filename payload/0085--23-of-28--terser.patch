@@ -1,0 +1,3106 @@
+# opal-integration payload/terser - part 23 of 28
+# apply with: git apply --index <patch>
+
+diff --git a/lib/opal/dependencies/node_modules/terser/lib/propmangle.js b/lib/opal/dependencies/node_modules/terser/lib/propmangle.js
+new file mode 100644
+index 000000000..265ade97b
+--- /dev/null
++++ b/lib/opal/dependencies/node_modules/terser/lib/propmangle.js
+@@ -0,0 +1,434 @@
++/***********************************************************************
++
++  A JavaScript tokenizer / parser / beautifier / compressor.
++  https://github.com/mishoo/UglifyJS2
++
++  -------------------------------- (C) ---------------------------------
++
++                           Author: Mihai Bazon
++                         <mihai.bazon@gmail.com>
++                       http://mihai.bazon.net/blog
++
++  Distributed under the BSD license:
++
++    Copyright 2012 (c) Mihai Bazon <mihai.bazon@gmail.com>
++
++    Redistribution and use in source and binary forms, with or without
++    modification, are permitted provided that the following conditions
++    are met:
++
++        * Redistributions of source code must retain the above
++          copyright notice, this list of conditions and the following
++          disclaimer.
++
++        * Redistributions in binary form must reproduce the above
++          copyright notice, this list of conditions and the following
++          disclaimer in the documentation and/or other materials
++          provided with the distribution.
++
++    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER “AS IS” AND ANY
++    EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++    PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE
++    LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY,
++    OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++    PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++    PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
++    TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
++    THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++    SUCH DAMAGE.
++
++ ***********************************************************************/
++
++"use strict";
++/* global global, self */
++
++import {
++    defaults,
++    push_uniq,
++    has_annotation,
++    clear_annotation,
++} from "./utils/index.js";
++import { base54 } from "./scope.js";
++import {
++    AST_Binary,
++    AST_Call,
++    AST_ClassPrivateProperty,
++    AST_Conditional,
++    AST_Dot,
++    AST_DotHash,
++    AST_ObjectKeyVal,
++    AST_ObjectProperty,
++    AST_PrivateMethod,
++    AST_PrivateGetter,
++    AST_PrivateSetter,
++    AST_PrivateIn,
++    AST_Sequence,
++    AST_String,
++    AST_Sub,
++    TreeTransformer,
++    TreeWalker,
++    _KEY,
++    _MANGLEPROP,
++
++    walk,
++} from "./ast.js";
++import { domprops } from "../tools/domprops.js";
++
++function find_builtins(reserved) {
++    domprops.forEach(add);
++
++    // Compatibility fix for some standard defined globals not defined on every js environment
++    var new_globals = ["Symbol", "Map", "Promise", "Proxy", "Reflect", "Set", "WeakMap", "WeakSet"];
++    var objects = {};
++    var global_ref = typeof global === "object" ? global : self;
++
++    new_globals.forEach(function (new_global) {
++        objects[new_global] = global_ref[new_global] || function() {};
++    });
++
++    [
++        "null",
++        "true",
++        "false",
++        "NaN",
++        "Infinity",
++        "-Infinity",
++        "undefined",
++    ].forEach(add);
++    [ Object, Array, Function, Number,
++      String, Boolean, Error, Math,
++      Date, RegExp, objects.Symbol, ArrayBuffer,
++      DataView, decodeURI, decodeURIComponent,
++      encodeURI, encodeURIComponent, eval, EvalError,
++      Float32Array, Float64Array, Int8Array, Int16Array,
++      Int32Array, isFinite, isNaN, JSON, objects.Map, parseFloat,
++      parseInt, objects.Promise, objects.Proxy, RangeError, ReferenceError,
++      objects.Reflect, objects.Set, SyntaxError, TypeError, Uint8Array,
++      Uint8ClampedArray, Uint16Array, Uint32Array, URIError,
++      objects.WeakMap, objects.WeakSet
++    ].forEach(function(ctor) {
++        Object.getOwnPropertyNames(ctor).map(add);
++        if (ctor.prototype) {
++            Object.getOwnPropertyNames(ctor.prototype).map(add);
++        }
++    });
++    function add(name) {
++        reserved.add(name);
++    }
++}
++
++function reserve_quoted_keys(ast, reserved) {
++    function add(name) {
++        push_uniq(reserved, name);
++    }
++
++    ast.walk(new TreeWalker(function(node) {
++        if (node instanceof AST_ObjectKeyVal && node.quote) {
++            add(node.key);
++        } else if (node instanceof AST_ObjectProperty && node.quote) {
++            add(node.key.name);
++        } else if (node instanceof AST_Sub) {
++            addStrings(node.property, add);
++        }
++    }));
++}
++
++function addStrings(node, add) {
++    node.walk(new TreeWalker(function(node) {
++        if (node instanceof AST_Sequence) {
++            addStrings(node.tail_node(), add);
++        } else if (node instanceof AST_String) {
++            add(node.value);
++        } else if (node instanceof AST_Conditional) {
++            addStrings(node.consequent, add);
++            addStrings(node.alternative, add);
++        }
++        return true;
++    }));
++}
++
++function mangle_private_properties(ast, options) {
++    var cprivate = -1;
++    var private_cache = new Map();
++    var nth_identifier = options.nth_identifier || base54;
++
++    ast =  ast.transform(new TreeTransformer(function(node) {
++        if (
++            node instanceof AST_ClassPrivateProperty
++            || node instanceof AST_PrivateMethod
++            || node instanceof AST_PrivateGetter
++            || node instanceof AST_PrivateSetter
++            || node instanceof AST_PrivateIn
++        ) {
++            node.key.name = mangle_private(node.key.name);
++        } else if (node instanceof AST_DotHash) {
++            node.property = mangle_private(node.property);
++        }
++    }));
++    return ast;
++
++    function mangle_private(name) {
++        let mangled = private_cache.get(name);
++        if (!mangled) {
++            mangled = nth_identifier.get(++cprivate);
++            private_cache.set(name, mangled);
++        }
++
++        return mangled;
++    }
++}
++
++function find_annotated_props(ast) {
++    var annotated_props = new Set();
++    walk(ast, node => {
++        if (
++            node instanceof AST_ClassPrivateProperty
++            || node instanceof AST_PrivateMethod
++            || node instanceof AST_PrivateGetter
++            || node instanceof AST_PrivateSetter
++            || node instanceof AST_DotHash
++        ) {
++            // handled by mangle_private_properties
++        } else if (node instanceof AST_ObjectKeyVal) {
++            if (typeof node.key == "string" && has_annotation(node, _MANGLEPROP)) {
++                annotated_props.add(node.key);
++            }
++        } else if (node instanceof AST_ObjectProperty) {
++            // setter or getter, since KeyVal is handled above
++            if (has_annotation(node, _MANGLEPROP)) {
++                annotated_props.add(node.key.name);
++            }
++        } else if (node instanceof AST_Dot) {
++            if (has_annotation(node, _MANGLEPROP)) {
++                annotated_props.add(node.property);
++            }
++        } else if (node instanceof AST_Sub) {
++            if (node.property instanceof AST_String && has_annotation(node, _MANGLEPROP)) {
++                annotated_props.add(node.property.value);
++            }
++        }
++    });
++    return annotated_props;
++}
++
++function mangle_properties(ast, options, annotated_props = find_annotated_props(ast)) {
++    options = defaults(options, {
++        builtins: false,
++        cache: null,
++        debug: false,
++        keep_quoted: false,
++        nth_identifier: base54,
++        only_cache: false,
++        regex: null,
++        reserved: null,
++        undeclared: false,
++        only_annotated: false,
++    }, true);
++
++    var nth_identifier = options.nth_identifier;
++
++    var reserved_option = options.reserved;
++    if (!Array.isArray(reserved_option)) reserved_option = [reserved_option];
++    var reserved = new Set(reserved_option);
++    if (!options.builtins) find_builtins(reserved);
++
++    var cname = -1;
++
++    var cache;
++    if (options.cache) {
++        cache = options.cache.props;
++    } else {
++        cache = new Map();
++    }
++
++    var only_annotated = options.only_annotated;
++    var regex = options.regex && new RegExp(options.regex);
++
++    // note debug is either false (disabled), or a string of the debug suffix to use (enabled).
++    // note debug may be enabled as an empty string, which is falsey. Also treat passing 'true'
++    // the same as passing an empty string.
++    var debug = options.debug !== false;
++    var debug_name_suffix;
++    if (debug) {
++        debug_name_suffix = (options.debug === true ? "" : options.debug);
++    }
++
++    var names_to_mangle = new Set();
++    var unmangleable = new Set();
++    // Track each already-mangled name to prevent nth_identifier from generating
++    // the same name.
++    cache.forEach((mangled_name) => unmangleable.add(mangled_name));
++
++    var keep_quoted = !!options.keep_quoted;
++
++    // step 1: find candidates to mangle
++    ast.walk(new TreeWalker(function(node) {
++        if (
++            node instanceof AST_ClassPrivateProperty
++            || node instanceof AST_PrivateMethod
++            || node instanceof AST_PrivateGetter
++            || node instanceof AST_PrivateSetter
++            || node instanceof AST_DotHash
++        ) {
++            // handled by mangle_private_properties
++        } else if (node instanceof AST_ObjectKeyVal) {
++            if (typeof node.key == "string" && (!keep_quoted || !node.quote)) {
++                add(node.key);
++            }
++        } else if (node instanceof AST_ObjectProperty) {
++            // setter or getter, since KeyVal is handled above
++            if (!keep_quoted || !node.quote) {
++                add(node.key.name);
++            }
++        } else if (node instanceof AST_Dot) {
++            var declared = !!options.undeclared;
++            if (!declared) {
++                var root = node;
++                while (root.expression) {
++                    root = root.expression;
++                }
++                declared = !(root.thedef && root.thedef.undeclared);
++            }
++            if (declared &&
++                (!keep_quoted || !node.quote)) {
++                add(node.property);
++            }
++        } else if (node instanceof AST_Sub) {
++            if (!keep_quoted) {
++                addStrings(node.property, add);
++            }
++        } else if (node instanceof AST_Call
++            && node.expression.print_to_string() == "Object.defineProperty") {
++            addStrings(node.args[1], add);
++        } else if (node instanceof AST_Binary && node.operator === "in") {
++            addStrings(node.left, add);
++        } else if (node instanceof AST_String && has_annotation(node, _KEY)) {
++            add(node.value);
++        }
++    }));
++
++    // step 2: transform the tree, renaming properties
++    return ast.transform(new TreeTransformer(function(node) {
++        if (
++            node instanceof AST_ClassPrivateProperty
++            || node instanceof AST_PrivateMethod
++            || node instanceof AST_PrivateGetter
++            || node instanceof AST_PrivateSetter
++            || node instanceof AST_DotHash
++        ) {
++            // handled by mangle_private_properties
++        } else if (node instanceof AST_ObjectKeyVal) {
++            if (typeof node.key == "string" && (!keep_quoted || !node.quote)) {
++                node.key = mangle(node.key);
++            }
++        } else if (node instanceof AST_ObjectProperty) {
++            // setter, getter, method or class field
++            if (!keep_quoted || !node.quote) {
++                if (!node.computed_key()) {
++                    node.key.name = mangle(node.key.name);
++                }
++            }
++        } else if (node instanceof AST_Dot) {
++            if (!keep_quoted || !node.quote) {
++                node.property = mangle(node.property);
++            }
++        } else if (!keep_quoted && node instanceof AST_Sub) {
++            node.property = mangleStrings(node.property);
++        } else if (node instanceof AST_Call
++            && node.expression.print_to_string() == "Object.defineProperty") {
++            node.args[1] = mangleStrings(node.args[1]);
++        } else if (node instanceof AST_Binary && node.operator === "in") {
++            node.left = mangleStrings(node.left);
++        } else if (node instanceof AST_String && has_annotation(node, _KEY)) {
++            // Clear _KEY annotation to prevent double mangling
++            clear_annotation(node, _KEY);
++            node.value = mangle(node.value);
++        }
++    }));
++
++    // only function declarations after this line
++
++    function can_mangle(name) {
++        if (unmangleable.has(name)) return false;
++        if (reserved.has(name)) return false;
++        if (options.only_cache) {
++            return cache.has(name);
++        }
++        if (/^-?[0-9]+(\.[0-9]+)?(e[+-][0-9]+)?$/.test(name)) return false;
++        return true;
++    }
++
++    function should_mangle(name) {
++        if (only_annotated && !annotated_props.has(name)) return false;
++        if (regex && !regex.test(name)) {
++            return annotated_props.has(name);
++        }
++        if (reserved.has(name)) return false;
++        return cache.has(name)
++            || names_to_mangle.has(name);
++    }
++
++    function add(name) {
++        if (can_mangle(name)) {
++            names_to_mangle.add(name);
++        }
++
++        if (!should_mangle(name)) {
++            unmangleable.add(name);
++        }
++    }
++
++    function mangle(name) {
++        if (!should_mangle(name)) {
++            return name;
++        }
++
++        var mangled = cache.get(name);
++        if (!mangled) {
++            if (debug) {
++                // debug mode: use a prefix and suffix to preserve readability, e.g. o.foo -> o._$foo$NNN_.
++                var debug_mangled = "_$" + name + "$" + debug_name_suffix + "_";
++
++                if (can_mangle(debug_mangled)) {
++                    mangled = debug_mangled;
++                }
++            }
++
++            // either debug mode is off, or it is on and we could not use the mangled name
++            if (!mangled) {
++                do {
++                    mangled = nth_identifier.get(++cname);
++                } while (!can_mangle(mangled));
++            }
++
++            cache.set(name, mangled);
++        }
++        return mangled;
++    }
++
++    function mangleStrings(node) {
++        return node.transform(new TreeTransformer(function(node) {
++            if (node instanceof AST_Sequence) {
++                var last = node.expressions.length - 1;
++                node.expressions[last] = mangleStrings(node.expressions[last]);
++            } else if (node instanceof AST_String) {
++                // Clear _KEY annotation to prevent double mangling
++                clear_annotation(node, _KEY);
++                node.value = mangle(node.value);
++            } else if (node instanceof AST_Conditional) {
++                node.consequent = mangleStrings(node.consequent);
++                node.alternative = mangleStrings(node.alternative);
++            }
++            return node;
++        }));
++    }
++}
++
++export {
++    reserve_quoted_keys,
++    mangle_properties,
++    mangle_private_properties,
++    find_annotated_props,
++};
+diff --git a/lib/opal/dependencies/node_modules/terser/lib/scope.js b/lib/opal/dependencies/node_modules/terser/lib/scope.js
+new file mode 100644
+index 000000000..c4a86e8c2
+--- /dev/null
++++ b/lib/opal/dependencies/node_modules/terser/lib/scope.js
+@@ -0,0 +1,1114 @@
++/***********************************************************************
++
++  A JavaScript tokenizer / parser / beautifier / compressor.
++  https://github.com/mishoo/UglifyJS2
++
++  -------------------------------- (C) ---------------------------------
++
++                           Author: Mihai Bazon
++                         <mihai.bazon@gmail.com>
++                       http://mihai.bazon.net/blog
++
++  Distributed under the BSD license:
++
++    Copyright 2012 (c) Mihai Bazon <mihai.bazon@gmail.com>
++
++    Redistribution and use in source and binary forms, with or without
++    modification, are permitted provided that the following conditions
++    are met:
++
++        * Redistributions of source code must retain the above
++          copyright notice, this list of conditions and the following
++          disclaimer.
++
++        * Redistributions in binary form must reproduce the above
++          copyright notice, this list of conditions and the following
++          disclaimer in the documentation and/or other materials
++          provided with the distribution.
++
++    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER “AS IS” AND ANY
++    EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++    PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE
++    LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY,
++    OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++    PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++    PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
++    TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
++    THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++    SUCH DAMAGE.
++
++ ***********************************************************************/
++
++"use strict";
++
++import {
++    defaults,
++    keep_name,
++    mergeSort,
++    push_uniq,
++    make_node,
++    return_false,
++    return_this,
++    return_true,
++    string_template,
++} from "./utils/index.js";
++import {
++    AST_Arrow,
++    AST_Block,
++    AST_Call,
++    AST_Class,
++    AST_Conditional,
++    AST_DefClass,
++    AST_Defun,
++    AST_Destructuring,
++    AST_Dot,
++    AST_DotHash,
++    AST_Export,
++    AST_For,
++    AST_ForIn,
++    AST_ForOf,
++    AST_Function,
++    AST_Import,
++    AST_IterationStatement,
++    AST_Label,
++    AST_LabeledStatement,
++    AST_LabelRef,
++    AST_Lambda,
++    AST_LoopControl,
++    AST_NameMapping,
++    AST_Node,
++    AST_Scope,
++    AST_Sequence,
++    AST_String,
++    AST_Sub,
++    AST_Switch,
++    AST_SwitchBranch,
++    AST_Symbol,
++    AST_SymbolBlockDeclaration,
++    AST_SymbolCatch,
++    AST_SymbolClass,
++    AST_SymbolConst,
++    AST_SymbolDefClass,
++    AST_SymbolDefun,
++    AST_SymbolExport,
++    AST_SymbolFunarg,
++    AST_SymbolImport,
++    AST_SymbolLambda,
++    AST_SymbolLet,
++    AST_SymbolMethod,
++    AST_SymbolRef,
++    AST_SymbolUsing,
++    AST_SymbolVar,
++    AST_Toplevel,
++    AST_VarDef,
++    AST_With,
++    TreeWalker,
++    walk,
++    walk_abort
++} from "./ast.js";
++import {
++    ALL_RESERVED_WORDS,
++    js_error,
++} from "./parse.js";
++
++const MASK_EXPORT_DONT_MANGLE = 1 << 0;
++const MASK_EXPORT_WANT_MANGLE = 1 << 1;
++
++let function_defs = null;
++let unmangleable_names = null;
++/**
++ * When defined, there is a function declaration somewhere that's inside of a block.
++ * See https://tc39.es/ecma262/multipage/additional-ecmascript-features-for-web-browsers.html#sec-block-level-function-declarations-web-legacy-compatibility-semantics
++*/
++let scopes_with_block_defuns = null;
++
++class SymbolDef {
++    constructor(scope, orig, init) {
++        this.name = orig.name;
++        this.orig = [ orig ];
++        this.init = init;
++        this.eliminated = 0;
++        this.assignments = 0;
++        this.scope = scope;
++        this.replaced = 0;
++        this.global = false;
++        this.export = 0;
++        this.mangled_name = null;
++        this.undeclared = false;
++        this.id = SymbolDef.next_id++;
++        this.chained = false;
++        this.direct_access = false;
++        this.escaped = 0;
++        this.recursive_refs = 0;
++        this.references = [];
++        this.should_replace = undefined;
++        this.single_use = false;
++        this.fixed = false;
++        Object.seal(this);
++    }
++    fixed_value() {
++        if (!this.fixed || this.fixed instanceof AST_Node) return this.fixed;
++        return this.fixed();
++    }
++    unmangleable(options) {
++        if (!options) options = {};
++
++        if (
++            function_defs &&
++            function_defs.has(this.id) &&
++            keep_name(options.keep_fnames, this.orig[0].name)
++        ) return true;
++
++        return this.global && !options.toplevel
++            || (this.export & MASK_EXPORT_DONT_MANGLE)
++            || this.undeclared
++            || !options.eval && this.scope.pinned()
++            || (this.orig[0] instanceof AST_SymbolLambda
++                  || this.orig[0] instanceof AST_SymbolDefun) && keep_name(options.keep_fnames, this.orig[0].name)
++            || this.orig[0] instanceof AST_SymbolMethod
++            || (this.orig[0] instanceof AST_SymbolClass
++                  || this.orig[0] instanceof AST_SymbolDefClass) && keep_name(options.keep_classnames, this.orig[0].name);
++    }
++    mangle(options) {
++        const cache = options.cache && options.cache.props;
++        if (this.global && cache && cache.has(this.name)) {
++            this.mangled_name = cache.get(this.name);
++        } else if (!this.mangled_name && !this.unmangleable(options)) {
++            var s = this.scope;
++            var sym = this.orig[0];
++            if (options.ie8 && sym instanceof AST_SymbolLambda)
++                s = s.parent_scope;
++            const redefinition = redefined_catch_def(this);
++            this.mangled_name = redefinition
++                ? redefinition.mangled_name || redefinition.name
++                : s.next_mangled(options, this);
++            if (this.global && cache) {
++                cache.set(this.name, this.mangled_name);
++            }
++        }
++    }
++}
++
++SymbolDef.next_id = 1;
++
++function redefined_catch_def(def) {
++    if (def.orig[0] instanceof AST_SymbolCatch
++        && def.scope.is_block_scope()
++    ) {
++        return def.scope.get_defun_scope().variables.get(def.name);
++    }
++}
++
++AST_Scope.DEFMETHOD("figure_out_scope", function(options, { parent_scope = undefined, toplevel = this } = {}) {
++    options = defaults(options, {
++        cache: null,
++        ie8: false,
++        safari10: false,
++        module: false,
++    });
++
++    if (!(toplevel instanceof AST_Toplevel)) {
++        throw new Error("Invalid toplevel scope");
++    }
++
++    // pass 1: setup scope chaining and handle definitions
++    var scope = this.parent_scope = parent_scope;
++    var labels = new Map();
++    var defun = null;
++    var in_destructuring = null;
++    var for_scopes = [];
++    var tw = new TreeWalker((node, descend) => {
++        if (node.is_block_scope()) {
++            const save_scope = scope;
++            node.block_scope = scope = new AST_Scope(node);
++            scope._block_scope = true;
++            scope.init_scope_vars(save_scope);
++            scope.uses_with = save_scope.uses_with;
++            scope.uses_eval = save_scope.uses_eval;
++
++            if (options.safari10) {
++                if (node instanceof AST_For || node instanceof AST_ForIn || node instanceof AST_ForOf) {
++                    for_scopes.push(scope);
++                }
++            }
++
++            if (node instanceof AST_Switch) {
++                // XXX: HACK! Ensure the switch expression gets the correct scope (the parent scope) and the body gets the contained scope
++                // AST_Switch has a scope within the body, but it itself "is a block scope"
++                // This means the switched expression has to belong to the outer scope
++                // while the body inside belongs to the switch itself.
++                // This is pretty nasty and warrants an AST change
++                const the_block_scope = scope;
++                scope = save_scope;
++                node.expression.walk(tw);
++                scope = the_block_scope;
++                for (let i = 0; i < node.body.length; i++) {
++                    node.body[i].walk(tw);
++                }
++            } else {
++                descend();
++            }
++            scope = save_scope;
++            return true;
++        }
++        if (node instanceof AST_Destructuring) {
++            const save_destructuring = in_destructuring;
++            in_destructuring = node;
++            descend();
++            in_destructuring = save_destructuring;
++            return true;
++        }
++        if (node instanceof AST_Scope) {
++            node.init_scope_vars(scope);
++            var save_scope = scope;
++            var save_defun = defun;
++            var save_labels = labels;
++            defun = scope = node;
++            labels = new Map();
++            descend();
++            scope = save_scope;
++            defun = save_defun;
++            labels = save_labels;
++            if (node instanceof AST_Lambda) {
++                detect_screwy_argnames_scope(node, scope);
++            }
++            return true;        // don't descend again in TreeWalker
++        }
++        if (node instanceof AST_LabeledStatement) {
++            var l = node.label;
++            if (labels.has(l.name)) {
++                throw new Error(string_template("Label {name} defined twice", l));
++            }
++            labels.set(l.name, l);
++            descend();
++            labels.delete(l.name);
++            return true;        // no descend again
++        }
++        if (node instanceof AST_With) {
++            for (var s = scope; s; s = s.parent_scope)
++                s.uses_with = true;
++            return;
++        }
++        if (node instanceof AST_Symbol) {
++            node.scope = scope;
++        }
++        if (node instanceof AST_Label) {
++            node.thedef = node;
++            node.references = [];
++        }
++        if (node instanceof AST_SymbolLambda) {
++            defun.def_function(node, node.name == "arguments" ? undefined : defun);
++        } else if (node instanceof AST_SymbolDefun) {
++            // Careful here, the scope where this should be defined is
++            // the parent scope.  The reason is that we enter a new
++            // scope when we encounter the AST_Defun node (which is
++            // instanceof AST_Scope) but we get to the symbol a bit
++            // later.
++            const closest_scope = defun.parent_scope;
++
++            // In strict mode, function definitions are block-scoped
++            node.scope = tw.directives["use strict"]
++                ? closest_scope
++                : closest_scope.get_defun_scope();
++
++            mark_export(node.scope.def_function(node, defun), 1);
++        } else if (node instanceof AST_SymbolClass) {
++            mark_export(defun.def_variable(node, defun), 1);
++        } else if (node instanceof AST_SymbolImport) {
++            scope.def_variable(node);
++        } else if (node instanceof AST_SymbolDefClass) {
++            // This deals with the name of the class being available
++            // inside the class.
++            mark_export((node.scope = defun.parent_scope).def_function(node, defun), 1);
++        } else if (
++            node instanceof AST_SymbolVar
++            || node instanceof AST_SymbolLet
++            || node instanceof AST_SymbolConst
++            || node instanceof AST_SymbolUsing
++            || node instanceof AST_SymbolCatch
++        ) {
++            var def;
++            if (node instanceof AST_SymbolBlockDeclaration) {
++                def = scope.def_variable(node, null);
++            } else {
++                def = defun.def_variable(node, node.TYPE == "SymbolVar" ? null : undefined);
++            }
++            if (!def.orig.every((sym) => {
++                if (sym === node) return true;
++                if (node instanceof AST_SymbolBlockDeclaration) {
++                    return sym instanceof AST_SymbolLambda;
++                }
++                return !(sym instanceof AST_SymbolLet || sym instanceof AST_SymbolConst || sym instanceof AST_SymbolUsing);
++            })) {
++                js_error(
++                    `"${node.name}" is redeclared`,
++                    node.start.file,
++                    node.start.line,
++                    node.start.col,
++                    node.start.pos
++                );
++            }
++            if (!(node instanceof AST_SymbolFunarg)) mark_export(def, 2);
++            if (defun !== scope) {
++                node.mark_enclosed();
++                var def = scope.find_variable(node);
++                if (node.thedef !== def) {
++                    node.thedef = def;
++                    node.reference();
++                }
++            }
++        } else if (node instanceof AST_LabelRef) {
++            var sym = labels.get(node.name);
++            if (!sym) throw new Error(string_template("Undefined label {name} [{line},{col}]", {
++                name: node.name,
++                line: node.start.line,
++                col: node.start.col
++            }));
++            node.thedef = sym;
++        }
++        if (!(scope instanceof AST_Toplevel) && (node instanceof AST_Export || node instanceof AST_Import)) {
++            js_error(
++                `"${node.TYPE}" statement may only appear at the top level`,
++                node.start.file,
++                node.start.line,
++                node.start.col,
++                node.start.pos
++            );
++        }
++    });
++
++    if (options.module) {
++        tw.directives["use strict"] = true;
++    }
++
++    this.walk(tw);
++
++    function mark_export(def, level) {
++        if (in_destructuring) {
++            var i = 0;
++            do {
++                level++;
++            } while (tw.parent(i++) !== in_destructuring);
++        }
++        var node = tw.parent(level);
++        if (def.export = node instanceof AST_Export ? MASK_EXPORT_DONT_MANGLE : 0) {
++            var exported = node.exported_definition;
++            if ((exported instanceof AST_Defun || exported instanceof AST_DefClass) && node.is_default) {
++                def.export = MASK_EXPORT_WANT_MANGLE;
++            }
++        }
++    }
++
++    // pass 2: find back references and eval
++    const is_toplevel = this instanceof AST_Toplevel;
++    if (is_toplevel) {
++        this.globals = new Map();
++    }
++
++    var tw = new TreeWalker(node => {
++        if (node instanceof AST_LoopControl && node.label) {
++            node.label.thedef.references.push(node);
++            return true;
++        }
++        if (node instanceof AST_SymbolRef) {
++            var name = node.name;
++            if (name == "eval" && tw.parent() instanceof AST_Call) {
++                for (var s = node.scope; s && !s.uses_eval; s = s.parent_scope) {
++                    s.uses_eval = true;
++                }
++            }
++            var sym;
++            if (tw.parent() instanceof AST_NameMapping && tw.parent(1).module_name
++                || !(sym = node.scope.find_variable(name))) {
++
++                sym = toplevel.def_global(node);
++                if (node instanceof AST_SymbolExport) sym.export = MASK_EXPORT_DONT_MANGLE;
++            } else if (sym.scope instanceof AST_Lambda && name == "arguments") {
++                sym.scope.get_defun_scope().uses_arguments = true;
++            }
++            node.thedef = sym;
++            node.reference();
++            if (node.scope.is_block_scope()
++                && !(sym.orig[0] instanceof AST_SymbolBlockDeclaration)) {
++                node.scope = node.scope.get_defun_scope();
++            }
++            return true;
++        }
++        // ensure mangling works if catch reuses a scope variable
++        var def;
++        if (node instanceof AST_SymbolCatch && (def = redefined_catch_def(node.definition()))) {
++            var s = node.scope;
++            while (s) {
++                push_uniq(s.enclosed, def);
++                if (s === def.scope) break;
++                s = s.parent_scope;
++            }
++        }
++    });
++    this.walk(tw);
++
++    // pass 3: work around IE8 and Safari catch scope bugs
++    if (options.ie8 || options.safari10) {
++        walk(this, node => {
++            if (node instanceof AST_SymbolCatch) {
++                var name = node.name;
++                var refs = node.thedef.references;
++                var scope = node.scope.get_defun_scope();
++                var def = scope.find_variable(name)
++                    || toplevel.globals.get(name)
++                    || scope.def_variable(node);
++                refs.forEach(function(ref) {
++                    ref.thedef = def;
++                    ref.reference();
++                });
++                node.thedef = def;
++                node.reference();
++                return true;
++            }
++        });
++    }
++
++    // pass 4: add symbol definitions to loop scopes
++    // Safari/Webkit bug workaround - loop init let variable shadowing argument.
++    // https://github.com/mishoo/UglifyJS2/issues/1753
++    // https://bugs.webkit.org/show_bug.cgi?id=171041
++    if (options.safari10) {
++        for (const scope of for_scopes) {
++            scope.parent_scope.variables.forEach(function(def) {
++                push_uniq(scope.enclosed, def);
++            });
++        }
++    }
++
++    // Arguments have their own scope, different from the scope of `var`.
++    // This is apparent when default args are used.
++    function detect_screwy_argnames_scope(lambda, parent_scope) {
++        let cached_argnames;
++
++        for (const arg of lambda.argnames) {
++            walk(arg, sym => {
++                if (sym instanceof AST_SymbolRef) {
++                    const in_lambda = lambda.variables.get(sym.name);
++                    if (!in_lambda) return;
++
++                    // In funargs and also a `var` inside
++                    // (sym, x = sym) => { var sym }
++                    if (in_lambda.orig.length > 1 && find_name_in_arg_names(sym.name)) {
++                        mark_screwy(sym.definition());
++                    }
++
++                    // Outside and in a `var`
++                    // var sym = ...; (x = sym) => { var sym }
++                    const outside_lambda = parent_scope.find_variable(sym.name);
++                    if (outside_lambda) {
++                        mark_screwy(sym.definition());
++                        mark_screwy(outside_lambda);
++                    }
++                }
++            });
++        }
++
++        function find_name_in_arg_names(name) {
++            if (!cached_argnames) cached_argnames = lambda.args_as_names();
++
++            return cached_argnames.some(s => s.name === name);
++        }
++
++        function mark_screwy(def) {
++            if (def) def.scope.screwy_argnames_scope = true;
++
++            lambda.screwy_argnames_scope = true;
++        }
++    }
++});
++
++AST_Toplevel.DEFMETHOD("def_global", function(node) {
++    var globals = this.globals, name = node.name;
++    if (globals.has(name)) {
++        return globals.get(name);
++    } else {
++        var g = new SymbolDef(this, node);
++        g.undeclared = true;
++        g.global = true;
++        globals.set(name, g);
++        return g;
++    }
++});
++
++AST_Scope.DEFMETHOD("init_scope_vars", function(parent_scope) {
++    this.variables = new Map();         // map name to AST_SymbolVar (variables defined in this scope; includes functions)
++    this.uses_with = false;             // will be set to true if this or some nested scope uses the `with` statement
++    this.uses_eval = false;             // will be set to true if this or nested scope uses the global `eval`
++    this.screwy_argnames_scope = false;
++    this.parent_scope = parent_scope;   // the parent scope
++    this.enclosed = [];                 // a list of variables from this or outer scope(s) that are referenced from this or inner scopes
++    this.cname = -1;                    // the current index for mangling functions/variables
++});
++
++AST_Scope.DEFMETHOD("conflicting_def", function (name) {
++    return (
++        this.enclosed.find(def => def.name === name)
++        || this.variables.has(name)
++        || (this.parent_scope && this.parent_scope.conflicting_def(name))
++    );
++});
++
++AST_Scope.DEFMETHOD("conflicting_def_shallow", function (name) {
++    return (
++        this.enclosed.find(def => def.name === name)
++        || this.variables.has(name)
++    );
++});
++
++AST_Scope.DEFMETHOD("add_child_scope", function (scope) {
++    // `scope` is going to be moved into `this` right now.
++    // Update the required scopes' information
++
++    if (scope.parent_scope === this) return;
++
++    scope.parent_scope = this;
++
++    // Propagate to this.uses_arguments from arrow functions
++    if ((scope instanceof AST_Arrow) && (this instanceof AST_Lambda && !this.uses_arguments)) {
++        this.uses_arguments = walk(scope, node => {
++            if (
++                node instanceof AST_SymbolRef
++                && node.scope instanceof AST_Lambda
++                && node.name === "arguments"
++            ) {
++                return walk_abort;
++            }
++
++            if (node instanceof AST_Lambda && !(node instanceof AST_Arrow)) {
++                return true;
++            }
++        });
++    }
++
++    this.uses_with = this.uses_with || scope.uses_with;
++    this.uses_eval = this.uses_eval || scope.uses_eval;
++
++    const scope_ancestry = (() => {
++        const ancestry = [];
++        let cur = this;
++        do {
++            ancestry.push(cur);
++        } while ((cur = cur.parent_scope));
++        ancestry.reverse();
++        return ancestry;
++    })();
++
++    const new_scope_enclosed_set = new Set(scope.enclosed);
++    const to_enclose = [];
++    for (const scope_topdown of scope_ancestry) {
++        to_enclose.forEach(e => push_uniq(scope_topdown.enclosed, e));
++        for (const def of scope_topdown.variables.values()) {
++            if (new_scope_enclosed_set.has(def)) {
++                push_uniq(to_enclose, def);
++                push_uniq(scope_topdown.enclosed, def);
++            }
++        }
++    }
++});
++
++function find_scopes_visible_from(scopes) {
++    const found_scopes = new Set();
++
++    for (const scope of new Set(scopes)) {
++        (function bubble_up(scope) {
++            if (scope == null || found_scopes.has(scope)) return;
++
++            found_scopes.add(scope);
++
++            bubble_up(scope.parent_scope);
++        })(scope);
++    }
++
++    return [...found_scopes];
++}
++
++// Creates a symbol during compression
++AST_Scope.DEFMETHOD("create_symbol", function(SymClass, {
++    source,
++    tentative_name,
++    scope,
++    conflict_scopes = [scope],
++    init = null
++} = {}) {
++    let symbol_name;
++
++    conflict_scopes = find_scopes_visible_from(conflict_scopes);
++
++    if (tentative_name) {
++        // Implement hygiene (no new names are conflicting with existing names)
++        tentative_name =
++            symbol_name =
++            tentative_name.replace(/(?:^[^a-z_$]|[^a-z0-9_$])/ig, "_");
++
++        let i = 0;
++        while (conflict_scopes.find(s => s.conflicting_def_shallow(symbol_name))) {
++            symbol_name = tentative_name + "$" + i++;
++        }
++    }
++
++    if (!symbol_name) {
++        throw new Error("No symbol name could be generated in create_symbol()");
++    }
++
++    const symbol = make_node(SymClass, source, {
++        name: symbol_name,
++        scope
++    });
++
++    this.def_variable(symbol, init || null);
++
++    symbol.mark_enclosed();
++
++    return symbol;
++});
++
++
++AST_Node.DEFMETHOD("is_block_scope", return_false);
++AST_Class.DEFMETHOD("is_block_scope", return_false);
++AST_Lambda.DEFMETHOD("is_block_scope", return_false);
++AST_Toplevel.DEFMETHOD("is_block_scope", return_false);
++AST_SwitchBranch.DEFMETHOD("is_block_scope", return_false);
++AST_Block.DEFMETHOD("is_block_scope", return_true);
++AST_Scope.DEFMETHOD("is_block_scope", function () {
++    return this._block_scope || false;
++});
++AST_IterationStatement.DEFMETHOD("is_block_scope", return_true);
++
++AST_Lambda.DEFMETHOD("init_scope_vars", function() {
++    AST_Scope.prototype.init_scope_vars.apply(this, arguments);
++    this.uses_arguments = false;
++    this.def_variable(new AST_SymbolFunarg({
++        name: "arguments",
++        start: this.start,
++        end: this.end
++    }));
++});
++
++AST_Arrow.DEFMETHOD("init_scope_vars", function() {
++    AST_Scope.prototype.init_scope_vars.apply(this, arguments);
++    this.uses_arguments = false;
++});
++
++AST_Symbol.DEFMETHOD("mark_enclosed", function() {
++    var def = this.definition();
++    var s = this.scope;
++    while (s) {
++        push_uniq(s.enclosed, def);
++        if (s === def.scope) break;
++        s = s.parent_scope;
++    }
++});
++
++AST_Symbol.DEFMETHOD("reference", function() {
++    this.definition().references.push(this);
++    this.mark_enclosed();
++});
++
++AST_Scope.DEFMETHOD("find_variable", function(name) {
++    if (name instanceof AST_Symbol) name = name.name;
++    return this.variables.get(name)
++        || (this.parent_scope && this.parent_scope.find_variable(name));
++});
++
++AST_Scope.DEFMETHOD("def_function", function(symbol, init) {
++    var def = this.def_variable(symbol, init);
++    if (!def.init || def.init instanceof AST_Defun) def.init = init;
++    return def;
++});
++
++AST_Scope.DEFMETHOD("def_variable", function(symbol, init) {
++    var def = this.variables.get(symbol.name);
++    if (def) {
++        def.orig.push(symbol);
++        if (def.init && (def.scope !== symbol.scope || def.init instanceof AST_Function)) {
++            def.init = init;
++        }
++    } else {
++        def = new SymbolDef(this, symbol, init);
++        this.variables.set(symbol.name, def);
++        def.global = !this.parent_scope;
++    }
++    return symbol.thedef = def;
++});
++
++function next_mangled(scope, options) {
++    let defun_scope;
++    if (
++        scopes_with_block_defuns
++        && (defun_scope = scope.get_defun_scope())
++        && scopes_with_block_defuns.has(defun_scope)
++    ) {
++        scope = defun_scope;
++    }
++
++    var ext = scope.enclosed;
++    var nth_identifier = options.nth_identifier;
++    out: while (true) {
++        var m = nth_identifier.get(++scope.cname);
++        if (ALL_RESERVED_WORDS.has(m)) continue; // skip over "do"
++
++        // https://github.com/mishoo/UglifyJS2/issues/242 -- do not
++        // shadow a name reserved from mangling.
++        if (options.reserved.has(m)) continue;
++
++        // Functions with short names might collide with base54 output
++        // and therefore cause collisions when keep_fnames is true.
++        if (unmangleable_names && unmangleable_names.has(m)) continue out;
++
++        // we must ensure that the mangled name does not shadow a name
++        // from some parent scope that is referenced in this or in
++        // inner scopes.
++        for (let i = ext.length; --i >= 0;) {
++            const def = ext[i];
++            const name = def.mangled_name || (def.unmangleable(options) && def.name);
++            if (m == name) continue out;
++        }
++        return m;
++    }
++}
++
++AST_Scope.DEFMETHOD("next_mangled", function(options) {
++    return next_mangled(this, options);
++});
++
++AST_Toplevel.DEFMETHOD("next_mangled", function(options) {
++    let name;
++    const mangled_names = this.mangled_names;
++    do {
++        name = next_mangled(this, options);
++    } while (mangled_names.has(name));
++    return name;
++});
++
++AST_Function.DEFMETHOD("next_mangled", function(options, def) {
++    // #179, #326
++    // in Safari strict mode, something like (function x(x){...}) is a syntax error;
++    // a function expression's argument cannot shadow the function expression's name
++
++    var tricky_def = def.orig[0] instanceof AST_SymbolFunarg && this.name && this.name.definition();
++
++    // the function's mangled_name is null when keep_fnames is true
++    var tricky_name = tricky_def ? tricky_def.mangled_name || tricky_def.name : null;
++
++    while (true) {
++        var name = next_mangled(this, options);
++        if (!tricky_name || tricky_name != name)
++            return name;
++    }
++});
++
++AST_Symbol.DEFMETHOD("unmangleable", function(options) {
++    var def = this.definition();
++    return !def || def.unmangleable(options);
++});
++
++// labels are always mangleable
++AST_Label.DEFMETHOD("unmangleable", return_false);
++
++AST_Symbol.DEFMETHOD("unreferenced", function() {
++    return !this.definition().references.length && !this.scope.pinned();
++});
++
++AST_Symbol.DEFMETHOD("definition", function() {
++    return this.thedef;
++});
++
++AST_Symbol.DEFMETHOD("global", function() {
++    return this.thedef.global;
++});
++
++/**
++ * Format the mangler options (if any) into their appropriate types
++ */
++export function format_mangler_options(options) {
++    options = defaults(options, {
++        eval        : false,
++        nth_identifier : base54,
++        ie8         : false,
++        keep_classnames: false,
++        keep_fnames : false,
++        module      : false,
++        reserved    : [],
++        toplevel    : false,
++    });
++    if (options.module) options.toplevel = true;
++    if (!Array.isArray(options.reserved)
++        && !(options.reserved instanceof Set)
++    ) {
++        options.reserved = [];
++    }
++    options.reserved = new Set(options.reserved);
++    // Never mangle arguments
++    options.reserved.add("arguments");
++    return options;
++}
++
++AST_Toplevel.DEFMETHOD("mangle_names", function(options) {
++    options = format_mangler_options(options);
++    var nth_identifier = options.nth_identifier;
++
++    // We only need to mangle declaration nodes.  Special logic wired
++    // into the code generator will display the mangled name if it's
++    // present (and for AST_SymbolRef-s it'll use the mangled name of
++    // the AST_SymbolDeclaration that it points to).
++    var lname = -1;
++    var to_mangle = [];
++
++    if (options.keep_fnames) {
++        function_defs = new Set();
++    }
++
++    const mangled_names = this.mangled_names = new Set();
++    unmangleable_names = new Set();
++
++    if (options.cache) {
++        this.globals.forEach(collect);
++        if (options.cache.props) {
++            options.cache.props.forEach(function(mangled_name) {
++                mangled_names.add(mangled_name);
++            });
++        }
++    }
++
++    var tw = new TreeWalker(function(node, descend) {
++        if (node instanceof AST_LabeledStatement) {
++            // lname is incremented when we get to the AST_Label
++            var save_nesting = lname;
++            descend();
++            lname = save_nesting;
++            return true;        // don't descend again in TreeWalker
++        }
++        if (
++            node instanceof AST_Defun
++            && !(tw.parent() instanceof AST_Scope)
++        ) {
++            scopes_with_block_defuns = scopes_with_block_defuns || new Set();
++            scopes_with_block_defuns.add(node.parent_scope.get_defun_scope());
++        }
++        if (node instanceof AST_Scope) {
++            node.variables.forEach(collect);
++            return;
++        }
++        if (node.is_block_scope()) {
++            node.block_scope.variables.forEach(collect);
++            return;
++        }
++        if (
++            function_defs
++            && node instanceof AST_VarDef
++            && node.name instanceof AST_Symbol
++            && node.value instanceof AST_Lambda
++            && !node.value.name
++            && keep_name(options.keep_fnames, node.name.name)
++        ) {
++            function_defs.add(node.name.definition().id);
++            return;
++        }
++        if (node instanceof AST_Label) {
++            let name;
++            do {
++                name = nth_identifier.get(++lname);
++            } while (ALL_RESERVED_WORDS.has(name));
++            node.mangled_name = name;
++            return true;
++        }
++        if (!(options.ie8 || options.safari10) && node instanceof AST_SymbolCatch) {
++            to_mangle.push(node.definition());
++            return;
++        }
++    });
++
++    this.walk(tw);
++
++    if (options.keep_fnames || options.keep_classnames) {
++        // Collect a set of short names which are unmangleable,
++        // for use in avoiding collisions in next_mangled.
++        to_mangle.forEach(def => {
++            if (def.name.length < 6 && def.unmangleable(options)) {
++                unmangleable_names.add(def.name);
++            }
++        });
++    }
++
++    to_mangle.forEach(def => { def.mangle(options); });
++
++    function_defs = null;
++    unmangleable_names = null;
++    scopes_with_block_defuns = null;
++
++    function collect(symbol) {
++        if (symbol.export & MASK_EXPORT_DONT_MANGLE) {
++            unmangleable_names.add(symbol.name);
++        } else if (!options.reserved.has(symbol.name)) {
++            to_mangle.push(symbol);
++        }
++    }
++});
++
++AST_Toplevel.DEFMETHOD("find_colliding_names", function(options) {
++    const cache = options.cache && options.cache.props;
++    const avoid = new Set();
++    options.reserved.forEach(to_avoid);
++    this.globals.forEach(add_def);
++    this.walk(new TreeWalker(function(node) {
++        if (node instanceof AST_Scope) node.variables.forEach(add_def);
++        if (node instanceof AST_SymbolCatch) add_def(node.definition());
++    }));
++    return avoid;
++
++    function to_avoid(name) {
++        avoid.add(name);
++    }
++
++    function add_def(def) {
++        var name = def.name;
++        if (def.global && cache && cache.has(name)) name = cache.get(name);
++        else if (!def.unmangleable(options)) return;
++        to_avoid(name);
++    }
++});
++
++AST_Toplevel.DEFMETHOD("expand_names", function(options) {
++    options = format_mangler_options(options);
++    var nth_identifier = options.nth_identifier;
++    if (nth_identifier.reset && nth_identifier.sort) {
++        nth_identifier.reset();
++        nth_identifier.sort();
++    }
++    var avoid = this.find_colliding_names(options);
++    var cname = 0;
++    this.globals.forEach(rename);
++    this.walk(new TreeWalker(function(node) {
++        if (node instanceof AST_Scope) node.variables.forEach(rename);
++        if (node instanceof AST_SymbolCatch) rename(node.definition());
++    }));
++
++    function next_name() {
++        var name;
++        do {
++            name = nth_identifier.get(cname++);
++        } while (avoid.has(name) || ALL_RESERVED_WORDS.has(name));
++        return name;
++    }
++
++    function rename(def) {
++        if (def.global && options.cache) return;
++        if (def.unmangleable(options)) return;
++        if (options.reserved.has(def.name)) return;
++        const redefinition = redefined_catch_def(def);
++        const name = def.name = redefinition ? redefinition.name : next_name();
++        def.orig.forEach(function(sym) {
++            sym.name = name;
++        });
++        def.references.forEach(function(sym) {
++            sym.name = name;
++        });
++    }
++});
++
++AST_Node.DEFMETHOD("tail_node", return_this);
++AST_Sequence.DEFMETHOD("tail_node", function() {
++    return this.expressions[this.expressions.length - 1];
++});
++
++AST_Toplevel.DEFMETHOD("compute_char_frequency", function(options) {
++    options = format_mangler_options(options);
++    var nth_identifier = options.nth_identifier;
++    if (!nth_identifier.reset || !nth_identifier.consider || !nth_identifier.sort) {
++        // If the identifier mangler is invariant, skip computing character frequency.
++        return;
++    }
++    nth_identifier.reset();
++
++    try {
++        AST_Node.prototype.print = function(stream, force_parens) {
++            this._print(stream, force_parens);
++            if (this instanceof AST_Symbol && !this.unmangleable(options)) {
++                nth_identifier.consider(this.name, -1);
++            } else if (options.properties) {
++                if (this instanceof AST_DotHash) {
++                    nth_identifier.consider("#" + this.property, -1);
++                } else if (this instanceof AST_Dot) {
++                    nth_identifier.consider(this.property, -1);
++                } else if (this instanceof AST_Sub) {
++                    skip_string(this.property);
++                }
++            }
++        };
++        nth_identifier.consider(this.print_to_string(), 1);
++    } finally {
++        AST_Node.prototype.print = AST_Node.prototype._print;
++    }
++    nth_identifier.sort();
++
++    function skip_string(node) {
++        if (node instanceof AST_String) {
++            nth_identifier.consider(node.value, -1);
++        } else if (node instanceof AST_Conditional) {
++            skip_string(node.consequent);
++            skip_string(node.alternative);
++        } else if (node instanceof AST_Sequence) {
++            skip_string(node.tail_node());
++        }
++    }
++});
++
++const base54 = (() => {
++    const leading = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ$_".split("");
++    const digits = "0123456789".split("");
++    let chars;
++    let frequency;
++    function reset() {
++        frequency = new Map();
++        leading.forEach(function(ch) {
++            frequency.set(ch, 0);
++        });
++        digits.forEach(function(ch) {
++            frequency.set(ch, 0);
++        });
++    }
++    function consider(str, delta) {
++        for (var i = str.length; --i >= 0;) {
++            frequency.set(str[i], frequency.get(str[i]) + delta);
++        }
++    }
++    function compare(a, b) {
++        return frequency.get(b) - frequency.get(a);
++    }
++    function sort() {
++        chars = mergeSort(leading, compare).concat(mergeSort(digits, compare));
++    }
++    // Ensure this is in a usable initial state.
++    reset();
++    sort();
++    function base54(num) {
++        var ret = "", base = 54;
++        num++;
++        do {
++            num--;
++            ret += chars[num % base];
++            num = Math.floor(num / base);
++            base = 64;
++        } while (num > 0);
++        return ret;
++    }
++
++    return {
++        get: base54,
++        consider,
++        reset,
++        sort
++    };
++})();
++
++export {
++    base54,
++    SymbolDef,
++};
+diff --git a/lib/opal/dependencies/node_modules/terser/lib/size.js b/lib/opal/dependencies/node_modules/terser/lib/size.js
+new file mode 100644
+index 000000000..1c35c3566
+--- /dev/null
++++ b/lib/opal/dependencies/node_modules/terser/lib/size.js
+@@ -0,0 +1,515 @@
++import {
++    AST_Accessor,
++    AST_Array,
++    AST_Arrow,
++    AST_Await,
++    AST_BigInt,
++    AST_Binary,
++    AST_Block,
++    AST_Break,
++    AST_Call,
++    AST_Case,
++    AST_Class,
++    AST_ClassStaticBlock,
++    AST_ClassPrivateProperty,
++    AST_ClassProperty,
++    AST_ConciseMethod,
++    AST_Conditional,
++    AST_Const,
++    AST_Continue,
++    AST_Debugger,
++    AST_Default,
++    AST_Defun,
++    AST_Destructuring,
++    AST_Directive,
++    AST_Do,
++    AST_Dot,
++    AST_DotHash,
++    AST_EmptyStatement,
++    AST_Expansion,
++    AST_Export,
++    AST_False,
++    AST_For,
++    AST_ForIn,
++    AST_Function,
++    AST_Hole,
++    AST_If,
++    AST_Import,
++    AST_DynamicImport,
++    AST_ImportMeta,
++    AST_Infinity,
++    AST_LabeledStatement,
++    AST_Let,
++    AST_NameMapping,
++    AST_NaN,
++    AST_New,
++    AST_NewTarget,
++    AST_Node,
++    AST_Null,
++    AST_Number,
++    AST_Object,
++    AST_ObjectKeyVal,
++    AST_ObjectGetter,
++    AST_ObjectSetter,
++    AST_PrivateGetter,
++    AST_PrivateMethod,
++    AST_PrivateSetter,
++    AST_PrivateIn,
++    AST_RegExp,
++    AST_Return,
++    AST_Sequence,
++    AST_String,
++    AST_Sub,
++    AST_Super,
++    AST_Switch,
++    AST_Symbol,
++    AST_SymbolClassProperty,
++    AST_SymbolExportForeign,
++    AST_SymbolImportForeign,
++    AST_SymbolRef,
++    AST_SymbolDeclaration,
++    AST_TemplateSegment,
++    AST_TemplateString,
++    AST_This,
++    AST_Throw,
++    AST_Toplevel,
++    AST_True,
++    AST_Try,
++    AST_Catch,
++    AST_Finally,
++    AST_Unary,
++    AST_Undefined,
++    AST_Using,
++    AST_Var,
++    AST_VarDefLike,
++    AST_While,
++    AST_With,
++    AST_Yield,
++    walk_parent
++} from "./ast.js";
++import { first_in_statement } from "./utils/first_in_statement.js";
++
++let mangle_options = undefined;
++AST_Node.prototype.size = function (compressor, stack) {
++    mangle_options = compressor && compressor._mangle_options;
++
++    let size = 0;
++    walk_parent(this, (node, info) => {
++        size += node._size(info);
++
++        // Braceless arrow functions have fake "return" statements
++        if (node instanceof AST_Arrow && node.is_braceless()) {
++            size += node.body[0].value._size(info);
++            return true;
++        }
++    }, stack || (compressor && compressor.stack));
++
++    // just to save a bit of memory
++    mangle_options = undefined;
++
++    return size;
++};
++
++AST_Node.prototype._size = () => 0;
++
++AST_Debugger.prototype._size = () => 8;
++
++AST_Directive.prototype._size = function () {
++    // TODO string encoding stuff
++    return 2 + this.value.length;
++};
++
++/** Count commas/semicolons necessary to show a list of expressions/statements */
++const list_overhead = (array) => array.length && array.length - 1;
++
++AST_Block.prototype._size = function () {
++    return 2 + list_overhead(this.body);
++};
++
++AST_Toplevel.prototype._size = function() {
++    return list_overhead(this.body);
++};
++
++AST_EmptyStatement.prototype._size = () => 1;
++
++AST_LabeledStatement.prototype._size = () => 2;  // x:
++
++AST_Do.prototype._size = () => 9;
++
++AST_While.prototype._size = () => 7;
++
++AST_For.prototype._size = () => 8;
++
++AST_ForIn.prototype._size = () => 8;
++// AST_ForOf inherits ^
++
++AST_With.prototype._size = () => 6;
++
++AST_Expansion.prototype._size = () => 3;
++
++const lambda_modifiers = func =>
++    (func.is_generator ? 1 : 0) + (func.async ? 6 : 0);
++
++AST_Accessor.prototype._size = function () {
++    return lambda_modifiers(this) + 4 + list_overhead(this.argnames) + list_overhead(this.body);
++};
++
++AST_Function.prototype._size = function (info) {
++    const first = !!first_in_statement(info);
++    return (first * 2) + lambda_modifiers(this) + 12 + list_overhead(this.argnames) + list_overhead(this.body);
++};
++
++AST_Defun.prototype._size = function () {
++    return lambda_modifiers(this) + 13 + list_overhead(this.argnames) + list_overhead(this.body);
++};
++
++AST_Arrow.prototype._size = function () {
++    let args_and_arrow = 2 + list_overhead(this.argnames);
++
++    if (
++        !(
++            this.argnames.length === 1
++            && this.argnames[0] instanceof AST_Symbol
++        )
++    ) {
++        args_and_arrow += 2; // parens around the args
++    }
++
++    const body_overhead = this.is_braceless() ? 0 : list_overhead(this.body) + 2;
++
++    return lambda_modifiers(this) + args_and_arrow + body_overhead;
++};
++
++AST_Destructuring.prototype._size = () => 2;
++
++AST_TemplateString.prototype._size = function () {
++    return 2 + (Math.floor(this.segments.length / 2) * 3);  /* "${}" */
++};
++
++AST_TemplateSegment.prototype._size = function () {
++    return this.value.length;
++};
++
++AST_Return.prototype._size = function () {
++    return this.value ? 7 : 6;
++};
++
++AST_Throw.prototype._size = () => 6;
++
++AST_Break.prototype._size = function () {
++    return this.label ? 6 : 5;
++};
++
++AST_Continue.prototype._size = function () {
++    return this.label ? 9 : 8;
++};
++
++AST_If.prototype._size = () => 4;
++
++AST_Switch.prototype._size = function () {
++    return 8 + list_overhead(this.body);
++};
++
++AST_Case.prototype._size = function () {
++    return 5 + list_overhead(this.body);
++};
++
++AST_Default.prototype._size = function () {
++    return 8 + list_overhead(this.body);
++};
++
++AST_Try.prototype._size = () => 3;
++
++AST_Catch.prototype._size = function () {
++    let size = 7 + list_overhead(this.body);
++    if (this.argname) {
++        size += 2;
++    }
++    return size;
++};
++
++AST_Finally.prototype._size = function () {
++    return 7 + list_overhead(this.body);
++};
++
++AST_Var.prototype._size = function () {
++    return 4 + list_overhead(this.definitions);
++};
++
++AST_Let.prototype._size = function () {
++    return 4 + list_overhead(this.definitions);
++};
++
++AST_Const.prototype._size = function () {
++    return 6 + list_overhead(this.definitions);
++};
++
++AST_Using.prototype._size = function () {
++    const await_size = this.await ? 6 : 0;
++    return await_size + 6 + list_overhead(this.definitions);
++};
++
++AST_VarDefLike.prototype._size = function () {
++    return this.value ? 1 : 0;
++};
++
++AST_NameMapping.prototype._size = function () {
++    // foreign name isn't mangled
++    return this.name ? 4 : 0;
++};
++
++AST_Import.prototype._size = function () {
++    // import
++    let size = 6;
++
++    if (this.imported_name) size += 1;
++
++    // from
++    if (this.imported_name || this.imported_names) size += 5;
++
++    // braces, and the commas
++    if (this.imported_names) {
++        size += 2 + list_overhead(this.imported_names);
++    }
++
++    return size;
++};
++
++AST_ImportMeta.prototype._size = () => 11;
++
++AST_DynamicImport.prototype._size = function () {
++    // `import.` + phase + `()` + arg overhead
++    if (this.phase) {
++        return 9 + this.phase.length + list_overhead(this.args);
++    } else {
++        return 8 + list_overhead(this.args);
++    }
++};
++
++AST_Export.prototype._size = function () {
++    let size = 7 + (this.is_default ? 8 : 0);
++
++    if (this.exported_value) {
++        size += this.exported_value._size();
++    }
++
++    if (this.exported_names) {
++        // Braces and commas
++        size += 2 + list_overhead(this.exported_names);
++    }
++
++    if (this.module_name) {
++        // "from "
++        size += 5;
++    }
++
++    return size;
++};
++
++AST_Call.prototype._size = function () {
++    if (this.optional) {
++        return 4 + list_overhead(this.args);
++    }
++    return 2 + list_overhead(this.args);
++};
++
++AST_New.prototype._size = function () {
++    return 6 + list_overhead(this.args);
++};
++
++AST_Sequence.prototype._size = function () {
++    return list_overhead(this.expressions);
++};
++
++AST_Dot.prototype._size = function () {
++    if (this.optional) {
++        return this.property.length + 2;
++    }
++    return this.property.length + 1;
++};
++
++AST_DotHash.prototype._size = function () {
++    if (this.optional) {
++        return this.property.length + 3;
++    }
++    return this.property.length + 2;
++};
++
++AST_Sub.prototype._size = function () {
++    return this.optional ? 4 : 2;
++};
++
++AST_Unary.prototype._size = function () {
++    if (this.operator === "typeof") return 7;
++    if (this.operator === "void") return 5;
++    return this.operator.length;
++};
++
++AST_Binary.prototype._size = function (info) {
++    if (this.operator === "in") return 4;
++
++    let size = this.operator.length;
++
++    if (
++        (this.operator === "+" || this.operator === "-")
++        && this.right instanceof AST_Unary && this.right.operator === this.operator
++    ) {
++        // 1+ +a > needs space between the +
++        size += 1;
++    }
++
++    if (this.needs_parens(info)) {
++        size += 2;
++    }
++
++    return size;
++};
++
++AST_Conditional.prototype._size = () => 3;
++
++AST_Array.prototype._size = function () {
++    return 2 + list_overhead(this.elements);
++};
++
++AST_Object.prototype._size = function (info) {
++    let base = 2;
++    if (first_in_statement(info)) {
++        base += 2; // parens
++    }
++    return base + list_overhead(this.properties);
++};
++
++/*#__INLINE__*/
++const key_size = key =>
++    typeof key === "string" ? key.length : 0;
++
++AST_ObjectKeyVal.prototype._size = function () {
++    return key_size(this.key) + 1;
++};
++
++/*#__INLINE__*/
++const static_size = is_static => is_static ? 7 : 0;
++
++AST_ObjectGetter.prototype._size = function () {
++    return 5 + static_size(this.static) + key_size(this.key);
++};
++
++AST_ObjectSetter.prototype._size = function () {
++    return 5 + static_size(this.static) + key_size(this.key);
++};
++
++AST_ConciseMethod.prototype._size = function () {
++    return static_size(this.static) + key_size(this.key);
++};
++
++AST_PrivateMethod.prototype._size = function () {
++    return AST_ConciseMethod.prototype._size.call(this) + 1;
++};
++
++AST_PrivateGetter.prototype._size = function () {
++    return AST_ConciseMethod.prototype._size.call(this) + 4;
++};
++
++AST_PrivateSetter.prototype._size = function () {
++    return AST_ConciseMethod.prototype._size.call(this) + 4;
++};
++
++AST_PrivateIn.prototype._size = function () {
++    return 5; // "#", and " in "
++};
++
++AST_Class.prototype._size = function () {
++    return (
++        (this.name ? 8 : 7)
++        + (this.extends ? 8 : 0)
++    );
++};
++
++AST_ClassStaticBlock.prototype._size = function () {
++    // "static{}" + semicolons
++    return 8 + list_overhead(this.body);
++};
++
++AST_ClassProperty.prototype._size = function () {
++    return (
++        static_size(this.static)
++        + (typeof this.key === "string" ? this.key.length + 2 : 0)
++        + (this.value ? 1 : 0)
++    );
++};
++
++AST_ClassPrivateProperty.prototype._size = function () {
++    return AST_ClassProperty.prototype._size.call(this) + 1;
++};
++
++AST_Symbol.prototype._size = function () {
++    if (!(mangle_options && this.thedef && !this.thedef.unmangleable(mangle_options))) {
++        return this.name.length;
++    } else {
++        return 1;
++    }
++};
++
++// TODO take propmangle into account
++AST_SymbolClassProperty.prototype._size = function () {
++    return this.name.length;
++};
++
++AST_SymbolRef.prototype._size = AST_SymbolDeclaration.prototype._size = function () {
++    if (this.name === "arguments") return 9;
++
++    return AST_Symbol.prototype._size.call(this);
++};
++
++AST_NewTarget.prototype._size = () => 10;
++
++AST_SymbolImportForeign.prototype._size = function () {
++    return this.name.length;
++};
++
++AST_SymbolExportForeign.prototype._size = function () {
++    return this.name.length;
++};
++
++AST_This.prototype._size = () => 4;
++
++AST_Super.prototype._size = () => 5;
++
++AST_String.prototype._size = function () {
++    return this.value.length + 2;
++};
++
++AST_Number.prototype._size = function () {
++    const { value } = this;
++    if (value === 0) return 1;
++    if (value > 0 && Math.floor(value) === value) {
++        return Math.floor(Math.log10(value) + 1);
++    }
++    return value.toString().length;
++};
++
++AST_BigInt.prototype._size = function () {
++    return this.value.length;
++};
++
++AST_RegExp.prototype._size = function () {
++    return this.value.toString().length;
++};
++
++AST_Null.prototype._size = () => 4;
++
++AST_NaN.prototype._size = () => 3;
++
++AST_Undefined.prototype._size = () => 6; // "void 0"
++
++AST_Hole.prototype._size = () => 0;  // comma is taken into account by list_overhead()
++
++AST_Infinity.prototype._size = () => 8;
++
++AST_True.prototype._size = () => 4;
++
++AST_False.prototype._size = () => 5;
++
++AST_Await.prototype._size = () => 6;
++
++AST_Yield.prototype._size = () => 6;
+diff --git a/lib/opal/dependencies/node_modules/terser/lib/sourcemap.js b/lib/opal/dependencies/node_modules/terser/lib/sourcemap.js
+new file mode 100644
+index 000000000..101c748a3
+--- /dev/null
++++ b/lib/opal/dependencies/node_modules/terser/lib/sourcemap.js
+@@ -0,0 +1,148 @@
++/***********************************************************************
++
++  A JavaScript tokenizer / parser / beautifier / compressor.
++  https://github.com/mishoo/UglifyJS2
++
++  -------------------------------- (C) ---------------------------------
++
++                           Author: Mihai Bazon
++                         <mihai.bazon@gmail.com>
++                       http://mihai.bazon.net/blog
++
++  Distributed under the BSD license:
++
++    Copyright 2012 (c) Mihai Bazon <mihai.bazon@gmail.com>
++
++    Redistribution and use in source and binary forms, with or without
++    modification, are permitted provided that the following conditions
++    are met:
++
++        * Redistributions of source code must retain the above
++          copyright notice, this list of conditions and the following
++          disclaimer.
++
++        * Redistributions in binary form must reproduce the above
++          copyright notice, this list of conditions and the following
++          disclaimer in the documentation and/or other materials
++          provided with the distribution.
++
++    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER “AS IS” AND ANY
++    EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++    PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE
++    LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY,
++    OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++    PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++    PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
++    TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
++    THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++    SUCH DAMAGE.
++
++ ***********************************************************************/
++
++"use strict";
++
++import {SourceMapConsumer, SourceMapGenerator} from "@jridgewell/source-map";
++import {defaults, HOP} from "./utils/index.js";
++
++// a small wrapper around source-map and @jridgewell/source-map
++function* SourceMap(options) {
++    options = defaults(options, {
++        file : null,
++        root : null,
++        orig : null,
++        files: {},
++    });
++
++    var orig_map;
++    var generator = new SourceMapGenerator({
++        file       : options.file,
++        sourceRoot : options.root
++    });
++
++    let sourcesContent = {__proto__: null};
++    let files = options.files;
++    for (var name in files) if (HOP(files, name)) {
++        sourcesContent[name] = files[name];
++    }
++    if (options.orig) {
++        // We support both @jridgewell/source-map (which has a sync
++        // SourceMapConsumer) and source-map (which has an async
++        // SourceMapConsumer).
++        orig_map = yield new SourceMapConsumer(options.orig);
++        if (orig_map.sourcesContent) {
++            orig_map.sources.forEach(function(source, i) {
++                var content = orig_map.sourcesContent[i];
++                if (content) {
++                    sourcesContent[source] = content;
++                }
++            });
++        }
++    }
++
++    function add(source, gen_line, gen_col, orig_line, orig_col, name) {
++        let generatedPos = { line: gen_line, column: gen_col };
++
++        if (orig_map) {
++            var info = orig_map.originalPositionFor({
++                line: orig_line,
++                column: orig_col
++            });
++            if (info.source === null) {
++                generator.addMapping({
++                    generated: generatedPos,
++                    original: null,
++                    source: null,
++                    name: null
++                });
++                return;
++            }
++            source = info.source;
++            orig_line = info.line;
++            orig_col = info.column;
++            name = info.name || name;
++        }
++        generator.addMapping({
++            generated : generatedPos,
++            original  : { line: orig_line, column: orig_col },
++            source    : source,
++            name      : name
++        });
++        generator.setSourceContent(source, sourcesContent[source]);
++    }
++
++    function clean(map) {
++        const allNull = map.sourcesContent && map.sourcesContent.every(c => c == null);
++        if (allNull) delete map.sourcesContent;
++        if (map.file === undefined) delete map.file;
++        if (map.sourceRoot === undefined) delete map.sourceRoot;
++        return map;
++    }
++
++    function getDecoded() {
++        if (!generator.toDecodedMap) return null;
++        return clean(generator.toDecodedMap());
++    }
++
++    function getEncoded() {
++        return clean(generator.toJSON());
++    }
++
++    function destroy() {
++        // @jridgewell/source-map's SourceMapConsumer does not need to be
++        // manually freed.
++        if (orig_map && orig_map.destroy) orig_map.destroy();
++    }
++
++    return {
++        add,
++        getDecoded,
++        getEncoded,
++        destroy,
++    };
++}
++
++export {
++    SourceMap,
++};
+diff --git a/lib/opal/dependencies/node_modules/terser/lib/transform.js b/lib/opal/dependencies/node_modules/terser/lib/transform.js
+new file mode 100644
+index 000000000..3f013a01b
+--- /dev/null
++++ b/lib/opal/dependencies/node_modules/terser/lib/transform.js
+@@ -0,0 +1,328 @@
++/***********************************************************************
++
++  A JavaScript tokenizer / parser / beautifier / compressor.
++  https://github.com/mishoo/UglifyJS2
++
++  -------------------------------- (C) ---------------------------------
++
++                           Author: Mihai Bazon
++                         <mihai.bazon@gmail.com>
++                       http://mihai.bazon.net/blog
++
++  Distributed under the BSD license:
++
++    Copyright 2012 (c) Mihai Bazon <mihai.bazon@gmail.com>
++
++    Redistribution and use in source and binary forms, with or without
++    modification, are permitted provided that the following conditions
++    are met:
++
++        * Redistributions of source code must retain the above
++          copyright notice, this list of conditions and the following
++          disclaimer.
++
++        * Redistributions in binary form must reproduce the above
++          copyright notice, this list of conditions and the following
++          disclaimer in the documentation and/or other materials
++          provided with the distribution.
++
++    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER “AS IS” AND ANY
++    EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++    PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE
++    LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY,
++    OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++    PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++    PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
++    TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
++    THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++    SUCH DAMAGE.
++
++ ***********************************************************************/
++
++"use strict";
++
++import {
++    AST_Array,
++    AST_Await,
++    AST_Binary,
++    AST_PrivateIn,
++    AST_Block,
++    AST_Call,
++    AST_Case,
++    AST_Catch,
++    AST_Chain,
++    AST_Class,
++    AST_ClassStaticBlock,
++    AST_Conditional,
++    AST_DefinitionsLike,
++    AST_Destructuring,
++    AST_Do,
++    AST_DynamicImport,
++    AST_Exit,
++    AST_Expansion,
++    AST_Export,
++    AST_For,
++    AST_ForIn,
++    AST_If,
++    AST_Import,
++    AST_LabeledStatement,
++    AST_Lambda,
++    AST_LoopControl,
++    AST_NameMapping,
++    AST_Node,
++    AST_Number,
++    AST_Object,
++    AST_ObjectProperty,
++    AST_PrefixedTemplateString,
++    AST_PropAccess,
++    AST_Sequence,
++    AST_SimpleStatement,
++    AST_Sub,
++    AST_Switch,
++    AST_TemplateString,
++    AST_Try,
++    AST_Unary,
++    AST_VarDefLike,
++    AST_While,
++    AST_With,
++    AST_Yield,
++} from "./ast.js";
++import {
++    MAP as do_list,
++    noop,
++} from "./utils/index.js";
++
++function def_transform(node, descend) {
++    node.DEFMETHOD("transform", function(tw, in_list) {
++        let transformed = undefined;
++        tw.push(this);
++        if (tw.before) transformed = tw.before(this, descend, in_list);
++        if (transformed === undefined) {
++            transformed = this;
++            descend(transformed, tw);
++            if (tw.after) {
++                const after_ret = tw.after(transformed, in_list);
++                if (after_ret !== undefined) transformed = after_ret;
++            }
++        }
++        tw.pop();
++        return transformed;
++    });
++}
++
++def_transform(AST_Node, noop);
++
++def_transform(AST_LabeledStatement, function(self, tw) {
++    self.label = self.label.transform(tw);
++    self.body = self.body.transform(tw);
++});
++
++def_transform(AST_SimpleStatement, function(self, tw) {
++    self.body = self.body.transform(tw);
++});
++
++def_transform(AST_Block, function(self, tw) {
++    self.body = do_list(self.body, tw);
++});
++
++def_transform(AST_Do, function(self, tw) {
++    self.body = self.body.transform(tw);
++    self.condition = self.condition.transform(tw);
++});
++
++def_transform(AST_While, function(self, tw) {
++    self.condition = self.condition.transform(tw);
++    self.body = self.body.transform(tw);
++});
++
++def_transform(AST_For, function(self, tw) {
++    if (self.init) self.init = self.init.transform(tw);
++    if (self.condition) self.condition = self.condition.transform(tw);
++    if (self.step) self.step = self.step.transform(tw);
++    self.body = self.body.transform(tw);
++});
++
++def_transform(AST_ForIn, function(self, tw) {
++    self.init = self.init.transform(tw);
++    self.object = self.object.transform(tw);
++    self.body = self.body.transform(tw);
++});
++
++def_transform(AST_With, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++    self.body = self.body.transform(tw);
++});
++
++def_transform(AST_Exit, function(self, tw) {
++    if (self.value) self.value = self.value.transform(tw);
++});
++
++def_transform(AST_LoopControl, function(self, tw) {
++    if (self.label) self.label = self.label.transform(tw);
++});
++
++def_transform(AST_If, function(self, tw) {
++    self.condition = self.condition.transform(tw);
++    self.body = self.body.transform(tw);
++    if (self.alternative) self.alternative = self.alternative.transform(tw);
++});
++
++def_transform(AST_Switch, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++    self.body = do_list(self.body, tw);
++});
++
++def_transform(AST_Case, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++    self.body = do_list(self.body, tw);
++});
++
++def_transform(AST_Try, function(self, tw) {
++    self.body = self.body.transform(tw);
++    if (self.bcatch) self.bcatch = self.bcatch.transform(tw);
++    if (self.bfinally) self.bfinally = self.bfinally.transform(tw);
++});
++
++def_transform(AST_Catch, function(self, tw) {
++    if (self.argname) self.argname = self.argname.transform(tw);
++    self.body = do_list(self.body, tw);
++});
++
++def_transform(AST_DefinitionsLike, function(self, tw) {
++    self.definitions = do_list(self.definitions, tw);
++});
++
++def_transform(AST_VarDefLike, function(self, tw) {
++    self.name = self.name.transform(tw);
++    if (self.value) self.value = self.value.transform(tw);
++});
++
++def_transform(AST_Destructuring, function(self, tw) {
++    self.names = do_list(self.names, tw);
++});
++
++def_transform(AST_Lambda, function(self, tw) {
++    if (self.name) self.name = self.name.transform(tw);
++    self.argnames = do_list(self.argnames, tw, /* allow_splicing */ false);
++    if (self.body instanceof AST_Node) {
++        self.body = self.body.transform(tw);
++    } else {
++        self.body = do_list(self.body, tw);
++    }
++});
++
++def_transform(AST_Call, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++    self.args = do_list(self.args, tw, /* allow_splicing */ false);
++});
++
++def_transform(AST_Sequence, function(self, tw) {
++    const result = do_list(self.expressions, tw);
++    self.expressions = result.length
++        ? result
++        : [new AST_Number({ value: 0 })];
++});
++
++def_transform(AST_PropAccess, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++});
++
++def_transform(AST_Sub, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++    self.property = self.property.transform(tw);
++});
++
++def_transform(AST_Chain, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++});
++
++def_transform(AST_Yield, function(self, tw) {
++    if (self.expression) self.expression = self.expression.transform(tw);
++});
++
++def_transform(AST_Await, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++});
++
++def_transform(AST_Unary, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++});
++
++def_transform(AST_Binary, function(self, tw) {
++    self.left = self.left.transform(tw);
++    self.right = self.right.transform(tw);
++});
++
++def_transform(AST_PrivateIn, function(self, tw) {
++    self.key = self.key.transform(tw);
++    self.value = self.value.transform(tw);
++});
++
++def_transform(AST_Conditional, function(self, tw) {
++    self.condition = self.condition.transform(tw);
++    self.consequent = self.consequent.transform(tw);
++    self.alternative = self.alternative.transform(tw);
++});
++
++def_transform(AST_Array, function(self, tw) {
++    self.elements = do_list(self.elements, tw);
++});
++
++def_transform(AST_Object, function(self, tw) {
++    self.properties = do_list(self.properties, tw);
++});
++
++def_transform(AST_ObjectProperty, function(self, tw) {
++    if (self.key instanceof AST_Node) {
++        self.key = self.key.transform(tw);
++    }
++    if (self.value) self.value = self.value.transform(tw);
++});
++
++def_transform(AST_Class, function(self, tw) {
++    if (self.name) self.name = self.name.transform(tw);
++    if (self.extends) self.extends = self.extends.transform(tw);
++    self.properties = do_list(self.properties, tw);
++});
++
++def_transform(AST_ClassStaticBlock, function(self, tw) {
++    self.body = do_list(self.body, tw);
++});
++
++def_transform(AST_Expansion, function(self, tw) {
++    self.expression = self.expression.transform(tw);
++});
++
++def_transform(AST_NameMapping, function(self, tw) {
++    self.foreign_name = self.foreign_name.transform(tw);
++    self.name = self.name.transform(tw);
++});
++
++def_transform(AST_Import, function(self, tw) {
++    if (self.imported_name) self.imported_name = self.imported_name.transform(tw);
++    if (self.imported_names) do_list(self.imported_names, tw);
++    self.module_name = self.module_name.transform(tw);
++});
++
++def_transform(AST_DynamicImport, function(self, tw) {
++    self.args = do_list(self.args, tw);
++});
++
++def_transform(AST_Export, function(self, tw) {
++    if (self.exported_definition) self.exported_definition = self.exported_definition.transform(tw);
++    if (self.exported_value) self.exported_value = self.exported_value.transform(tw);
++    if (self.exported_names) do_list(self.exported_names, tw);
++    if (self.module_name) self.module_name = self.module_name.transform(tw);
++});
++
++def_transform(AST_TemplateString, function(self, tw) {
++    self.segments = do_list(self.segments, tw);
++});
++
++def_transform(AST_PrefixedTemplateString, function(self, tw) {
++    self.prefix = self.prefix.transform(tw);
++    self.template_string = self.template_string.transform(tw);
++});
++
+diff --git a/lib/opal/dependencies/node_modules/terser/lib/unicode.js b/lib/opal/dependencies/node_modules/terser/lib/unicode.js
+new file mode 100644
+index 000000000..20a2a1724
+--- /dev/null
++++ b/lib/opal/dependencies/node_modules/terser/lib/unicode.js
+@@ -0,0 +1,125 @@
++
++// surrogate safe regexps adapted from https://github.com/mathiasbynens/unicode-8.0.0/tree/89b412d8a71ecca9ed593d9e9fa073ab64acfebe/Binary_Property
++/** Used for checking if a string is an identifier during output.
++ * We don't use \p{ID_Start} and \p{ID_Continue} because that's a moving target
++ * and Terser's output should run on old browsers.
++ */
++var UNICODE_NARROW = {
++    ID_Start: /[$A-Z_a-z\xAA\xB5\xBA\xC0-\xD6\xD8-\xF6\xF8-\u02C1\u02C6-\u02D1\u02E0-\u02E4\u02EC\u02EE\u0370-\u0374\u0376\u0377\u037A-\u037D\u037F\u0386\u0388-\u038A\u038C\u038E-\u03A1\u03A3-\u03F5\u03F7-\u0481\u048A-\u052F\u0531-\u0556\u0559\u0561-\u0587\u05D0-\u05EA\u05F0-\u05F2\u0620-\u064A\u066E\u066F\u0671-\u06D3\u06D5\u06E5\u06E6\u06EE\u06EF\u06FA-\u06FC\u06FF\u0710\u0712-\u072F\u074D-\u07A5\u07B1\u07CA-\u07EA\u07F4\u07F5\u07FA\u0800-\u0815\u081A\u0824\u0828\u0840-\u0858\u08A0-\u08B4\u0904-\u0939\u093D\u0950\u0958-\u0961\u0971-\u0980\u0985-\u098C\u098F\u0990\u0993-\u09A8\u09AA-\u09B0\u09B2\u09B6-\u09B9\u09BD\u09CE\u09DC\u09DD\u09DF-\u09E1\u09F0\u09F1\u0A05-\u0A0A\u0A0F\u0A10\u0A13-\u0A28\u0A2A-\u0A30\u0A32\u0A33\u0A35\u0A36\u0A38\u0A39\u0A59-\u0A5C\u0A5E\u0A72-\u0A74\u0A85-\u0A8D\u0A8F-\u0A91\u0A93-\u0AA8\u0AAA-\u0AB0\u0AB2\u0AB3\u0AB5-\u0AB9\u0ABD\u0AD0\u0AE0\u0AE1\u0AF9\u0B05-\u0B0C\u0B0F\u0B10\u0B13-\u0B28\u0B2A-\u0B30\u0B32\u0B33\u0B35-\u0B39\u0B3D\u0B5C\u0B5D\u0B5F-\u0B61\u0B71\u0B83\u0B85-\u0B8A\u0B8E-\u0B90\u0B92-\u0B95\u0B99\u0B9A\u0B9C\u0B9E\u0B9F\u0BA3\u0BA4\u0BA8-\u0BAA\u0BAE-\u0BB9\u0BD0\u0C05-\u0C0C\u0C0E-\u0C10\u0C12-\u0C28\u0C2A-\u0C39\u0C3D\u0C58-\u0C5A\u0C60\u0C61\u0C85-\u0C8C\u0C8E-\u0C90\u0C92-\u0CA8\u0CAA-\u0CB3\u0CB5-\u0CB9\u0CBD\u0CDE\u0CE0\u0CE1\u0CF1\u0CF2\u0D05-\u0D0C\u0D0E-\u0D10\u0D12-\u0D3A\u0D3D\u0D4E\u0D5F-\u0D61\u0D7A-\u0D7F\u0D85-\u0D96\u0D9A-\u0DB1\u0DB3-\u0DBB\u0DBD\u0DC0-\u0DC6\u0E01-\u0E30\u0E32\u0E33\u0E40-\u0E46\u0E81\u0E82\u0E84\u0E87\u0E88\u0E8A\u0E8D\u0E94-\u0E97\u0E99-\u0E9F\u0EA1-\u0EA3\u0EA5\u0EA7\u0EAA\u0EAB\u0EAD-\u0EB0\u0EB2\u0EB3\u0EBD\u0EC0-\u0EC4\u0EC6\u0EDC-\u0EDF\u0F00\u0F40-\u0F47\u0F49-\u0F6C\u0F88-\u0F8C\u1000-\u102A\u103F\u1050-\u1055\u105A-\u105D\u1061\u1065\u1066\u106E-\u1070\u1075-\u1081\u108E\u10A0-\u10C5\u10C7\u10CD\u10D0-\u10FA\u10FC-\u1248\u124A-\u124D\u1250-\u1256\u1258\u125A-\u125D\u1260-\u1288\u128A-\u128D\u1290-\u12B0\u12B2-\u12B5\u12B8-\u12BE\u12C0\u12C2-\u12C5\u12C8-\u12D6\u12D8-\u1310\u1312-\u1315\u1318-\u135A\u1380-\u138F\u13A0-\u13F5\u13F8-\u13FD\u1401-\u166C\u166F-\u167F\u1681-\u169A\u16A0-\u16EA\u16EE-\u16F8\u1700-\u170C\u170E-\u1711\u1720-\u1731\u1740-\u1751\u1760-\u176C\u176E-\u1770\u1780-\u17B3\u17D7\u17DC\u1820-\u1877\u1880-\u18A8\u18AA\u18B0-\u18F5\u1900-\u191E\u1950-\u196D\u1970-\u1974\u1980-\u19AB\u19B0-\u19C9\u1A00-\u1A16\u1A20-\u1A54\u1AA7\u1B05-\u1B33\u1B45-\u1B4B\u1B83-\u1BA0\u1BAE\u1BAF\u1BBA-\u1BE5\u1C00-\u1C23\u1C4D-\u1C4F\u1C5A-\u1C7D\u1CE9-\u1CEC\u1CEE-\u1CF1\u1CF5\u1CF6\u1D00-\u1DBF\u1E00-\u1F15\u1F18-\u1F1D\u1F20-\u1F45\u1F48-\u1F4D\u1F50-\u1F57\u1F59\u1F5B\u1F5D\u1F5F-\u1F7D\u1F80-\u1FB4\u1FB6-\u1FBC\u1FBE\u1FC2-\u1FC4\u1FC6-\u1FCC\u1FD0-\u1FD3\u1FD6-\u1FDB\u1FE0-\u1FEC\u1FF2-\u1FF4\u1FF6-\u1FFC\u2071\u207F\u2090-\u209C\u2102\u2107\u210A-\u2113\u2115\u2118-\u211D\u2124\u2126\u2128\u212A-\u2139\u213C-\u213F\u2145-\u2149\u214E\u2160-\u2188\u2C00-\u2C2E\u2C30-\u2C5E\u2C60-\u2CE4\u2CEB-\u2CEE\u2CF2\u2CF3\u2D00-\u2D25\u2D27\u2D2D\u2D30-\u2D67\u2D6F\u2D80-\u2D96\u2DA0-\u2DA6\u2DA8-\u2DAE\u2DB0-\u2DB6\u2DB8-\u2DBE\u2DC0-\u2DC6\u2DC8-\u2DCE\u2DD0-\u2DD6\u2DD8-\u2DDE\u3005-\u3007\u3021-\u3029\u3031-\u3035\u3038-\u303C\u3041-\u3096\u309B-\u309F\u30A1-\u30FA\u30FC-\u30FF\u3105-\u312D\u3131-\u318E\u31A0-\u31BA\u31F0-\u31FF\u3400-\u4DB5\u4E00-\u9FD5\uA000-\uA48C\uA4D0-\uA4FD\uA500-\uA60C\uA610-\uA61F\uA62A\uA62B\uA640-\uA66E\uA67F-\uA69D\uA6A0-\uA6EF\uA717-\uA71F\uA722-\uA788\uA78B-\uA7AD\uA7B0-\uA7B7\uA7F7-\uA801\uA803-\uA805\uA807-\uA80A\uA80C-\uA822\uA840-\uA873\uA882-\uA8B3\uA8F2-\uA8F7\uA8FB\uA8FD\uA90A-\uA925\uA930-\uA946\uA960-\uA97C\uA984-\uA9B2\uA9CF\uA9E0-\uA9E4\uA9E6-\uA9EF\uA9FA-\uA9FE\uAA00-\uAA28\uAA40-\uAA42\uAA44-\uAA4B\uAA60-\uAA76\uAA7A\uAA7E-\uAAAF\uAAB1\uAAB5\uAAB6\uAAB9-\uAABD\uAAC0\uAAC2\uAADB-\uAADD\uAAE0-\uAAEA\uAAF2-\uAAF4\uAB01-\uAB06\uAB09-\uAB0E\uAB11-\uAB16\uAB20-\uAB26\uAB28-\uAB2E\uAB30-\uAB5A\uAB5C-\uAB65\uAB70-\uABE2\uAC00-\uD7A3\uD7B0-\uD7C6\uD7CB-\uD7FB\uF900-\uFA6D\uFA70-\uFAD9\uFB00-\uFB06\uFB13-\uFB17\uFB1D\uFB1F-\uFB28\uFB2A-\uFB36\uFB38-\uFB3C\uFB3E\uFB40\uFB41\uFB43\uFB44\uFB46-\uFBB1\uFBD3-\uFD3D\uFD50-\uFD8F\uFD92-\uFDC7\uFDF0-\uFDFB\uFE70-\uFE74\uFE76-\uFEFC\uFF21-\uFF3A\uFF41-\uFF5A\uFF66-\uFFBE\uFFC2-\uFFC7\uFFCA-\uFFCF\uFFD2-\uFFD7\uFFDA-\uFFDC]|\uD800[\uDC00-\uDC0B\uDC0D-\uDC26\uDC28-\uDC3A\uDC3C\uDC3D\uDC3F-\uDC4D\uDC50-\uDC5D\uDC80-\uDCFA\uDD40-\uDD74\uDE80-\uDE9C\uDEA0-\uDED0\uDF00-\uDF1F\uDF30-\uDF4A\uDF50-\uDF75\uDF80-\uDF9D\uDFA0-\uDFC3\uDFC8-\uDFCF\uDFD1-\uDFD5]|\uD801[\uDC00-\uDC9D\uDD00-\uDD27\uDD30-\uDD63\uDE00-\uDF36\uDF40-\uDF55\uDF60-\uDF67]|\uD802[\uDC00-\uDC05\uDC08\uDC0A-\uDC35\uDC37\uDC38\uDC3C\uDC3F-\uDC55\uDC60-\uDC76\uDC80-\uDC9E\uDCE0-\uDCF2\uDCF4\uDCF5\uDD00-\uDD15\uDD20-\uDD39\uDD80-\uDDB7\uDDBE\uDDBF\uDE00\uDE10-\uDE13\uDE15-\uDE17\uDE19-\uDE33\uDE60-\uDE7C\uDE80-\uDE9C\uDEC0-\uDEC7\uDEC9-\uDEE4\uDF00-\uDF35\uDF40-\uDF55\uDF60-\uDF72\uDF80-\uDF91]|\uD803[\uDC00-\uDC48\uDC80-\uDCB2\uDCC0-\uDCF2]|\uD804[\uDC03-\uDC37\uDC83-\uDCAF\uDCD0-\uDCE8\uDD03-\uDD26\uDD50-\uDD72\uDD76\uDD83-\uDDB2\uDDC1-\uDDC4\uDDDA\uDDDC\uDE00-\uDE11\uDE13-\uDE2B\uDE80-\uDE86\uDE88\uDE8A-\uDE8D\uDE8F-\uDE9D\uDE9F-\uDEA8\uDEB0-\uDEDE\uDF05-\uDF0C\uDF0F\uDF10\uDF13-\uDF28\uDF2A-\uDF30\uDF32\uDF33\uDF35-\uDF39\uDF3D\uDF50\uDF5D-\uDF61]|\uD805[\uDC80-\uDCAF\uDCC4\uDCC5\uDCC7\uDD80-\uDDAE\uDDD8-\uDDDB\uDE00-\uDE2F\uDE44\uDE80-\uDEAA\uDF00-\uDF19]|\uD806[\uDCA0-\uDCDF\uDCFF\uDEC0-\uDEF8]|\uD808[\uDC00-\uDF99]|\uD809[\uDC00-\uDC6E\uDC80-\uDD43]|[\uD80C\uD840-\uD868\uD86A-\uD86C\uD86F-\uD872][\uDC00-\uDFFF]|\uD80D[\uDC00-\uDC2E]|\uD811[\uDC00-\uDE46]|\uD81A[\uDC00-\uDE38\uDE40-\uDE5E\uDED0-\uDEED\uDF00-\uDF2F\uDF40-\uDF43\uDF63-\uDF77\uDF7D-\uDF8F]|\uD81B[\uDF00-\uDF44\uDF50\uDF93-\uDF9F]|\uD82C[\uDC00\uDC01]|\uD82F[\uDC00-\uDC6A\uDC70-\uDC7C\uDC80-\uDC88\uDC90-\uDC99]|\uD835[\uDC00-\uDC54\uDC56-\uDC9C\uDC9E\uDC9F\uDCA2\uDCA5\uDCA6\uDCA9-\uDCAC\uDCAE-\uDCB9\uDCBB\uDCBD-\uDCC3\uDCC5-\uDD05\uDD07-\uDD0A\uDD0D-\uDD14\uDD16-\uDD1C\uDD1E-\uDD39\uDD3B-\uDD3E\uDD40-\uDD44\uDD46\uDD4A-\uDD50\uDD52-\uDEA5\uDEA8-\uDEC0\uDEC2-\uDEDA\uDEDC-\uDEFA\uDEFC-\uDF14\uDF16-\uDF34\uDF36-\uDF4E\uDF50-\uDF6E\uDF70-\uDF88\uDF8A-\uDFA8\uDFAA-\uDFC2\uDFC4-\uDFCB]|\uD83A[\uDC00-\uDCC4]|\uD83B[\uDE00-\uDE03\uDE05-\uDE1F\uDE21\uDE22\uDE24\uDE27\uDE29-\uDE32\uDE34-\uDE37\uDE39\uDE3B\uDE42\uDE47\uDE49\uDE4B\uDE4D-\uDE4F\uDE51\uDE52\uDE54\uDE57\uDE59\uDE5B\uDE5D\uDE5F\uDE61\uDE62\uDE64\uDE67-\uDE6A\uDE6C-\uDE72\uDE74-\uDE77\uDE79-\uDE7C\uDE7E\uDE80-\uDE89\uDE8B-\uDE9B\uDEA1-\uDEA3\uDEA5-\uDEA9\uDEAB-\uDEBB]|\uD869[\uDC00-\uDED6\uDF00-\uDFFF]|\uD86D[\uDC00-\uDF34\uDF40-\uDFFF]|\uD86E[\uDC00-\uDC1D\uDC20-\uDFFF]|\uD873[\uDC00-\uDEA1]|\uD87E[\uDC00-\uDE1D]/,
++    ID_Continue: /(?:[$0-9A-Z_a-z\xAA\xB5\xB7\xBA\xC0-\xD6\xD8-\xF6\xF8-\u02C1\u02C6-\u02D1\u02E0-\u02E4\u02EC\u02EE\u0300-\u0374\u0376\u0377\u037A-\u037D\u037F\u0386-\u038A\u038C\u038E-\u03A1\u03A3-\u03F5\u03F7-\u0481\u0483-\u0487\u048A-\u052F\u0531-\u0556\u0559\u0561-\u0587\u0591-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7\u05D0-\u05EA\u05F0-\u05F2\u0610-\u061A\u0620-\u0669\u066E-\u06D3\u06D5-\u06DC\u06DF-\u06E8\u06EA-\u06FC\u06FF\u0710-\u074A\u074D-\u07B1\u07C0-\u07F5\u07FA\u0800-\u082D\u0840-\u085B\u08A0-\u08B4\u08E3-\u0963\u0966-\u096F\u0971-\u0983\u0985-\u098C\u098F\u0990\u0993-\u09A8\u09AA-\u09B0\u09B2\u09B6-\u09B9\u09BC-\u09C4\u09C7\u09C8\u09CB-\u09CE\u09D7\u09DC\u09DD\u09DF-\u09E3\u09E6-\u09F1\u0A01-\u0A03\u0A05-\u0A0A\u0A0F\u0A10\u0A13-\u0A28\u0A2A-\u0A30\u0A32\u0A33\u0A35\u0A36\u0A38\u0A39\u0A3C\u0A3E-\u0A42\u0A47\u0A48\u0A4B-\u0A4D\u0A51\u0A59-\u0A5C\u0A5E\u0A66-\u0A75\u0A81-\u0A83\u0A85-\u0A8D\u0A8F-\u0A91\u0A93-\u0AA8\u0AAA-\u0AB0\u0AB2\u0AB3\u0AB5-\u0AB9\u0ABC-\u0AC5\u0AC7-\u0AC9\u0ACB-\u0ACD\u0AD0\u0AE0-\u0AE3\u0AE6-\u0AEF\u0AF9\u0B01-\u0B03\u0B05-\u0B0C\u0B0F\u0B10\u0B13-\u0B28\u0B2A-\u0B30\u0B32\u0B33\u0B35-\u0B39\u0B3C-\u0B44\u0B47\u0B48\u0B4B-\u0B4D\u0B56\u0B57\u0B5C\u0B5D\u0B5F-\u0B63\u0B66-\u0B6F\u0B71\u0B82\u0B83\u0B85-\u0B8A\u0B8E-\u0B90\u0B92-\u0B95\u0B99\u0B9A\u0B9C\u0B9E\u0B9F\u0BA3\u0BA4\u0BA8-\u0BAA\u0BAE-\u0BB9\u0BBE-\u0BC2\u0BC6-\u0BC8\u0BCA-\u0BCD\u0BD0\u0BD7\u0BE6-\u0BEF\u0C00-\u0C03\u0C05-\u0C0C\u0C0E-\u0C10\u0C12-\u0C28\u0C2A-\u0C39\u0C3D-\u0C44\u0C46-\u0C48\u0C4A-\u0C4D\u0C55\u0C56\u0C58-\u0C5A\u0C60-\u0C63\u0C66-\u0C6F\u0C81-\u0C83\u0C85-\u0C8C\u0C8E-\u0C90\u0C92-\u0CA8\u0CAA-\u0CB3\u0CB5-\u0CB9\u0CBC-\u0CC4\u0CC6-\u0CC8\u0CCA-\u0CCD\u0CD5\u0CD6\u0CDE\u0CE0-\u0CE3\u0CE6-\u0CEF\u0CF1\u0CF2\u0D01-\u0D03\u0D05-\u0D0C\u0D0E-\u0D10\u0D12-\u0D3A\u0D3D-\u0D44\u0D46-\u0D48\u0D4A-\u0D4E\u0D57\u0D5F-\u0D63\u0D66-\u0D6F\u0D7A-\u0D7F\u0D82\u0D83\u0D85-\u0D96\u0D9A-\u0DB1\u0DB3-\u0DBB\u0DBD\u0DC0-\u0DC6\u0DCA\u0DCF-\u0DD4\u0DD6\u0DD8-\u0DDF\u0DE6-\u0DEF\u0DF2\u0DF3\u0E01-\u0E3A\u0E40-\u0E4E\u0E50-\u0E59\u0E81\u0E82\u0E84\u0E87\u0E88\u0E8A\u0E8D\u0E94-\u0E97\u0E99-\u0E9F\u0EA1-\u0EA3\u0EA5\u0EA7\u0EAA\u0EAB\u0EAD-\u0EB9\u0EBB-\u0EBD\u0EC0-\u0EC4\u0EC6\u0EC8-\u0ECD\u0ED0-\u0ED9\u0EDC-\u0EDF\u0F00\u0F18\u0F19\u0F20-\u0F29\u0F35\u0F37\u0F39\u0F3E-\u0F47\u0F49-\u0F6C\u0F71-\u0F84\u0F86-\u0F97\u0F99-\u0FBC\u0FC6\u1000-\u1049\u1050-\u109D\u10A0-\u10C5\u10C7\u10CD\u10D0-\u10FA\u10FC-\u1248\u124A-\u124D\u1250-\u1256\u1258\u125A-\u125D\u1260-\u1288\u128A-\u128D\u1290-\u12B0\u12B2-\u12B5\u12B8-\u12BE\u12C0\u12C2-\u12C5\u12C8-\u12D6\u12D8-\u1310\u1312-\u1315\u1318-\u135A\u135D-\u135F\u1369-\u1371\u1380-\u138F\u13A0-\u13F5\u13F8-\u13FD\u1401-\u166C\u166F-\u167F\u1681-\u169A\u16A0-\u16EA\u16EE-\u16F8\u1700-\u170C\u170E-\u1714\u1720-\u1734\u1740-\u1753\u1760-\u176C\u176E-\u1770\u1772\u1773\u1780-\u17D3\u17D7\u17DC\u17DD\u17E0-\u17E9\u180B-\u180D\u1810-\u1819\u1820-\u1877\u1880-\u18AA\u18B0-\u18F5\u1900-\u191E\u1920-\u192B\u1930-\u193B\u1946-\u196D\u1970-\u1974\u1980-\u19AB\u19B0-\u19C9\u19D0-\u19DA\u1A00-\u1A1B\u1A20-\u1A5E\u1A60-\u1A7C\u1A7F-\u1A89\u1A90-\u1A99\u1AA7\u1AB0-\u1ABD\u1B00-\u1B4B\u1B50-\u1B59\u1B6B-\u1B73\u1B80-\u1BF3\u1C00-\u1C37\u1C40-\u1C49\u1C4D-\u1C7D\u1CD0-\u1CD2\u1CD4-\u1CF6\u1CF8\u1CF9\u1D00-\u1DF5\u1DFC-\u1F15\u1F18-\u1F1D\u1F20-\u1F45\u1F48-\u1F4D\u1F50-\u1F57\u1F59\u1F5B\u1F5D\u1F5F-\u1F7D\u1F80-\u1FB4\u1FB6-\u1FBC\u1FBE\u1FC2-\u1FC4\u1FC6-\u1FCC\u1FD0-\u1FD3\u1FD6-\u1FDB\u1FE0-\u1FEC\u1FF2-\u1FF4\u1FF6-\u1FFC\u200C\u200D\u203F\u2040\u2054\u2071\u207F\u2090-\u209C\u20D0-\u20DC\u20E1\u20E5-\u20F0\u2102\u2107\u210A-\u2113\u2115\u2118-\u211D\u2124\u2126\u2128\u212A-\u2139\u213C-\u213F\u2145-\u2149\u214E\u2160-\u2188\u2C00-\u2C2E\u2C30-\u2C5E\u2C60-\u2CE4\u2CEB-\u2CF3\u2D00-\u2D25\u2D27\u2D2D\u2D30-\u2D67\u2D6F\u2D7F-\u2D96\u2DA0-\u2DA6\u2DA8-\u2DAE\u2DB0-\u2DB6\u2DB8-\u2DBE\u2DC0-\u2DC6\u2DC8-\u2DCE\u2DD0-\u2DD6\u2DD8-\u2DDE\u2DE0-\u2DFF\u3005-\u3007\u3021-\u302F\u3031-\u3035\u3038-\u303C\u3041-\u3096\u3099-\u309F\u30A1-\u30FA\u30FC-\u30FF\u3105-\u312D\u3131-\u318E\u31A0-\u31BA\u31F0-\u31FF\u3400-\u4DB5\u4E00-\u9FD5\uA000-\uA48C\uA4D0-\uA4FD\uA500-\uA60C\uA610-\uA62B\uA640-\uA66F\uA674-\uA67D\uA67F-\uA6F1\uA717-\uA71F\uA722-\uA788\uA78B-\uA7AD\uA7B0-\uA7B7\uA7F7-\uA827\uA840-\uA873\uA880-\uA8C4\uA8D0-\uA8D9\uA8E0-\uA8F7\uA8FB\uA8FD\uA900-\uA92D\uA930-\uA953\uA960-\uA97C\uA980-\uA9C0\uA9CF-\uA9D9\uA9E0-\uA9FE\uAA00-\uAA36\uAA40-\uAA4D\uAA50-\uAA59\uAA60-\uAA76\uAA7A-\uAAC2\uAADB-\uAADD\uAAE0-\uAAEF\uAAF2-\uAAF6\uAB01-\uAB06\uAB09-\uAB0E\uAB11-\uAB16\uAB20-\uAB26\uAB28-\uAB2E\uAB30-\uAB5A\uAB5C-\uAB65\uAB70-\uABEA\uABEC\uABED\uABF0-\uABF9\uAC00-\uD7A3\uD7B0-\uD7C6\uD7CB-\uD7FB\uF900-\uFA6D\uFA70-\uFAD9\uFB00-\uFB06\uFB13-\uFB17\uFB1D-\uFB28\uFB2A-\uFB36\uFB38-\uFB3C\uFB3E\uFB40\uFB41\uFB43\uFB44\uFB46-\uFBB1\uFBD3-\uFD3D\uFD50-\uFD8F\uFD92-\uFDC7\uFDF0-\uFDFB\uFE00-\uFE0F\uFE20-\uFE2F\uFE33\uFE34\uFE4D-\uFE4F\uFE70-\uFE74\uFE76-\uFEFC\uFF10-\uFF19\uFF21-\uFF3A\uFF3F\uFF41-\uFF5A\uFF66-\uFFBE\uFFC2-\uFFC7\uFFCA-\uFFCF\uFFD2-\uFFD7\uFFDA-\uFFDC]|\uD800[\uDC00-\uDC0B\uDC0D-\uDC26\uDC28-\uDC3A\uDC3C\uDC3D\uDC3F-\uDC4D\uDC50-\uDC5D\uDC80-\uDCFA\uDD40-\uDD74\uDDFD\uDE80-\uDE9C\uDEA0-\uDED0\uDEE0\uDF00-\uDF1F\uDF30-\uDF4A\uDF50-\uDF7A\uDF80-\uDF9D\uDFA0-\uDFC3\uDFC8-\uDFCF\uDFD1-\uDFD5]|\uD801[\uDC00-\uDC9D\uDCA0-\uDCA9\uDD00-\uDD27\uDD30-\uDD63\uDE00-\uDF36\uDF40-\uDF55\uDF60-\uDF67]|\uD802[\uDC00-\uDC05\uDC08\uDC0A-\uDC35\uDC37\uDC38\uDC3C\uDC3F-\uDC55\uDC60-\uDC76\uDC80-\uDC9E\uDCE0-\uDCF2\uDCF4\uDCF5\uDD00-\uDD15\uDD20-\uDD39\uDD80-\uDDB7\uDDBE\uDDBF\uDE00-\uDE03\uDE05\uDE06\uDE0C-\uDE13\uDE15-\uDE17\uDE19-\uDE33\uDE38-\uDE3A\uDE3F\uDE60-\uDE7C\uDE80-\uDE9C\uDEC0-\uDEC7\uDEC9-\uDEE6\uDF00-\uDF35\uDF40-\uDF55\uDF60-\uDF72\uDF80-\uDF91]|\uD803[\uDC00-\uDC48\uDC80-\uDCB2\uDCC0-\uDCF2]|\uD804[\uDC00-\uDC46\uDC66-\uDC6F\uDC7F-\uDCBA\uDCD0-\uDCE8\uDCF0-\uDCF9\uDD00-\uDD34\uDD36-\uDD3F\uDD50-\uDD73\uDD76\uDD80-\uDDC4\uDDCA-\uDDCC\uDDD0-\uDDDA\uDDDC\uDE00-\uDE11\uDE13-\uDE37\uDE80-\uDE86\uDE88\uDE8A-\uDE8D\uDE8F-\uDE9D\uDE9F-\uDEA8\uDEB0-\uDEEA\uDEF0-\uDEF9\uDF00-\uDF03\uDF05-\uDF0C\uDF0F\uDF10\uDF13-\uDF28\uDF2A-\uDF30\uDF32\uDF33\uDF35-\uDF39\uDF3C-\uDF44\uDF47\uDF48\uDF4B-\uDF4D\uDF50\uDF57\uDF5D-\uDF63\uDF66-\uDF6C\uDF70-\uDF74]|\uD805[\uDC80-\uDCC5\uDCC7\uDCD0-\uDCD9\uDD80-\uDDB5\uDDB8-\uDDC0\uDDD8-\uDDDD\uDE00-\uDE40\uDE44\uDE50-\uDE59\uDE80-\uDEB7\uDEC0-\uDEC9\uDF00-\uDF19\uDF1D-\uDF2B\uDF30-\uDF39]|\uD806[\uDCA0-\uDCE9\uDCFF\uDEC0-\uDEF8]|\uD808[\uDC00-\uDF99]|\uD809[\uDC00-\uDC6E\uDC80-\uDD43]|[\uD80C\uD840-\uD868\uD86A-\uD86C\uD86F-\uD872][\uDC00-\uDFFF]|\uD80D[\uDC00-\uDC2E]|\uD811[\uDC00-\uDE46]|\uD81A[\uDC00-\uDE38\uDE40-\uDE5E\uDE60-\uDE69\uDED0-\uDEED\uDEF0-\uDEF4\uDF00-\uDF36\uDF40-\uDF43\uDF50-\uDF59\uDF63-\uDF77\uDF7D-\uDF8F]|\uD81B[\uDF00-\uDF44\uDF50-\uDF7E\uDF8F-\uDF9F]|\uD82C[\uDC00\uDC01]|\uD82F[\uDC00-\uDC6A\uDC70-\uDC7C\uDC80-\uDC88\uDC90-\uDC99\uDC9D\uDC9E]|\uD834[\uDD65-\uDD69\uDD6D-\uDD72\uDD7B-\uDD82\uDD85-\uDD8B\uDDAA-\uDDAD\uDE42-\uDE44]|\uD835[\uDC00-\uDC54\uDC56-\uDC9C\uDC9E\uDC9F\uDCA2\uDCA5\uDCA6\uDCA9-\uDCAC\uDCAE-\uDCB9\uDCBB\uDCBD-\uDCC3\uDCC5-\uDD05\uDD07-\uDD0A\uDD0D-\uDD14\uDD16-\uDD1C\uDD1E-\uDD39\uDD3B-\uDD3E\uDD40-\uDD44\uDD46\uDD4A-\uDD50\uDD52-\uDEA5\uDEA8-\uDEC0\uDEC2-\uDEDA\uDEDC-\uDEFA\uDEFC-\uDF14\uDF16-\uDF34\uDF36-\uDF4E\uDF50-\uDF6E\uDF70-\uDF88\uDF8A-\uDFA8\uDFAA-\uDFC2\uDFC4-\uDFCB\uDFCE-\uDFFF]|\uD836[\uDE00-\uDE36\uDE3B-\uDE6C\uDE75\uDE84\uDE9B-\uDE9F\uDEA1-\uDEAF]|\uD83A[\uDC00-\uDCC4\uDCD0-\uDCD6]|\uD83B[\uDE00-\uDE03\uDE05-\uDE1F\uDE21\uDE22\uDE24\uDE27\uDE29-\uDE32\uDE34-\uDE37\uDE39\uDE3B\uDE42\uDE47\uDE49\uDE4B\uDE4D-\uDE4F\uDE51\uDE52\uDE54\uDE57\uDE59\uDE5B\uDE5D\uDE5F\uDE61\uDE62\uDE64\uDE67-\uDE6A\uDE6C-\uDE72\uDE74-\uDE77\uDE79-\uDE7C\uDE7E\uDE80-\uDE89\uDE8B-\uDE9B\uDEA1-\uDEA3\uDEA5-\uDEA9\uDEAB-\uDEBB]|\uD869[\uDC00-\uDED6\uDF00-\uDFFF]|\uD86D[\uDC00-\uDF34\uDF40-\uDFFF]|\uD86E[\uDC00-\uDC1D\uDC20-\uDFFF]|\uD873[\uDC00-\uDEA1]|\uD87E[\uDC00-\uDE1D]|\uDB40[\uDD00-\uDDEF])+/,
++};
++
++/** For detecting and bounding identifiers in source text. Broader than
++ * UNICODE_NARROW depending on the JS runtime's unicode version */
++var UNICODE_BROAD = UNICODE_NARROW;
++try {
++    UNICODE_BROAD = {
++        // https://262.ecma-international.org/13.0/#prod-IdentifierStartChar
++        // $, _, ID_Start
++        ID_Start: new RegExp("[_$\\p{ID_Start}]", "u"),
++        // https://262.ecma-international.org/13.0/#prod-IdentifierPartChar
++        // $, zero-width-joiner, zero-width-non-joiner, ID_Continue
++        ID_Continue: new RegExp("[$\\u200C\\u200D\\p{ID_Continue}]+", "u"),
++    };
++} catch(e) {
++    // Could not use modern JS \p{...}.
++}
++
++const BASIC_IDENT = /^[a-z_$][a-z0-9_$]*$/i;
++
++export function is_basic_identifier_string(str) {
++    return BASIC_IDENT.test(str);
++}
++
++export function get_full_char(str, pos) {
++    if (is_surrogate_pair_head(str.charCodeAt(pos))) {
++        if (is_surrogate_pair_tail(str.charCodeAt(pos + 1))) {
++            return str.charAt(pos) + str.charAt(pos + 1);
++        }
++    } else if (is_surrogate_pair_tail(str.charCodeAt(pos))) {
++        if (is_surrogate_pair_head(str.charCodeAt(pos - 1))) {
++            return str.charAt(pos - 1) + str.charAt(pos);
++        }
++    }
++    return str.charAt(pos);
++}
++
++export function get_full_char_code(str, pos) {
++    // https://en.wikipedia.org/wiki/Universal_Character_Set_characters#Surrogates
++    const char_code = str.charCodeAt(pos);
++    if (is_surrogate_pair_head(char_code)) {
++        return 0x10000 + (char_code - 0xd800 << 10) + str.charCodeAt(pos + 1) - 0xdc00;
++    }
++    return char_code;
++}
++
++export function get_full_char_length(str) {
++    var surrogates = 0;
++
++    for (var i = 0; i < str.length; i++) {
++        if (is_surrogate_pair_head(str.charCodeAt(i)) && is_surrogate_pair_tail(str.charCodeAt(i + 1))) {
++            surrogates++;
++            i++;
++        }
++    }
++
++    return str.length - surrogates;
++}
++
++export function from_char_code(code) {
++    // Based on https://github.com/mathiasbynens/String.fromCodePoint/blob/master/fromcodepoint.js
++    if (code > 0xFFFF) {
++        code -= 0x10000;
++        return (String.fromCharCode((code >> 10) + 0xD800) +
++            String.fromCharCode((code % 0x400) + 0xDC00));
++    }
++    return String.fromCharCode(code);
++}
++
++export function is_surrogate_pair_head(code) {
++    return code >= 0xd800 && code <= 0xdbff;
++}
++
++export function is_surrogate_pair_tail(code) {
++    return code >= 0xdc00 && code <= 0xdfff;
++}
++
++export function is_identifier_start(ch) {
++    return UNICODE_NARROW.ID_Start.test(ch);
++}
++
++export function is_identifier_char(ch) {
++    return UNICODE_NARROW.ID_Continue.test(ch);
++}
++
++/** supports a "wider" range of identifiers -- as unicode evolves, new characters are accepted */
++export function is_identifier_start_broad(ch) {
++    return UNICODE_BROAD.ID_Start.test(ch);
++}
++
++/** supports a "wider" range of identifiers -- as unicode evolves, new characters are accepted */
++export function is_identifier_char_broad(ch) {
++    return UNICODE_BROAD.ID_Continue.test(ch);
++}
++
++export function is_identifier_string(str, allow_surrogates) {
++    if (BASIC_IDENT.test(str)) {
++        return true;
++    }
++    if (!allow_surrogates && /[\ud800-\udfff]/.test(str)) {
++        return false;
++    }
++    var match = UNICODE_NARROW.ID_Start.exec(str);
++    if (!match || match.index !== 0) {
++        return false;
++    }
++
++    str = str.slice(match[0].length);
++    if (!str) {
++        return true;
++    }
++
++    match = UNICODE_NARROW.ID_Continue.exec(str);
++    return !!match && match[0].length === str.length;
++}
++
+diff --git a/lib/opal/dependencies/node_modules/terser/lib/utils/first_in_statement.js b/lib/opal/dependencies/node_modules/terser/lib/utils/first_in_statement.js
+new file mode 100644
+index 000000000..6aa462802
+--- /dev/null
++++ b/lib/opal/dependencies/node_modules/terser/lib/utils/first_in_statement.js
+@@ -0,0 +1,53 @@
++import {
++    AST_Binary,
++    AST_Conditional,
++    AST_Chain,
++    AST_Dot,
++    AST_Object,
++    AST_Sequence,
++    AST_Statement,
++    AST_Sub,
++    AST_UnaryPostfix,
++    AST_PrefixedTemplateString
++} from "../ast.js";
++
++// return true if the node at the top of the stack (that means the
++// innermost node in the current output) is lexically the first in
++// a statement.
++function first_in_statement(stack) {
++    let node = stack.parent(-1);
++    for (let i = 0, p; p = stack.parent(i); i++) {
++        if (p instanceof AST_Statement && p.body === node)
++            return true;
++        if ((p instanceof AST_Sequence && p.expressions[0] === node) ||
++            (p.TYPE === "Call" && p.expression === node) ||
++            (p instanceof AST_PrefixedTemplateString && p.prefix === node) ||
++            (p instanceof AST_Dot && p.expression === node) ||
++            (p instanceof AST_Sub && p.expression === node) ||
++            (p instanceof AST_Chain && p.expression === node) ||
++            (p instanceof AST_Conditional && p.condition === node) ||
++            (p instanceof AST_Binary && p.left === node) ||
++            (p instanceof AST_UnaryPostfix && p.expression === node)
++        ) {
++            node = p;
++        } else {
++            return false;
++        }
++    }
++}
++
++// Returns whether the leftmost item in the expression is an object
++function left_is_object(node) {
++    if (node instanceof AST_Object) return true;
++    if (node instanceof AST_Sequence) return left_is_object(node.expressions[0]);
++    if (node.TYPE === "Call") return left_is_object(node.expression);
++    if (node instanceof AST_PrefixedTemplateString) return left_is_object(node.prefix);
++    if (node instanceof AST_Dot || node instanceof AST_Sub) return left_is_object(node.expression);
++    if (node instanceof AST_Chain) return left_is_object(node.expression);
++    if (node instanceof AST_Conditional) return left_is_object(node.condition);
++    if (node instanceof AST_Binary) return left_is_object(node.left);
++    if (node instanceof AST_UnaryPostfix) return left_is_object(node.expression);
++    return false;
++}
++
++export { first_in_statement, left_is_object };
+diff --git a/lib/opal/dependencies/node_modules/terser/lib/utils/index.js b/lib/opal/dependencies/node_modules/terser/lib/utils/index.js
+new file mode 100644
+index 000000000..6d73f30cc
+--- /dev/null
++++ b/lib/opal/dependencies/node_modules/terser/lib/utils/index.js
+@@ -0,0 +1,305 @@
++/***********************************************************************
++
++  A JavaScript tokenizer / parser / beautifier / compressor.
++  https://github.com/mishoo/UglifyJS2
++
++  -------------------------------- (C) ---------------------------------
++
++                           Author: Mihai Bazon
++                         <mihai.bazon@gmail.com>
++                       http://mihai.bazon.net/blog
++
++  Distributed under the BSD license:
++
++    Copyright 2012 (c) Mihai Bazon <mihai.bazon@gmail.com>
++
++    Redistribution and use in source and binary forms, with or without
++    modification, are permitted provided that the following conditions
++    are met:
++
++        * Redistributions of source code must retain the above
++          copyright notice, this list of conditions and the following
++          disclaimer.
++
++        * Redistributions in binary form must reproduce the above
++          copyright notice, this list of conditions and the following
++          disclaimer in the documentation and/or other materials
++          provided with the distribution.
++
++    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER “AS IS” AND ANY
++    EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++    PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE
++    LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY,
++    OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++    PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++    PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR
++    TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
++    THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++    SUCH DAMAGE.
++
++ ***********************************************************************/
++
++"use strict";
++
++import { AST_Node, AST_Number, AST_UnaryPrefix } from "../ast.js";
++
++function characters(str) {
++    return str.split("");
++}
++
++function member(name, array) {
++    return array.includes(name);
++}
++
++class DefaultsError extends Error {
++    constructor(msg, defs) {
++        super();
++
++        this.name = "DefaultsError";
++        this.message = msg;
++        this.defs = defs;
++    }
++}
++
++function defaults(args, defs, croak) {
++    if (args === true) {
++        args = {};
++    } else if (args != null && typeof args === "object") {
++        args = {...args};
++    }
++
++    const ret = args || {};
++
++    if (croak) for (const i in ret) if (HOP(ret, i) && !HOP(defs, i)) {
++        throw new DefaultsError("`" + i + "` is not a supported option", defs);
++    }
++
++    for (const i in defs) if (HOP(defs, i)) {
++        if (!args || !HOP(args, i)) {
++            ret[i] = defs[i];
++        } else if (i === "ecma" || i === "builtins_ecma") {
++            let ecma = args[i] | 0;
++            if (ecma > 5 && ecma < 2015) ecma += 2009;
++            ret[i] = ecma;
++        } else {
++            ret[i] = (args && HOP(args, i)) ? args[i] : defs[i];
++        }
++    }
++
++    return ret;
++}
++
++function noop() {}
++function return_false() { return false; }
++function return_true() { return true; }
++function return_this() { return this; }
++function return_null() { return null; }
++
++var MAP = (function() {
++    function MAP(a, tw, allow_splicing = true) {
++        const new_a = [];
++
++        for (let i = 0; i < a.length; ++i) {
++            let item = a[i];
++            let ret = item.transform(tw, allow_splicing);
++
++            if (ret instanceof AST_Node) {
++                new_a.push(ret);
++            } else if (ret instanceof Splice) {
++                new_a.push(...ret.v);
++            }
++        }
++
++        return new_a;
++    }
++
++    MAP.splice = function(val) { return new Splice(val); };
++    MAP.skip = {};
++    function Splice(val) { this.v = val; }
++    return MAP;
++})();
++
++function make_node(ctor, orig, props) {
++    if (!props) props = {};
++    if (orig) {
++        if (!props.start) props.start = orig.start;
++        if (!props.end) props.end = orig.end;
++    }
++    return new ctor(props);
++}
++
++/** Makes a `void 0` expression. Use instead of AST_Undefined which may conflict
++ * with an existing variable called `undefined` */
++function make_void_0(orig) {
++    return make_node(AST_UnaryPrefix, orig, {
++        operator: "void",
++        expression: make_node(AST_Number, orig, { value: 0 })
++    });
++}
++
++function push_uniq(array, el) {
++    if (!array.includes(el))
++        array.push(el);
++}
++
++function string_template(text, props) {
++    return text.replace(/{(.+?)}/g, function(str, p) {
++        return props && props[p];
++    });
++}
++
++function remove(array, el) {
++    for (var i = array.length; --i >= 0;) {
++        if (array[i] === el) array.splice(i, 1);
++    }
++}
++
++function mergeSort(array, cmp) {
++    if (array.length < 2) return array.slice();
++    function merge(a, b) {
++        var r = [], ai = 0, bi = 0, i = 0;
++        while (ai < a.length && bi < b.length) {
++            cmp(a[ai], b[bi]) <= 0
++                ? r[i++] = a[ai++]
++                : r[i++] = b[bi++];
++        }
++        if (ai < a.length) r.push.apply(r, a.slice(ai));
++        if (bi < b.length) r.push.apply(r, b.slice(bi));
++        return r;
++    }
++    function _ms(a) {
++        if (a.length <= 1)
++            return a;
++        var m = Math.floor(a.length / 2), left = a.slice(0, m), right = a.slice(m);
++        left = _ms(left);
++        right = _ms(right);
++        return merge(left, right);
++    }
++    return _ms(array);
++}
++
++function makePredicate(words) {
++    if (!Array.isArray(words)) words = words.split(" ");
++
++    return new Set(words.sort());
++}
++
++function map_add(map, key, value) {
++    if (map.has(key)) {
++        map.get(key).push(value);
++    } else {
++        map.set(key, [ value ]);
++    }
++}
++
++function map_from_object(obj) {
++    var map = new Map();
++    for (var key in obj) {
++        if (HOP(obj, key) && key.charAt(0) === "$") {
++            map.set(key.substr(1), obj[key]);
++        }
++    }
++    return map;
++}
++
++function map_to_object(map) {
++    var obj = Object.create(null);
++    map.forEach(function (value, key) {
++        obj["$" + key] = value;
++    });
++    return obj;
++}
++
++function HOP(obj, prop) {
++    return Object.prototype.hasOwnProperty.call(obj, prop);
++}
++
++function keep_name(keep_setting, name) {
++    return keep_setting === true
++        || (keep_setting instanceof RegExp && keep_setting.test(name));
++}
++
++var lineTerminatorEscape = {
++    "\0": "0",
++    "\n": "n",
++    "\r": "r",
++    "\u2028": "u2028",
++    "\u2029": "u2029",
++};
++function regexp_source_fix(source) {
++    // V8 does not escape line terminators in regexp patterns in node 12
++    // We'll also remove literal \0
++    return source.replace(/[\0\n\r\u2028\u2029]/g, function (match, offset) {
++        var escaped = source[offset - 1] == "\\"
++            && (source[offset - 2] != "\\"
++            || /(?:^|[^\\])(?:\\{2})*$/.test(source.slice(0, offset - 1)));
++        return (escaped ? "" : "\\") + lineTerminatorEscape[match];
++    });
++}
++
++// Subset of regexps that is not going to cause regexp based DDOS
++// https://owasp.org/www-community/attacks/Regular_expression_Denial_of_Service_-_ReDoS
++const re_safe_regexp = /^[\\/|\0\s\w^$.[\]()]*$/;
++
++/** Check if the regexp is safe for Terser to create without risking a RegExp DOS */
++export const regexp_is_safe = (source) => re_safe_regexp.test(source);
++
++const all_flags = "dgimsuyv";
++function sort_regexp_flags(flags) {
++    const existing_flags = new Set(flags.split(""));
++    let out = "";
++    for (const flag of all_flags) {
++        if (existing_flags.has(flag)) {
++            out += flag;
++            existing_flags.delete(flag);
++        }
++    }
++    if (existing_flags.size) {
++        // Flags Terser doesn't know about
++        existing_flags.forEach(flag => { out += flag; });
++    }
++    return out;
++}
++
++function has_annotation(node, annotation) {
++    return node._annotations & annotation;
++}
++
++function set_annotation(node, annotation) {
++    node._annotations |= annotation;
++}
++
++function clear_annotation(node, annotation) {
++    node._annotations &= ~annotation;
++}
++
++export {
++    characters,
++    defaults,
++    HOP,
++    keep_name,
++    make_node,
++    make_void_0,
++    makePredicate,
++    map_add,
++    map_from_object,
++    map_to_object,
++    MAP,
++    member,
++    mergeSort,
++    noop,
++    push_uniq,
++    regexp_source_fix,
++    remove,
++    return_false,
++    return_null,
++    return_this,
++    return_true,
++    sort_regexp_flags,
++    string_template,
++    has_annotation,
++    set_annotation,
++    clear_annotation,
++};
+diff --git a/lib/opal/dependencies/node_modules/terser/main.js b/lib/opal/dependencies/node_modules/terser/main.js
+new file mode 100644
+index 000000000..56ab36383
+--- /dev/null
++++ b/lib/opal/dependencies/node_modules/terser/main.js
+@@ -0,0 +1,27 @@
++import "./lib/transform.js";
++import "./lib/mozilla-ast.js";
++import { minify } from "./lib/minify.js";
++
++export { minify, minify_sync } from "./lib/minify.js";
++export { run_cli as _run_cli } from "./lib/cli.js";
++
++export async function _default_options() {
++    const defs = {};
++
++    Object.keys(infer_options({ 0: 0 })).forEach((component) => {
++        const options = infer_options({
++            [component]: {0: 0}
++        });
++
++        if (options) defs[component] = options;
++    });
++    return defs;
++}
++
++async function infer_options(options) {
++    try {
++        await minify("", options);
++    } catch (error) {
++        return error.defs;
++    }
++}

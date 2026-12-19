@@ -1,0 +1,3087 @@
+# opal-integration gems/bundler-port - part 2 of 6
+# apply with: git apply --index <patch>
+
+diff --git a/stdlib/bundler/cli/update.rb b/stdlib/bundler/cli/update.rb
+new file mode 100644
+index 000000000..5cf807732
+--- /dev/null
++++ b/stdlib/bundler/cli/update.rb
+@@ -0,0 +1,141 @@
++# frozen_string_literal: true
++# await: install, specs, cache
++
++# Opal: the self-manager line (restart under a --bundler-requested version)
++# goes - there is no installed bundler to switch to, so `--bundler` parses
++# and stays unused, as the other removed-flag arms do. The
++# `Bundler::Fetcher.disable_endpoint = options["full-index"]` line came back
++# with M8.4's fetcher, together with the matching ones in install.rb and
++# lock.rb.
++module Bundler
++  class CLI::Update
++    attr_reader :options, :gems
++    def initialize(options, gems)
++      @options = options
++      @gems = gems
++    end
++
++    def run
++      Bundler.ui.level = "warn" if options[:quiet]
++
++      update_bundler = options[:bundler]
++
++      sources = Array(options[:source])
++      groups  = Array(options[:group]).map(&:to_sym)
++
++      full_update = gems.empty? && sources.empty? && groups.empty? && !options[:ruby] && !update_bundler
++
++      if full_update && !options[:all]
++        if Bundler.settings[:update_requires_all_flag]
++          raise InvalidOption, "To update everything, pass the `--all` flag."
++        end
++        SharedHelpers.feature_deprecated! "Pass --all to `bundle update` to update everything"
++      elsif !full_update && options[:all]
++        raise InvalidOption, "Cannot specify --all along with specific options."
++      end
++
++      conservative = options[:conservative]
++
++      unlock = if full_update
++        if conservative
++          { conservative: conservative }
++        else
++          true
++        end
++      else
++        unless Bundler.default_lockfile.exist?
++          raise GemfileLockNotFound, "This Bundle hasn't been installed yet. " \
++            "Run `bundle install` to update and install the bundled gems."
++        end
++        explicit_gems = gems.dup
++
++        if groups.any?
++          deps = Bundler.definition.dependencies.select {|d| (d.groups & groups).any? }
++          gems.concat(deps.map(&:name))
++        end
++
++        {
++          gems: gems,
++          sources: sources,
++          ruby: options[:ruby],
++          conservative: conservative,
++          bundler: update_bundler,
++        }
++      end
++
++      Plugin.gemfile_install(Bundler.default_gemfile, Bundler.default_lockfile, unlock.dup) if Bundler.settings[:plugins]
++
++      Bundler::CLI::Common.ensure_all_gems_in_lockfile!(explicit_gems) if explicit_gems
++
++      Bundler.definition(unlock)
++
++      Bundler::CLI::Common.configure_gem_version_promoter(Bundler.definition, options)
++
++      require_relative "../fetcher" # Opal: upstream autoloads Fetcher from the bundler root
++      Bundler::Fetcher.disable_endpoint = options["full-index"]
++
++      opts = options.dup
++      opts["update"] = true
++      opts["local"] = options[:local]
++      opts["force"] = options[:redownload] if options[:redownload]
++
++      Bundler.settings.set_command_option_if_given :jobs, opts["jobs"]
++      Bundler::CLI::Common.configure_cooldown(options)
++
++      Bundler.definition.validate_runtime!
++
++      if locked_gems = Bundler.definition.locked_gems
++        previous_locked_info = locked_gems.specs.reduce({}) do |h, s|
++          h[s.name] = { spec: s, version: s.version, source: s.source.identifier }
++          h
++        end
++      end
++
++      installer = Installer.install Bundler.root, Bundler.definition, opts
++      Bundler.load.cache if Bundler.app_cache.exist?
++
++      if CLI::Common.clean_after_install?
++        require_relative "clean"
++        Bundler::CLI::Clean.new(options).run
++      else
++        CLI::Common.prune(options)
++      end
++
++      if locked_gems
++        gems.each do |name|
++          locked_info = previous_locked_info[name]
++          next unless locked_info
++
++          locked_spec = locked_info[:spec]
++          new_spec = Bundler.definition.specs[name].first
++          unless new_spec
++            unless locked_spec.installable_on_platform?(Bundler.local_platform)
++              Bundler.ui.warn "Bundler attempted to update #{name} but it was not considered because it is for a different platform from the current one"
++            end
++
++            next
++          end
++
++          locked_source = locked_info[:source]
++          new_source = new_spec.source.identifier
++          next if locked_source != new_source
++
++          new_version = new_spec.version
++          locked_version = locked_info[:version]
++          if new_version < locked_version
++            Bundler.ui.warn "Note: #{name} version regressed from #{locked_version} to #{new_version}"
++          elsif new_version == locked_version
++            Bundler.ui.warn "Bundler attempted to update #{name} but its version stayed the same"
++          end
++        end
++      end
++
++      Bundler.ui.confirm "Bundle updated!"
++      Bundler::CLI::Common.output_without_groups_message(:update)
++      Bundler::CLI::Common.output_post_install_messages installer.post_install_messages
++      Bundler::CLI::Common.output_cooldown_skipped_summary
++
++      Bundler::CLI::Common.output_fund_metadata_summary
++    end
++  end
++end
+diff --git a/stdlib/bundler/constants.rb b/stdlib/bundler/constants.rb
+new file mode 100644
+index 000000000..fd26dd106
+--- /dev/null
++++ b/stdlib/bundler/constants.rb
+@@ -0,0 +1,15 @@
++# frozen_string_literal: true
++
++require "rbconfig"
++
++# Opal: upstream autoloads these from this file through a `constants` path;
++# the port requires it eagerly - an autoloaded constant would sit outside a
++# compiled bundle. NULL is left out: Opal's File has no NULL device constant,
++# and it lands where shell redirection does, with M8.3's binstubs.
++module Bundler
++  WINDOWS = RbConfig::CONFIG["host_os"] =~ /(mswin|mingw)/
++  deprecate_constant :WINDOWS
++
++  FREEBSD = RbConfig::CONFIG["host_os"].to_s.include?("bsd")
++  deprecate_constant :FREEBSD
++end
+diff --git a/stdlib/bundler/current_ruby.rb b/stdlib/bundler/current_ruby.rb
+new file mode 100644
+index 000000000..2fd152641
+--- /dev/null
++++ b/stdlib/bundler/current_ruby.rb
+@@ -0,0 +1,101 @@
++# frozen_string_literal: true
++
++# Opal: upstream requires "bundler/rubygems_ext" here for the patches it puts
++# over a host Gem; the port already runs on the ported Gem, so there is
++# nothing to patch under and the require goes.
++module Bundler
++  # Returns current version of Ruby
++  #
++  # @return [CurrentRuby] Current version of Ruby
++  def self.current_ruby
++    @current_ruby ||= CurrentRuby.new
++  end
++
++  class CurrentRuby
++    ALL_RUBY_VERSIONS = [*18..27, *30..34, *40..41].freeze
++    KNOWN_MINOR_VERSIONS = ALL_RUBY_VERSIONS.map {|v| v.digits.reverse.join(".") }.freeze
++    KNOWN_MAJOR_VERSIONS = ALL_RUBY_VERSIONS.map {|v| v.digits.last.to_s }.uniq.freeze
++    PLATFORM_MAP = {
++      ruby: [Gem::Platform::RUBY, CurrentRuby::ALL_RUBY_VERSIONS],
++      mri: [Gem::Platform::RUBY, CurrentRuby::ALL_RUBY_VERSIONS],
++      rbx: [Gem::Platform::RUBY],
++      truffleruby: [Gem::Platform::RUBY],
++      jruby: [Gem::Platform::JAVA, [18, 19]],
++      windows: [Gem::Platform::WINDOWS, CurrentRuby::ALL_RUBY_VERSIONS],
++      # deprecated
++      mswin: [Gem::Platform::MSWIN, CurrentRuby::ALL_RUBY_VERSIONS],
++      mswin64: [Gem::Platform::MSWIN64, CurrentRuby::ALL_RUBY_VERSIONS - [18]],
++      mingw: [Gem::Platform::UNIVERSAL_MINGW, CurrentRuby::ALL_RUBY_VERSIONS],
++      x64_mingw: [Gem::Platform::UNIVERSAL_MINGW, CurrentRuby::ALL_RUBY_VERSIONS - [18, 19]],
++    }.each_with_object({}) do |(platform, spec), hash|
++      hash[platform] = spec[0]
++      spec[1]&.each {|version| hash[:"#{platform}_#{version}"] = spec[0] }
++    end.freeze
++
++    # Opal: upstream reads the RUBY_ENGINE constant to answer these engine
++    # predicates. On Opal that constant is "opal", so none of the engines it
++    # tests - ruby, rbx, maglev, truffleruby, jruby - ever match: the engine
++    # halves of the answers are gone and what survives is what Opal always
++    # answered. The predicates stay as methods because PLATFORM_MAP generates
++    # the `#{platform}_#{version}?` predicates from their names, and Gemfile
++    # platform matching sends them.
++
++    def ruby?
++      Bundler::MatchPlatform.generic_local_platform_is_ruby?
++    end
++
++    def mri?
++      false
++    end
++
++    def rbx?
++      false
++    end
++
++    def jruby?
++      false
++    end
++
++    def maglev?
++      removed_message =
++        "`CurrentRuby#maglev?` was removed with no replacement. Please use the " \
++        "built-in Ruby `RUBY_ENGINE` constant to check the Ruby implementation you are running on."
++      SharedHelpers.feature_removed!(removed_message)
++    end
++
++    def truffleruby?
++      false
++    end
++
++    def windows?
++      Gem.win_platform?
++    end
++    alias_method :mswin?, :windows?
++    alias_method :mswin64?, :windows?
++    alias_method :mingw?, :windows?
++    alias_method :x64_mingw?, :windows?
++
++    (KNOWN_MINOR_VERSIONS + KNOWN_MAJOR_VERSIONS).each do |version|
++      trimmed_version = version.tr(".", "")
++      define_method(:"on_#{trimmed_version}?") do
++        RUBY_VERSION.start_with?("#{version}.")
++      end
++
++      PLATFORM_MAP.keys.each do |platform|
++        define_method(:"#{platform}_#{trimmed_version}?") do
++          send(:"#{platform}?") && send(:"on_#{trimmed_version}?")
++        end
++      end
++
++      define_method(:"maglev_#{trimmed_version}?") do
++        removed_message =
++          "`CurrentRuby##{__method__}` was removed with no replacement. Please use the " \
++          "built-in Ruby `RUBY_ENGINE` and `RUBY_VERSION` constants to perform a similar check."
++
++        SharedHelpers.feature_removed!(removed_message)
++
++        send(:"maglev?") && send(:"on_#{trimmed_version}?")
++      end
++    end
++  end
++end
+diff --git a/stdlib/bundler/definition.rb b/stdlib/bundler/definition.rb
+new file mode 100644
+index 000000000..b10f08c28
+--- /dev/null
++++ b/stdlib/bundler/definition.rb
+@@ -0,0 +1,1485 @@
++# frozen_string_literal: true
++# await: resolve, start_resolution, reresolve_without, resolver, specs, specs_for, materialize, missing_specs, missing_specs_for, missing_specs?, install_needed?, refetch_needed?, resolve_remotely!, setup_domain!, converge_specs, converge_locked_specs, resolution_base, new_resolution_base, new_resolver, new_resolver_for_full_update, unlocked_resolution_base, additional_base_requirements_to_force_updates, start, for, filter_specs, incomplete_for_platform?, incomplete_specs_for_platform, add_extra_platforms!, add_originally_invalid_platforms!, normalize_platforms!, remove_invalid_platforms!, expand_gems_to_unlock!, base_requirements, to_lock, write_lock, lock, generate, raise_incomplete!, source_requirements, precompute_source_requirements_for_indirect_dependencies?, non_dependency_api_warning, dependency_api_available?
++
++require_relative "lockfile_parser"
++require_relative "worker"
++
++module Bundler
++  class Definition
++    class << self
++      # Do not create or modify a lockfile (Makes #lock a noop)
++      attr_accessor :no_lock
++    end
++
++    attr_writer :lockfile, :overrides
++
++    attr_reader(
++      :dependencies,
++      :locked_checksums,
++      :locked_deps,
++      :locked_gems,
++      :overrides,
++      :platforms,
++      :ruby_version,
++      :lockfile,
++      :gemfiles,
++      :sources
++    )
++
++    # Given a gemfile and lockfile creates a Bundler definition
++    #
++    # @param gemfile [Pathname] Path to Gemfile
++    # @param lockfile [Pathname,nil] Path to Gemfile.lock
++    # @param unlock [Hash, Boolean, nil] Gems that have been requested
++    #   to be updated or true if all gems should be updated
++    # @return [Bundler::Definition]
++    def self.build(gemfile, lockfile, unlock)
++      unlock ||= {}
++      gemfile = Pathname.new(gemfile).expand_path
++
++      raise GemfileNotFound, "#{gemfile} not found" unless gemfile.file?
++
++      Plugin.hook(Plugin::Events::GEM_BEFORE_EVAL, gemfile, lockfile)
++      Dsl.evaluate(gemfile, lockfile, unlock).tap do |definition|
++        Plugin.hook(Plugin::Events::GEM_AFTER_EVAL, definition)
++      end
++    end
++
++    #
++    # How does the new system work?
++    #
++    # * Load information from Gemfile and Lockfile
++    # * Invalidate stale locked specs
++    #  * All specs from stale source are stale
++    #  * All specs that are reachable only through a stale
++    #    dependency are stale.
++    # * If all fresh dependencies are satisfied by the locked
++    #  specs, then we can try to resolve locally.
++    #
++    # @param lockfile [Pathname] Path to Gemfile.lock
++    # @param dependencies [Array(Bundler::Dependency)] array of dependencies from Gemfile
++    # @param sources [Bundler::SourceList]
++    # @param unlock [Hash, Boolean, nil] Gems that have been requested
++    #   to be updated or true if all gems should be updated
++    # @param ruby_version [Bundler::RubyVersion, nil] Requested Ruby Version
++    # @param optional_groups [Array(String)] A list of optional groups
++    def initialize(lockfile, dependencies, sources, unlock, ruby_version = nil, optional_groups = [], gemfiles = [], overrides = [])
++      unlock ||= {}
++
++      if unlock == true
++        @unlocking_all = true
++        strict = false
++        @unlocking_bundler = false
++        @unlocking = unlock
++        @sources_to_unlock = []
++        @unlocking_ruby = false
++        @explicit_unlocks = []
++        conservative = false
++      else
++        @unlocking_all = false
++        strict = unlock.delete(:strict)
++        @unlocking_bundler = unlock.delete(:bundler)
++        @unlocking = unlock.any? {|_k, v| !Array(v).empty? }
++        @sources_to_unlock = unlock.delete(:sources) || []
++        @unlocking_ruby = unlock.delete(:ruby)
++        @explicit_unlocks = unlock.delete(:gems) || []
++        conservative = unlock.delete(:conservative)
++      end
++
++      @dependencies    = dependencies
++      @sources         = sources
++      @optional_groups = optional_groups
++      @prefer_local    = false
++      @specs           = nil
++      @ruby_version    = ruby_version
++      @gemfiles        = gemfiles
++      @overrides       = overrides
++
++      @lockfile               = lockfile
++      @lockfile_contents      = String.new
++
++      @locked_bundler_version = nil
++      @resolved_bundler_version = nil
++
++      @locked_ruby_version = nil
++      @new_platforms = []
++      @removed_platforms = []
++      @originally_invalid_platforms = []
++
++      if lockfile_exists?
++        @lockfile_contents = Bundler.read_file(lockfile)
++        @locked_gems = LockfileParser.new(@lockfile_contents, strict: strict)
++        @locked_platforms = @locked_gems.platforms
++        @most_specific_locked_platform = @locked_gems.most_specific_locked_platform
++        @platforms = @locked_platforms.dup
++        @locked_bundler_version = @locked_gems.bundler_version
++        @locked_ruby_version = @locked_gems.ruby_version
++        @locked_deps = @locked_gems.dependencies
++        # Opal: "specs" is on this file's await list (Definition#specs and the
++        # async Source#specs readers), but this is the LockfileParser's plain
++        # Array reader, and an await here would turn initialize async - which
++        # no constructor can join. Read it through send, so no await lands.
++        parser_specs = @locked_gems.send(:specs)
++        Override.attach(parser_specs, @overrides)
++        @originally_locked_specs = SpecSet.new(parser_specs)
++        @originally_locked_sources = @locked_gems.sources
++        @locked_checksums = @locked_gems.checksums
++
++        if @unlocking_all
++          @locked_specs   = SpecSet.new([])
++          @locked_sources = []
++        else
++          @locked_specs   = @originally_locked_specs
++          @locked_sources = @originally_locked_sources
++        end
++
++        locked_gem_sources = @originally_locked_sources.select {|s| s.is_a?(Source::Rubygems) }
++        multisource_lockfile = locked_gem_sources.size == 1 && locked_gem_sources.first.multiple_remotes?
++
++        if multisource_lockfile
++          msg = "Your lockfile contains a single rubygems source section with multiple remotes, which is insecure. Make sure you run `bundle install` in non frozen mode and commit the result to make your lockfile secure."
++
++          Bundler::SharedHelpers.feature_removed! msg
++        end
++      else
++        @locked_gems = nil
++        @locked_platforms = []
++        @most_specific_locked_platform = nil
++        @platforms      = []
++        @locked_deps    = {}
++        @locked_specs   = SpecSet.new([])
++        @locked_sources = []
++        @originally_locked_specs = @locked_specs
++        @originally_locked_sources = @locked_sources
++        @locked_checksums = Bundler.settings[:lockfile_checksums]
++      end
++
++      @unlocking_ruby ||= if @ruby_version && locked_ruby_version_object
++        @ruby_version.diff(locked_ruby_version_object)
++      end
++      @unlocking ||= @unlocking_ruby ||= (!@locked_ruby_version ^ !@ruby_version)
++
++      @current_platform_missing = add_current_platform unless Bundler.frozen_bundle?
++
++      @source_changes = converge_sources
++      @path_changes = converge_paths
++
++      if conservative
++        @gems_to_unlock = @explicit_unlocks.any? ? @explicit_unlocks : @dependencies.map(&:name)
++      else
++        eager_unlock = @explicit_unlocks.map {|name| Dependency.new(name, ">= 0") }
++        # Opal (async pass): SpecSet#for now awaits the source index, and
++        # initialize is not an async join point (a class new cannot join an
++        # async body). The expansion is deferred to expand_gems_to_unlock!,
++        # run at the top of the first awaited entry (resolve/setup_domain!),
++        # before any read of the expanded set; converge_dependencies only
++        # appends, and every consumer treats the set membership-wise.
++        @gems_to_unlock = []
++        @pending_eager_unlock = eager_unlock
++      end
++
++      @dependency_changes = converge_dependencies
++      @local_changes = converge_locals
++
++      check_lockfile
++    end
++
++    def gem_version_promoter
++      @gem_version_promoter ||= GemVersionPromoter.new
++    end
++
++    def check!
++      # If dependencies have changed, we need to resolve remotely. Otherwise,
++      # since we'll be resolving with a single local source, we may end up
++      # locking gems under the wrong source in the lockfile, and missing lockfile
++      # checksums
++      resolve_remotely! if @dependency_changes
++
++      # Now do a local only resolve, to verify if any gems are missing locally
++      sources.local_only!
++      resolve
++    end
++
++    #
++    # Setup sources according to the given options and the state of the
++    # definition.
++    #
++    # @return [Boolean] Whether fetching remote information will be necessary or not
++    #
++    def setup_domain!(options = {})
++      expand_gems_to_unlock!
++      prefer_local! if options[:"prefer-local"]
++
++      sources.cached!
++
++      if options[:add_checksums] || (!options[:local] && (install_needed? || refetch_needed?(options) || @locked_spec_with_empty_checksums))
++        sources.remote!
++        true
++      else
++        Bundler.settings.set_command_option(:jobs, 1) unless install_needed? # to avoid the overhead of Bundler::Worker
++        sources.local!
++        false
++      end
++    end
++
++    def resolve_with_cache!
++      with_cache!
++
++      resolve
++    end
++
++    def with_cache!
++      sources.local!
++      sources.cached!
++    end
++
++    def resolve_remotely!
++      remotely!
++
++      resolve
++    end
++
++    def remotely!
++      sources.cached!
++      sources.remote!
++    end
++
++    def prefer_local!
++      @prefer_local = true
++
++      sources.prefer_local!
++    end
++
++    # Releases memory only needed during resolution, such as remote spec
++    # indexes and resolver state. Only safe to call once resolution is
++    # complete and the result has been materialized, since any further
++    # resolution will need to refetch remote specs.
++    def release_resolution_memory!
++      @resolver = nil
++      @resolution_base = nil
++      sources.release_resolution_memory!
++    end
++
++    # For given dependency list returns a SpecSet with Gemspec of all the required
++    # dependencies.
++    #  1. The method first resolves the dependencies specified in Gemfile
++    #  2. After that it tries and fetches gemspec of resolved dependencies
++    #
++    # @return [Bundler::SpecSet]
++    def specs
++      @specs ||= materialize(requested_dependencies)
++    end
++
++    def new_specs
++      specs - @locked_specs
++    end
++
++    def removed_specs
++      @locked_specs - specs
++    end
++
++    def missing_specs
++      preload_git_sources
++      resolve.missing_specs_for(requested_dependencies)
++    end
++
++    def missing_specs?
++      missing = missing_specs
++      return false if missing.empty?
++      Bundler.ui.debug "The definition is missing #{missing.map(&:full_name)}"
++      true
++    rescue BundlerError => e
++      @resolve = nil
++      @resolver = nil
++      @resolution_base = nil
++      @source_requirements = nil
++      @specs = nil
++
++      Bundler.ui.debug "The definition is missing dependencies, failed to resolve & materialize locally (#{e})"
++      true
++    end
++
++    def requested_specs
++      specs_for(requested_groups)
++    end
++
++    def requested_dependencies
++      dependencies_for(requested_groups)
++    end
++
++    def current_dependencies
++      filter_relevant(dependencies)
++    end
++
++    def current_locked_dependencies
++      filter_relevant(locked_dependencies)
++    end
++
++    def filter_relevant(dependencies)
++      dependencies.select do |d|
++        relevant_deps?(d)
++      end
++    end
++
++    def relevant_deps?(dep)
++      platforms_array = [Bundler.generic_local_platform].freeze
++
++      dep.should_include? && !dep.gem_platforms(platforms_array).empty?
++    end
++
++    def locked_dependencies
++      @locked_deps.values
++    end
++
++    def new_deps
++      @new_deps ||= @dependencies - locked_dependencies
++    end
++
++    def deleted_deps
++      @deleted_deps ||= locked_dependencies - @dependencies
++    end
++
++    def specs_for(groups)
++      return specs if groups.empty?
++      deps = dependencies_for(groups)
++      materialize(deps)
++    end
++
++    def dependencies_for(groups)
++      groups.map!(&:to_sym)
++      deps = current_dependencies # always returns a new array
++      deps.select! do |d|
++        d.groups.intersect?(groups)
++      end
++      deps
++    end
++
++    # Resolve all the dependencies specified in Gemfile. It ensures that
++    # dependencies that have been already resolved via locked file and are fresh
++    # are reused when resolving dependencies
++    #
++    # @return [SpecSet] resolved dependencies
++    # Opal: the deferred half of initialize's non-conservative unlock
++    # expansion (SpecSet#for awaits, which a constructor cannot join).
++    def expand_gems_to_unlock!
++      return unless @pending_eager_unlock
++
++      expanded = @locked_specs.for(@pending_eager_unlock, platforms).map(&:name).uniq
++      @pending_eager_unlock = nil
++      @gems_to_unlock = (@gems_to_unlock + expanded).uniq
++    end
++
++    def resolve
++      expand_gems_to_unlock!
++      return @resolve if @resolve
++
++      @resolve = if Bundler.frozen_bundle?
++        Bundler.ui.debug "Frozen, using resolution from the lockfile"
++        @locked_specs
++      elsif no_resolve_needed?
++        if deleted_deps.any?
++          Bundler.ui.debug "Some dependencies were deleted, using a subset of the resolution from the lockfile"
++          SpecSet.new(filter_specs(@locked_specs, @dependencies - deleted_deps))
++        else
++          Bundler.ui.debug "Found no changes, using resolution from the lockfile"
++          if @removed_platforms.any? || @locked_gems.may_include_redundant_platform_specific_gems?
++            SpecSet.new(filter_specs(@locked_specs, @dependencies))
++          else
++            @locked_specs
++          end
++        end
++      else
++        Bundler.ui.debug resolve_needed_reason
++
++        start_resolution
++      end
++      warn_inert_overrides(@resolve)
++      @resolve
++    end
++
++    def spec_git_paths
++      sources.git_sources.filter_map {|s| File.realpath(s.path) if File.exist?(s.path) }
++    end
++
++    # Versions excluded by cooldown during the last resolution, one entry per
++    # gem with the newest skipped version. Empty when no resolution ran.
++    def cooldown_skipped
++      @cooldown_skipped || []
++    end
++
++    def groups
++      dependencies.flat_map(&:groups).uniq
++    end
++
++    def lock(file_or_preserve_unknown_sections = false, preserve_unknown_sections_or_unused = false)
++      if [true, false, nil].include?(file_or_preserve_unknown_sections)
++        target_lockfile = lockfile
++        preserve_unknown_sections = file_or_preserve_unknown_sections
++      else
++        target_lockfile = file_or_preserve_unknown_sections
++        preserve_unknown_sections = preserve_unknown_sections_or_unused
++
++        suggestion = if target_lockfile == lockfile
++          "To fix this warning, remove it from the `Definition#lock` call."
++        else
++          "Instead, instantiate a new definition passing `#{target_lockfile}`, and call `lock` without a file argument on that definition"
++        end
++
++        msg = "`Definition#lock` was passed a target file argument. #{suggestion}"
++
++        Bundler::SharedHelpers.feature_removed! msg
++      end
++
++      write_lock(target_lockfile, preserve_unknown_sections)
++    end
++
++    def write_lock(file, preserve_unknown_sections)
++      return if Definition.no_lock || !lockfile || file.nil?
++
++      contents = to_lock
++
++      if @locked_bundler_version
++        locked_major = @locked_bundler_version.segments.first
++        current_major = bundler_version_to_lock.segments.first
++
++        updating_major = locked_major < current_major
++      end
++
++      preserve_unknown_sections ||= Bundler.frozen_bundle? || (!updating_major && !(unlocking? || @unlocking_bundler))
++
++      if File.exist?(file) && lockfiles_equal?(@lockfile_contents, contents, preserve_unknown_sections)
++        return if Bundler.frozen_bundle?
++        SharedHelpers.filesystem_access(file) { FileUtils.touch(file) }
++        return
++      end
++
++      if Bundler.frozen_bundle?
++        msg = lockfile_changes_summary("frozen mode is set") ||
++              "Your lockfile needs to be updated, but it can't be because frozen mode is set.\n\n" \
++              "Run `bundle install` elsewhere and add the updated #{SharedHelpers.relative_lockfile_path} to version control."
++        raise ProductionError, msg
++      end
++
++      # Convert to \r\n if the existing lock has them, i.e., Windows with
++      # `git config core.autocrlf=true`. Detect from the bytes on disk because
++      # reading in text mode strips carriage returns on Windows, which would
++      # otherwise defeat this check and rewrite a `\r\n` lockfile with `\n`.
++      if File.exist?(file) && SharedHelpers.filesystem_access(file, :read) {|p| File.binread(p).include?("\r\n") }
++        # Opal: corelib has no mutating gsub!, the local rebinds.
++        contents = contents.gsub(/\n/, "\r\n")
++      end
++
++      begin
++        SharedHelpers.filesystem_access(file) do |p|
++          File.open(p, "wb") {|f| f.puts(contents) }
++        end
++      rescue ReadOnlyFileSystemError
++        raise ProductionError, lockfile_changes_summary("file system is read-only")
++      end
++    end
++
++    def locked_ruby_version
++      return unless ruby_version
++      if @unlocking_ruby || !@locked_ruby_version
++        Bundler::RubyVersion.system
++      else
++        @locked_ruby_version
++      end
++    end
++
++    def locked_ruby_version_object
++      return unless @locked_ruby_version
++      @locked_ruby_version_object ||= begin
++        unless version = RubyVersion.from_string(@locked_ruby_version)
++          raise LockfileError, "The Ruby version #{@locked_ruby_version} from " \
++            "#{@lockfile} could not be parsed. " \
++            "Try running bundle update --ruby to resolve this."
++        end
++        version
++      end
++    end
++
++    def bundler_version_to_lock
++      @resolved_bundler_version || Bundler.gem_version
++    end
++
++    def to_lock
++      require_relative "lockfile_generator"
++      LockfileGenerator.generate(self)
++    end
++
++    def ensure_equivalent_gemfile_and_lockfile(explicit_flag = false)
++      return unless Bundler.frozen_bundle?
++
++      raise ProductionError, "Frozen mode is set, but there's no lockfile" unless lockfile_exists?
++
++      msg = lockfile_changes_summary("frozen mode is set")
++      return unless msg
++
++      unless explicit_flag
++        suggested_command = unless Bundler.settings.locations("frozen").keys.include?(:env)
++          "bundle config set frozen false"
++        end
++        # Opal: no mutable String#<<, the message concatenates.
++        msg += "\n\nIf this is a development machine, remove the #{SharedHelpers.relative_lockfile_path} " \
++               "freeze by running `#{suggested_command}`." if suggested_command
++      end
++
++      raise ProductionError, msg
++    end
++
++    def validate_runtime!
++      validate_ruby!
++      validate_platforms!
++    end
++
++    def validate_ruby!
++      return unless ruby_version
++
++      if diff = ruby_version.diff(Bundler::RubyVersion.system)
++        problem, expected, actual = diff
++
++        msg = case problem
++              when :engine
++                "Your Ruby engine is #{actual}, but your Gemfile specified #{expected}"
++              when :version
++                "Your Ruby version is #{actual}, but your Gemfile specified #{expected}"
++              when :engine_version
++                "Your #{Bundler::RubyVersion.system.engine} version is #{actual}, but your Gemfile specified #{ruby_version.engine} #{expected}"
++        end
++
++        raise RubyVersionMismatch, msg
++      end
++    end
++
++    def validate_platforms!
++      return if current_platform_locked? || @platforms.include?(Gem::Platform::RUBY)
++
++      raise ProductionError, "Your bundle only supports platforms #{@platforms.map(&:to_s)} " \
++        "but your local platform is #{Bundler.local_platform}. " \
++        "Add the current platform to the lockfile with\n`bundle lock --add-platform #{Bundler.local_platform}` and try again."
++    end
++
++    def normalize_platforms
++      resolve.normalize_platforms!(current_dependencies, platforms)
++
++      @resolve = SpecSet.new(resolve.for(current_dependencies, @platforms))
++    end
++
++    def add_platform(platform)
++      return if @platforms.include?(platform)
++
++      @new_platforms << platform
++      @platforms << platform
++    end
++
++    def remove_platform(platform)
++      raise InvalidOption, "Unable to remove the platform `#{platform}` since the only platforms are #{@platforms.join ", "}" unless @platforms.include?(platform)
++
++      @removed_platforms << platform
++      @platforms.delete(platform)
++    end
++
++    def nothing_changed?
++      !something_changed?
++    end
++
++    def no_resolve_needed?
++      !resolve_needed?
++    end
++
++    def unlocking?
++      @unlocking
++    end
++
++    def add_checksums
++      require "rubygems/package"
++
++      @locked_checksums = true
++
++      setup_domain!(add_checksums: true)
++
++      # force materialization to real specifications, so that checksums are fetched
++      specs.each do |spec|
++        next unless spec.source.is_a?(Bundler::Source::Rubygems)
++        # Checksum was fetched from the compact index API.
++        next if !spec.source.checksum_store.missing?(spec) && !spec.source.checksum_store.empty?(spec)
++        # The gem isn't installed, can't compute the checksum.
++        next unless spec.loaded_from
++
++        package = Gem::Package.new(spec.source.cached_built_in_gem(spec))
++        checksum = Checksum.from_gem_package(package)
++        spec.source.checksum_store.register(spec, checksum)
++      end
++    end
++
++    private
++
++    def lockfile_changes_summary(update_refused_reason)
++      added =   []
++      deleted = []
++      changed = []
++
++      added.concat @new_platforms.map {|p| "* platform: #{p}" }
++      deleted.concat @removed_platforms.map {|p| "* platform: #{p}" }
++
++      added.concat new_deps.map {|d| "* #{pretty_dep(d)}" } if new_deps.any?
++      deleted.concat deleted_deps.map {|d| "* #{pretty_dep(d)}" } if deleted_deps.any?
++
++      both_sources = Hash.new {|h, k| h[k] = [] }
++      current_dependencies.each {|d| both_sources[d.name][0] = d }
++      current_locked_dependencies.each {|d| both_sources[d.name][1] = d }
++
++      both_sources.each do |name, (dep, lock_dep)|
++        next if dep.nil? || lock_dep.nil?
++
++        gemfile_source = dep.source || default_source
++        lock_source = lock_dep.source || default_source
++        next if lock_source.include?(gemfile_source)
++
++        gemfile_source_name = dep.source ? gemfile_source.to_gemfile : "no specified source"
++        lockfile_source_name = lock_dep.source ? lock_source.to_gemfile : "no specified source"
++        changed << "* #{name} from `#{lockfile_source_name}` to `#{gemfile_source_name}`"
++      end
++
++      return unless added.any? || deleted.any? || changed.any? || resolve_needed?
++
++      # Opal: no mutable String#<<, the message concatenates.
++      msg = String.new("#{change_reason[0].upcase}#{change_reason[1..-1].strip}, but ")
++      msg += "the lockfile " unless msg.start_with?("Your lockfile")
++      msg += "can't be updated because #{update_refused_reason}"
++      msg += "\n\nYou have added to the Gemfile:\n" + added.join("\n") if added.any?
++      msg += "\n\nYou have deleted from the Gemfile:\n" + deleted.join("\n") if deleted.any?
++      msg += "\n\nYou have changed in the Gemfile:\n" + changed.join("\n") if changed.any?
++      msg += "\n\nRun `bundle install` elsewhere and add the updated #{SharedHelpers.relative_lockfile_path} to version control.\n" unless unlocking?
++      msg
++    end
++
++    def install_needed?
++      resolve_needed? || missing_specs?
++    end
++
++    # Reinstalling installs from the cached archive, and `bundle cache` copies it
++    # into the app cache, so a cache emptied by the `prune` setting or by hand has
++    # to go back to the remotes to refill it.
++    def refetch_needed?(options)
++      return false unless options[:force] || options["cache-archives"]
++
++      resolve.for(requested_dependencies, [Bundler.local_platform]).any? do |spec|
++        spec.source.is_a?(Source::Rubygems) && spec.source.uncached?(spec)
++      end
++    end
++
++    def something_changed?
++      return true unless lockfile_exists?
++
++      @source_changes ||
++        @dependency_changes ||
++        @current_platform_missing ||
++        @new_platforms.any? ||
++        @path_changes ||
++        @local_changes ||
++        @missing_lockfile_dep ||
++        @unlocking_bundler ||
++        @locked_spec_with_missing_checksums ||
++        empty_checksums_actionable? ||
++        @locked_spec_with_missing_deps ||
++        @locked_spec_with_invalid_deps
++    end
++
++    def resolve_needed?
++      unlocking? || something_changed?
++    end
++
++    # Only a remote fetch can fill an empty CHECKSUMS entry, so it justifies a
++    # resolution only when one is coming. Resolving locally for it would repeat
++    # on every `Bundler.setup` without changing the lockfile. Frozen mode still
++    # has to refuse the entry.
++    def empty_checksums_actionable?
++      return false unless @locked_spec_with_empty_checksums
++
++      Bundler.frozen_bundle? || !sources.local_mode?
++    end
++
++    def should_add_extra_platforms?
++      !lockfile_exists? && Bundler::MatchPlatform.generic_local_platform_is_ruby? && !Bundler.settings[:force_ruby_platform]
++    end
++
++    def lockfile_exists?
++      lockfile && File.exist?(lockfile)
++    end
++
++    def resolver
++      @resolver ||= new_resolver(resolution_base)
++    end
++
++    def expanded_dependencies
++      apply_overrides_to(dependencies_with_bundler) + metadata_dependencies
++    end
++
++    def apply_overrides_to(deps)
++      return deps if @overrides.empty?
++      deps.map {|dep| apply_override_to(dep) }
++    end
++
++    def apply_override_to(dep)
++      override = Override.find_for(@overrides, dep.name, :version)
++      return dep unless override
++      new_dep = dep.dup
++      new_dep.instance_variable_set(:@requirement, override.apply_to(dep.requirement))
++      new_dep
++    end
++
++    def dependencies_with_bundler
++      return dependencies unless @unlocking_bundler
++      return dependencies if dependencies.any? {|d| d.name == "bundler" }
++
++      [Dependency.new("bundler", @unlocking_bundler)] + dependencies
++    end
++
++    def resolution_base
++      @resolution_base ||= begin
++        last_resolve = converge_locked_specs
++        remove_invalid_platforms!
++        base = new_resolution_base(last_resolve: last_resolve, unlock: @unlocking_all || @gems_to_unlock)
++        base = additional_base_requirements_to_prevent_downgrades(base)
++        base = additional_base_requirements_to_force_updates(base)
++        base
++      end
++    end
++
++    def filter_specs(specs, deps, skips: [])
++      SpecSet.new(specs).for(deps, platforms, skips: skips)
++    end
++
++    def materialize(dependencies)
++      specs = begin
++        resolve.materialize(dependencies)
++      rescue IncorrectLockfileDependencies => e
++        raise if Bundler.frozen_bundle?
++
++        reresolve_without([e.spec])
++        retry
++      end
++
++      missing_specs = resolve.missing_specs
++
++      if missing_specs.any?
++        missing_specs.each do |s|
++          locked_gem = @locked_specs[s.name].last
++          next if locked_gem.nil? || locked_gem.version != s.version || sources.local_mode?
++
++          message = if sources.implicit_global_source?
++            "Because your Gemfile specifies no global remote source, your bundle is locked to " \
++            "#{locked_gem} from #{locked_gem.source}. However, #{locked_gem} is not installed. You'll " \
++            "need to either add a global remote source to your Gemfile or make sure #{locked_gem} is " \
++            "available locally before rerunning Bundler."
++          else
++            "Your bundle is locked to #{locked_gem} from #{locked_gem.source}, but that version can " \
++            "no longer be found in that source. That means either the author of #{locked_gem} has removed it, " \
++            "or you no longer have access to that source. You'll need to update your bundle to a version other " \
++            "than #{locked_gem} that hasn't been removed, or check your credentials and access rights for " \
++            "#{locked_gem.source}, in order to install."
++          end
++
++          raise GemNotFound, message
++        end
++
++        missing_specs_list = missing_specs.group_by(&:source).map do |source, missing_specs_for_source|
++          "#{missing_specs_for_source.map(&:full_name).join(", ")} in #{source}"
++        end
++
++        raise GemNotFound, "Could not find #{missing_specs_list.join(" nor ")}"
++      end
++
++      partially_missing_specs = resolve.partially_missing_specs
++
++      if partially_missing_specs.any? && !sources.local_mode?
++        Bundler.ui.warn "Some locked specs have possibly been yanked (#{partially_missing_specs.map(&:full_name).join(", ")}). Ignoring them..."
++
++        resolve.delete(partially_missing_specs)
++      end
++
++      # Opal: the reresolve_without/resolver reads await, and a poisoned name
++      # in a loop-do block would compile it to an async arrow Kernel#loop
++      # drops, so this is a real while loop in this async frame.
++      incomplete_specs = resolve.incomplete_specs
++      while !incomplete_specs.empty?
++        Bundler.ui.debug("The lockfile does not have all gems needed for the current platform though, Bundler will still re-resolve dependencies")
++        sources.remote!
++        reresolve_without(incomplete_specs)
++        specs = resolve.materialize(dependencies)
++
++        still_incomplete_specs = resolve.incomplete_specs
++
++        if still_incomplete_specs == incomplete_specs
++          resolver.raise_incomplete! incomplete_specs
++        end
++
++        incomplete_specs = still_incomplete_specs
++      end
++
++      insecurely_materialized_specs = resolve.insecurely_materialized_specs
++
++      if insecurely_materialized_specs.any?
++        Bundler.ui.warn "The following platform specific gems are getting installed, yet the lockfile includes only their generic ruby version:\n" \
++                        " * #{insecurely_materialized_specs.map(&:full_name).join("\n * ")}\n" \
++                        "Please run `bundle lock --normalize-platforms` and commit the resulting lockfile.\n" \
++                        "Alternatively, you may run `bundle lock --add-platform <list-of-platforms-that-you-want-to-support>`"
++      end
++
++      bundler = sources.metadata_source.specs.search(["bundler", Bundler.gem_version]).last
++      specs["bundler"] = bundler
++
++      specs
++    end
++
++    def reresolve_without(incomplete_specs)
++      resolution_base.delete(incomplete_specs)
++      @resolve = start_resolution
++    end
++
++    def start_resolution
++      local_platform_needed_for_resolvability = @most_specific_non_local_locked_platform && !@platforms.include?(Bundler.local_platform)
++      @platforms << Bundler.local_platform if local_platform_needed_for_resolvability
++
++      result = SpecSet.new(resolver.start)
++
++      @cooldown_skipped = resolver.cooldown_skipped
++
++      @resolved_bundler_version = result.find {|spec| spec.name == "bundler" }&.version
++
++      # Opal: the resolver reader awaits, and a poisoned name inside an each
++      # block would compile it to an async arrow the iterator drops, so this
++      # walk is an index loop in this async frame.
++      new_platforms = @new_platforms
++      p = 0
++      while p < new_platforms.length
++        incomplete_specs = result.incomplete_specs_for_platform(current_dependencies, new_platforms[p])
++
++        if incomplete_specs.any?
++          resolver.raise_incomplete! incomplete_specs
++        end
++        p += 1
++      end
++
++      if @most_specific_non_local_locked_platform
++        if result.incomplete_for_platform?(current_dependencies, @most_specific_non_local_locked_platform)
++          @platforms.delete(@most_specific_non_local_locked_platform)
++        elsif local_platform_needed_for_resolvability
++          @platforms.delete(Bundler.local_platform)
++        end
++      end
++
++      if should_add_extra_platforms?
++        result.add_extra_platforms!(platforms)
++      elsif @originally_invalid_platforms.any?
++        result.add_originally_invalid_platforms!(platforms, @originally_invalid_platforms)
++      end
++
++      SpecSet.new(result.for(dependencies, @platforms | [Gem::Platform::RUBY]))
++    end
++
++    def precompute_source_requirements_for_indirect_dependencies?
++      # Opal (async pass): a source's dependency_api_available? joins the
++      # fetchers' availability probe (the compact-index check reaches the
++      # network), and an all? block around that join would be an async arrow
++      # Kernel#all? drops, so this walk is an index loop.
++      all = sources.non_global_rubygems_sources
++      i = 0
++      while i < all.length
++        unless all[i].dependency_api_available?
++          non_dependency_api_warning
++          return false
++        end
++        i += 1
++      end
++      true
++    end
++
++    def non_dependency_api_warning
++      # Opal (async pass): index loop over the joined dependency_api_available?
++      # reads (see precompute_source_requirements_for_indirect_dependencies?).
++      all = sources.non_global_rubygems_sources
++      non_api_sources = []
++      i = 0
++      while i < all.length
++        non_api_sources << all[i] unless all[i].dependency_api_available?
++        i += 1
++      end
++      non_api_source_names = non_api_sources.map {|d| "  * #{d}" }.join("\n")
++
++      # Opal: no mutable String#<<, the message concatenates.
++      msg = String.new
++      msg += "Your Gemfile contains scoped sources that don't implement a dependency API, namely:\n\n"
++      msg += non_api_source_names
++      msg += "\n\nUsing the above gem servers may result in installing unexpected gems. " \
++        "To resolve this warning, make sure you use gem servers that implement dependency APIs, " \
++        "such as gemstash or geminabox gem servers."
++      Bundler.ui.warn msg
++    end
++
++    def current_platform_locked?
++      @platforms.any? do |bundle_platform|
++        Bundler.generic_local_platform == bundle_platform || Bundler.local_platform === bundle_platform
++      end
++    end
++
++    def add_current_platform
++      return if @platforms.include?(Bundler.local_platform)
++
++      @most_specific_non_local_locked_platform = find_most_specific_locked_platform
++      return if @most_specific_non_local_locked_platform
++
++      @platforms << Bundler.local_platform
++      true
++    end
++
++    def find_most_specific_locked_platform
++      return unless current_platform_locked?
++
++      @most_specific_locked_platform
++    end
++
++    def resolve_needed_reason
++      if lockfile_exists?
++        if unlocking?
++          "Re-resolving dependencies because #{unlocking_reason}"
++        else
++          "Found changes from the lockfile, re-resolving dependencies because #{lockfile_changed_reason}"
++        end
++      else
++        "Resolving dependencies because there's no lockfile"
++      end
++    end
++
++    def change_reason
++      if resolve_needed?
++        if unlocking?
++          unlocking_reason
++        else
++          lockfile_changed_reason
++        end
++      else
++        "some dependencies were deleted from your gemfile"
++      end
++    end
++
++    def unlocking_reason
++      unlock_targets = if @gems_to_unlock.any?
++        ["gems", @gems_to_unlock]
++      elsif @sources_to_unlock.any?
++        ["sources", @sources_to_unlock]
++      end
++
++      unlock_reason = if unlock_targets
++        "#{unlock_targets.first}: (#{unlock_targets.last.join(", ")})"
++      else
++        @unlocking_ruby ? "ruby" : ""
++      end
++
++      "bundler is unlocking #{unlock_reason}"
++    end
++
++    def lockfile_changed_reason
++      [
++        [@source_changes, "the list of sources changed"],
++        [@dependency_changes, "the dependencies in your gemfile changed"],
++        [@current_platform_missing, "your lockfile is missing the current platform"],
++        [@new_platforms.any?, "you are adding a new platform to your lockfile"],
++        [@path_changes, "the gemspecs for path gems changed"],
++        [@local_changes, "the gemspecs for git local gems changed"],
++        [@missing_lockfile_dep, "your lockfile is missing \"#{@missing_lockfile_dep}\""],
++        [@unlocking_bundler, "an update to the version of Bundler itself was requested"],
++        [@locked_spec_with_missing_checksums, "your lockfile is missing a CHECKSUMS entry for \"#{@locked_spec_with_missing_checksums}\""],
++        [@locked_spec_with_empty_checksums, "your lockfile has an empty CHECKSUMS entry for \"#{@locked_spec_with_empty_checksums}\""],
++        [@locked_spec_with_missing_deps, "your lockfile includes \"#{@locked_spec_with_missing_deps}\" but not some of its dependencies"],
++        [@locked_spec_with_invalid_deps, "your lockfile does not satisfy dependencies of \"#{@locked_spec_with_invalid_deps}\""],
++      ].select(&:first).map(&:last).join(", ")
++    end
++
++    def pretty_dep(dep)
++      SharedHelpers.pretty_dependency(dep)
++    end
++
++    # Check if the specs of the given source changed
++    # according to the locked source.
++    def specs_changed?(source)
++      locked = @locked_sources.find {|s| s == source }
++
++      !locked || dependencies_for_source_changed?(source, locked) || specs_for_source_changed?(source)
++    end
++
++    def dependencies_for_source_changed?(source, locked_source)
++      deps_for_source = @dependencies.select {|dep| dep.source == source }
++      locked_deps_for_source = locked_dependencies.select {|dep| dep.source == locked_source }
++
++      deps_for_source.uniq.sort != locked_deps_for_source.sort
++    end
++
++    def specs_for_source_changed?(source)
++      locked_index = Index.new
++      locked_index.use(@locked_specs.select {|s| s.replace_source_with!(source) })
++
++      # Opal: this whole cluster (converge_paths/converge_locals ->
++      # specs_changed?) only ever sees path and git sources, and it runs
++      # inside iterator blocks and near initialize, where an await would
++      # strand a Promise - the path source's #specs memo settles before any
++      # of these reads (the all_requirements walk joins it), so the sync
++      # reader is read through send, off the await list.
++      !locked_index.subset?(source.send(:specs))
++    rescue PathError, GitError => e
++      Bundler.ui.debug "Assuming that #{source} has not changed since fetching its specs errored (#{e})"
++      false
++    end
++
++    # Get all locals and override their matching sources.
++    # Return true if any of the locals changed (for example,
++    # they point to a new revision) or depend on new specs.
++    def converge_locals
++      locals = []
++
++      Bundler.settings.local_overrides.map do |k, v|
++        spec   = @dependencies.find {|s| s.name == k }
++        source = spec&.source
++        if source&.respond_to?(:local_override!)
++          source.unlock! if @gems_to_unlock.include?(spec.name)
++          locals << [source, source.local_override!(v)]
++        end
++      end
++
++      sources_with_changes = locals.select do |source, changed|
++        changed || specs_changed?(source)
++      end.map(&:first)
++      !sources_with_changes.each {|source| @sources_to_unlock << source.name }.empty?
++    end
++
++    def check_lockfile
++      @locked_spec_with_invalid_deps = nil
++      @locked_spec_with_missing_deps = nil
++      @locked_spec_with_missing_checksums = nil
++      @locked_spec_with_empty_checksums = nil
++
++      missing_deps = []
++      missing_checksums = []
++      empty_checksums = []
++      invalid = []
++
++      @locked_specs.each do |s|
++        if @locked_checksums
++          checksum_store = s.source.checksum_store
++
++          if checksum_store.missing?(s)
++            missing_checksums << s
++          elsif checksum_store.empty?(s)
++            empty_checksums << s
++          end
++        end
++
++        validation = @locked_specs.validate_deps(s)
++
++        missing_deps << s if validation == :missing
++        invalid << s if validation == :invalid
++      end
++
++      @locked_spec_with_missing_checksums = missing_checksums.first.name if missing_checksums.any?
++      @locked_spec_with_empty_checksums = empty_checksums.first.name if empty_checksums.any?
++
++      if missing_deps.any?
++        @locked_specs.delete(missing_deps)
++
++        @locked_spec_with_missing_deps = missing_deps.first.name
++      end
++
++      if invalid.any?
++        @locked_specs.delete(invalid)
++
++        @locked_spec_with_invalid_deps = invalid.first.name
++      end
++    end
++
++    def converge_paths
++      sources.path_sources.any? do |source|
++        specs_changed?(source)
++      end
++    end
++
++    def converge_sources
++      # Replace the sources from the Gemfile with the sources from the Gemfile.lock,
++      # if they exist in the Gemfile.lock and are `==`. If you can't find an equivalent
++      # source in the Gemfile.lock, use the one from the Gemfile.
++      changes = sources.replace_sources!(@locked_sources)
++
++      sources.all_sources.each do |source|
++        # has to be done separately, because we want to keep the locked checksum
++        # store for a source, even when doing a full update
++        if @locked_checksums && @locked_gems && locked_source = @originally_locked_sources.find {|s| s == source && !s.equal?(source) }
++          source.checksum_store.merge!(locked_source.checksum_store)
++        end
++        # If the source is unlockable and the current command allows an unlock of
++        # the source (for example, you are doing a `bundle update <foo>` of a git-pinned
++        # gem), unlock it. For git sources, this means to unlock the revision, which
++        # will cause the `ref` used to be the most recent for the branch (or master) if
++        # an explicit `ref` is not used.
++        if source.respond_to?(:unlock!) && @sources_to_unlock.include?(source.name)
++          source.unlock!
++          changes = true
++        end
++      end
++
++      sources.metadata_source.checksum_store.merge!(@locked_gems.metadata_source.checksum_store) if @locked_gems
++
++      changes
++    end
++
++    def converge_dependencies
++      @missing_lockfile_dep = nil
++      @changed_dependencies = []
++
++      @dependencies.each do |dep|
++        if dep.source
++          dep.source = sources.get(dep.source)
++        end
++        next unless relevant_deps?(dep)
++
++        name = dep.name
++
++        dep_changed = @locked_deps[name].nil?
++
++        unless name == "bundler"
++          locked_specs = @originally_locked_specs[name]
++
++          if locked_specs.empty?
++            @missing_lockfile_dep = name if dep_changed == false
++          else
++            if locked_specs.map(&:source).uniq.size > 1
++              @locked_specs.delete(locked_specs.select {|s| s.source != dep.source })
++            end
++
++            unless apply_override_to(dep).matches_spec?(locked_specs.first)
++              @gems_to_unlock << name
++              dep_changed = true
++            end
++          end
++        end
++
++        @changed_dependencies << name if dep_changed
++      end
++
++      converge_overrides_outside_dependencies
++      converge_rewritten_dependencies
++
++      @changed_dependencies.any?
++    end
++
++    # The lockfile keeps the upstream dependencies of every gem, so a gem that
++    # a `from:`/`to:` override cut loose stays locked until a resolution drops
++    # it.
++    def converge_rewritten_dependencies
++      @overrides.each do |override|
++        next unless override.from
++
++        name = override.target
++        next if @originally_locked_specs[name].empty?
++        next if @dependencies.any? {|d| d.name == name }
++
++        still_required = @originally_locked_specs.any? do |s|
++          Override.rewrite_dependencies(@overrides, s.name, s.runtime_dependencies).any? {|d| d.name == name }
++        end
++        next if still_required
++
++        @gems_to_unlock << name
++        @changed_dependencies << name
++      end
++    end
++
++    # A misspelled `from:` gem leaves the override with nothing to rewrite.
++    def warn_inert_overrides(specs)
++      @overrides.each do |override|
++        next unless override.from
++        next if specs[override.from].any? {|s| s.dependencies.any? {|d| d.name == override.target } }
++
++        Bundler.ui.warn "#{override} has no effect because the bundle has no #{override.from} that depends on #{override.target}"
++      end
++    end
++
++    def converge_overrides_outside_dependencies
++      @overrides.each do |override|
++        # :all and metadata overrides are intentionally not pre-unlocked. The
++        # lockfile does not record overrides, so unlocking for them would
++        # re-resolve on every run and reject every frozen install. Install-time
++        # compatibility checks already honor them for locked specs, and they
++        # affect resolution on a fresh lock or when the user runs `bundle update`.
++        next unless override.target.is_a?(String) && override.field == :version
++
++        name = override.target
++        # Overrides on direct deps are detected in the per-dep
++        # converge_dependencies loop via apply_override_to + matches_spec?.
++        next if @dependencies.any? {|d| d.name == name }
++
++        locked_specs = @originally_locked_specs[name]
++        next if locked_specs.empty?
++        # Only a version string constrains on its own. :ignore_upper and nil
++        # loosen requirements the lockfile already satisfies.
++        next if override.apply_to(Gem::Requirement.default).satisfied_by?(locked_specs.first.version)
++
++        @gems_to_unlock << name
++        @changed_dependencies << name
++      end
++    end
++
++    # Remove elements from the locked specs that are expired. This will most
++    # commonly happen if the Gemfile has changed since the lockfile was last
++    # generated
++    def converge_locked_specs
++      converged = converge_specs(@locked_specs)
++
++      resolve = SpecSet.new(converged)
++
++      diff = nil
++
++      # Now, we unlock any sources that do not have anymore gems pinned to it
++      sources.all_sources.each do |source|
++        next unless source.respond_to?(:unlock!)
++
++        unless resolve.any? {|s| s.source == source }
++          diff ||= @locked_specs.to_a - resolve.to_a
++          source.unlock! if diff.any? {|s| s.source == source }
++        end
++      end
++
++      resolve
++    end
++
++    def converge_specs(specs)
++      converged = []
++      deps = []
++
++      # Opal: the source.specs reader (meth specs, awaited here for the
++      # Path/Gemspec fast sources, a pass-through for a sync one) poisons this
++      # block, so the each walk is an index loop in this frame. specs is a
++      # SpecSet, whose [] is name-keyed, so the walk runs on to_a.
++      entries = specs.to_a
++      i = 0
++      while i < entries.length
++        s = entries[i]
++        i += 1
++        name = s.name
++        next if @gems_to_unlock.include?(name)
++
++        dep = @dependencies.find {|d| s.satisfies?(d) }
++        lockfile_source = s.source
++
++        if dep
++          replacement_source = dep.source
++
++          deps << dep if !replacement_source || lockfile_source.include?(replacement_source) || new_deps.include?(dep)
++        else
++          parent_dep = @dependencies.find do |d|
++            next unless d.source && d.source != lockfile_source
++            next if d.source.is_a?(Source::Gemspec)
++
++            parent_locked_specs = @originally_locked_specs[d.name]
++
++            parent_locked_specs.any? do |parent_spec|
++              parent_spec.runtime_dependencies.any? {|rd| rd.name == s.name }
++            end
++          end
++
++          if parent_dep && parent_dep.source.is_a?(Source::Path) && parent_dep.source.specs[s]&.any?
++            replacement_source = parent_dep.source
++          else
++            replacement_source = sources.get(lockfile_source)
++          end
++        end
++
++        # Replace the locked dependency's source with the equivalent source from the Gemfile
++        s.source = replacement_source || default_source
++        next if s.source_changed?
++
++        source = s.source
++        next if @sources_to_unlock.include?(source.name)
++
++        # Path sources have special logic
++        if source.is_a?(Source::Path)
++          new_spec = source.specs[s].first
++          if new_spec
++            s.runtime_dependencies.replace(new_spec.runtime_dependencies)
++          else
++            # If the spec is no longer in the path source, unlock it. This
++            # commonly happens if the version changed in the gemspec
++            @gems_to_unlock << name
++          end
++        end
++
++        converged << s
++      end
++
++      filter_specs(converged, deps, skips: @gems_to_unlock)
++    end
++
++    def metadata_dependencies
++      @metadata_dependencies ||= [
++        Dependency.new("Ruby\0", Bundler::RubyVersion.system.gem_version),
++        Dependency.new("RubyGems\0", Gem::VERSION),
++      ]
++    end
++
++    def source_requirements
++      # Opal: find_source_requirements walks the sources' spec_names, which
++      # join the async index reads; the memo stores the settled value.
++      @source_requirements ||= find_source_requirements.__await__
++    end
++
++    def preload_git_source_worker
++      workers = Bundler.settings.installation_parallelization
++
++      @preload_git_source_worker ||= Bundler::Worker.new(workers, "Git source preloading", ->(source, _) { source.specs })
++    end
++
++    def preload_git_sources
++      if Gem.ruby_version < Gem::Version.new("3.3")
++        # Ruby 3.2 has a bug that incorrectly triggers a circular dependency warning. This version will continue to
++        # fetch git repositories one by one.
++        return
++      end
++
++      begin
++        needed_git_sources.each {|source| preload_git_source_worker.enq(source) }
++      ensure
++        preload_git_source_worker.stop
++      end
++    end
++
++    # Git sources needed for the requested groups (excludes sources only used by --without groups)
++    def needed_git_sources
++      needed_deps = dependencies_for(requested_groups)
++      sources.git_sources.select do |source|
++        needed_deps.any? {|d| d.source == source }
++      end
++    end
++
++    # Git sources that should be excluded (only used by --without groups)
++    def excluded_git_sources
++      sources.git_sources - needed_git_sources
++    end
++
++    def find_source_requirements
++      preload_git_sources
++
++      # Only safe to exclude when locked_requirements (merged below) backfills the gap.
++      nothing_changed = nothing_changed?
++      excluded = nothing_changed ? excluded_git_sources : []
++
++      # Record the specs available in each gem's source, so that those
++      # specs will be available later when the resolver knows where to
++      # look for that gemspec (or its dependencies)
++      source_requirements = if precompute_source_requirements_for_indirect_dependencies?
++        # Opal: a source's spec_names/unmet_deps join the async index reads,
++        # so all_requirements is async - join it here.
++        all_requirements = source_map.all_requirements(excluded).__await__
++        { default: default_source }.merge(all_requirements)
++      else
++        { default: Source::RubygemsAggregate.new(sources, source_map, excluded) }.merge(source_map.direct_requirements)
++      end
++      source_requirements.merge!(source_map.locked_requirements) if nothing_changed
++      metadata_dependencies.each do |dep|
++        source_requirements[dep.name] = sources.metadata_source
++      end
++
++      default_bundler_source = source_requirements["bundler"] || default_source
++
++      if @unlocking_bundler
++        default_bundler_source.add_dependency_names("bundler")
++      else
++        source_requirements[:default_bundler] = default_bundler_source
++        source_requirements["bundler"] = sources.metadata_source # needs to come last to override
++      end
++
++      source_requirements
++    end
++
++    def default_source
++      sources.default_source
++    end
++
++    def requested_groups
++      values = groups - Bundler.settings[:without] - @optional_groups + Bundler.settings[:with]
++      values &= Bundler.settings[:only] unless Bundler.settings[:only].empty?
++      values
++    end
++
++    def lockfiles_equal?(current, proposed, preserve_unknown_sections)
++      if preserve_unknown_sections
++        sections_to_ignore = LockfileParser.sections_to_ignore(@locked_bundler_version)
++        sections_to_ignore += LockfileParser.unknown_sections_in_lockfile(current)
++        sections_to_ignore << LockfileParser::RUBY
++        sections_to_ignore << LockfileParser::BUNDLED unless @unlocking_bundler
++        pattern = /#{Regexp.union(sections_to_ignore)}\n(\s{2,}.*\n)+/
++        whitespace_cleanup = /\n{2,}/
++        current = current.gsub(pattern, "\n").gsub(whitespace_cleanup, "\n\n").strip
++        proposed = proposed.gsub(pattern, "\n").gsub(whitespace_cleanup, "\n\n").strip
++      end
++      current == proposed
++    end
++
++    def additional_base_requirements_to_prevent_downgrades(resolution_base)
++      return resolution_base unless @locked_gems
++      @originally_locked_specs.each do |locked_spec|
++        next if locked_spec.source.is_a?(Source::Path) || locked_spec.source_changed?
++
++        name = locked_spec.name
++        next if @changed_dependencies.include?(name)
++
++        resolution_base.base_requirements[name] = Gem::Requirement.new(">= #{locked_spec.version}")
++      end
++      resolution_base
++    end
++
++    def additional_base_requirements_to_force_updates(resolution_base)
++      return resolution_base if @explicit_unlocks.empty?
++      full_update = SpecSet.new(new_resolver_for_full_update.start)
++      @explicit_unlocks.each do |name|
++        version = full_update.version_for(name)
++        resolution_base.base_requirements[name] = Gem::Requirement.new("= #{version}") if version
++      end
++      resolution_base
++    end
++
++    def remove_invalid_platforms!
++      return if Bundler.frozen_bundle?
++
++      skips = (@new_platforms + [Bundler.local_platform]).uniq
++
++      # We should probably avoid removing non-ruby platforms, since that means
++      # lockfile will no longer install on those platforms, so a error to give
++      # heads up to the user may be better. However, we have tests expecting
++      # non ruby platform autoremoval to work, so leaving that in place for
++      # now.
++      skips |= platforms - [Gem::Platform::RUBY] if @dependency_changes
++
++      @originally_invalid_platforms = @originally_locked_specs.remove_invalid_platforms!(current_dependencies, platforms, skips: skips)
++    end
++
++    def source_map
++      @source_map ||= SourceMap.new(sources, dependencies, @locked_specs, @overrides.filter_map {|o| o.operation if o.from })
++    end
++
++    def new_resolver_for_full_update
++      new_resolver(unlocked_resolution_base)
++    end
++
++    def unlocked_resolution_base
++      new_resolution_base(last_resolve: SpecSet.new([]), unlock: true)
++    end
++
++    def new_resolution_base(last_resolve:, unlock:)
++      new_resolution_platforms = @current_platform_missing ? @new_platforms + [Bundler.local_platform] : @new_platforms
++      Resolver::Base.new(source_requirements, expanded_dependencies, last_resolve, @platforms, locked_specs: @originally_locked_specs, unlock: unlock, prerelease: gem_version_promoter.pre?, prefer_local: @prefer_local, new_platforms: new_resolution_platforms, overrides: @overrides, explicit_unlocks: @explicit_unlocks)
++    end
++
++    def new_resolver(base)
++      Resolver.new(base, gem_version_promoter, @most_specific_locked_platform)
++    end
++  end
++end
+diff --git a/stdlib/bundler/dependency.rb b/stdlib/bundler/dependency.rb
+new file mode 100644
+index 000000000..e19677d70
+--- /dev/null
++++ b/stdlib/bundler/dependency.rb
+@@ -0,0 +1,156 @@
++# frozen_string_literal: true
++
++require "rubygems/dependency"
++require_relative "shared_helpers"
++
++module Bundler
++  class Dependency < Gem::Dependency
++    def initialize(name, version, options = {}, &blk)
++      type = options["type"] || :runtime
++      super(name, version, type)
++
++      @options = options
++    end
++
++    def groups
++      @groups ||= Array(@options["group"] || :default).map(&:to_sym)
++    end
++
++    def source
++      return @source if defined?(@source)
++
++      @source = @options["source"]
++    end
++
++    def path
++      return @path if defined?(@path)
++
++      @path = @options["path"]
++    end
++
++    def git
++      return @git if defined?(@git)
++
++      @git = @options["git"]
++    end
++
++    def github
++      return @github if defined?(@github)
++
++      @github = @options["github"]
++    end
++
++    def branch
++      return @branch if defined?(@branch)
++
++      @branch = @options["branch"]
++    end
++
++    def ref
++      return @ref if defined?(@ref)
++
++      @ref = @options["ref"]
++    end
++
++    def glob
++      return @glob if defined?(@glob)
++
++      @glob = @options["glob"]
++    end
++
++    def platforms
++      @platforms ||= Array(@options["platforms"])
++    end
++
++    def env
++      return @env if defined?(@env)
++
++      @env = @options["env"]
++    end
++
++    def should_include
++      @should_include ||= @options.fetch("should_include", true)
++    end
++
++    def gemfile
++      return @gemfile if defined?(@gemfile)
++
++      @gemfile = @options["gemfile"]
++    end
++
++    def force_ruby_platform
++      return @force_ruby_platform if defined?(@force_ruby_platform)
++
++      @force_ruby_platform = @options["force_ruby_platform"]
++    end
++
++    def autorequire
++      return @autorequire if defined?(@autorequire)
++
++      @autorequire = Array(@options["require"] || []) if @options.key?("require")
++    end
++
++    RUBY_PLATFORM_ARRAY = [Gem::Platform::RUBY].freeze
++    private_constant :RUBY_PLATFORM_ARRAY
++
++    # Returns the platforms this dependency is valid for, in the same order as
++    # passed in the `valid_platforms` parameter
++    def gem_platforms(valid_platforms)
++      return RUBY_PLATFORM_ARRAY if force_ruby_platform
++      return valid_platforms if platforms.empty?
++
++      valid_platforms.select {|p| expanded_platforms.include?(Gem::Platform.generic(p)) }
++    end
++
++    def expanded_platforms
++      @expanded_platforms ||= platforms.filter_map {|pl| CurrentRuby::PLATFORM_MAP[pl] }.flatten.uniq
++    end
++
++    def should_include?
++      should_include && current_env? && current_platform?
++    end
++
++    def gemspec_dev_dep?
++      @gemspec_dev_dep ||= @options.fetch("gemspec_dev_dep", false)
++    end
++
++    def gemfile_dep?
++      !gemspec_dev_dep?
++    end
++
++    def plugin?
++      @plugin ||= @options.fetch("plugin", false)
++    end
++
++    def current_env?
++      return true unless env
++      if env.is_a?(Hash)
++        env.all? do |key, val|
++          ENV[key.to_s] && (val.is_a?(String) ? ENV[key.to_s] == val : ENV[key.to_s] =~ val)
++        end
++      else
++        ENV[env.to_s]
++      end
++    end
++
++    def current_platform?
++      return true if platforms.empty?
++      platforms.any? do |p|
++        Bundler.current_ruby.send("#{p}?")
++      end
++    end
++
++    def to_lock
++      # Opal: String#<< is not in corelib, see Gem::Dependency#to_lock.
++      out = super
++      out += "!" if source
++      out
++    end
++
++    def specific?
++      super
++    rescue NoMethodError
++      requirement != ">= 0"
++    end
++  end
++end
+diff --git a/stdlib/bundler/deprecate.rb b/stdlib/bundler/deprecate.rb
+new file mode 100644
+index 000000000..f59533630
+--- /dev/null
++++ b/stdlib/bundler/deprecate.rb
+@@ -0,0 +1,44 @@
++# frozen_string_literal: true
++
++begin
++  require "rubygems/deprecate"
++rescue LoadError
++  # it's fine if it doesn't exist on the current RubyGems...
++  nil
++end
++
++module Bundler
++  # If Bundler::Deprecate is an autoload constant, we need to define it
++  if defined?(Bundler::Deprecate) && !autoload?(:Deprecate)
++    # nothing to do!
++  elsif defined? ::Deprecate
++    Deprecate = ::Deprecate
++  elsif defined? Gem::Deprecate
++    Deprecate = Gem::Deprecate
++  else
++    class Deprecate
++    end
++  end
++
++  unless Deprecate.respond_to?(:skip_during)
++    def Deprecate.skip_during
++      original = skip
++      self.skip = true
++      yield
++    ensure
++      self.skip = original
++    end
++  end
++
++  unless Deprecate.respond_to?(:skip)
++    def Deprecate.skip
++      @skip ||= false
++    end
++  end
++
++  unless Deprecate.respond_to?(:skip=)
++    def Deprecate.skip=(skip)
++      @skip = skip
++    end
++  end
++end
+diff --git a/stdlib/bundler/dsl.rb b/stdlib/bundler/dsl.rb
+new file mode 100644
+index 000000000..3e7b030c3
+--- /dev/null
++++ b/stdlib/bundler/dsl.rb
+@@ -0,0 +1,776 @@
++# frozen_string_literal: true
++
++require_relative "dependency"
++require_relative "ruby_dsl"
++
++module Bundler
++  class Dsl
++    include RubyDsl
++
++    def self.evaluate(gemfile, lockfile, unlock)
++      builder = new
++      builder.lockfile(lockfile)
++      builder.eval_gemfile(gemfile)
++      builder.to_definition(builder.lockfile_path, unlock)
++    end
++
++    VALID_PLATFORMS = Bundler::CurrentRuby::PLATFORM_MAP.keys.freeze
++
++    VALID_KEYS = %w[group groups git path glob name branch ref tag require submodules
++                    platform platforms source install_if force_ruby_platform sparse_checkout].freeze
++
++    GITHUB_PULL_REQUEST_URL = %r{\Ahttps://github\.com/([A-Za-z0-9_\-\.]+/[A-Za-z0-9_\-\.]+)/pull/(\d+)\z}
++    GITLAB_MERGE_REQUEST_URL = %r{\Ahttps://gitlab\.com/([A-Za-z0-9_\-\./]+)/-/merge_requests/(\d+)\z}
++
++    attr_reader :gemspecs, :gemfile, :overrides
++    attr_accessor :dependencies
++
++    def initialize
++      @source               = nil
++      @sources              = SourceList.new
++      @git_sources          = {}
++      @dependencies         = []
++      @groups               = []
++      @install_conditionals = []
++      @optional_groups      = []
++      @platforms            = []
++      @env                  = nil
++      @ruby_version         = nil
++      @gemspecs             = []
++      @gemfile              = nil
++      @gemfiles             = []
++      @lockfile             = nil
++      @overrides            = []
++      add_git_sources
++    end
++
++    def eval_gemfile(gemfile, contents = nil)
++      with_gemfile(gemfile) do |current_gemfile|
++        contents ||= Bundler.read_file(current_gemfile)
++        # Opal: instance_eval with a String needs the parser provisioned at
++        # run time; the require lives here so callers that never evaluate a
++        # Gemfile (and bundles that therefore never run it) stay without it.
++        require "opal-parser"
++        instance_eval(contents, current_gemfile, 1)
++      rescue GemfileEvalError => e
++        message = "There was an error evaluating `#{File.basename current_gemfile}`: #{e.message}"
++        raise DSLError.new(message, current_gemfile, e.backtrace, contents)
++      rescue GemfileError, InvalidArgumentError, InvalidOption, DeprecatedError, ScriptError => e
++        message = "There was an error parsing `#{File.basename current_gemfile}`: #{e.message}"
++        raise DSLError.new(message, current_gemfile, e.backtrace, contents)
++      rescue StandardError => e
++        raise unless e.backtrace_locations.first.path == current_gemfile
++        message = "There was an error parsing `#{File.basename current_gemfile}`: #{e.message}"
++        raise DSLError.new(message, current_gemfile, e.backtrace, contents)
++      end
++    end
++
++    def gemspec(opts = nil)
++      opts ||= {}
++      path              = opts[:path] || "."
++      glob              = opts[:glob]
++      name              = opts[:name]
++      development_group = opts[:development_group] || :development
++      expanded_path     = gemfile_root.join(path)
++
++      gemspecs = SharedHelpers.glob_files_in_dir("{,*}.gemspec", expanded_path).filter_map {|g| Bundler.load_gemspec(g) }
++      gemspecs.reject! {|s| s.name != name } if name
++      specs_by_name_and_version = gemspecs.group_by {|s| [s.name, s.version] }
++
++      case specs_by_name_and_version.size
++      when 1
++        specs = specs_by_name_and_version.values.first
++        spec = specs.find {|s| s.installable_on_platform?(Bundler.local_platform) } || specs.first
++
++        @gemspecs << spec
++
++        path path, "glob" => glob, "name" => spec.name, "gemspec" => spec do
++          add_dependency spec.name
++        end
++
++        spec.development_dependencies.each do |dep|
++          add_dependency dep.name, dep.requirement.as_list, "gemspec_dev_dep" => true, "group" => development_group
++        end
++      when 0
++        raise InvalidOption, "There are no gemspecs at #{expanded_path}"
++      else
++        raise InvalidOption, "There are multiple gemspecs at #{expanded_path}. " \
++          "Please use the :name option to specify which one should be used"
++      end
++    end
++
++    def gem(name, *args)
++      options = args.last.is_a?(Hash) ? args.pop.dup : {}
++      version = args || [">= 0"]
++
++      normalize_options(name, version, options)
++
++      add_dependency(name, version, options)
++    end
++
++    # For usage in Dsl.evaluate, since lockfile is used as part of the Gemfile.
++    def lockfile_path
++      @lockfile
++    end
++
++    def lockfile(file)
++      @lockfile = file
++    end
++
++    def source(source, *args, &blk)
++      options = args.last.is_a?(Hash) ? args.pop.dup : {}
++      options = normalize_hash(options)
++      source = normalize_source(source)
++      cooldown = options["cooldown"]
++      if cooldown && !(cooldown.is_a?(Integer) && cooldown >= 0)
++        raise InvalidOption, "Expected `cooldown` to be a non-negative integer, got #{cooldown.inspect}"
++      end
++
++      if options.key?("type")
++        options["type"] = options["type"].to_s
++        unless (source_plugin = Plugin.source_plugin(options["type"]))
++          raise InvalidOption, "No plugin sources available for #{options["type"]}"
++        end
++        # Implicitly add a dependency on source plugins who are named bundler-source-<type>,
++        # and aren't already mentioned in the Gemfile.
++        # See also Plugin::DSL#source
++        if source_plugin.start_with?("bundler-source-") && !@dependencies.any? {|d| d.name == source_plugin }
++          plugin(source_plugin)
++        end
++
++        unless block_given?
++          raise InvalidOption, "You need to pass a block to #source with :type option"
++        end
++
++        source_opts = options.merge("uri" => source)
++        with_source(@sources.add_plugin_source(options["type"], source_opts), &blk)
++      elsif block_given?
++        with_source(@sources.add_rubygems_source("remotes" => source, "cooldown" => cooldown), &blk)
++      else
++        @sources.add_global_rubygems_remote(source, cooldown: cooldown)
++      end
++    end
++
++    def git_source(name, &block)
++      unless block_given?
++        raise InvalidOption, "You need to pass a block to #git_source"
++      end
++
++      if valid_keys.include?(name.to_s)
++        raise InvalidOption, "You cannot use #{name} as a git source. It " \
++          "is a reserved key. Reserved keys are: #{valid_keys.join(", ")}"
++      end
++
++      @git_sources[name.to_s] = block
++    end
++
++    def path(path, options = {}, &blk)
++      source_options = normalize_hash(options).merge(
++        "path" => Pathname.new(path),
++        "root_path" => gemfile_root
++      )
++
++      source_options["global"] = true unless block_given?
++
++      source = @sources.add_path_source(source_options)
++      with_source(source, &blk)
++    end
++
++    def git(uri, options = {}, &blk)
++      unless block_given?
++        msg = "You can no longer specify a git source by itself. Instead, \n" \
++              "either use the :git option on a gem, or specify the gems that \n" \
++              "bundler should find in the git source by passing a block to \n" \
++              "the git method, like: \n\n" \
++              "  git 'git://github.com/rails/rails.git' do\n" \
++              "    gem 'rails'\n" \
++              "  end"
++        raise DeprecatedError, msg
++      end
++
++      with_source(@sources.add_git_source(normalize_hash(options).merge("uri" => uri)), &blk)
++    end
++
++    def github(repo, options = {})
++      raise InvalidArgumentError, "GitHub sources require a block" unless block_given?
++      github_uri  = @git_sources["github"].call(repo)
++      git_options = normalize_hash(options).merge("uri" => github_uri)
++      git_source  = @sources.add_git_source(git_options)
++      with_source(git_source) { yield }
++    end
++
++    SUPPORTED_OVERRIDE_FIELDS = [:version, :required_ruby_version, :required_rubygems_version].freeze
++    SUPPORTED_OVERRIDE_SYMBOL_OPERATIONS = [:ignore_upper].freeze
++
++    def override(target, **operations)
++      validate_override_target!(target)
++      source_location = caller_locations(1, 1)&.first
++
++      if operations.key?(:from) || operations.key?(:to)
++        add_dependency_override(target, operations, source_location)
++        return
++      end
++
++      if target == :all && operations.key?(:version)
++        raise ArgumentError, "`override :all, version:` is not allowed; version requirements are per-gem"
++      end
++
++      operations.each do |field, operation|
++        validate_override_field!(field)
++        validate_override_operation!(operation)
++        validate_override_uniqueness!(target, field)
++      end
++
++      operations.each do |field, operation|
++        @overrides << Override.new(target, field, operation, source_location: source_location)
++      end
++    end
++
++    def to_definition(lockfile, unlock)
++      check_primary_source_safety
++      check_dropped_dependencies
++      lockfile = @lockfile unless @lockfile.nil?
++      Definition.new(lockfile, @dependencies, @sources, unlock, @ruby_version, @optional_groups, @gemfiles, @overrides)
++    end
++
++    def group(*args, &blk)
++      options = args.last.is_a?(Hash) ? args.pop.dup : {}
++      normalize_group_options(options, args)
++
++      @groups.concat args
++
++      if options["optional"]
++        optional_groups = args - @optional_groups
++        @optional_groups.concat optional_groups
++      end
++
++      yield
++    ensure
++      args.each { @groups.pop }
++    end
++
++    def install_if(*args)
++      @install_conditionals.concat args
++      yield
++    ensure
++      args.each { @install_conditionals.pop }
++    end
++
++    def platforms(*platforms)
++      @platforms.concat platforms
++      yield
++    ensure
++      platforms.each { @platforms.pop }
++    end
++    alias_method :platform, :platforms
++
++    def env(name)
++      old = @env
++      @env = name
++      yield
++    ensure
++      @env = old
++    end
++
++    def plugin(name, *args)
++      options = args.last.is_a?(Hash) ? args.pop.dup : {}
++      version = args || [">= 0"]
++
++      normalize_options(name, version, options)
++      options["plugin"] = true
++      options["require"] = false
++
++      add_dependency(name, version, options)
++    end
++
++    def method_missing(name, *args)
++      raise GemfileError, "Undefined local variable or method `#{name}' for Gemfile"
++    end
++
++    def check_primary_source_safety
++      check_path_source_safety
++      check_rubygems_source_safety
++    end
++
++    private
++
++    def validate_override_target!(target)
++      return if target == :all
++      return if target.is_a?(String)
++      raise ArgumentError, "override target must be :all or a gem name string, got #{target.inspect}"
++    end
++
++    def validate_override_field!(field)
++      return if SUPPORTED_OVERRIDE_FIELDS.include?(field)
++      supported = SUPPORTED_OVERRIDE_FIELDS.map {|f| "`#{f}:`" }.join(", ")
++      raise ArgumentError, "unsupported override field `#{field}:`; supported fields: #{supported}"
++    end
++
++    def validate_override_operation!(operation)
++      # Opal: corelib's Symbol is String, so upstream's `when Symbol` arm
++      # would catch requirement strings too. The named operation matches by
++      # value and everything else must parse as a requirement (the old
++      # `when String` arm).
++      return if operation.nil?
++      return if SUPPORTED_OVERRIDE_SYMBOL_OPERATIONS.include?(operation)
++      Gem::Requirement.new(operation)
++    rescue Gem::Requirement::BadRequirementError => e
++      raise ArgumentError, "invalid override version requirement #{operation.inspect}: #{e.message}"
++    end
++
++    def validate_override_uniqueness!(target, field)
++      return unless @overrides.any? {|o| o.target == target && o.field == field }
++      raise ArgumentError, "duplicate override for #{target.inspect} `#{field}:`"
++    end
++
++    def add_dependency_override(target, operations, source_location)
++      unless operations.key?(:from)
++        raise ArgumentError, "`override #{target.inspect}, to:` requires `from:` naming the gem whose dependency is rewritten"
++      end
++      unless operations.key?(:to)
++        raise ArgumentError, "`override #{target.inspect}, from:` requires `to:`; use `to: nil` to drop the dependency or `to: \"<gem>\"` to replace it"
++      end
++
++      from = operations[:from]
++      to = operations[:to]
++      requirement = operations[:version]
++
++      raise ArgumentError, "`override :all` does not accept `from:`" if target == :all
++      raise ArgumentError, "`from:` must be a gem name string, got #{from.inspect}" unless from.is_a?(String)
++      raise ArgumentError, "`to:` must be a gem name string or nil, got #{to.inspect}" unless to.nil? || to.is_a?(String)
++      raise ArgumentError, "`to:` must name a gem other than #{target.inspect} and #{from.inspect}" if to == target || to == from
++      validate_gem_name!(from)
++      validate_gem_name!(to) if to
++
++      unsupported = operations.keys - [:from, :to, :version]
++      if unsupported.any?
++        raise ArgumentError, "unsupported override field `#{unsupported.first}:` with `from:`; supported fields: `to:`, `version:`"
++      end
++
++      if operations.key?(:version)
++        raise ArgumentError, "`version:` with `from:` requires `to:` to name a replacement gem" if to.nil?
++        raise ArgumentError, "`version:` with `from:` must be a version requirement string, got #{requirement.inspect}" unless requirement.is_a?(String)
++        validate_override_operation!(requirement)
++      end
++
++      if @overrides.any? {|o| o.target == target && o.from == from }
++        raise ArgumentError, "duplicate override for #{target.inspect} `from: #{from.inspect}`"
++      end
++
++      @overrides << Override.new(target, :to, to, from: from, requirement: requirement, source_location: source_location)
++    end
++
++    # Dropping a gem the Gemfile requires directly would leave it installed
++    # anyway, with only the parent's requirement gone.
++    def check_dropped_dependencies
++      @overrides.each do |override|
++        next unless override.from && override.operation.nil?
++        next unless @dependencies.any? {|d| d.name == override.target }
++
++        raise GemfileError, "#{override} cannot drop #{override.target} because the Gemfile depends on it directly"
++      end
++    end
++
++    def add_dependency(name, version = nil, options = {})
++      options["gemfile"] = @gemfile
++      options["source"] ||= @source
++      options["env"] ||= @env
++
++      dep = Dependency.new(name, version, options)
++
++      # if there's already a dependency with this name we try to prefer one
++      if current = @dependencies.find {|d| d.name == name }
++        if current.requirement != dep.requirement
++          current_requirement_open = current.requirements_list.include?(">= 0")
++
++          gemspec_dep = [dep, current].find(&:gemspec_dev_dep?)
++          if gemspec_dep
++            # Opal: no vendored copy here; the port's Gem::PubGrub (M3) is
++            # loaded through the rubygems bootstrap of the same name.
++            require "rubygems/vendored_pub_grub"
++
++            current_gemspec_range = Gem::PubGrub::RubyGems.requirement_to_range(current.requirement)
++            next_gemspec_range = Gem::PubGrub::RubyGems.requirement_to_range(dep.requirement)
++
++            if current_gemspec_range.intersects?(next_gemspec_range)
++              dep = Dependency.new(name, current.requirement.as_list + dep.requirement.as_list, options)
++            else
++              gemfile_dep = [dep, current].find(&:gemfile_dep?)
++
++              if gemfile_dep
++                raise GemfileError, "The #{name} dependency has conflicting requirements in Gemfile (#{gemfile_dep.requirement}) and gemspec (#{gemspec_dep.requirement})"
++              else
++                raise GemfileError, "Two gemspec development dependencies have conflicting requirements on the same gem: #{dep} and #{current}"
++              end
++            end
++          else
++            update_prompt = ""
++
++            # Opal: the `bundle inject` command (Bundler::Injector) is not
++            # ported, so the injected-Gemfile marker goes to the literal the
++            # Injector used to name it with.
++            if File.basename(@gemfile.to_s) == "injected gems"
++              if dep.requirements_list.include?(">= 0") && !current_requirement_open
++                update_prompt = ". Gem already added"
++              else
++                update_prompt = ". If you want to update the gem version, run `bundle update #{name}`"
++
++                update_prompt += ". You may also need to change the version requirement specified in the Gemfile if it's too restrictive." unless current_requirement_open
++              end
++            end
++
++            raise GemfileError, "You cannot specify the same gem twice with different version requirements.\n" \
++                           "You specified: #{name} (#{current.requirement}) and #{name} (#{dep.requirement})" \
++                           "#{update_prompt}"
++          end
++        end
++
++        unless current.gemspec_dev_dep? && dep.gemspec_dev_dep?
++          # Always prefer the dependency from the Gemfile
++          if current.gemspec_dev_dep?
++            @dependencies.delete(current)
++          elsif dep.gemspec_dev_dep?
++            return
++          elsif current.source.to_s != dep.source.to_s
++            raise GemfileError, "You cannot specify the same gem twice coming from different sources.\n" \
++                            "You specified that #{name} (#{dep.requirement}) should come from " \
++                            "#{current.source || "an unspecified source"} and #{dep.source}\n"
++          else
++            Bundler.ui.warn "Your Gemfile lists the gem #{name} (#{current.requirement}) more than once.\n" \
++                            "You should probably keep only one of them.\n" \
++                            "Remove any duplicate entries and specify the gem only once.\n" \
++                            "While it's not a problem now, it could cause errors if you change the version of one of them later."
++          end
++        end
++      end
++
++      @dependencies << dep
++    end
++
++    def with_gemfile(gemfile)
++      expanded_gemfile_path = Pathname.new(gemfile).expand_path(@gemfile&.parent)
++      original_gemfile = @gemfile
++      @gemfile = expanded_gemfile_path
++      @gemfiles << expanded_gemfile_path
++      yield @gemfile.to_s
++    ensure
++      @gemfile = original_gemfile
++    end
++
++    def add_git_sources
++      git_source(:github) do |repo_name|
++        if repo_name =~ GITHUB_PULL_REQUEST_URL
++          {
++            "git" => "https://github.com/#{$1}.git",
++            "branch" => nil,
++            "ref" => "refs/pull/#{$2}/head",
++            "tag" => nil,
++          }
++        else
++          repo_name = "#{repo_name}/#{repo_name}" unless repo_name.include?("/")
++          "https://github.com/#{repo_name}.git"
++        end
++      end
++
++      git_source(:gist) do |repo_name|
++        "https://gist.github.com/#{repo_name}.git"
++      end
++
++      git_source(:bitbucket) do |repo_name|
++        user_name, repo_name = repo_name.split("/")
++        repo_name ||= user_name
++        "https://#{user_name}@bitbucket.org/#{user_name}/#{repo_name}.git"
++      end
++
++      git_source(:gitlab) do |repo_name|
++        if repo_name =~ GITLAB_MERGE_REQUEST_URL
++          {
++            "git" => "https://gitlab.com/#{$1}.git",
++            "branch" => nil,
++            "ref" => "refs/merge-requests/#{$2}/head",
++            "tag" => nil,
++          }
++        else
++          repo_name = "#{repo_name}/#{repo_name}" unless repo_name.include?("/")
++          "https://gitlab.com/#{repo_name}.git"
++        end
++      end
++    end
++
++    def with_source(source)
++      old_source = @source
++      if block_given?
++        @source = source
++        yield
++      end
++      source
++    ensure
++      @source = old_source
++    end
++
++    def normalize_hash(opts)
++      opts.keys.each do |k|
++        opts[k.to_s] = opts.delete(k) unless k.is_a?(String)
++      end
++      opts
++    end
++
++    def valid_keys
++      @valid_keys ||= VALID_KEYS
++    end
++
++    def validate_gem_name!(name)
++      # Opal: corelib's Symbol is String, so upstream's rejection of Symbol
++      # gem names would reject every name; a Gemfile passes Strings and there
++      # is nothing else to catch, so that guard goes.
++      if /\s/.match?(name)
++        raise GemfileError, %('#{name}' is not a valid gem name because it contains whitespace)
++      end
++      raise GemfileError, %(an empty gem name is not valid) if name.empty?
++    end
++
++    def normalize_options(name, version, opts)
++      validate_gem_name!(name)
++
++      normalize_hash(opts)
++
++      git_names = @git_sources.keys.map(&:to_s)
++      validate_keys("gem '#{name}'", opts, valid_keys + git_names)
++
++      groups = @groups.dup
++      opts["group"] = opts.delete("groups") || opts["group"]
++      groups.concat Array(opts.delete("group"))
++      groups = [:default] if groups.empty?
++
++      install_if = @install_conditionals.dup
++      install_if.concat Array(opts.delete("install_if"))
++      install_if = install_if.reduce(true) do |memo, val|
++        memo && (val.respond_to?(:call) ? val.call : val)
++      end
++
++      platforms = @platforms.dup
++      opts["platforms"] = opts["platform"] || opts["platforms"]
++      platforms.concat Array(opts.delete("platforms"))
++      platforms.map!(&:to_sym)
++      platforms.each do |p|
++        next if VALID_PLATFORMS.include?(p)
++        raise GemfileError, "`#{p}` is not a valid platform. The available options are: #{VALID_PLATFORMS.inspect}"
++      end
++
++      windows_platforms = platforms.select {|pl| pl.to_s.match?(/mingw|mswin/) }
++      if windows_platforms.any?
++        windows_platforms = windows_platforms.map! {|pl| ":#{pl}" }.join(", ")
++        deprecated_message = "Platform #{windows_platforms} will be removed in the future. Please use platform :windows instead."
++        Bundler::SharedHelpers.feature_deprecated! deprecated_message
++      end
++
++      # Save sources passed in a key
++      if opts.key?("source")
++        source = normalize_source(opts["source"])
++        opts["source"] = @sources.add_rubygems_source("remotes" => source)
++      end
++
++      git_name = (git_names & opts.keys).last
++      if @git_sources[git_name]
++        git_opts = @git_sources[git_name].call(opts[git_name])
++        git_opts = { "git" => git_opts } if git_opts.is_a?(String)
++        opts.merge!(git_opts) do |key, _gemfile_value, _git_source_value|
++          raise GemfileError, %(The :#{key} option can't be used with `#{git_name}: #{opts[git_name].inspect}`)
++        end
++      end
++
++      %w[git path].each do |type|
++        next unless param = opts[type]
++        if version.first && version.first =~ /^\s*=?\s*(\d[^\s]*)\s*$/
++          options = opts.merge("name" => name, "version" => $1)
++        else
++          options = opts.dup
++        end
++        source = send(type, param, options) {}
++        opts["source"] = source
++      end
++
++      opts["platforms"]      = platforms.dup
++      opts["group"]          = groups
++      opts["should_include"] = install_if
++    end
++
++    def normalize_group_options(opts, groups)
++      normalize_hash(opts)
++
++      groups = groups.map {|group| ":#{group}" }.join(", ")
++      validate_keys("group #{groups}", opts, %w[optional])
++
++      opts["optional"] ||= false
++    end
++
++    def validate_keys(command, opts, valid_keys)
++      if opts["branch"] && !(opts["git"] || opts["github"] || (opts.keys & @git_sources.keys.map(&:to_s)).any?)
++        raise GemfileError, %(The `branch` option for `#{command}` is not allowed. Only gems with a git source can specify a branch)
++      end
++
++      invalid_keys = opts.keys - valid_keys
++      return true unless invalid_keys.any?
++
++      # Opal: no mutable String#<< in corelib, the message concatenates.
++      message = String.new
++      message += "You passed #{invalid_keys.map {|k| ":" + k }.join(", ")} "
++      message += if invalid_keys.size > 1
++        "as options for #{command}, but they are invalid."
++      else
++        "as an option for #{command}, but it is invalid."
++      end
++
++      message += " Valid options are: #{valid_keys.join(", ")}."
++      message += " You may be able to resolve this by upgrading Bundler to the newest version."
++      raise InvalidOption, message
++    end
++
++    def normalize_source(source)
++      case source
++      when :gemcutter, :rubygems, :rubyforge
++        removed_message =
++          "The source :#{source} is disallowed because HTTP requests are insecure.\n" \
++          "Please change your source to 'https://rubygems.org' if possible, or 'http://rubygems.org' if not."
++        Bundler::SharedHelpers.feature_removed! removed_message
++      when String
++        source
++      else
++        raise GemfileError, "Unknown source '#{source}'"
++      end
++    end
++
++    def check_path_source_safety
++      return if @sources.global_path_source.nil?
++
++      msg = "You can no longer specify a path source by itself. Instead, \n" \
++              "either use the :path option on a gem, or specify the gems that \n" \
++              "bundler should find in the path source by passing a block to \n" \
++              "the path method, like: \n\n" \
++              "    path 'dir/containing/rails' do\n" \
++              "      gem 'rails'\n" \
++              "    end\n\n"
++
++      SharedHelpers.feature_removed! msg.strip
++    end
++
++    def check_rubygems_source_safety
++      multiple_global_source_warning if @sources.aggregate_global_source?
++    end
++
++    def multiple_global_source_warning
++      msg = "This Gemfile contains multiple global sources. " \
++        "Each source after the first must include a block to indicate which gems " \
++        "should come from that source"
++      raise GemfileEvalError, msg
++    end
++
++    class DSLError < GemfileError
++      # @return [String] the description that should be presented to the user.
++      #
++      attr_reader :description
++
++      # @return [String] the path of the dsl file that raised the exception.
++      #
++      attr_reader :dsl_path
++
++      # @return [Exception] the backtrace of the exception raised by the
++      #         evaluation of the dsl file.
++      #
++      attr_reader :backtrace
++
++      # @param [Exception] backtrace @see backtrace
++      # @param [String]    dsl_path  @see dsl_path
++      #
++      def initialize(description, dsl_path, backtrace, contents = nil)
++        @status_code = $!.respond_to?(:status_code) && $!.status_code
++
++        @description = description
++        @dsl_path    = dsl_path
++        @backtrace   = backtrace
++        @contents    = contents
++      end
++
++      def status_code
++        @status_code || super
++      end
++
++      # @return [String] the contents of the DSL that cause the exception to
++      #         be raised.
++      #
++      def contents
++        @contents ||= dsl_path && File.exist?(dsl_path) && File.read(dsl_path)
++      end
++
++      # The message of the exception reports the content of podspec for the
++      # line that generated the original exception.
++      #
++      # @example Output
++      #
++      #   Invalid podspec at `RestKit.podspec` - undefined method
++      #   `exclude_header_search_paths=' for #<Pod::Specification for
++      #   `RestKit/Network (0.9.3)`>
++      #
++      #       from spec-repos/master/RestKit/0.9.3/RestKit.podspec:36
++      #       -------------------------------------------
++      #           # because it would break: #import <CoreData/CoreData.h>
++      #    >      ns.exclude_header_search_paths = 'Code/RestKit.h'
++      #         end
++      #       -------------------------------------------
++      #
++      # @return [String] the message of the exception.
++      #
++      def to_s
++        @to_s ||= begin
++          trace_line, description = parse_line_number_from_description
++
++          # Opal: no mutable String#<< in corelib, the message concatenates.
++          m = String.new("\n[!] ")
++          m += description
++          m += ". Bundler cannot continue.\n"
++
++          return m unless backtrace && dsl_path && contents
++
++          trace_line = backtrace.find {|l| l.include?(dsl_path) } || trace_line
++          return m unless trace_line
++          # Match the line number right before `:in` or the end of the line so a
++          # Windows drive letter like `C:` does not get mistaken for the number.
++          line_number = trace_line[/:(\d+)(?::in\b|\z)/, 1]
++          return m unless line_number
++          line_number = line_number.to_i - 1
++
++          lines      = contents.lines.to_a
++          indent     = " #  "
++          indicator  = indent.tr("#", ">")
++          first_line = line_number.zero?
++          last_line  = (line_number == (lines.count - 1))
++
++          m += "\n"
++          m += "#{indent}from #{trace_line.gsub(/:in.*$/, "")}\n"
++          m += "#{indent}-------------------------------------------\n"
++          m += "#{indent}#{lines[line_number - 1]}" unless first_line
++          m += "#{indicator}#{lines[line_number]}"
++          m += "#{indent}#{lines[line_number + 1]}" unless last_line
++          m += "\n" unless m.end_with?("\n")
++          m += "#{indent}-------------------------------------------\n"
++        end
++      end
++
++      private
++
++      def parse_line_number_from_description
++        description = self.description
++        if dsl_path && description =~ /((#{Regexp.quote File.expand_path(dsl_path)}|#{Regexp.quote dsl_path}):\d+)/
++          trace_line = Regexp.last_match[1]
++          description = description.sub(/\n.*\n(\.\.\.)? *\^~+$/, "").sub(/#{Regexp.quote trace_line}:\s*/, "").sub("\n", " - ")
++        end
++        [trace_line, description]
++      end
++    end
++
++    def gemfile_root
++      @gemfile ||= Bundler.default_gemfile
++      @gemfile.dirname
++    end
++  end
++end
+diff --git a/stdlib/bundler/endpoint_specification.rb b/stdlib/bundler/endpoint_specification.rb
+new file mode 100644
+index 000000000..03b243e2f
+--- /dev/null
++++ b/stdlib/bundler/endpoint_specification.rb
+@@ -0,0 +1,243 @@
++# frozen_string_literal: true
++# await: fetch_spec, _remote_specification
++
++module Bundler
++  # used for Creating Specifications from the Gemcutter Endpoint
++  class EndpointSpecification < Gem::Specification
++    include MatchRemoteMetadata
++
++    attr_reader :name, :version, :platform, :checksum, :created_at, :content_address
++    attr_writer :dependencies
++    attr_accessor :remote, :locked_platform
++
++    def initialize(name, version, suffix, spec_fetcher, dependencies, metadata = nil)
++      super()
++      @name         = name
++      @version      = Gem::Version.create version
++      @spec_fetcher = spec_fetcher
++      @dependencies = nil
++      @unbuilt_dependencies = dependencies
++      @content_address = nil
++      @required_platform = nil
++
++      @loaded_from          = nil
++      @remote_specification = nil
++      @locked_platform = nil
++
++      parse_metadata(metadata)
++
++      if Gem::ContentAddress.content_addressed_row?(suffix, @required_platform, @required_ruby_version)
++        @content_address = suffix
++        @platform = @required_platform
++        @required_rubygems_version ||= Gem::Requirement.default
++      else
++        @platform = Gem::Platform.new(suffix)
++      end
++    end
++
++    def insecurely_materialized?
++      @locked_platform.to_s != @platform.to_s
++    end
++
++    def fetch_platform
++      @platform
++    end
++
++    def dependencies
++      @dependencies ||= @unbuilt_dependencies.map! {|dep, reqs| build_dependency(dep, reqs) }
++    end
++    alias_method :runtime_dependencies, :dependencies
++
++    # needed for standalone, load required_paths from local gemspec
++    # after the gem is installed
++    def require_paths
++      if @remote_specification
++        @remote_specification.require_paths
++      elsif _local_specification
++        _local_specification.require_paths
++      else
++        super
++      end
++    end
++
++    # `require_paths` is overridden above, but `full_require_paths` (and so
++    # `load_paths`) is computed from `raw_require_paths`, which would otherwise
++    # report the default `lib` for every gem
++    def raw_require_paths
++      if @remote_specification
++        @remote_specification.raw_require_paths
++      elsif _local_specification
++        _local_specification.raw_require_paths
++      else
++        super
++      end
++    end
++
++    # needed for inline
++    def load_paths
++      # remote specs aren't installed, and can't have load_paths
++      if _local_specification
++        _local_specification.load_paths
++      else
++        super
++      end
++    end
++
++    # needed for binstubs
++    def executables
++      if @remote_specification
++        @remote_specification.executables
++      elsif _local_specification
++        _local_specification.executables
++      else
++        super
++      end
++    end
++
++    # needed for bundle clean
++    def bindir
++      if @remote_specification
++        @remote_specification.bindir
++      elsif _local_specification
++        _local_specification.bindir
++      else
++        super
++      end
++    end
++
++    # needed for post_install_messages during install
++    def post_install_message
++      if @remote_specification
++        @remote_specification.post_install_message
++      elsif _local_specification
++        _local_specification.post_install_message
++      else
++        super
++      end
++    end
++
++    # needed for "with native extensions" during install
++    def extensions
++      if @remote_specification
++        @remote_specification.extensions
++      elsif _local_specification
++        _local_specification.extensions
++      else
++        super
++      end
++    end
++
++    # needed for `bundle fund`
++    def metadata
++      if @remote_specification
++        @remote_specification.metadata
++      elsif _local_specification
++        _local_specification.metadata
++      else
++        super
++      end
++    end
++
++    def _local_specification
++      return unless @loaded_from && File.exist?(local_specification_path)
++      eval(File.read(local_specification_path), nil, local_specification_path).tap do |spec|
++        spec.loaded_from = @loaded_from
++      end
++    end
++
++    def __swap__(spec)
++      SharedHelpers.ensure_same_dependencies(self, dependencies, spec.dependencies)
++      @remote_specification = spec
++    end
++
++    def inspect
++      "#<#{self.class} @name=\"#{name}\" (#{full_name.delete_prefix("#{name}-")})>"
++    end
++
++    private
++
++    # Opal: the fetch awaits the network, so the ||= memo becomes an explicit
++    # memo (the Promise would be what ||= stores) read through __await__.
++    def _remote_specification
++      return @_remote_specification if @_remote_specification
++      suffix = @content_address || @platform
++      @_remote_specification = @spec_fetcher.fetch_spec([@name, @version, suffix]).__await__
++    end
++
++    def local_specification_path
++      File.join(Gem::SpecificationRecord.specification_dir_for(self, base_dir),
++                "#{full_name}.gemspec")
++    end
++
++    def parse_metadata(data)
++      @created_at = nil
++
++      unless data
++        @required_ruby_version = nil
++        @required_rubygems_version = nil
++        return
++      end
++
++      data.each do |k, v|
++        next unless v
++        case k.to_s
++        when "checksum"
++          # Some registries send empty checksum values, treat them as if the
++          # checksum was not included at all
++          checksum = v.last
++          next unless checksum
++
++          begin
++            @checksum = Checksum.from_api(checksum, @spec_fetcher.uri)
++          rescue ArgumentError => e
++            raise ArgumentError, "Invalid checksum for #{full_name}: #{e.message}"
++          end
++        when "rubygems"
++          @required_rubygems_version = Gem::Requirement.new(v)
++        when "ruby"
++          @required_ruby_version = Gem::Requirement.new(v)
++        when "created_at"
++          @created_at = parse_created_at(v.is_a?(Array) ? v.last : v)&.freeze
++        when "platform"
++          @required_platform = required_platform_from(Array(v).last)
++        end
++      end
++    rescue StandardError => e
++      raise GemspecError, "There was an error parsing the metadata for the gem #{name} (#{version}): #{e.class}\n#{e}\nThe metadata was #{data.inspect}"
++    end
++
++    # Matches an ISO 8601 time zone designator at the end of a timestamp.
++    TIME_ZONE_SUFFIX = /(?:Z|z|[+-]\d{2}(?::?\d{2})?)\z/
++    private_constant :TIME_ZONE_SUFFIX
++
++    # See Gem::Cooldown::FOUR_DIGIT_YEAR.
++    FOUR_DIGIT_YEAR = /\A\d{4}-/
++    private_constant :FOUR_DIGIT_YEAR
++
++    # A timestamp without a time zone offset is read as UTC, because reading
++    # it as local time would shift the cooldown window by the environment's
++    # offset. Unparsable values and years outside four digits become nil so
++    # the cooldown fails open.
++    def parse_created_at(value)
++      return unless value.is_a?(String) && value.match?(FOUR_DIGIT_YEAR)
++
++      require "time"
++      begin
++        Time.iso8601(value.match?(TIME_ZONE_SUFFIX) ? value : "#{value}Z")
++      rescue ArgumentError
++        nil
++      end
++    end
++
++    def build_dependency(name, requirements)
++      Dependency.new(name, requirements)
++    end
++
++    def required_platform_from(value)
++      value = value.to_s
++      return if value.empty?
++
++      Gem::Platform.new(value)
++    end
++  end
++end
+diff --git a/stdlib/bundler/environment_preserver.rb b/stdlib/bundler/environment_preserver.rb
+new file mode 100644
+index 000000000..bf9478a29
+--- /dev/null
++++ b/stdlib/bundler/environment_preserver.rb
+@@ -0,0 +1,69 @@
++# frozen_string_literal: true
++
++module Bundler
++  class EnvironmentPreserver
++    INTENTIONALLY_NIL = "BUNDLER_ENVIRONMENT_PRESERVER_INTENTIONALLY_NIL"
++    BUNDLER_KEYS = %w[
++      BUNDLE_BIN_PATH
++      BUNDLE_GEMFILE
++      BUNDLE_LOCKFILE
++      BUNDLER_VERSION
++      BUNDLER_SETUP
++      GEM_HOME
++      GEM_PATH
++      MANPATH
++      PATH
++      RB_USER_INSTALL
++      RUBYLIB
++      RUBYOPT
++    ].map(&:freeze).freeze
++    BUNDLER_PREFIX = "BUNDLER_ORIG_"
++
++    def self.from_env
++      new(ENV.to_hash, BUNDLER_KEYS)
++    end
++
++    # @param env [Hash]
++    # @param keys [Array<String>]
++    def initialize(env, keys)
++      @original = env
++      @keys = keys
++      @prefix = BUNDLER_PREFIX
++    end
++
++    # Replaces `ENV` with the bundler environment variables backed up
++    def replace_with_backup
++      ENV.replace(backup)
++    end
++
++    # @return [Hash]
++    def backup
++      env = @original.clone
++      @keys.each do |key|
++        value = env[key]
++        if !value.nil?
++          env[@prefix + key] ||= value
++        else
++          env[@prefix + key] ||= INTENTIONALLY_NIL
++        end
++      end
++      env
++    end
++
++    # @return [Hash]
++    def restore
++      env = @original.clone
++      @keys.each do |key|
++        value_original = env[@prefix + key]
++        next if value_original.nil?
++        if value_original == INTENTIONALLY_NIL
++          env.delete(key)
++        else
++          env[key] = value_original
++        end
++        env.delete(@prefix + key)
++      end
++      env
++    end
++  end
++end
