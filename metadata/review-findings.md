@@ -145,7 +145,7 @@ Compiling the same body using `node exe/opal -A` instead prints
 default `exe/ruby` configuration. This check compares two modes of the staged
 tree; it does not assert which Ruby version policy upstream should adopt.
 
-## `00614`: Integer#bit_count counts zero bits
+## `006145`: Integer#bit_count counts zero bits
 
 **Issue:** In the full staged tree, `Integer#bit_count` subtracts the
 length after removing `0` digits from the original binary-string length.
