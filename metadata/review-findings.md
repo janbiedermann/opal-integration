@@ -29,3 +29,21 @@ does not add a regression spec. The base's
 `spec/ruby/core/comparable/clamp_spec.rb` ran eight examples successfully
 both before and after the patch, but contains no two-argument `nil`-bound
 examples. Add project-owned regression coverage before proposing the fix.
+
+## `00497` and `00498`: Array method coverage at the base
+
+**Coverage gap:** Neither patch adds specs. The base pins ruby/spec at
+`ee83ee683bf15bb2bdd98498069f298abefbdbcc`, which has neither
+`spec/ruby/core/array/fetch_values_spec.rb` nor
+`spec/ruby/core/array/rfind_spec.rb`. Running either path through
+`mspec_ruby_nodejs` selects **zero examples**; a green result from that
+command does not test the method. The base's `spec/opal` also contains no
+matches for either method.
+
+With the patches applied to the base Ruby toolchain, simple checks of
+`fetch_values` including a block `break`, and `rfind` in reverse order,
+returned the same results as CRuby 4.0.10. These checks are not a complete
+compatibility test. Add or select substantive regression specs before
+proposing either feature against this base. The original `00497` message's
+claim about eight ruby/spec examples cannot be verified with this pinned
+version of the submodule.
