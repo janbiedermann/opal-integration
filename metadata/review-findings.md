@@ -159,7 +159,7 @@ node exe/ruby -e 'p [0.bit_count, 1.bit_count, 2.bit_count, 7.bit_count, 10.bit_
 ```
 
 The result is `[1, 0, 1, 0, 2]`; the set-bit counts are
-`[0, 1, 1, 3, 2]`. `patches/specs/0285--11-of-13--mspec-harness.patch`
+`[0, 1, 1, 3, 2]`. `patches/corelib/006145-integer-bit-count.patch`
 filters the ruby/spec example for this method with a comment attributing its
 failure to large integers and claiming small values work. The results above
 show that explanation is incomplete. Add focused small-value coverage and
