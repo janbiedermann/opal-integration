@@ -128,3 +128,19 @@ description of this as “CRuby's empty list” is therefore accurate only as
 an array-shaped fallback, not as the general CRuby result. Document the
 loss of metadata and add coverage for both compilation modes before treating
 this as a compatibility fix.
+
+## `00614`: to_set arity depends on compiler options
+
+**Issue:** `patches/corelib/00614-ruby-41-api-additions.patch` changes
+`Enumerable#to_set` to accept a block only, describing a Ruby 4.1 arity
+error for positional arguments. With the full staged tree, a parser and
+`exe/ruby` built from that tree, this command prints `accepted`:
+
+```sh
+node exe/ruby -r set -e 'begin; [1].to_set(123); puts "accepted"; rescue ArgumentError => error; puts error.class; end'
+```
+
+Compiling the same body using `node exe/opal -A` instead prints
+`ArgumentError`. Thus the documented arity behavior is not enforced by the
+default `exe/ruby` configuration. This check compares two modes of the staged
+tree; it does not assert which Ruby version policy upstream should adopt.
