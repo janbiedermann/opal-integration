@@ -166,3 +166,23 @@ show that explanation is incomplete. Add focused small-value coverage and
 reassess the filter when fixing the implementation. CRuby 4.0.10 does not
 provide this Ruby 4.1 method, so this finding compares against the stated
 popcount definition, not an execution of that CRuby version.
+
+## Set#divide loses identity-distinct elements in its two-argument form
+
+**Issue:** On the full staged tree, a `compare_by_identity` Set containing
+two distinct but equal arrays loses an element during `divide` with a
+two-argument predicate. The graph used by that form does not retain both
+identity-distinct keys.
+
+After building the parser and `exe/ruby` from the staged tree:
+
+```sh
+node exe/ruby -r set -e 's=Set.new.compare_by_identity; a=[1]; b=[1]; s << a << b; r=s.divide {|x,y| x.equal?(y)}; p [s.size, r.size, r.to_a.map(&:size)]'
+```
+
+Opal prints `[2, 1, [1]]`; CRuby 4.0.10 prints `[2, 2, [1, 1]]`.
+The one-argument form with `x.object_id` as classifier returned two
+one-element groups in the same Opal build. The `00614` patch modifies
+`opal/set.rb` to preserve identity flags in `divide`, but this check alone
+does not identify when the graph's loss was introduced. Trace that history
+and add a regression spec before attributing the defect to a specific patch.
