@@ -25,6 +25,9 @@ The runner creates one commit per patch on the current Opal branch.
 It applies `.patch` files with `git am` and executes
 [`.patch.sh` scripts](docs/patches.md#script-patches) with Bash in the
 target checkout. Configure a Git committer identity there first.
+Vendoring scripts download pinned upstream archives over HTTPS; they require
+`curl`, `tar`, `sha256sum`, and network access. The archive checksums are
+verified before extraction.
 See [patch metadata](docs/patches.md#commit-metadata) for author and message defaults.
 Each script separates batches of ordinary patches. `git am --continue`
 and `git am --abort` affect only the current batch. If a batch fails,

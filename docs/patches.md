@@ -98,6 +98,12 @@ Run `scripts/test-apply.sh` to check mixed series and failure handling.
   revisions touching RubyGems since 2026-03-01; it tied for the smallest
   diff (6,296 added and deleted lines combined). Two Opal-only files have
   no counterpart at that revision and are added by the adaptation patch.
+- Bundler uses the same upstream revision and imports only the files in
+  `patches/gems/bundler-files.txt`, followed by its Opal adaptation patch.
+- The js-yaml and ws scripts import their pinned upstream sources before
+  applying the local modifications and generated js-yaml bundles. The
+  source-map support bundles and minitest changes remain patches because
+  they contain local adaptations, rather than unmodified package imports.
 
 - Diffs use rename detection, so moved files (notably the vendored
   dependencies) appear as renames and stay small.
