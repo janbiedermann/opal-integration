@@ -30,7 +30,12 @@ Each entry records the full original commit ID, an extent and its evidence:
 - `matching_added_lines`: distinct nontrivial added lines shared with a
   historical `AGENTS.md` change. This is weaker than a positional match.
 - `path_correspondence`: a manually identified candidate for a split bundle.
+- `recovered_original_code_and_spec`: the original code diff and an identical
+  added spec were extracted together from the staging series. A `partial`
+  entry omits other original paths, which the patch message identifies.
 
 The original branch has merges; path-level evidence uses first-parent changes.
 Intermediate split content and changed final files are not fully traced.
-Re-evaluate the evidence whenever either series changes.
+The older candidate entries describe the series as indexed on 2026-12-20;
+subsequent extractions can move contributions out of those patches.
+Re-evaluate their evidence against the current series before using it.

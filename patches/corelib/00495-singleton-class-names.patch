@@ -1,0 +1,159 @@
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Fri, 27 Nov 2026 00:57:15 +0000
+Subject: runtime, corelib: name and show singleton classes the CRuby way
+
+get_singleton_class hid every metaclass it built, so a singleton class the
+caller asked for (Class.new.singleton_class) stayed invisible to
+ObjectSpace.each_object while the machinery metas Opal.is_a materializes
+could leak into the walk unmarked. Mark only machinery: metas built inside
+an is_a walk or as the super-metaclass chain of one, and the ones boot
+inherits - a directly asked singleton is the object's real one, and its
+flag is cleared if boot had marked it.
+
+Class#to_s also dropped the anonymous attached class entirely
+("#<Class:>"), so every anonymous singleton read alike and
+each_object's hidden-metaclass check matched a false one; it now nests the
+attached object's own rendering like CRuby:
+"#<Class:#<Class:0x..>>", "#<Class:#<Class:#<Class:0x..>>>" and
+"#<Class:#<#<Class:0x..>:0x..>>".
+
+Recovered from original commit 8fe6a99c215ba5c7d4daebe93f4e04e2c18de624.
+
+diff --git a/opal/corelib/class.rb b/opal/corelib/class.rb
+index 1ca66822fca0dd19f0aa8fff61ee0afdd62a2466..b13cdc690eaca5266006ff56abb3ae7967fba900 100644
+--- a/opal/corelib/class.rb
++++ b/opal/corelib/class.rb
+@@ -103,11 +103,16 @@ class ::Class
+       var singleton_of = self.$$singleton_of;
+ 
+       if (singleton_of && singleton_of.$$is_a_module) {
+-        return #{"#<Class:#{`singleton_of`.name}>"};
++        // (CRuby nests the attached object's own rendering, so an anonymous
++        // class gives "#<Class:#<Class:0x...>>" and its singleton nests again)
++        var nm = #{`singleton_of`.name};
++        if (nm === nil || nm === undefined) nm = #{`singleton_of`.to_s};
++        return "#<Class:" + nm + ">";
+       }
+       else if (singleton_of) {
+-        // a singleton class created from an object
+-        return #{"#<Class:#<#{`singleton_of.$$class`.name}:0x#{`Opal.id(singleton_of)`.to_s(16)}>>"};
++        // a singleton class created from an object: "#<Class:#<Klass:0x...>>",
++        // with an anonymous class named by its own to_s
++        return #{"#<Class:#<#{`singleton_of.$$class`.to_s}:0x#{`Opal.id(singleton_of)`.to_s(16)}>>"};
+       }
+ 
+       return #{super()};
+diff --git a/opal/runtime/class.rb b/opal/runtime/class.rb
+index 5b7dfadf47e0d65270a073e809ca414193873784..21177ee637e2096d8f401854b18e4957db65fba9 100644
+--- a/opal/runtime/class.rb
++++ b/opal/runtime/class.rb
+@@ -210,26 +210,36 @@ module ::Opal
+       if (object.$$is_number) {
+         $raise(Opal.TypeError, "can't define singleton");
+       }
++
++      // (a singleton class asked for outside an Opal.is_a chain walk is the
++      // object's real one: CRuby's ObjectSpace yields it, even when boot or an
++      // earlier walk had created it as hidden machinery)
++      var asked = !(Opal._hidden_meta_depth || 0);
++
+       if (object.$$meta) {
++        if (asked) delete object.$$meta.$$hidden_meta;
+         return object.$$meta;
+       }
+ 
+       // (metaclasses materialized while Opal.is_a computes its chain are
+-      // hidden machinery, not user-visible singleton classes: CRuby never
+-      // shows those to ObjectSpace.each_object, so mark them - and anything
+-      // their construction nests)
+-      var hidden_depth = Opal._hidden_meta_depth || 0;
+-
++      // hidden machinery, not user-visible singleton classes, and so is the
++      // super-metaclass chain this call builds under a directly asked one:
++      // CRuby creates those lazily and never shows them to each_object)
++      Opal._hidden_meta_depth = (Opal._hidden_meta_depth || 0) + 1;
+       var meta;
+-      if (object.hasOwnProperty('$$is_class')) {
+-        meta = Opal.build_class_singleton_class(object);
+-      } else if (object.hasOwnProperty('$$is_module')) {
+-        meta = Opal.build_module_singleton_class(object);
+-      } else {
+-        meta = Opal.build_object_singleton_class(object);
++      try {
++        if (object.hasOwnProperty('$$is_class')) {
++          meta = Opal.build_class_singleton_class(object);
++        } else if (object.hasOwnProperty('$$is_module')) {
++          meta = Opal.build_module_singleton_class(object);
++        } else {
++          meta = Opal.build_object_singleton_class(object);
++        }
++      } finally {
++        Opal._hidden_meta_depth--;
+       }
+ 
+-      if (hidden_depth) meta.$$hidden_meta = true;
++      if (!asked) meta.$$hidden_meta = true;
+       return meta;
+     }
+   end
+@@ -328,9 +338,6 @@ module ::Opal
+ 
+       var meta = $allocate_class(null, superclass, true);
+ 
+-      // (a metaclass above a hidden virtual one is machinery too)
+-      if (superclass.$$hidden_meta) meta.$$hidden_meta = true;
+-
+       $prop(meta, '$$is_singleton', true);
+       $prop(meta, '$$singleton_of', klass);
+       Opal.set_meta(klass, meta);
+diff --git a/spec/opal/core/class/singleton_class_spec.rb b/spec/opal/core/class/singleton_class_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c7557c6bb7524212e6ae60d6fed08c0ea85b886
+--- /dev/null
++++ b/spec/opal/core/class/singleton_class_spec.rb
+@@ -0,0 +1,45 @@
++require 'spec_helper'
++require 'opal/full'
++
++describe 'Singleton class naming' do
++  it 'nests the anonymous class a singleton class is attached to' do
++    klass = Class.new
++    klass.singleton_class.to_s.should == "#<Class:#{klass.to_s}>"
++    klass.singleton_class.to_s.should =~ /\A#<Class:#<Class:0x[0-9a-f]+>>\z/
++  end
++
++  it 'nests one level per singleton class of a singleton class' do
++    klass = Class.new
++    klass.singleton_class.singleton_class.to_s.should =~ /\A#<Class:#<Class:#<Class:0x[0-9a-f]+>>>\z/
++  end
++
++  it 'names the anonymous class an object is an instance of' do
++    Object.new.singleton_class.to_s.should =~ /\A#<Class:#<Object:0x[0-9a-f]+>>\z/
++    Class.new.new.singleton_class.to_s.should =~ /\A#<Class:#<#<Class:0x[0-9a-f]+>:0x[0-9a-f]+>>\z/
++  end
++
++  it 'keeps naming the singleton class of a named class by that name' do
++    String.singleton_class.to_s.should == '#<Class:String>'
++    Object.singleton_class.to_s.should == '#<Class:Object>'
++  end
++end
++
++describe 'Singleton classes in ObjectSpace' do
++  it 'shows the singleton class a caller asked for' do
++    klass = Class.new
++    singleton = klass.singleton_class
++    meta = singleton.singleton_class
++    all = ObjectSpace.each_object(Class).to_a
++    all.should.include?(singleton)
++    all.should.include?(meta)
++  end
++
++  it 'does not count a singleton class as an instance of itself' do
++    # (the metaclasses an is_a walk materializes above it stay hidden, and two
++    # anonymous singletons must not read as one class)
++    klass = Class.new.singleton_class
++    klass.is_a?(klass).should == false
++    ObjectSpace.each_object(Class).select { |c| klass.is_a? c }
++      .find { |c| c.inspect.include? klass.inspect }.should == nil
++  end
++end
