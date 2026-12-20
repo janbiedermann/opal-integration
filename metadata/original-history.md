@@ -6,17 +6,21 @@ from base `abf15821c36dbc0fbc04ad53226deeb156c669d8` through tip
 `207ee96d087d8516c97c256830563d9e55c91fd0`, not the consolidated staging
 tree described in the repository README.
 
-The active `patches/history/0001-*` through `0871-*` follow the original
-first-parent changes, including changes later reverted or overwritten. They
-are adapted to produce the previously documented consolidated staging tree:
+The active `patches/history/` series follows the original first-parent
+changes in order, including changes later reverted or overwritten. Its 778
+historical patches and three added vendoring scripts produce the previously
+documented consolidated tree:
 
 - Changes to the 12 documentation files absent from that tree are omitted.
 - Historical `AGENTS.md` changes are omitted; patch 0014 instead updates the
   base file directly to the consolidated version. It therefore describes
   some capabilities before their original historical introduction.
 - Patch 0802 omits the manifest test's requirement for the excluded VS Code
-  changelog. Entries left without a diff remain as explicitly marked empty
-  commits, preserving their original metadata and position.
+  changelog. The 93 entries left without a diff were removed; numbering retains
+  gaps to identify their original positions.
+- Scripts 01825, 0408 and 04355 import pinned upstream dependencies immediately
+  before their historical introduction; the following historical patches
+  retain the corresponding local adaptations and other changes.
 
 The filenames retain source commit IDs as provenance, not as claims that the
 adapted patches or replayed commits are identical to the originals.

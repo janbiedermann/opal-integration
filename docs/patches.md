@@ -102,19 +102,18 @@ Run `scripts/test-apply.sh` to check mixed series and failure handling.
 
 ## Notes
 
-- The RubyGems port starts with selected files from upstream commit
+- In the archived topical series, the RubyGems port starts with selected files from upstream commit
   `fca2eb331a577c8061e257e9ba92fc120c0e9362`, followed by the local
   adaptation patch. The revision was chosen by comparing changed-line
   counts for the selected `lib/rubygems/` paths against 671 upstream
   revisions touching RubyGems since 2026-03-01; it tied for the smallest
   diff (6,296 added and deleted lines combined). Two Opal-only files have
   no counterpart at that revision and are added by the adaptation patch.
-- Bundler uses the same upstream revision and imports only the files in
-  `patches/gems/bundler-files.txt`, followed by its Opal adaptation patch.
-- The js-yaml and ws scripts import their pinned upstream sources before
-  applying the local modifications and generated js-yaml bundles. The
-  source-map support bundles and minitest changes remain patches because
-  they contain local adaptations, rather than unmodified package imports.
+- Its Bundler script uses the same upstream revision and imports only the
+  files listed in `archive/consolidated/patches/gems/bundler-files.txt`.
+- The active series imports minifier dependencies, js-yaml and ws with
+  checksum-verified scripts, followed by the historical local changes.
+  RubyGems and Bundler are still represented by historical patches.
 
 - Diffs use rename detection, so moved files (notably the vendored
   dependencies) appear as renames and stay small.

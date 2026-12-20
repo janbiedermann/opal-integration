@@ -24,8 +24,7 @@ at the base commit:
 
     ./scripts/apply.sh /path/to/opal-checkout
 
-The runner creates one commit per patch on the current Opal branch, including
-empty commits for historical entries whose changes were omitted.
+The runner creates one commit per patch on the current Opal branch.
 It applies `.patch` files with `git am` and executes
 [`.patch.sh` scripts](docs/patches.md#script-patches) with Bash in the
 target checkout. Configure a Git committer identity there first.
