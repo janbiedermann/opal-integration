@@ -89,3 +89,22 @@ number representation may make a complete fix dependent on broader work.
 This result was tested with the Ruby compiler, not the full downstream
 compiler. The patch adds no regression specs; cover the types and values of
 the results for integer zero, floating zero and nonzero imaginary parts.
+
+## `00494`: Class#subclasses without WeakRef
+
+**Issue:** Applying `patches/corelib/00494-class-weakref-guard.patch` alone
+to the base Ruby toolchain breaks `Class#subclasses` when `WeakRef` is
+unavailable. The base's `opal/runtime/boot.js` stores classes directly in
+that case, but the patch unconditionally calls `.deref()` on each entry.
+
+With Node.js v24.22.3, the following prints `true` on the unpatched base and
+raises `self.$$subclasses[i].deref is not a function` after applying `00494`:
+
+```sh
+bundle exec ruby exe/opal -R nodejs -e '`globalThis.WeakRef = undefined`; parent = Class.new; child = Class.new(parent); p parent.subclasses.include?(child)'
+```
+
+The test simulates a runtime without WeakRef after Opal boot, before creating
+the classes. The patch message assumes an ES2024 target; evaluate the supported
+runtime policy before removing the fallback. This does not establish a failure
+on the full downstream tree or in environments that provide WeakRef.
