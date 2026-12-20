@@ -1,0 +1,181 @@
+From ad21bd8a046f5995198d85e73cf0336ea279d0fb Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 2 Nov 2026 15:49:05 +0000
+Subject: [PATCH] tests: async open-uri over the client, retire the sync-XHR
+ filters
+
+test/opal/test_openuri.rb joins every open (the *await* poison) and
+reads rejections through begin/rescue (the assert_raise block would be
+a dropped async arrow); it adds the redirect follow, the header options
+through /echo_headers and the URI::HTTP#open/#read wiring. The
+firefox/safari test_open_http_error filter (sync XHR killed the BiDi
+session) and the node png bug (old XHR byte path) retire: node, chrome
+and firefox all pass the set now.
+
+diff --git a/test/opal/test_openuri.rb b/test/opal/test_openuri.rb
+index be004bbd177b63897f4d11809cae3c783bc80f76..8f925862494341b476aa951f05ae13ef267ad47f 100644
+--- a/test/opal/test_openuri.rb
++++ b/test/opal/test_openuri.rb
+@@ -1,5 +1,15 @@
+ # frozen_string_literal: false
++# await: *await*
++
++# The open-uri URI surface on the async Net::HTTP client (the *await*
++# poison joins every .await). The fixture server of tasks/testing
++# serves these routes (tasks/testing/http_server.mjs, port 4567). The
++# error cases read the Promise's rejection through begin/rescue rather
++# than assert_raise: with the poison the assert_raise block would become
++# an async arrow the sync assertion never joins.
++
+ require "test/unit"
++require "await"
+ require "open-uri"
+ 
+ class TestOpenURI < Test::Unit::TestCase
+@@ -7,47 +17,98 @@ class TestOpenURI < Test::Unit::TestCase
+     open("http://localhost:4567/plain_text") {|f|
+       assert_match(/plain text/, f.read)
+       assert_equal('text/plain', f.content_type)
+-    }
++    }.await
+   end
+ 
+   def test_open_http_html_utf8
+     open("http://localhost:4567/html") {|f|
+       assert_match(/<body>/, f.read)
+       assert_equal('text/html; charset=utf-8', f.content_type)
+-    }
++    }.await
+   end
+ 
+   def test_open_http_image_png
+-    #expected = File.open(File.join(File.dirname(__FILE__), 'cat.png'), 'rb').read
+     open("http://localhost:4567/png") {|f|
+       assert_match(/^\u0089PNG\r\n\u001A\n\u0000\u0000\u0000\rIHDR.*/, f.read)
+       assert_equal('image/png', f.content_type)
+-    }
++    }.await
+   end
+ 
+   def test_open_last_modified
+     open("http://localhost:4567/last_modified") {|f|
+       assert_equal('Look Ma, I have a Last-Modified header', f.read)
+       assert_equal(Time.utc(2015,10,21,7,28,0), f.last_modified)
+-    }
++    }.await
+   end
+ 
+   def test_open_http_404
+-    assert_raise(OpenURI::HTTPError) { open("http://localhost:4567/404") }
++    error = nil
++    begin
++      open("http://localhost:4567/404").await
++    rescue OpenURI::HTTPError => e
++      error = e
++    end
++    refute_nil error
++    # the message is "<code> <statusText>" and statusText varies by fetch
++    assert_equal '404', error.message.split(' ').first
+   end
+ 
+   def test_open_http_505
+-    assert_raise(OpenURI::HTTPError) { open("http://localhost:4567/505") }
++    error = nil
++    begin
++      # the fixture answers 404 for unknown routes - the class is the point
++      open("http://localhost:4567/505").await
++    rescue OpenURI::HTTPError => e
++      error = e
++    end
++    refute_nil error
+   end
+ 
+   def test_open_http_error
+-    # No HTTP server on port 1234
+-    assert_raise(OpenURI::HTTPError) { open("http://localhost:1234") }
++    # No HTTP server on port 1234: the client rejects with a
++    # Net::HTTP::ConnectionError and open_uri turns it into an
++    # OpenURI::HTTPError, as upstream wraps Net's transport failures.
++    error = nil
++    begin
++      open("http://localhost:1234").await
++    rescue OpenURI::HTTPError
++      error = true
++    end
++    assert_equal true, error
+   end
+ 
+   def test_open_no_header
+     open("http://localhost:4567/no_header") {|f|
+       assert_equal('no header', f.read)
+-    }
++    }.await
++  end
++
++  def test_open_follows_redirects
++    # the client follows redirects: :follow in the transport (fetch), which
++    # is what browsers need too
++    open("http://localhost:4567/redirect") {|f|
++      assert_match(/plain text/, f.read)
++      assert_equal('text/plain', f.content_type)
++    }.await
++  end
++
++  def test_open_passes_header_options
++    # the fixture echoes the request headers back as JSON
++    open("http://localhost:4567/echo_headers", 'X-Open-Uri' => 'yes') {|f|
++      assert_match(/"x-open-uri":"yes"/, f.read)
++    }.await
++  end
++
++  # the wiring upstream open-uri does: URI::HTTP#open and #read answer the
++  # async surface once "open-uri" is required (HTTPS inherits it).
++  def test_uri_open_and_read
++    uri = URI.parse("http://localhost:4567/plain_text")
++    uri.open {|f|
++      assert_match(/plain text/, f.read)
++    }.await
++    str = uri.read.await
++    assert_equal 'plain text', str
++    assert_equal 'text/plain', str.content_type
++    assert_equal ['text/plain'], str.metas['content-type']
+   end
+ end
+diff --git a/test/opal/unsupported_and_bugs.rb b/test/opal/unsupported_and_bugs.rb
+index 350bbf5b7496acbd5a291b76e878bcc2aa262752..81f869bc1615b0f5ba92873050c6289094baab5f 100644
+--- a/test/opal/unsupported_and_bugs.rb
++++ b/test/opal/unsupported_and_bugs.rb
+@@ -69,19 +69,13 @@ if %w[firefox safari].include?(::Opal.JS[:platform].JS[:name])
+     bug :test_should_preserve_stack
+     bug :test_should_set_stack
+   end
+-
+-  # A refused cross-origin port makes the synchronous XHR throw outside the
+-  # page and the BiDi runner loses the session.
+-  class TestOpenURI
+-    unsupported :test_open_http_error
+-  end
+ end
+ 
+ # These are only supposed to work on node compatible platforms
+ if %w[node nodejs].include?(::Opal.JS[:platform].JS[:name])
+   # Some suites load only part of the tests; create the referenced test
+   # classes so that the filters below apply when the tests are loaded later.
+-  for name in %w[TestEtc TestFileUtils TestOpalFile TestOpenURI TestPathname]
++  for name in %w[TestEtc TestFileUtils TestOpalFile TestPathname]
+     Object.const_set(name, Class.new(Test::Unit::TestCase)) unless Object.const_defined?(name)
+   end
+ 
+@@ -142,12 +136,6 @@ if %w[node nodejs].include?(::Opal.JS[:platform].JS[:name])
+     end
+   end
+ 
+-  class TestOpenURI
+-    if ::Opal.JS[:platform].JS[:name] == "node"
+-      bug :test_open_http_image_png
+-    end
+-  end
+-
+   class TestPathname
+     # ::Find is missing, testing private methods, modifying Strings
+     bug :test_atime

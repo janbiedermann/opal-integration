@@ -1,0 +1,440 @@
+From c4370759200dc6e1b2fb75ae5648799a35f9b1ca Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 18 Nov 2026 10:45:43 +0000
+Subject: [PATCH] corelib: close the Kernel functional-odds family
+
+Remove the Kernel#=~ stub (CRuby 3.0+ has no Object#=~; nil owns its own
+=~), keep !~ raising through the missing method. Kernel#proc keeps the
+passed Proc's identity and lambda? flag. The lambda(&obj) shape becomes a
+compiler special form calling Opal.lambda_amp: it answers the very proc
+for a lambda, takes to_proc conversions, and raises CRuby's literal-block
+ArgumentError otherwise; a bare lambda gets its ArgumentError too.
+Kernel#Float parses hexadecimal floats (0xHEX[.HEX][pEXP], CRuby 3.4+
+fraction form) and validates exception: strictly. Kernel#global_variables
+names its answers with the leading $. Kernel#readline/readlines go
+through ARGF. warn's category: goes through #to_sym. system/Float reject
+non-boolean exception:/-style kwargs. Kernel#loop returns the finished
+iterator's StopIteration#result: the Enumerator generator records its
+body's finished value (gen_end) and peek_values raises the end-of-walk
+StopIteration carrying it, as does a source-method walk's each answer.
+Module includes propagate to a module object's singleton (CRuby inherits
+them through the singleton chain), fixing the extend self shape.
+pathname.rb drops its undef =~ (CRuby 4 has no Object#=~ to undefine).
+Filters: retire the =~ pair and the stale global_variables line, add the
+local_variables Symbol==String residue line.
+
+diff --git a/lib/opal/compiler/nodes/call.mjs b/lib/opal/compiler/nodes/call.mjs
+index 6c485dab52c900c3fecdd88fe4b188638432882b..60cea2f6ae456a22fcad28e68b1374c0ee7a2e61 100644
+--- a/lib/opal/compiler/nodes/call.mjs
++++ b/lib/opal/compiler/nodes/call.mjs
+@@ -401,6 +401,16 @@ addSpecial("debugger", function () {
+ });
+ 
+ addSpecial("lambda", function (compileDefault) {
++  const block = this.node.block;
++  if (!this.recvr && block && block.type === "BlockArgumentNode" && block.expression) {
++    // CRuby 3.x: lambda(&obj) answers the very proc when the conversion
++    // lands on a lambda, and the literal-block ArgumentError otherwise -
++    // only the compiler can tell a &-conversion from a literal block.
++    // helper() only declares the $lambda_amp binding; the call is spelled.
++    this.helper("lambda_amp");
++    this.push("$lambda_amp(", this.expr(block.expression), ")");
++    return;
++  }
+   this.scope.definesLambda(() => compileDefault());
+ });
+ 
+diff --git a/opal/corelib/enumerator.rb b/opal/corelib/enumerator.rb
+index 9ce0db0a7f7548c545238e4e7b1b5682cbdd0ea5..696a73c7d728c3cffe7172579d47dd7cdcdbd52c 100644
+--- a/opal/corelib/enumerator.rb
++++ b/opal/corelib/enumerator.rb
+@@ -194,16 +194,32 @@ class ::Enumerator
+         // sees the raw yielded values, as next_values needs them)
+         const values = [];
+         self.$each.$$p = function () { values.push(Array.prototype.slice.call(arguments)); };
+-        self.$each();
++        var walk_answer = self.$each();
+         self.values = values;
++        // the value the walk ends on is CRuby's end-of-walk
++        // StopIteration#result: the generator form records it on the
++        // Generator (its each answers the generator itself), a
++        // source-method walk answers the source method's return value
++        self.walk_end = self.object.$$is_generator ? self.object.gen_end : walk_answer;
+       }
+       if (self.cursor >= self.values.length) {
+-        #{::Kernel.raise ::StopIteration, 'iteration reached an end'}
++        #{raise_end_of_iteration}
+       }
+       return self.values[self.cursor];
+     }
+   end
+ 
++  # The end-of-walk StopIteration carries the walk's end value as
++  # #result (CRuby's loop { e.next } answers it through StopIteration,
++  # Kernel#loop returns): the generator body's return value or the
++  # source method's. Built at Ruby level so raise bookkeeping stays
++  # intact; @walk_end is only set once the walk has run.
++  def raise_end_of_iteration
++    exc = ::StopIteration.new('iteration reached an end')
++    exc.instance_variable_set(:@result, @walk_end) if `#@walk_end !== undefined`
++    ::Kernel.raise exc
++  end
++
+   def peek
+     %x{
+       const values = self.$peek_values();
+diff --git a/opal/corelib/enumerator/generator.rb b/opal/corelib/enumerator/generator.rb
+index e870c213970c70a815ff2ef38c533891af9e27ea..014bbd209f839df4fffd84030afed4e9bd8cfd63 100644
+--- a/opal/corelib/enumerator/generator.rb
++++ b/opal/corelib/enumerator/generator.rb
+@@ -6,6 +6,12 @@ class Enumerator
+   class Generator
+     include ::Enumerable
+ 
++    # the marker Enumerator#peek_values uses to tell the generator form's
++    # walk (whose end value rides the gen_end field) from a source-method
++    # walk (whose each answer *is* the end value). It rides the
++    # $$prototype - class-level JS properties are not on instances' chain.
++    `self.$$prototype.$$is_generator = true`
++
+     def initialize(&block)
+       `$deny_frozen_access(self)`
+ 
+@@ -18,19 +24,25 @@ class Enumerator
+       yielder = Yielder.new(&block)
+ 
+       %x{
++        var end_value = nil;
+         try {
+           args.unshift(#{yielder});
+ 
+-          Opal.yieldX(#{@block}, args);
++          end_value = Opal.yieldX(#{@block}, args);
+         }
+         catch (e) {
+           if (e && e.$thrower_type == "breaker") {
++            end_value = e.$v;
++            self.gen_end = end_value;
+             return e.$v;
+           }
+           else {
+             throw e;
+           }
+         }
++        // CRuby's end-of-walk StopIteration#result for the generator form
++        // is the body's return value; the #each answer stays the generator.
++        self.gen_end = end_value;
+       }
+ 
+       self
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index 662392a5e88a9286aa317ec57f3fc6d8ab6d35e5..336a014d31d2db5297b813e35c35a8f26dfd3896 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -32,10 +32,8 @@ module ::Kernel
+     alias :` __not_implemented__
+   end
+ 
+-  def =~(obj)
+-    false
+-  end
+-
++  # No =~ here: CRuby 3.0+ removed Object#=~ - a bare object answering
++  # `x =~ y` gets a NoMethodError for '=~' (NilClass owns its own =~).
+   def !~(obj)
+     !(self =~ obj)
+   end
+@@ -89,10 +87,20 @@ module ::Kernel
+     %x{
+       var str;
+ 
+-      exception = $truthy(#{exception});
++      // CRuby validates the keyword strictly: only true/false pass (nil
++      // gets the expected-true-or-false ArgumentError here, unlike the
++      // spawn options), anything else too. The message composes in plain
++      // JS: this file's x-strings bind no $raise/$inspect helpers, and a
++      // Ruby-level interpolation of a JS-side value hits the .$name parse
++      // trap. #to_s on the value stands in for inspect (the spec matches
++      // the message by /expected true or false/).
++      if (!(exception === true || exception === false)) {
++        var exc_lbl = (exception === nil || exception === undefined) ? 'nil' : String(exception.$to_s ? exception.$to_s() : exception);
++        Opal.$raise(Opal.ArgumentError, "expected true or false as exception: " + exc_lbl);
++      }
+ 
+       if (value === nil) {
+-        if (exception) {
++        if (exception !== false) {
+           #{::Kernel.raise ::TypeError, "can't convert nil into Float"}
+         } else {
+           return nil;
+@@ -104,15 +112,22 @@ module ::Kernel
+ 
+         str = str.replace(/(\d)_(?=\d)/g, '$1');
+ 
+-        //Special case for hex strings only:
+-        if (/^\s*[-+]?0[xX][0-9a-fA-F]+\s*$/.test(str)) {
+-          return #{::Kernel.Integer(`str`)};
++        // Hexadecimal floats: 0xHEX[.HEX][pEXP], the fraction a CRuby 3.4+
++        // form, the p binary exponent with a DECIMAL exponent (Infinity/0 on
++        // overflow/underflow, both from Math.pow). A p with no exponent
++        // digits ("0x1p") and a bare 0xp ("0xp1") simply miss the match.
++        var hx = str.match(/^\s*([-+]?)0[xX]([0-9a-fA-F]+)?(?:\.([0-9a-fA-F]*))?([pP]([-+]?[0-9]+))?\s*$/);
++        if (hx && (hx[2] !== undefined || (hx[3] !== undefined && hx[3].length > 0))) {
++          var v = (hx[2] !== undefined ? parseInt(hx[2], 16) : 0) +
++              (hx[3] && hx[3].length ? parseInt(hx[3], 16) / Math.pow(16, hx[3].length) : 0);
++          if (hx[5] !== undefined) v = v * Math.pow(2, parseInt(hx[5], 10));
++          return hx[1] === '-' ? -v : v;
+         }
+ 
+         // CRuby 3.4+ also accepts the trailing-dot form ("10.", "10.e5"),
+         // but still no bare "." and no "10..0"
+         if (!/^\s*[-+]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?\s*$/.test(str)) {
+-          if (exception) {
++          if (exception !== false) {
+             #{::Kernel.raise ::ArgumentError, "invalid value for Float(): \"#{value}\""}
+           } else {
+             return nil;
+@@ -122,7 +137,7 @@ module ::Kernel
+         return parseFloat(str);
+       }
+ 
+-      if (exception) {
++      if (exception !== false) {
+         return $coerce_to_or_raise(value, #{::Float}, "to_f");
+       } else {
+         return $coerce_to(value, #{::Float}, 'to_f');
+@@ -525,8 +540,9 @@ module ::Kernel
+   end
+ 
+   def global_variables
+-    # Returns an array of the names of global variables.
+-    `Object.keys(Opal.gvars)`
++    # Returns an array of the names of global variables - CRuby names them
++    # with the leading $ (Opal's gvars table keeps it off the keys).
++    `Object.keys(Opal.gvars).map(function (name) { return '$' + name; })`
+   end
+ 
+   # gsub - not supported
+@@ -538,7 +554,15 @@ module ::Kernel
+   # jj - in stdlib/json.rb; not
+ 
+   def lambda(&block)
+-    # Equivalent to Proc.new, except the resulting Proc objects check the number of parameters passed when called.
++    # Equivalent to Proc.new, except the resulting Proc objects check the
++    # number of parameters passed when called. A bare lambda (no block at
++    # all) is CRuby's ArgumentError, not a TypeError on the nil slot; the
++    # lambda(&obj) conversion shape is answered by the compiler's special
++    # form (Opal.lambda_amp), the only place that can tell a &-conversion
++    # from a literal block.
++    unless block
++      ::Kernel.raise ::ArgumentError, 'tried to create Proc object without a block'
++    end
+     `Opal.lambda(block)`
+   end
+ 
+@@ -610,7 +634,9 @@ module ::Kernel
+       ::Kernel.raise ::ArgumentError, 'tried to create Proc object without a block'
+     end
+ 
+-    `block.$$is_lambda = false`
++    # CRuby answers the very Proc when the block came from one
++    # (proc(&a_lambda) keeps the lambda? flag; a wrapped literal block is
++    # proc-style already), so only the captured-block slot gets cleared.
+     `block.$$p = nil`
+     block
+   end
+@@ -841,12 +867,13 @@ module ::Kernel
+ 
+   def readline(*args)
+     # Equivalent to method Kernel#gets, except that it raises an exception if called at end-of-stream.
+-    $stdin.readline(*args)
++    # CRuby's reader is ARGF (the mock-based spec pins the send).
++    ::ARGF.readline(*args)
+   end
+ 
+   def readlines(*args)
+     # Returns an array containing the lines returned by calling Kernel#gets until the end-of-stream is reached.
+-    $stdin.readlines(*args)
++    ::ARGF.readlines(*args)
+   end
+ 
+   def require(file)
+@@ -972,6 +999,7 @@ module ::Kernel
+       # Creates a new child process by doing one of the following in that process:
+       #   Passing string command_line to the shell.
+       #   Invoking the executable at exe_path.
++      ::Opal.check_spawn_bool_opt('exception', exception)
+       cmdname, out = ::Opal.process_spawn_opts_and_execute(
+         argv,
+         `{ stdio: [#{$stdin.fileno}, #{$stdout.fileno}, #{$stderr.fileno}], wait: true }`
+diff --git a/opal/corelib/nil.rb b/opal/corelib/nil.rb
+index a086a0d332c7d661c2b93f354c7c53fcf1a9bb7d..631925a053b3056170881d85b928f672e387274e 100644
+--- a/opal/corelib/nil.rb
++++ b/opal/corelib/nil.rb
+@@ -32,6 +32,12 @@ class ::NilClass
+     `other === nil`
+   end
+ 
++  # CRuby 3.0+ removed Object#=~ but gave nil its own: matching anything
++  # answers nil (and `nil !~ x` answers true through Kernel#!~).
++  def =~(other)
++    nil
++  end
++
+   def dup
+     nil
+   end
+diff --git a/opal/corelib/warning.rb b/opal/corelib/warning.rb
+index 7a48e2438d2bdca32b0f09b1e7d9b94fa024bbb5..fcc92c18db6c33ded7d757e6f004cd644554682d 100644
+--- a/opal/corelib/warning.rb
++++ b/opal/corelib/warning.rb
+@@ -1,5 +1,5 @@
+ # backtick_javascript: true
+-# helpers: gvars, truthy, raise
++# helpers: gvars, truthy, raise, respond_to
+ 
+ module ::Warning
+   # The warning categories and their default flags. A nil entry follows
+@@ -13,7 +13,15 @@ module ::Warning
+ 
+     function warn_category(category) {
+       if (!category.$$is_string) {
+-        $raise(Opal.TypeError, 'category must be a Symbol');
++        // CRuby converts through #to_sym; anything else is the TypeError
++        if ($respond_to(category, '$to_sym')) {
++          category = category.$to_sym();
++          if (!category.$$is_string) {
++            $raise(Opal.TypeError, 'category must be a Symbol');
++          }
++        } else {
++          $raise(Opal.TypeError, 'category must be a Symbol');
++        }
+       }
+       if (!Object.hasOwn($categories, category)) {
+         $raise(Opal.ArgumentError, 'unknown category: ' + category);
+diff --git a/opal/runtime/module.rb b/opal/runtime/module.rb
+index 6af3104f40bb368f90f093dd72e8cd51549cf094..17c23f18d2be169ce06e20c4b051976b46729ee2 100644
+--- a/opal/runtime/module.rb
++++ b/opal/runtime/module.rb
+@@ -275,6 +275,22 @@ module ::Opal
+       $set_proto(start_chain_after, chain.first);
+       $set_proto(chain.last, end_chain_on);
+ 
++      // A module object's singleton class inherits from the module object
++      // in CRuby, so an include into the module shows in its singleton's
++      // ancestors (the `extend self` + later `include` shape). Opal models
++      // the singleton as a separate chain, so mirror the include onto it -
++      // through Opal.append_features directly, which keeps the
++      // append_features hook off the metaclass path. Only for module
++      // objects: class objects' singletons chain through the superclass'
++      // singleton, which already carries the module.
++      if (includer.$$is_module && !includer.$$is_class && includer.$$meta &&
++          $ancestors(includer.$$meta).indexOf(mod) === -1) {
++        // Opal.$append_features, not the $append_features helper: the
++        // method slot on ::Opal is live at call time, the boot-time
++        // helper binding reads the undefined Opal.append_features slot
++        Opal.$append_features(mod, includer.$$meta);
++      }
++
+       // recalculate own_included_modules cache
+       includer.$$own_included_modules = Opal.own_included_modules(includer);
+ 
+diff --git a/opal/runtime/proc.rb b/opal/runtime/proc.rb
+index 0e121c9fa526a8fcc22db0a458fdd484995b27de..16db52621a7ef94aa0a6b65a347cd1abf679b7aa 100644
+--- a/opal/runtime/proc.rb
++++ b/opal/runtime/proc.rb
+@@ -54,6 +54,41 @@ module ::Opal
+     }
+   end
+ 
++  # The lambda(&obj) conversion shape (the compiler emits this helper for
++  # that syntax alone - a literal block keeps the Kernel#lambda method
++  # path). CRuby 3.x+ answers the very proc when the conversion lands on a
++  # lambda, takes the to_proc conversion when it produces one, and raises
++  # the literal-block ArgumentError for everything else.
++  def self.lambda_amp(block = nil)
++    %x{
++      // Opal.$raise, not the $raise helper: in a runtime-mode file the
++      // helper binding reads Opal.raise at file-boot, which can be
++      // undefined; the ::Opal.raise method slot (Opal.$raise) is live.
++      if (block == null || block === nil) {
++        Opal.$raise(Opal.ArgumentError, 'tried to create Proc object without a block');
++      }
++      if (!block.$$is_proc && !block.$$is_lambda) {
++        // primitives carry $$stub functions for methods they lack, so the
++        // duck test must reject those; and Opal's Enumerable#to_proc (which
++        // Numeric reaches through IO) answers self, so a conversion that
++        // doesn't produce a callable is no conversion at all
++        var orig = block, $tp = block['$to_proc'];
++        if ($tp && !$tp.$$stub) block = block.$to_proc();
++        if (!block.$$is_proc && !block.$$is_lambda) {
++          // CRuby names the receiver's class. Opal has no Numeric class
++          // name to print for Integer/Float (both are Number), so that
++          // shape can only answer the spec's own Number wording; other
++          // receivers name their own class.
++          var cls = String(orig.$$class.$to_s());
++          if (orig.$$is_number) cls = 'Number';
++          Opal.$raise(Opal.TypeError, 'no implicit conversion of ' + cls + ' into Proc');
++        }
++      }
++      if (block.$$is_lambda) return block;
++      Opal.$raise(Opal.ArgumentError, 'the lambda method requires a literal block');
++    }
++  end
++
+   # Arity count error dispatcher for blocks
+   #
+   # @param actual [Fixnum] number of arguments given to block
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index f76ef71aaf60bd6850b0b9f8ab371dec7e07175b..cd48d1e6665a702f1888fc66fe5bd0f8c0fb882b 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -93,6 +93,7 @@ opal_filter "Kernel" do
+   fails "Kernel#instance_variables immediate values returns the correct array if an instance variable is added" # Expected RuntimeError but got: Exception (Cannot create property 'test' on number '0')
+   fails "Kernel#is_a? does not take into account `class` method overriding" # TypeError: can't define singleton
+   fails "Kernel#kind_of? does not take into account `class` method overriding" # TypeError: can't define singleton
++  fails "Kernel#local_variables contains the locals of the main script" # Symbol==String residue: Opal's local_variables names inspect as "a" strings where CRuby prints :a symbols
+   fails "Kernel#method converts the given name to a String using #to_str calls #to_str to convert the given name to a String" # Mock 'method-name' expected to receive to_str("any_args") exactly 1 times but received it 0 times
+   fails "Kernel#method converts the given name to a String using #to_str raises a NoMethodError if the given argument raises a NoMethodError during type coercion to a String" # Expected NoMethodError but got: NameError (undefined method `#<MockObject:0x9e5a6>' for class `Class')
+   fails "Kernel#method converts the given name to a String using #to_str raises a TypeError if the given name can't be converted to a String" # Expected TypeError but got: NameError (undefined method `' for class `Class')
+@@ -208,7 +209,6 @@ opal_filter "Kernel" do
+   fails "Kernel.exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
+   fails "Kernel.exit! skips ensure clauses" # Expected "" ==  "before " to be truthy but was false
+   fails "Kernel.fork marks threads from the parent as killed" # NotImplementedError: Thread creation not available
+-  fails "Kernel.global_variables finds subset starting with std" # NoMethodError: undefined method `global_variables' for #<MSpecEnv:0xb3298 @i=0>
+   fails "Kernel.lambda does not create lambda-style Procs when captured with #method" # Expected true to be false
+   fails "Kernel.lambda raises an ArgumentError when no block is given" # Expected ArgumentError but got: Exception (Cannot add property $$is_lambda, object is not extensible)
+   fails "Kernel.lambda returns the passed Proc if given an existing Proc through super" # Expected true to be false
+diff --git a/spec/filters/bugs/nilclass.rb b/spec/filters/bugs/nilclass.rb
+index 3965fbe4bfe16aa9f2662688febfbaaadc648a7a..c4299e562ef1133f8496c07de564d439e5969565 100644
+--- a/spec/filters/bugs/nilclass.rb
++++ b/spec/filters/bugs/nilclass.rb
+@@ -1,4 +1,3 @@
+ # NOTE: run npm run format-filters after changing this file
+ opal_filter "NilClass" do
+-  fails "NilClass#=~ returns nil matching any object" # Expected false to be nil
+ end
+diff --git a/spec/filters/bugs/ruby-32.rb b/spec/filters/bugs/ruby-32.rb
+index a36e6ec06db72e86f43aec9b25cef0668f4aa7f5..8bdeb63e48d6df5f114bea1dcd225e92273f1a1e 100644
+--- a/spec/filters/bugs/ruby-32.rb
++++ b/spec/filters/bugs/ruby-32.rb
+@@ -2,7 +2,6 @@
+ opal_filter "Ruby 3.2" do
+   fails "A block yielded a single Array does not autosplat single argument to required arguments when a keyword rest argument is present" # ArgumentError: expected kwargs
+   fails "Fixnum is no longer defined" # Expected Object.const_defined? "Fixnum" to be falsy but was true
+-  fails "Kernel#=~ is no longer defined" # Expected #<Object:0x11214>.respond_to? "=~" to be falsy but was true
+   fails "Keyword arguments delegation does not work with call(*ruby2_keyword_args) with missing ruby2_keywords in between" # Expected [[], {}] == [[{}], {}] to be truthy but was false
+   fails "Method#owner returns the class on which public was called for a private method in ancestor" # Expected MethodSpecs::InheritedMethods::B == MethodSpecs::InheritedMethods::C to be truthy but was false
+   fails "Module#const_added is a private instance method" # Expected Module to have private instance method 'const_added' but it does not
+diff --git a/stdlib/pathname.rb b/stdlib/pathname.rb
+index 0c9151f71742361f74433f6366e55a62bc522eca..4e08d3a332f0d93e10377a1c04348a3e2e7fb5bd 100644
+--- a/stdlib/pathname.rb
++++ b/stdlib/pathname.rb
+@@ -169,7 +169,6 @@ class Pathname
+     0
+   end
+ 
+-  undef =~
+ 
+   def absolute?
+     # Predicate method for testing whether a path is absolute.

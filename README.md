@@ -1,8 +1,8 @@
 # opal-integration
 
-Topical patch series carrying Opal's `master` tree to the consolidated
-`handle_rack` state (32 squashed commits, ~3.6k changed paths), split so that
-each patch is small enough to review with an LLM.
+Historical `handle_rack` patches, followed by a staging-specific reconciliation
+to the previously documented consolidated tree. First-parent changes are
+preserved in order, even where subsequently revised; merge diffs are linearized.
 
 - Base: `abf15821c36dbc0fbc04ad53226deeb156c669d8` (opal-js/opal master, 2026-05-01)
 - Result: exactly the tree of consolidated commit `f229426cc`
@@ -10,7 +10,10 @@ each patch is small enough to review with an LLM.
 
 ## Layout
 
-- `patches/` contains the [topical patch series](docs/patches.md).
+- `patches/history/` contains the recovered first-parent series and the
+  consolidated-tree reconciliation. See [original history](metadata/original-history.md).
+- `archive/consolidated/patches/` retains the previous topical series and its
+  patch IDs for existing review findings and correspondence.
 - `scripts/` contains tools for working with the series.
 - `docs/` contains documentation for this integration repository.
 
@@ -39,3 +42,8 @@ later scripts and batches do not run automatically.
 Afterwards, in the Opal checkout, run `git submodule update --init` to sync the new
 `spec/ruby`/`spec/mspec` pointers (`test/cruby` is removed by the series),
 then verify with `git write-tree` against the hash above.
+
+To apply the archived topical series instead, use
+`PATCHES_DIR="$PWD/archive/consolidated/patches" ./scripts/apply.sh /path/to/opal-checkout`.
+The archived script-patch cache is shared with the default cache; remove or
+refresh affected cache entries if script inputs have changed.

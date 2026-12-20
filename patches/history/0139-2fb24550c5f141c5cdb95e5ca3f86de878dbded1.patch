@@ -1,0 +1,206 @@
+From 2fb24550c5f141c5cdb95e5ca3f86de878dbded1 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 16 Oct 2026 12:25:01 +0000
+Subject: [PATCH] corelib/argf: JavaScript bodies for the ARGF plumbing
+
+ARGF reaches every IO through its `file` method, which ran the @file check,
+#filename, File.open and #binmode? as Ruby dispatches. Giving it a JavaScript
+body takes it from 229 ns to 175 ns and moves every method that delegates to it
+with it: fileno 228 -> 179, pos 227 -> 178, external_encoding 302 -> 258,
+rewind 235 -> 196, closed? 245 -> 203. #close and #skip share one argv-walking
+body, now 1514 -> 1042 ns; #initialize, #binmode and #eof follow.
+
+The stream methods stay Ruby: gets, read, each_char and the rest spend 17-36 us
+in the IO layer per call, so the few dispatches of the ARGF body around them are
+under the noise. The one delegation with a rescue, #fileno, was translated and
+measured anyway - 176 ns as Ruby against 177-181 ns as JavaScript, the
+try/catch costing the saved dispatch - and reverted.
+
+Warm ns per call, best of 2 runs, measured with tmp/corelib-perf/argf.rb, which
+holds one open ARGF for the methods that answer the same way each time and
+rebuilds it for those that walk the stream.
+
+opal/mini shrinks 1.7 kB development and 0.33 kB minified.
+
+Passed `node tasks/test.mjs`, the same suites on chromium and Firefox, and
+`node tasks/lint.mjs`, after each method kept.
+
+diff --git a/opal/corelib/argf.rb b/opal/corelib/argf.rb
+index 58a26e98a578a42ca9f14ca8f78d34e77a1ec3fc..3a9cb30a4b1689779a9f7fed7a5dc6a363818211 100644
+--- a/opal/corelib/argf.rb
++++ b/opal/corelib/argf.rb
+@@ -1,13 +1,16 @@
++# helpers: is_a, send, truthy, gvars
+ # backtick_javascript: true
+ # ::ARGF is a instance of this anonymous class, note the .new(ARGV) at the bottom
+ ::ARGF = Class.new do
+   include Enumerable
+ 
+   def initialize(*args)
+-    @argv = args[0].is_a?(Array) ? args[0] : args
+-    @lineno = 0
+-    @processed = false
+-    @binmode = false
++    %x{
++      self.argv = $is_a(args[0], #{::Array}) ? args[0] : args;
++      self.lineno = 0;
++      self.processed = false;
++      self.binmode = false;
++    }
+   end
+ 
+   # Returns the ARGV array, which contains the arguments passed to your script, one per element.
+@@ -15,9 +18,11 @@
+ 
+   def binmode
+     # Puts ARGF into binary mode. Once a stream is in binary mode, it cannot be reset to non-binary mode.
+-    @binmode = true
+-    file.binmode
+-    self
++    %x{
++      self.binmode = true;
++      self.$file().$binmode();
++      return self;
++    }
+   end
+ 
+   # Returns true if ARGF is being read in binary mode; false otherwise.
+@@ -27,23 +32,36 @@
+ 
+   def close
+     # Closes the current file and skips to the next file in ARGV.
+-    return self if @file == $stdin
+-    next_filename = argv.shift
+-    if !next_filename && !@file
+-      next_filename = '-'
+-    elsif next_filename && next_filename != '-'
+-      next_filename = argv.shift while next_filename && next_filename[0] == '-'
+-    end
+-    @file.close if @file
+-    return self unless next_filename
+-    $FILENAME = @filename = next_filename
+-    @file = nil
+-    self
++    %x{
++      if (self.file === $gvars.stdin) return self;
++
++      const argv = self.$argv();
++      let next_filename = argv['$shift']();
++
++      if (next_filename === nil && (self.file === undefined || self.file === nil)) {
++        next_filename = '-';
++      } else if (next_filename !== nil && next_filename !== '-') {
++        while (next_filename !== nil && next_filename[0] === '-') {
++          next_filename = argv['$shift']();
++        }
++      }
++
++      if (self.file !== undefined && self.file !== nil) self.file.$close();
++      if (next_filename === nil) return self;
++
++      $gvars.FILENAME = (self.filename = next_filename);
++      self.file = nil;
++      return self;
++    }
+   end
+ 
+   def closed?
+     # Returns true if the current file has been closed; false otherwise.
+-    !file || file.closed?
++    %x{
++      const io = self.$file();
++      if (io === nil) return true;
++      return $truthy(io['$closed?']());
++    }
+   end
+ 
+   def each(sep = $/, limit = nil, chomp: false)
+@@ -102,7 +120,11 @@
+ 
+   def eof
+     # Returns true if the current file in ARGF is at end of file, i.e. it has no data to read.
+-    !file || file.eof?
++    %x{
++      const io = self.$file();
++      if (io === nil) return true;
++      return $truthy(io['$eof?']());
++    }
+   end
+ 
+   alias_method :eof?, :eof
+@@ -114,17 +136,24 @@
+ 
+   def file
+     # Returns the current file as an IO or File object.
+-    return @file if @file
+-    fn = filename
+-    @file = fn == '-' ? $stdin : File.open(fn, 'r')
+-    @file.binmode if binmode?
+-    @file
++    %x{
++      if (self.file !== undefined && self.file !== nil) return self.file;
++
++      const filename = self.$filename();
++      const io = (filename === '-') ? ($gvars.stdin ?? nil) : $send(#{::File}, 'open', [filename, 'r']);
++      self.file = io;
++      if ($truthy(self['$binmode?']())) io.$binmode();
++      return io;
++    }
+   end
+ 
+   # Returns the current filename. “-” is returned when the current file is STDIN.
+   def filename
+-    close unless @filename
+-    @filename
++    %x{
++      self.filename ??= nil;
++      if (self.filename === nil) self.$close();
++      return self.filename;
++    }
+   end
+ 
+   def fileno
+@@ -339,20 +368,29 @@
+   end
+ 
+   def skip
+-    return self unless @processed
+-    return self if @file == $stdin
+-    next_filename = argv.shift
+-    if !next_filename && !@file
+-      next_filename = '-'
+-    elsif next_filename && next_filename != '-'
+-      next_filename = argv.shift while next_filename && next_filename[0] == '-'
+-    end
+-    return self unless next_filename
+-    @processed = false
+-    @file.close
+-    $FILENAME = @filename = next_filename
+-    @file = nil
+-    self
++    %x{
++      if (!self.processed || self.processed === nil) return self;
++      if (self.file === $gvars.stdin) return self;
++
++      const argv = self.$argv();
++      let next_filename = argv['$shift']();
++
++      if (next_filename === nil && (self.file === undefined || self.file === nil)) {
++        next_filename = '-';
++      } else if (next_filename !== nil && next_filename !== '-') {
++        while (next_filename !== nil && next_filename[0] === '-') {
++          next_filename = argv['$shift']();
++        }
++      }
++
++      if (next_filename === nil) return self;
++
++      self.processed = false;
++      self.file.$close();
++      $gvars.FILENAME = (self.filename = next_filename);
++      self.file = nil;
++      return self;
++    }
+   end
+ 
+   alias_method :tell, :pos

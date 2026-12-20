@@ -1,0 +1,160 @@
+From 0c9402878292f557d97652f51700fa23ba24f7fb Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 13 Nov 2026 15:15:48 +0000
+Subject: [PATCH] corelib/method: Method/UnboundMethod#super_method
+
+super_method walks the receiver's (for the unbound one, the source's)
+ancestors starting strictly after the position of this definition, and
+skips $$stub slots so an undef'd parent answers nil. For an alias
+entry the walk starts at the aliased body's home under the ORIGINAL slot
+name (CRuby alias entries share the original definition for the super
+walk - C's alias_method :meow, :derp over B/A's derp answers owner A,
+not B), so Opal.alias now stamps $$source_name on the wrapper. Closes
+the 10 filtered super_method names.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 7939330552c7cf9437a825464a4a9989cc21aa1d..fc1301b58f5525742c0afdf8336e8b02c8ee2f80 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -763,6 +763,18 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   branch on `typeof(self) === "function"` too, and `Opal.freeze` must
+   pre-declare the `$$p` slot before `Object.seal` - Proc#call writes it, and
+   the strict-mode assignment on a sealed function is a TypeError.
++- `Method`/`UnboundMethod#super_method` walks the receiver's (or @source's)
++  ancestors starting strictly *after* the position of the definition, and
++  for an alias entry that position is the aliased body's home under the
++  original slot name - CRuby alias entries share the original definition
++  for the super walk, so `C`'s `alias_method :meow, :derp` with B/A holding
++  `derp` answers super_method.owner == A, not B. That is why `Opal.alias`
++  stamps `$$source_name` (the old slot name) on the wrapper next to
++  `$$alias_of`. Search skips `$$stub` slots (undef'd parents answer nil).
++  Trap: a JS array from the helper cannot be indexed inside `#{}` (a Ruby
++  `[]` send), and naming a body-local JS var inside `#{}` parses as a Ruby
++  call - build the Method/UnboundMethod through `Opal.Method.$new(...)` in
++  the JS body instead.
+ - Hash#inspect's CRuby 3.4+ form is `{k => v}` (spaces around the
+   arrow); `stdlib/pp.rb`'s pp_hash carries the arrow too and ruby/spec's
+   "PP.pp correctly prints a Hash" builds its expectation from
+diff --git a/opal/corelib/method.rb b/opal/corelib/method.rb
+index 694a66768a8b9008a4a47cfa0a1ff7c8b0d1d8a8..bbefe1b6f5bd9a34605910f9f046126de6559ae3 100644
+--- a/opal/corelib/method.rb
++++ b/opal/corelib/method.rb
+@@ -9,6 +9,33 @@
+     return body;
+   }
+ 
++  // CRuby's super_method walks the ancestors starting strictly after the
++  // position of *this definition*. Aliases search by the original slot
++  // name and start at the position of the body they were made from - CRuby
++  // alias entries share the original definition for the super walk.
++  function method_super_lookup(chain, name, method, owner) {
++    var body = resolve_method_body(method);
++    var sname = method.$$source_name !== undefined ? method.$$source_name : name;
++    var jsid = Opal.jsid(sname);
++    var i, proto, slot, pos = -1;
++
++    for (i = 0; i < chain.length; i++) {
++      proto = chain[i].$$prototype;
++      if (!proto || !Object.hasOwn(proto, jsid)) continue;
++      slot = proto[jsid];
++      if (slot === body || (slot && slot.$$alias_of === body)) { pos = i; break; }
++    }
++    if (pos === -1) pos = chain.indexOf(owner);
++
++    for (i = pos + 1; i < chain.length; i++) {
++      proto = chain[i].$$prototype;
++      if (!proto || !Object.hasOwn(proto, jsid)) continue;
++      slot = proto[jsid];
++      if (typeof slot === 'function' && !slot.$$stub) return [chain[i], slot];
++    }
++    return null;
++  }
++
+   // CRuby's Method/UnboundMethod are C structs: their internals are not
+   // instance variables, so only the user's own ivars are listed (and the
+   // dup/clone copy inherits exactly those through the shared machinery).
+@@ -64,6 +91,21 @@ class ::Method
+     `#{@method}.$$comments` || []
+   end
+ 
++  # The method that would be called by super from this one: the next slot
++  # for the name in the receiver's ancestors, strictly above this
++  # definition's position in the chain (nil when none).
++  def super_method
++    %x{
++      var recv = #{@receiver};
++      var chain = recv.$$meta ? Opal.ancestors(recv.$$meta) : Opal.ancestors(recv.$class());
++      var found = method_super_lookup(chain, #{@name}, #{@method}, #{@owner});
++      if (found === null) return nil;
++      // Opal.Method.$new from JS: naming the JS locals inside #{} would
++      // parse them as Ruby method calls
++      return Opal.Method.$new(#{@receiver}, found[0], found[1], #{@name});
++    }
++  end
++
+   def call(*args, &block)
+     %x{
+       #{@method}.$$p = block;
+@@ -172,6 +214,17 @@ class ::UnboundMethod
+     `#{@method}.$$comments` || []
+   end
+ 
++  # As Method#super_method: the next slot above this definition's position
++  # in the @source chain.
++  def super_method
++    %x{
++      var found = method_super_lookup(Opal.ancestors(#{@source}), #{@name}, #{@method}, #{@owner});
++      if (found === null) return nil;
++      // Opal.UnboundMethod.$new from JS (see Method#super_method)
++      return Opal.UnboundMethod.$new(#{@source}, found[0], found[1], #{@name});
++    }
++  end
++
+   def bind(object)
+     %x{
+       if (#{@owner}.$$is_module || Opal.is_a(#{object}, #{@owner})) {
+diff --git a/opal/runtime/method.rb b/opal/runtime/method.rb
+index 6a7100b088f14fa6ae84f5f52a279b8724c56f9d..8d1b04647aaa5643f0607e4203923b614b490d7e 100644
+--- a/opal/runtime/method.rb
++++ b/opal/runtime/method.rb
+@@ -233,6 +233,9 @@ module ::Opal
+       alias.displayName  = name;
+       alias.$$alias_of   = body;
+       alias.$$alias_name = name;
++      // the slot name the alias was made from (UnboundMethod#super_method
++      // searches the chain by the original definition's name)
++      alias.$$source_name = old;
+ 
+       // The definition-site name for Method#original_name: an alias chain
+       // keeps the name the source slot carried (its own stamp, or the old
+diff --git a/spec/filters/bugs/method.rb b/spec/filters/bugs/method.rb
+index 1becc363efabe7a82f0dcb6062e3d05e7ec737cc..90bb599f0af1c5008750e0d1aaa2342a3f2b0ab5 100644
+--- a/spec/filters/bugs/method.rb
++++ b/spec/filters/bugs/method.rb
+@@ -16,11 +16,6 @@ opal_filter "Method" do
+   fails "Method#source_location for a Method generated by respond_to_missing? returns nil" # NameError: undefined method `handled_via_method_missing' for class `MethodSpecs::Methods'
+   fails "Method#source_location sets the first value to the path of the file in which the method was defined" # Expected "ruby/core/method/fixtures/classes.rb" == "./ruby/core/method/fixtures/classes.rb" to be truthy but was false
+   fails "Method#source_location works for eval with a given line" # Expected ["(eval)", 0] == ["foo", 100] to be truthy but was false
+-  fails "Method#super_method after aliasing an inherited method returns the expected super_method" # NoMethodError: undefined method `super_method' for #<Method: MethodSpecs::InheritedMethods::C#meow (defined in MethodSpecs::InheritedMethods::C in ruby/core/method/fixtures/classes.rb:233)>
+-  fails "Method#super_method after changing an inherited methods visibility returns the expected super_method" # NoMethodError: undefined method `super_method' for #<Method: MethodSpecs::InheritedMethods::C#derp (defined in MethodSpecs::InheritedMethods::B in ruby/core/method/fixtures/classes.rb:233)>
+-  fails "Method#super_method returns nil when the parent's method is removed" # NoMethodError: undefined method `super_method' for #<Method: #<Class:0x50682>#overridden (defined in #<Class:0x50682> in ruby/core/method/super_method_spec.rb:36)>
+-  fails "Method#super_method returns nil when there's no super method in the parent" # NoMethodError: undefined method `super_method' for #<Method: Object#method (defined in Kernel in <internal:corelib/kernel.rb>:32)>
+-  fails "Method#super_method returns the method that would be called by super in the method" # NoMethodError: undefined method `super_method' for #<Method: MethodSpecs::C#overridden (defined in MethodSpecs::OverrideAgain in ruby/core/method/fixtures/classes.rb:135)>
+   fails "Method#to_proc returns a proc that can receive a block" # LocalJumpError: no block given
+   fails "Method#to_proc returns a proc whose binding has the same receiver as the method" # Expected #<MethodSpecs::Methods:0x6f2d6> == nil to be truthy but was false
+   fails "Method#to_s returns a String containing method arguments" # Expected "#<Method:0x4583e>".include? "()" to be truthy but was false
+diff --git a/spec/filters/bugs/unboundmethod.rb b/spec/filters/bugs/unboundmethod.rb
+index 9442c635488fd356572eb7306cecfcbd55bc934f..81faa97b7c845d4c93ba7e4a35d99b70c5059279 100644
+--- a/spec/filters/bugs/unboundmethod.rb
++++ b/spec/filters/bugs/unboundmethod.rb
+@@ -4,10 +4,5 @@ opal_filter "UnboundMethod" do
+   fails "UnboundMethod#dup copies the finalizer" # ObjectSpace.define_finalizer + GC-at-exit finalization of UnboundMethod objects is not ported
+   fails "UnboundMethod#source_location sets the first value to the path of the file in which the method was defined" # Expected "ruby/core/unboundmethod/fixtures/classes.rb" == "./ruby/core/unboundmethod/fixtures/classes.rb" to be truthy but was false
+   fails "UnboundMethod#source_location works for eval with a given line" # Expected ["(eval)", 0] == ["foo", 100] to be truthy but was false
+-  fails "UnboundMethod#super_method after aliasing an inherited method returns the expected super_method" # NoMethodError: undefined method `super_method' for #<UnboundMethod: MethodSpecs::InheritedMethods::C#meow (defined in MethodSpecs::InheritedMethods::C in ruby/core/method/fixtures/classes.rb:233)>
+-  fails "UnboundMethod#super_method after changing an inherited methods visibility returns the expected super_method" # NoMethodError: undefined method `super_method' for #<UnboundMethod: MethodSpecs::InheritedMethods::C#derp (defined in MethodSpecs::InheritedMethods::B in ruby/core/method/fixtures/classes.rb:233)>
+-  fails "UnboundMethod#super_method returns nil when the parent's method is removed" # NoMethodError: undefined method `super_method' for #<UnboundMethod: #<Class:0x4b228>#foo (defined in #<Class:0x4b228> in ruby/core/unboundmethod/super_method_spec.rb:21)>
+-  fails "UnboundMethod#super_method returns nil when there's no super method in the parent" # NoMethodError: undefined method `super_method' for #<UnboundMethod: Kernel#method (defined in Kernel in <internal:corelib/kernel.rb>:32)>
+-  fails "UnboundMethod#super_method returns the method that would be called by super in the method" # NoMethodError: undefined method `super_method' for #<UnboundMethod: UnboundMethodSpecs::C#overridden (defined in UnboundMethodSpecs::C in ruby/core/unboundmethod/fixtures/classes.rb:91)>
+   fails "UnboundMethod#to_s returns a String including all details" # Expected "#<UnboundMethod:0x10a92>".start_with? "#<UnboundMethod: UnboundMethodSpecs::Methods(UnboundMethodSpecs::Mod)#from_mod" to be truthy but was false
+ end

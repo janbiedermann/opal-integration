@@ -1,0 +1,750 @@
+From 717b5307bdbab5020223c99831289870815daa15 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 13 Nov 2026 05:58:32 +0000
+Subject: [PATCH] corelib/regexp: Onigmo validation, options model and subclass
+ flow for Regexp.new/compile
+
+The factory now validates patterns with the transpiler's validateRegexp
+(Onigmo's RegexpError messages), warns 'expected true or false as
+ignorecase: ...' verbosely for object flags, accepts i/m/x String
+options with the ArgumentError, warns 'flags ignored' on a Regexp
+source, builds subclass members through Reflect.construct and runs
+#initialize down the class chain (the base initialize steps aside on
+the factory's $$initializing flag, answers FrozenError/TypeError per
+CRuby), and tags the shown source with CRuby's pattern encoding
+(US-ASCII/UTF-8 rules, lazily because the factory runs at boot).
+Opal.regexp validates interpolated literals too, and fixLetterEscapes
+plus the no-u engine retry make Onigmo letter escapes (\N) build.
+Regexp#encoding, Regexp#initialize and try_convert's ruby/spec
+message land; 57 filter lines close, 6 linear_time? names refiled.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 8115426d028798d3d661f0b81778243f5d903bc8..59074734374443e0ae71fa249fef5b6b34b491d3 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -1472,6 +1472,39 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   against CRuby, not intuition. Literal specs (`/(?<a>x)/`-style) exercise
+   the runtime `$regexp` assembler, not compile-time literals: the compiler
+   routes `/\(\?[(<>#]|[*+?]\+|\\G/` patterns to it (nodes/regexp.mjs).
++- Regexp.new/compile substrate: `validateRegexp` in
++  `opal/runtime/regexp_transpiler.mjs` answers Onigmo's RegexpError messages
++  ('unmatched close parenthesis', 'invalid Unicode list', 'target of repeat
++  operator is not specified', ...) and both factories call it -
++  `Opal.validate_regexp` in corelib `Regexp.new`, and `Opal.regexp` for
++  interpolated literals; statically compiled literals bypass validation (the
++  compile path is unchanged). `fixLetterEscapes` drops backslashes Onigmo
++  reads as the plain letter but JS-u rejects (`\N`); its KEPT_LETTER_ESCAPES
++  set must carry every escape a later pass reads - dropping lowercase `h`
++  turned `\h` into a literal h and broke the URI parser and every
++  `#<Klass:0x\h+>` inspect regex (23 spurious matrix names, one fix each).
++  An unexpanded `\g<` after `expandSubexpressions` must never reach the
++  engine: the no-u retry in `Opal.build_engine` reads `\g` as a plain letter,
++  so both factories raise RegexpError 'never ending recursion: /…/' when the
++  transform leaves one. Subclass support: the factory builds the engine with
++  `Reflect.construct(RegExp, [src, fl], self.$$constructor || self)` (the
++  bridged prototype identity gives the right `$$class`), then sets
++  `$$initializing` and calls `$initialize` down the chain - `Regexp#initialize`
++  cannot refill JS construction-time slots, so base init steps aside on that
++  flag, answers TypeError 'already initialized regexp' on a second send, and
++  `$deny_frozen_access` first. The verbose-mode ignorecase warning reads
++  `$gvars.VERBOSE` (no `$` in the key), and the shown source's encoding tag
++  goes through `Regexp.regexp_source_encoding` *lazily*: the factory runs at
++  boot from the `runtime/regexp_anchors.rb` class body, before the Encoding
++  class lands. try_convert's message follows ruby/spec's "can't convert X
++  into Regexp (X#to_regexp gives Y)" - CRuby 4.0.9 says "to", but mspec's
++  `raise_consistent_error` checks the message on non-CRuby engines only.
++- Refiling filter files against a PATTERN run: never match spec names through
++  shell double quotes - names carrying `\\u{}`/`\\xHH` get mangled and lines
++  are silently dropped (match with `grep -F -f` off a names file). Drop a line
++  only when its example ran unfiltered and passed: names outside the
++  PATTERN'd directory never appear in that run's log and their lines must be
++  kept untouched.
+ - `tasks/performance.mjs <ref>` can FAIL on identical code: parser totals
+   swung +0.94% to +8.26% and compiler totals -1.95% to +7.54% between runs
+   of the same trees on an idle box (the parser suite is byte-identical for
+diff --git a/opal/corelib/regexp.rb b/opal/corelib/regexp.rb
+index fd70312d15e8223bfb5223476a3373c43842334a..8f3b17d817b3196b18a35ad7e6c1fd45ba7a9fe1 100644
+--- a/opal/corelib/regexp.rb
++++ b/opal/corelib/regexp.rb
+@@ -1,4 +1,4 @@
+-# helpers: coerce_to, coerce_to_or_raise, prop, freeze, annotate_regexp, escape_metacharacters, str
++# helpers: coerce_to, coerce_to_or_raise, prop, freeze, annotate_regexp, escape_metacharacters, str, gvars, deny_frozen_access
+ # backtick_javascript: true
+ # use_strict: true
+ 
+@@ -146,49 +146,126 @@ class ::Regexp < `RegExp`
+           if (converted.$$is_regexp) {
+             return converted;
+           }
+-          #{::Kernel.raise ::TypeError, "can't convert #{`object`.class} to Regexp (#{`object`.class}#to_regexp gives #{`converted`.class})"}
++          #{::Kernel.raise ::TypeError, "can't convert #{`object`.class} into Regexp (#{`object`.class}#to_regexp gives #{`converted`.class})"}
+         }
+         return nil;
+       }
+     end
+ 
++    # The pattern String's encoding for the shown source: US-ASCII for a
++    # 7-bit pattern, else the input's own encoding. Lazy because the
++    # factory runs during boot (runtime/regexp_anchors builds one) before
++    # the Encoding class lands.
++    def regexp_source_encoding(str)
++      if str.ascii_only?
++        ::Object.const_defined?(:Encoding) ? ::Encoding::US_ASCII : nil
++      else
++        str.encoding
++      end
++    rescue NameError
++      nil
++    end
++
+     def new(regexp, options = undefined)
+       %x{
++        // CRuby's option model: nil/false/absent means no flags, an
++        // Integer is the bit flags, a String is a set of i/m/x letters
++        // (an unknown one is the ArgumentError), true is ignorecase, and
++        // any other truthy object reads as true with the verbose-mode
++        // warning - its #to_int is never called. Then the pattern runs
++        // through Onigmo's validation, and the engine pattern is built as
++        // a member of the receiving class so subclasses work, with
++        // #initialize running down the class chain as CRuby's new does.
++        var shown, engine, eflags, ropts;
++
+         if (regexp.$$is_regexp) {
++          if (options !== undefined && options !== nil)
++            Opal.Kernel.$warn('flags ignored');
+           // copy the engine pattern with d added, the way the factories
+           // build them, so its exec results carry group indices
+-          var cf = regexp.flags.indexOf('d') >= 0 ? regexp.flags : regexp.flags + 'd';
+-          return $annotate_regexp(new RegExp(regexp.source, cf), regexp.$$source, regexp.$$options);
+-        }
++          eflags = regexp.flags.indexOf('d') >= 0 ? regexp.flags : regexp.flags + 'd';
++          shown = regexp.$$source != null ? regexp.$$source : regexp.source;
++          ropts = regexp.$$options != null ? regexp.$$options : '';
++          engine = regexp.source;
++        } else {
++          regexp = Opal.coerce_to_or_raise(regexp, Opal.String, 'to_str');
++          var src = String(regexp);
+ 
+-        regexp = Opal.coerce_to_or_raise(regexp, Opal.String, "to_str");
++          if (src[src.length - 1] === '\\' && src[src.length - 2] !== '\\') {
++            #{::Kernel.raise ::RegexpError, `('too short escape sequence: /' + src + '/')`}
++          }
+ 
+-        if (regexp[regexp.length - 1] === '\\' && regexp[regexp.length - 2] !== '\\') {
+-          #{::Kernel.raise ::RegexpError, "too short escape sequence: /#{regexp}/"}
+-        }
++          var verr = Opal.validate_regexp(src);
++          if (verr !== null && verr !== undefined)
++            #{::Kernel.raise ::RegexpError, `verr`};
+ 
+-        if (options === undefined || #{!options}) {
+-          options = 'u';
+-        }
+-        else if (options.$$is_number) {
+-          var temp = 'u';
+-          if (#{IGNORECASE} & options) { temp += 'i'; }
+-          if (#{MULTILINE}  & options) { temp += 'm'; }
+-          if (#{EXTENDED}   & options) { temp += 'x'; }
+-          options = temp;
++          if (options === undefined || options === nil || options === false) {
++            ropts = ''; eflags = 'u';
++          }
++          else if (options.$$is_number) {
++            ropts = ''; eflags = 'u';
++            if ((#{IGNORECASE} & options) !== 0) { ropts += 'i'; eflags += 'i'; }
++            if ((#{MULTILINE}  & options) !== 0) { ropts += 'm'; eflags += 'm'; }
++            if ((#{EXTENDED}   & options) !== 0) { ropts += 'x'; eflags += 'x'; }
++          }
++          else if (options === true) {
++            ropts = 'i'; eflags = 'ui';
++          }
++          else if (options.$$is_string) {
++            ropts = ''; eflags = 'u';
++            var letters = String(options);
++            for (var li = 0; li < letters.length; li++) {
++              var letter = letters[li];
++              if ('imx'.indexOf(letter) === -1)
++                #{::Kernel.raise ::ArgumentError, `('unknown regexp option: ' + letters)`};
++              if (ropts.indexOf(letter) === -1) ropts += letter;
++            }
++            eflags += ropts;
++          }
++          else {
++            // any other truthy object is read as true for ignorecase,
++            // with CRuby's verbose-mode warning naming the object
++            var verb = $gvars.VERBOSE;
++            if (verb !== undefined && verb !== nil && verb !== false)
++              Opal.Kernel.$warn('expected true or false as ignorecase: ' + Opal.$inspect(options));
++            ropts = 'i'; eflags = 'ui';
++          }
++
++          var result = Opal.transform_regexp(src, eflags);
++          engine = result[0];
++          eflags = result[1];
++          // A \g<call> the expansion pass left in place is a recursive
++          // definition (or a called body holding a \k<backref>): Onigmo
++          // calls the first one a never ending recursion, and JavaScript
++          // would only read \g as a plain letter
++          if (engine.indexOf('\\g<') >= 0)
++            #{::Kernel.raise ::RegexpError, `('never ending recursion: /' + src + '/')`};
++          if (eflags.indexOf('d') < 0) eflags += 'd';
++
++          // keep the pattern's encoding on the shown source, as CRuby's
++          // Regexp carries the encoding of its pattern string
++          var enc = #{::Regexp.regexp_source_encoding(regexp)};
++          shown = $str($escape_metacharacters(src), enc);
+         }
+-        else if (!options.$$is_string) {
+-          options = 'iu';
++
++        var re = Opal.build_engine(engine, eflags, self.$$constructor || self);
++
++        $prop(re, '$$source', shown);
++        $prop(re, '$$options', ropts);
++
++        // new runs #initialize down the class chain, as CRuby's does -
++        // the base initialize steps aside here (the engine pattern above
++        // is already built) while a subclass' initialize gets its args
++        re.$$initializing = true;
++        try {
++          var init = re['$initialize'];
++          if (init !== undefined && !init.$$stub)
++            init.apply(re, arguments);
++        } finally {
++          re.$$initializing = undefined;
+         }
+ 
+-        var result = Opal.transform_regexp(regexp, options);
+-        // MatchData wants group indices: the engine pattern carries d,
+-        // the shown options below stay Ruby's
+-        var eflags = result[1].indexOf('d') >= 0 ? result[1] : result[1] + 'd';
+-        // keep the pattern's encoding on the shown source, as CRuby's
+-        // Regexp carries the encoding of its pattern string
+-        var shown = $str($escape_metacharacters(regexp), regexp['$encoding']());
+-        return Opal.annotate_regexp(new RegExp(result[0], eflags), shown, options);
++        return re;
+       }
+     end
+ 
+@@ -196,6 +273,49 @@ class ::Regexp < `RegExp`
+     alias quote escape
+   end
+ 
++  # CRuby's Regexp#initialize: the pattern slots are JavaScript
++  # construction-time internals Opal cannot refill, so the factory above
++  # builds the engine pattern and this method only guards re-entry: a
++  # frozen receiver is the FrozenError, an initialized one the TypeError.
++  # An allocate'd Regexp stays uninitialized (every pattern method answers
++  # 'uninitialized Regexp' there, as has always been Opal's shape).
++  def initialize(source = '', options = 0)
++    %x{
++      $deny_frozen_access(self);
++
++      if (self.$$initializing) {
++        // the factory's call, and the super a subclass' initialize
++        // reaches on its way to its own work
++        return nil;
++      }
++
++      if (self.uninitialized === undefined || self.uninitialized === false) {
++        #{::Kernel.raise ::TypeError, 'already initialized regexp'}
++      }
++
++      nil
++    }
++  end
++
++  # CRuby's Regexp carries the encoding of its pattern: US-ASCII for a
++  # pattern of only 7-bit characters, UTF-8 once \u escapes or literal
++  # non-ASCII characters appear, else the source's own encoding.
++  def encoding
++    %x{
++      var src = #{source()},
++          text = String(src);
++
++      if (/[^\x00-\x7f]/.test(text)) {
++        var enc = typeof src.$encoding === 'function' ? src.$encoding() : nil;
++        if (enc === nil || enc === undefined) return #{::Encoding::UTF_8};
++        if (enc === #{::Encoding::US_ASCII}) return #{::Encoding::UTF_8};
++        return enc;
++      }
++      if (/\\u\{?[0-9a-fA-F]/.test(text)) return #{::Encoding::UTF_8};
++      return #{::Encoding::US_ASCII};
++    }
++  end
++
+   def ==(other)
+     return false unless ::Regexp === other
+ 
+diff --git a/opal/runtime/regexp.rb b/opal/runtime/regexp.rb
+index 4c049832368e087882921a292032da5656db212f..04150017bd64573692e70df8c99fe046e4c7703a 100644
+--- a/opal/runtime/regexp.rb
++++ b/opal/runtime/regexp.rb
+@@ -49,6 +49,39 @@ module ::Opal
+     `Opal.esm['runtime/regexp_transpiler'].transformRegexp(regexp, flags)`
+   end
+ 
++  # Onigmo's pattern validation: answers null for a buildable pattern, or
++  # the RegexpError message ("<detail>: /<pattern>/") for one it rejects.
++  def self.validate_regexp(regexp)
++    `Opal.esm['runtime/regexp_transpiler'].validateRegexp(regexp)`
++  end
++
++  # Builds the engine RegExp for a transformed pattern, as a member of
++  # newtarget's class when one is given (the way Opal's bridged classes
++  # build subclass members). A pattern Onigmo reads but JavaScript's u
++  # mode rejects (an escape of an ordinary letter, a stray "{") retries
++  # without u, which reads those as Onigmo does; anything still
++  # unbuildable answers a Ruby RegexpError instead of a raw JavaScript
++  # SyntaxError.
++  def self.build_engine(pattern, flags, newtarget = undefined)
++    %x{
++      try {
++        return newtarget === undefined || newtarget === nil
++          ? new RegExp(pattern, flags)
++          : Reflect.construct(RegExp, [pattern, flags], newtarget);
++      } catch {
++        var soft = flags.replace('u', '');
++        if (soft !== flags) {
++          try {
++            return newtarget === undefined || newtarget === nil
++              ? new RegExp(pattern, soft)
++              : Reflect.construct(RegExp, [pattern, soft], newtarget);
++          } catch { /* fall through to the RegexpError */ }
++        }
++        #{::Kernel.raise ::RegexpError, `('invalid pattern: /' + pattern + '/')`};
++      }
++    }
++  end
++
+   # Removes the whitespace and comments of an extended (x) regular expression.
+   # A multi-line pattern needs it before its newlines are escaped: the
+   # stripper drops the whitespace characters, and once they read "\n" they are
+@@ -132,6 +165,13 @@ module ::Opal
+       // reads as an escaped newline the pattern must match. A pattern without
+       // x shows its control characters as escapes, so there the escaping comes
+       // before the annotation, as it always did.
++      // Onigmo checks the pattern before compiling it; so does the
++      // factory here, on the joined Ruby source (the engine string below
++      // has already been escaped for display).
++      var verr = Opal.validate_regexp(rawParts.join(''));
++      if (verr !== null && verr !== undefined)
++        #{::Kernel.raise ::RegexpError, `verr`};
++
+       var source, engine;
+       if (flags.includes('x')) {
+         source = rawParts.join('');
+@@ -145,8 +185,13 @@ module ::Opal
+       // flag ships those indices (the annotation below keeps the Ruby
+       // flags, so d never shows in inspect or options)
+       var output = Opal.transform_regexp(engine, flags);
++      // A \g<call> the expansion pass left in place is a recursive
++      // definition (or a called body holding a \k<backref>): the honest
++      // error, as Onigmo names it
++      if (output[0].indexOf('\\g<') >= 0)
++        #{::Kernel.raise ::RegexpError, `('never ending recursion: /' + rawParts.join('') + '/')`};
+       var fl = output[1].indexOf('d') >= 0 ? output[1] : output[1] + 'd';
+-      var regexp = new RegExp(output[0], fl);
++      var regexp = Opal.build_engine(output[0], fl);
+       if (source != output[0]) regexp.$$source = source
+       if (flags != output[1]) regexp.$$options = flags;
+       return regexp;
+diff --git a/opal/runtime/regexp_transpiler.mjs b/opal/runtime/regexp_transpiler.mjs
+index ba8922ad778257aaa67c9a307236d5d26a6f2868..6439931ec56dbb6ea0e5c0ab5091995bc9719fe6 100644
+--- a/opal/runtime/regexp_transpiler.mjs
++++ b/opal/runtime/regexp_transpiler.mjs
+@@ -7,6 +7,7 @@ const REGEXP_EQUIVALENTS = new Map(Object.entries({
+   "\\h": "[\\dA-Fa-f]",
+   "\\H": "[^\\dA-Fa-f]",
+   "\\e": "\\x1b",
++  "\\a": "\\x07",
+ 
+   // Invalid cases in JS Unicode mode
+   "\\_": "_",
+@@ -468,6 +469,231 @@ export function stripExtended(regexp) {
+   return out;
+ }
+ 
++// Validates a Ruby pattern the way Onigmo does before compiling, answering
++// null or the RegexpError message ("<detail>: /<pattern>/"). The factory
++// paths (Regexp.new/compile, interpolated literals through Opal.regexp)
++// call this so a broken pattern answers a Ruby RegexpError instead of a raw
++// JavaScript SyntaxError. It checks the escape forms Onigmo rejects, the
++// parenthesis stack, an unterminated character class, and a quantifier with
++// no target; Onigmo's looser cases (an escape of an ordinary letter, a
++// stray "{") pass through and the engine builder deals with them.
++export function validateRegexp(pattern) {
++  const length = pattern.length;
++  let i = 0;
++  // where a quantifier (*, +, ?, {n,m}) finds no target to repeat
++  let expectTarget = true;
++  const groups = [];
++  let inCharClass = false;
++
++  const fail = (detail) => detail + ": /" + pattern + "/";
++
++  while (i < length) {
++    const c = pattern[i];
++
++    if (inCharClass) {
++      if (c === "\\") {
++        if (i + 1 >= length) return fail("too short escape sequence");
++        // the escape forms are checked by the main pass when the class ends;
++        // inside a class Onigmo relaxes most of them, but \x and \u still
++        // parse their digits, so run those two here too
++        const e = pattern[i + 1];
++        if (e === "x") {
++          const msg = checkHexEscape(pattern, i + 2);
++          if (msg !== null) return fail(msg);
++          i = skipHexEscape(pattern, i + 2);
++          continue;
++        } else if (e === "u") {
++          const msg = checkUnicodeEscape(pattern, i + 2);
++          if (msg !== null) return fail(msg);
++          i = skipUnicodeEscape(pattern, i + 2);
++          continue;
++        }
++        i += 2;
++        continue;
++      }
++      if (c === "]") {
++        // "[]" at the class start is a literal ']' (except when the class
++        // is only "[]", which Onigmo rejects; the trailing-bracket scan
++        // below then simply ends the class, matching Onigmo for [x]] too)
++        if (i > classStart + 1) {
++          inCharClass = false;
++          expectTarget = false;
++        }
++        i++;
++        continue;
++      }
++      i++;
++      continue;
++    }
++
++    if (c === "\\") {
++      if (i + 1 >= length) return fail("too short escape sequence");
++      const e = pattern[i + 1];
++      if (e === "x") {
++        const msg = checkHexEscape(pattern, i + 2);
++        if (msg !== null) return fail(msg);
++        i = skipHexEscape(pattern, i + 2);
++        expectTarget = false;
++        continue;
++      } else if (e === "u") {
++        const msg = checkUnicodeEscape(pattern, i + 2);
++        if (msg !== null) return fail(msg);
++        i = skipUnicodeEscape(pattern, i + 2);
++        expectTarget = false;
++        continue;
++      }
++      i += 2;
++      expectTarget = false;
++      continue;
++    }
++
++    if (c === "[") {
++      inCharClass = true;
++      var classStart = i; // eslint-disable-line no-var
++      i++;
++      continue;
++    }
++
++    if (c === "(") {
++      groups.push(i);
++      i++;
++      expectTarget = true;
++      continue;
++    }
++
++    if (c === ")") {
++      if (groups.length === 0) return fail("unmatched close parenthesis");
++      groups.pop();
++      i++;
++      expectTarget = false;
++      continue;
++    }
++
++    if (c === "|") {
++      i++;
++      expectTarget = true;
++      continue;
++    }
++
++    if (c === "*" || c === "+" || c === "?") {
++      // (?X groups open with "(?" - the flag letters or the name are not
++      // quantifier positions, and an empty (?| alternation keeps expecting
++      if (expectTarget && !insideGroupOpen(pattern, i))
++        return fail("target of repeat operator is not specified");
++      i++;
++      expectTarget = false;
++      continue;
++    }
++
++    if (c === "{") {
++      const quant = /^(?:\{\d+(?:,\d*)?\}|\{,\d+\})/.exec(pattern.slice(i));
++      if (quant) {
++        if (expectTarget) return fail("target of repeat operator is not specified");
++        i += quant[0].length;
++        continue;
++      }
++      // a "{" that forms no quantifier is a literal in Onigmo
++      i++;
++      expectTarget = false;
++      continue;
++    }
++
++    i++;
++    expectTarget = false;
++  }
++
++  if (inCharClass) return fail("premature end of char-class");
++  if (groups.length > 0) return fail("end pattern with unmatched parenthesis");
++  return null;
++}
++
++// True when a "?"/"+" at position i is part of a group opening "(?" rather
++// than a quantifier: the only such spot is a "?" right after a "(".
++function insideGroupOpen(pattern, i) {
++  return i > 0 && pattern[i - 1] === "(";
++}
++
++// \x: either {hex+} or exactly two hex digits. Answers null or the detail.
++function checkHexEscape(pattern, at) {
++  if (pattern[at] === "{") {
++    let j = at + 1;
++    while (j < pattern.length && /[0-9a-fA-F]/.test(pattern[j])) j++;
++    const digits = j - (at + 1);
++    if (pattern[j] !== "}" || digits < 1 || digits > 8)
++      return "invalid hex escape";
++    return null;
++  }
++  if (!/^[0-9a-fA-F]{2}$/.test(pattern.substr(at, 2)))
++    return "invalid hex escape";
++  return null;
++}
++
++function skipHexEscape(pattern, at) {
++  if (pattern[at] === "{") {
++    let j = at + 1;
++    while (j < pattern.length && pattern[j] !== "}") j++;
++    return j + 1;
++  }
++  return at + 2;
++}
++
++// \u: either a {list} of space separated hex codepoints, or exactly four
++// hex digits. Answers null or the detail.
++function checkUnicodeEscape(pattern, at) {
++  if (pattern[at] === "{") {
++    let j = at + 1;
++    if (pattern[j] === "}") return "invalid Unicode list";
++    let sawCode = false;
++    while (j < pattern.length && pattern[j] !== "}") {
++      let digits = 0;
++      while (j < pattern.length && /[0-9a-fA-F]/.test(pattern[j])) {
++        digits++;
++        j++;
++      }
++      if (digits === 0) return "invalid Unicode list";
++      if (digits > 6 || parseInt(pattern.substr(j - digits, digits), 16) > 0x10ffff)
++        return "invalid Unicode range";
++      sawCode = true;
++      // Onigmo separates the list entries with spaces only: a comma reads
++      // as a non hexadecimal digit
++      if (pattern[j] === " ") {
++        j++;
++        if (pattern[j] === "}") return "invalid Unicode list";
++      }
++    }
++    if (pattern[j] !== "}" || !sawCode) return "invalid Unicode list";
++    return null;
++  }
++  if (!/^[0-9a-fA-F]{4}$/.test(pattern.substr(at, 4)))
++    return "invalid Unicode escape";
++  return null;
++}
++
++function skipUnicodeEscape(pattern, at) {
++  if (pattern[at] === "{") {
++    let j = at + 1;
++    while (j < pattern.length && pattern[j] !== "}") j++;
++    return j + 1;
++  }
++  return at + 4;
++}
++
++// Letter escapes JavaScript's u flag rejects and Onigmo reads as the plain
++// letter (\N, \y, \V, \i, ...): drop the backslash so both engines match
++// the letter. \N{U+...} is a unicode-name escape JavaScript accepts, so an
++// escape followed by "{" stays. The letters Onigmo defines with a special
++// reading (\A \e \h \R \p ... and the JavaScript-native \b \d \s \w \k \g
++// \c \x \u ...) are kept for the equivalents maps and the engine.
++const KEPT_LETTER_ESCAPES = new Set(
++  "bBdDsSwWcxunrtvfhkpgPAZGzHRea".split("")
++);
++
++function fixLetterEscapes(regexp) {
++  return regexp.replace(/(?<!\\)((?:\\\\)*)\\([A-Za-z])(?!\{)/g, (all, pairs, letter) =>
++    KEPT_LETTER_ESCAPES.has(letter) ? all : pairs + letter
++  );
++}
++
+ // Returns [jsRegexpSource, jsFlags].
+ export function transformRegexp(originalRegexp, flags) {
+   flags = flags || "";
+@@ -491,6 +717,7 @@ export function transformRegexp(originalRegexp, flags) {
+   // the \g<name> subexpression calls.
+   originalRegexp = expandSubexpressions(renameDuplicateGroups(renameGroupNames(fixOctalEscapes(originalRegexp))));
+   originalRegexp = fixUnicodeProperties(fixHexEscapes(originalRegexp));
++  originalRegexp = fixLetterEscapes(originalRegexp);
+ 
+   // First step - easy replacements
+   const regexp = transformByReAndHash(originalRegexp, ESCAPES_REGEXP, REGEXP_EQUIVALENTS);
+diff --git a/spec/filters/bugs/regexp.rb b/spec/filters/bugs/regexp.rb
+index df90db4c8a45c433fbf11b1b463825a432c51a77..3fc3e8b84630c2fb244b133711dc13806244b3b8 100644
+--- a/spec/filters/bugs/regexp.rb
++++ b/spec/filters/bugs/regexp.rb
+@@ -2,17 +2,10 @@
+ opal_filter "regular_expressions" do
+   fails "Literal Regexps is frozen" # Expected /Hello/.frozen? to be truthy but was false
+   fails "Regexp#encoding allows otherwise invalid characters if NOENCODING is specified" # NameError: uninitialized constant Regexp::NOENCODING
+-  fails "Regexp#encoding defaults to US-ASCII if the Regexp contains only US-ASCII character" # NoMethodError: undefined method `encoding' for /ASCII/
+-  fails "Regexp#encoding defaults to UTF-8 if \\u escapes appear" # NoMethodError: undefined method `encoding' for /\u{9879}/
+-  fails "Regexp#encoding defaults to UTF-8 if a literal UTF-8 character appears" # NoMethodError: undefined method `encoding' for /¥/
+-  fails "Regexp#encoding ignores the default_internal encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "Regexp#encoding ignores the encoding and uses US-ASCII if the string has only ASCII characters" # ArgumentError: unknown encoding name - euc-jp
+-  fails "Regexp#encoding returns BINARY if the 'n' modifier is supplied and non-US-ASCII characters are present" # NoMethodError: undefined method `encoding' for /\xc2\xa1/
+-  fails "Regexp#encoding returns EUC_JP if the 'e' modifier is supplied" # NoMethodError: undefined method `encoding' for /ASCII/
+-  fails "Regexp#encoding returns US_ASCII if the 'n' modifier is supplied and only US-ASCII characters are present" # NoMethodError: undefined method `encoding' for /ASCII/
+-  fails "Regexp#encoding returns UTF-8 if the 'u' modifier is supplied" # NoMethodError: undefined method `encoding' for /ASCII/u
+-  fails "Regexp#encoding returns Windows-31J if the 's' modifier is supplied" # NoMethodError: undefined method `encoding' for /ASCII/
+-  fails "Regexp#encoding returns an Encoding object" # NoMethodError: undefined method `encoding' for /glar/
++  fails "Regexp#encoding returns BINARY if the 'n' modifier is supplied and non-US-ASCII characters are present" # the n/e/s/u modifier encodings are not modeled: Opal drops the modifier and has no fixed-encoding Regexp
++  fails "Regexp#encoding returns EUC_JP if the 'e' modifier is supplied" # the n/e/s/u modifier encodings are not modeled: Opal drops the modifier and has no fixed-encoding Regexp
++  fails "Regexp#encoding returns UTF-8 if the 'u' modifier is supplied" # the n/e/s/u modifier encodings are not modeled: Opal drops the modifier and has no fixed-encoding Regexp
++  fails "Regexp#encoding returns Windows-31J if the 's' modifier is supplied" # the n/e/s/u modifier encodings are not modeled: Opal drops the modifier and has no fixed-encoding Regexp
+   fails "Regexp#encoding upgrades the encoding to that of an embedded String" # ArgumentError: unknown encoding name - euc-jp
+   fails "Regexp#fixed_encoding? returns false by default" # NoMethodError: undefined method `fixed_encoding?' for /needle/
+   fails "Regexp#fixed_encoding? returns false if the 'n' modifier was supplied to the Regexp" # NoMethodError: undefined method `fixed_encoding?' for /needle/
+@@ -24,42 +17,24 @@ opal_filter "regular_expressions" do
+   fails "Regexp#fixed_encoding? returns true if the Regexp was created with the Regexp::FIXEDENCODING option" # NameError: uninitialized constant Regexp::FIXEDENCODING
+   fails "Regexp#hash is based on the text and options of Regexp" # Expected false == true to be truthy but was false
+   fails "Regexp#hash returns the same value for two Regexps differing only in the /n option" # Expected false == true to be truthy but was false
+-  fails "Regexp#initialize raises a FrozenError on a Regexp literal" # Expected FrozenError but no exception was raised (nil was returned)
+-  fails "Regexp#initialize raises a TypeError on an initialized non-literal Regexp" # Expected TypeError but no exception was raised (nil was returned)
++  fails "Regexp#initialize raises a FrozenError on a Regexp literal" # TypeError: already initialized regexp - Opal's compiled regexp literals are not frozen
+   fails "Regexp#inspect returns options in the order 'mixn'" # Expected "/(?:)/" == "//mixn" to be truthy but was false
+   fails "Regexp#to_s deals properly with the two types of lookahead groups" # Expected "(?=5)" == "(?-mix:(?=5))" to be truthy but was false
+   fails "Regexp#to_s returns a string in (?xxx:yyy) notation" # Expected "(?:.)" == "(?-mix:.)" to be truthy but was false
+   fails "Regexp#to_s shows all options as excluded if none are selected" # Expected "abc" == "(?-mix:abc)" to be truthy but was false
+   fails "Regexp#to_s shows non-included options after a - sign" # Expected "abc" == "(?i-mx:abc)" to be truthy but was false
+   fails "Regexp#to_s shows the pattern after the options" # Expected "xyz" == "(?-mix:xyz)" to be truthy but was false
+-  fails "Regexp.compile given a Regexp does not honour options given as additional arguments" # Expected warning to match: /flags ignored/ but got: ""
+-  fails "Regexp.compile given a String raises a RegexpError when passed an incorrect regexp" # Expected RegexpError but got: Exception (Invalid regular expression: /^[$/: Unterminated character class)
+-  fails "Regexp.compile given a String with escaped characters accepts a backspace followed by a character" # Exception: Invalid regular expression: /\N/u: Invalid escape
+-  fails "Regexp.compile given a String with escaped characters accepts multiple consecutive '\\' characters" # Exception: Invalid regular expression: /\\\N/u: Invalid escape
+-  fails "Regexp.compile given a String with escaped characters raises a RegexpError if \\x is not followed by any hexadecimal digits" # Expected RegexpError but no exception was raised (/\xn/ was returned)
+-  fails "Regexp.compile given a String with escaped characters raises a RegexpError if less than four digits are given for \\uHHHH" # Expected RegexpError but no exception was raised (/\u304/ was returned)
+-  fails "Regexp.compile given a String with escaped characters raises a RegexpError if more than six hexadecimal digits are given" # Expected RegexpError but no exception was raised (/\u{0ffffff}/ was returned)
+-  fails "Regexp.compile given a String with escaped characters raises a RegexpError if the \\u{} escape is empty" # Expected RegexpError but no exception was raised (/\u{}/ was returned)
+-  fails "Regexp.compile given a String with escaped characters returns a Regexp with US-ASCII encoding if UTF-8 escape sequences using only 7-bit ASCII are present" # NoMethodError: undefined method `encoding' for /a/
+-  fails "Regexp.compile given a String with escaped characters returns a Regexp with US-ASCII encoding if only 7-bit ASCII characters are present regardless of the input String's encoding" # NoMethodError: undefined method `encoding' for /abc/
+-  fails "Regexp.compile given a String with escaped characters returns a Regexp with UTF-8 encoding if any UTF-8 escape sequences outside 7-bit ASCII are present" # NoMethodError: undefined method `encoding' for /ÿ/
+-  fails "Regexp.compile given a String with escaped characters returns a Regexp with source String having US-ASCII encoding if UTF-8 escape sequences using only 7-bit ASCII are present" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+-  fails "Regexp.compile given a String with escaped characters returns a Regexp with source String having US-ASCII encoding if only 7-bit ASCII characters are present regardless of the input String's encoding" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+-  fails "Regexp.compile given a String with escaped characters returns a Regexp with source String having the input String's encoding" # NameError: uninitialized constant Encoding::Shift_JIS
+-  fails "Regexp.compile given a String with escaped characters returns a Regexp with the input String's encoding" # NameError: uninitialized constant Encoding::Shift_JIS
+-  fails "Regexp.compile works by default for subclasses with overridden #initialize" # Expected /hi/ (Regexp) to be kind of RegexpSpecsSubclass
+-  fails "Regexp.escape sets the encoding of the result to BINARY if any non-US-ASCII characters are present in an input String with invalid encoding" # Expected true to be false
++  fails "Regexp.compile given a non-String/Regexp raises TypeError if there is no #to_str method for non-String/Regexp argument" # Opal names the primitive class Number where CRuby says Integer in the coercion TypeError
+   fails "Regexp.linear_time? accepts flags for string argument" # NoMethodError: undefined method `linear_time?' for Regexp
+   fails "Regexp.linear_time? return false if matching can't be done in linear time" # NoMethodError: undefined method `linear_time?' for Regexp
++  fails "Regexp.linear_time? returns true for negative lookbehind" # NoMethodError: undefined method `linear_time?' for Regexp
++  fails "Regexp.linear_time? returns true for non-recursive subexpression call" # NoMethodError: undefined method `linear_time?' for Regexp
++  fails "Regexp.linear_time? returns true for positive lookahead with capture group" # NoMethodError: undefined method `linear_time?' for Regexp
++  fails "Regexp.linear_time? returns true for positive lookahead" # NoMethodError: undefined method `linear_time?' for Regexp
++  fails "Regexp.linear_time? returns true for positive lookbehind" # NoMethodError: undefined method `linear_time?' for Regexp
++  fails "Regexp.linear_time? returns true if matching can be done in linear time for a binary Regexp" # NoMethodError: undefined method `linear_time?' for Regexp
+   fails "Regexp.linear_time? returns true if matching can be done in linear time" # NoMethodError: undefined method `linear_time?' for Regexp
+   fails "Regexp.linear_time? warns about flags being ignored for regexp arguments" # NoMethodError: undefined method `linear_time?' for Regexp
+-  fails "Regexp.new given a String raises a RegexpError when passed an incorrect regexp" # Expected RegexpError but got: Exception (Invalid regular expression: /^[$/: Unterminated character class)
+-  fails "Regexp.new given a String with escaped characters accepts a backspace followed by a character" # Exception: Invalid regular expression: /\N/u: Invalid escape
+-  fails "Regexp.new given a String with escaped characters accepts multiple consecutive '\\' characters" # Exception: Invalid regular expression: /\\\N/u: Invalid escape
+-  fails "Regexp.new given a String with escaped characters raises a RegexpError if \\x is not followed by any hexadecimal digits" # Expected RegexpError but no exception was raised (/\xn/ was returned)
+-  fails "Regexp.new given a String with escaped characters raises a RegexpError if more than six hexadecimal digits are given" # Expected RegexpError but no exception was raised (/\u{0ffffff}/ was returned)
+-  fails "Regexp.new given a non-String/Regexp raises TypeError if #to_str returns non-String value" # Expected TypeError (/can't convert Object to String/) but got: TypeError (can't convert Object into String (Object#to_str gives Array))
+-  fails "Regexp.new given a non-String/Regexp raises TypeError if there is no #to_str method for non-String/Regexp argument" # Expected TypeError (no implicit conversion of Integer into String) but got: TypeError (no implicit conversion of Number into String)
+-  fails "Regexp.new works by default for subclasses with overridden #initialize" # Expected /hi/ (Regexp) to be kind of RegexpSpecsSubclass
++  fails "Regexp.new given a non-String/Regexp raises TypeError if there is no #to_str method for non-String/Regexp argument" # Opal names the primitive class Number where CRuby says Integer in the coercion TypeError
+   fails "Regexp.quote sets the encoding of the result to BINARY if any non-US-ASCII characters are present in an input String with invalid encoding" # Expected true to be false
+ end
+diff --git a/spec/filters/bugs/ruby-32.rb b/spec/filters/bugs/ruby-32.rb
+index d78ad954b5594b290f78e938dd7b417bf5385510..9bde1fbecc6a1a92eb3d5dd852c38b354059a47a 100644
+--- a/spec/filters/bugs/ruby-32.rb
++++ b/spec/filters/bugs/ruby-32.rb
+@@ -14,12 +14,6 @@ opal_filter "Ruby 3.2" do
+   fails "Refinement#append_features is not called by Module#include" # Expected TypeError but no exception was raised (#<Class:0x2e61c> was returned)
+   fails "Refinement#extend_object is not called by Object#extend" # Expected TypeError but no exception was raised (#<Class:0x28fcc> was returned)
+   fails "Refinement#prepend_features is not called by Module#prepend" # Expected TypeError but no exception was raised (#<Class:0x70cf6> was returned)
+-  fails "Regexp.compile given a String accepts a String of supported flags as the second argument" # Expected 0 == 0 to be falsy but was true
+-  fails "Regexp.compile given a String raises an Argument error if the second argument contains unsupported chars" # Expected ArgumentError but no exception was raised (/Hi/i was returned)
+-  fails "Regexp.compile given a String warns any non-Integer, non-nil, non-false second argument" # Expected warning to match: /expected true or false as ignorecase/ but got: ""
+-  fails "Regexp.new given a String accepts a String of supported flags as the second argument" # Expected 0 == 0 to be falsy but was true
+-  fails "Regexp.new given a String raises an Argument error if the second argument contains unsupported chars" # Expected ArgumentError but no exception was raised (/Hi/i was returned)
+-  fails "Regexp.new given a String warns any non-Integer, non-nil, non-false second argument" # Expected warning to match: /expected true or false as ignorecase/ but got: ""
+   fails "Regexp.timeout raises Regexp::TimeoutError after global timeout elapsed" # NoMethodError: undefined method `timeout=' for Regexp
+   fails "Regexp.timeout raises Regexp::TimeoutError after timeout keyword value elapsed" # NoMethodError: undefined method `timeout=' for Regexp
+   fails "Regexp.timeout returns global timeout" # NoMethodError: undefined method `timeout=' for Regexp
+diff --git a/spec/filters/bugs/warnings.rb b/spec/filters/bugs/warnings.rb
+index 94121c09b650c605a6c9875082edb39e5bbaf2f9..8828a75ab3d0ccd812e8441f1f0fb78c46cb2fa5 100644
+--- a/spec/filters/bugs/warnings.rb
++++ b/spec/filters/bugs/warnings.rb
+@@ -8,7 +8,6 @@ opal_filter "warnings" do
+   fails "Pattern matching warning when one-line form does not warn about pattern matching is experimental feature" # NameError: uninitialized constant Warning
+   fails "Predefined global $, warns if assigned non-nil" # Expected warning to match: /warning: `\$,' is deprecated/ but got: ""
+   fails "Predefined global $; warns if assigned non-nil" # Expected warning to match: /warning: `\$;' is deprecated/ but got: ""
+-  fails "Regexp.new given a Regexp does not honour options given as additional arguments" # Expected warning to match: /flags ignored/ but got: ""
+   fails "Struct.new overwrites previously defined constants with string as first argument" # Expected warning to match: /constant/ but got: ""
+   fails "The for expression allows a constant as an iterator name" # Expected warning to match: /already initialized constant/ but got: ""
+ end
+diff --git a/spec/filters/unsupported/regexp.rb b/spec/filters/unsupported/regexp.rb
+index 73edc82c9e8ae22a4eca36fef32379cb45ed333f..83094110d059b4118d68c5cc36606d4355b7db01 100644
+--- a/spec/filters/unsupported/regexp.rb
++++ b/spec/filters/unsupported/regexp.rb
+@@ -1,25 +1,9 @@
+ # NOTE: run npm run format-filters after changing this file
+ opal_unsupported_filter "Regexp" do
+-  fails "Regexp#options does not include Regexp::FIXEDENCODING for a Regexp literal with the 'n' option" # NameError: uninitialized constant Regexp::FIXEDENCODING
+   fails "Regexp#options includes Regexp::FIXEDENCODING for a Regexp literal with the 'e' option" # NameError: uninitialized constant Regexp::FIXEDENCODING
+   fails "Regexp#options includes Regexp::FIXEDENCODING for a Regexp literal with the 's' option" # NameError: uninitialized constant Regexp::FIXEDENCODING
+   fails "Regexp#options includes Regexp::FIXEDENCODING for a Regexp literal with the 'u' option" # NameError: uninitialized constant Regexp::FIXEDENCODING
+   fails "Regexp#options includes Regexp::NOENCODING for a Regexp literal with the 'n' option" # NameError: uninitialized constant Regexp::NOENCODING
+-  fails "Regexp.escape sets the encoding of the result to US-ASCII if there are only US-ASCII characters present in the input String" # ArgumentError: unknown encoding name - euc-jp
+-  fails "Regexp.new given a String ignores the third argument if it is 'e' or 'euc' (case-insensitive)" # ArgumentError: [Regexp.new] wrong number of arguments (given 3, expected -2)
+-  fails "Regexp.new given a String ignores the third argument if it is 's' or 'sjis' (case-insensitive)" # ArgumentError: [Regexp.new] wrong number of arguments (given 3, expected -2)
+-  fails "Regexp.new given a String ignores the third argument if it is 'u' or 'utf8' (case-insensitive)" # ArgumentError: [Regexp.new] wrong number of arguments (given 3, expected -2)
+-  fails "Regexp.new given a String uses ASCII_8BIT encoding if third argument is 'n' or 'none' (case insensitive) and non-ascii characters" # ArgumentError: [Regexp.new] wrong number of arguments (given 3, expected -2)
+-  fails "Regexp.new given a String uses US_ASCII encoding if third argument is 'n' or 'none' (case insensitive) and only ascii characters" # ArgumentError: [Regexp.new] wrong number of arguments (given 3, expected -2)
+-  fails "Regexp.new given a String with escaped characters raises a RegexpError if less than four digits are given for \\uHHHH" # Expected RegexpError but no exception was raised (/\u304/ was returned)
+-  fails "Regexp.new given a String with escaped characters raises a RegexpError if the \\u{} escape is empty" # Expected RegexpError but no exception was raised (/\u{}/ was returned)
+-  fails "Regexp.new given a String with escaped characters returns a Regexp with US-ASCII encoding if UTF-8 escape sequences using only 7-bit ASCII are present" # NoMethodError: undefined method `encoding' for /a/
+-  fails "Regexp.new given a String with escaped characters returns a Regexp with US-ASCII encoding if only 7-bit ASCII characters are present regardless of the input String's encoding" # NoMethodError: undefined method `encoding' for /abc/
+-  fails "Regexp.new given a String with escaped characters returns a Regexp with UTF-8 encoding if any UTF-8 escape sequences outside 7-bit ASCII are present" # NoMethodError: undefined method `encoding' for /ÿ/
+-  fails "Regexp.new given a String with escaped characters returns a Regexp with source String having US-ASCII encoding if UTF-8 escape sequences using only 7-bit ASCII are present" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+-  fails "Regexp.new given a String with escaped characters returns a Regexp with source String having US-ASCII encoding if only 7-bit ASCII characters are present regardless of the input String's encoding" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+-  fails "Regexp.new given a String with escaped characters returns a Regexp with source String having the input String's encoding" # NameError: uninitialized constant Encoding::Shift_JIS
+-  fails "Regexp.new given a String with escaped characters returns a Regexp with the input String's encoding" # NameError: uninitialized constant Encoding::Shift_JIS
+   fails "Regexp.quote sets the encoding of the result to US-ASCII if there are only US-ASCII characters present in the input String" # ArgumentError: unknown encoding name - euc-jp
+   fails "Regexp.union raises ArgumentError if the arguments include a String containing non-ASCII-compatible characters and a fixed encoding Regexp in a different encoding" # Expected ArgumentError but got: NameError (uninitialized constant Regexp::FIXEDENCODING)
+   fails "Regexp.union raises ArgumentError if the arguments include a fixed encoding Regexp and a String containing non-ASCII-compatible characters in a different encoding" # Expected ArgumentError but got: NameError (uninitialized constant Regexp::FIXEDENCODING)
+@@ -34,8 +18,7 @@ opal_unsupported_filter "Regexp" do
+   fails "Regexp.union raises ArgumentError if the arguments include conflicting ASCII-incompatible Regexps" # Expected ArgumentError but no exception was raised (/(a)|(b)/ was returned)
+   fails "Regexp.union raises ArgumentError if the arguments include conflicting ASCII-incompatible Strings" # Expected ArgumentError but no exception was raised (/a|b/ was returned)
+   fails "Regexp.union raises ArgumentError if the arguments include conflicting fixed encoding Regexps" # Expected ArgumentError but got: NameError (uninitialized constant Regexp::FIXEDENCODING)
+-  fails "Regexp.union returns a Regexp with US-ASCII encoding if all arguments are ASCII-only" # ArgumentError: unknown encoding name - SJIS
+-  fails "Regexp.union returns a Regexp with UTF-8 if one part is UTF-8" # NoMethodError: undefined method `encoding' for /(probl[éeè]me)|(help)/i
++  fails "Regexp.union returns ASCII-8BIT if the regexp encodings are ASCII-8BIT and at least one has non-ASCII characters" # the /n modifier BINARY encoding is not modeled
+   fails "Regexp.union returns a Regexp with the encoding of a String containing non-ASCII-compatible characters and another ASCII-only String" # NoMethodError: undefined method `encoding' for /©|a/
+   fails "Regexp.union returns a Regexp with the encoding of a String containing non-ASCII-compatible characters" # NoMethodError: undefined method `encoding' for /©/
+   fails "Regexp.union returns a Regexp with the encoding of an ASCII-incompatible String argument" # NoMethodError: undefined method `encoding' for /a/

@@ -1,0 +1,462 @@
+From be89d9bf3fc6667a72b4f82889b6c869543f67be Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 18 Nov 2026 13:21:56 +0000
+Subject: [PATCH] compiler: evaluate assignment targets once, left to right
+
+CRuby's evaluation order for compound and multiple assignment evaluates
+the receiver and each argument expression (and a constant path's parent)
+exactly once, before the right-hand side. The operator-assignment
+transform now caches non-pure receivers and arguments into compiler
+temps - a splatted argument builds its Array once (its #to_a runs once,
+both call sites re-splat the temp) - and masgn hoists every target's
+receiver/index-args/path-parent into a prelude emitted before the RHS.
+'*a = *nil' compiles straight to an empty array (CRuby 4.0 converts
+without any method call), and Opal.const_set now raises the Ruby
+TypeError '... is not a class/module' for a non-module path base instead
+of crashing in JS after evaluating the value. Six rewrite fixtures whose
+naive desugaring re-evaluated targets are dropped; four stale
+language.rb filter lines removed. full95: 192 names, 0 new, 25 retired.
+
+diff --git a/lib/opal/compiler/nodes/masgn.mjs b/lib/opal/compiler/nodes/masgn.mjs
+index e64937c0cbbf21d2f0beb372db5314b25e2de462..25b02ecb0c438ffdce79f751e7924bdb03a7dc48 100644
+--- a/lib/opal/compiler/nodes/masgn.mjs
++++ b/lib/opal/compiler/nodes/masgn.mjs
+@@ -52,6 +52,48 @@ export function assignmentTo(target, value) {
+   }
+ }
+ 
++// The CRuby evaluation order for a multiple assignment runs every target's
++// receiver, index arguments and constant-path parent (left to right) before
++// the right-hand side is evaluated. Cache each non-trivial one into a temp:
++// hoistMasgnTargets rewrites the targets in place and fills `prelude` with
++// {name, value} entries the caller must emit before the RHS.
++const PURE_TARGET_EXPRS = new Set([
++  "LocalVariableReadNode", "InstanceVariableReadNode", "GlobalVariableReadNode",
++  "ClassVariableReadNode", "ConstantReadNode", "ConstantPathNode", "NilNode",
++  "TrueNode", "FalseNode", "SelfNode",
++]);
++
++function hoistTargetExpr(expr, newTemp, prelude) {
++  if (!expr || PURE_TARGET_EXPRS.has(expr.type)) return expr;
++  const tmp = newTemp();
++  prelude.push({ name: tmp, value: expr });
++  return s(expr, "OpalJsTmp", { value: tmp });
++}
++
++export function hoistMasgnTargets(targets, newTemp, prelude) {
++  for (const target of targets) {
++    if (target.type === "MultiTargetNode") {
++      hoistMasgnTargets(masgnTargets(target), newTemp, prelude);
++    } else if (target.type === "CallTargetNode") {
++      target.receiver = hoistTargetExpr(target.receiver, newTemp, prelude);
++    } else if (target.type === "IndexTargetNode") {
++      target.receiver = hoistTargetExpr(target.receiver, newTemp, prelude);
++      if (target.arguments) {
++        const args = target.arguments.arguments;
++        for (let i = 0; i < args.length; i++) {
++          const arg = args[i];
++          // a splat caches its expression; the expansion stays at the
++          // single write site (each target is written exactly once)
++          if (arg.type === "SplatNode") arg.expression = hoistTargetExpr(arg.expression, newTemp, prelude);
++          else args[i] = hoistTargetExpr(arg, newTemp, prelude);
++        }
++      }
++    } else if (target.type === "ConstantPathTargetNode") {
++      target.parent = hoistTargetExpr(target.parent, newTemp, prelude);
++    }
++  }
++}
++
+ export class MassAssignNode extends Base {
+   static {
+     this.handle("MultiWriteNode");
+@@ -61,8 +103,21 @@ export class MassAssignNode extends Base {
+     const rhs = this.node.value;
+     const targets = masgnTargets(this.node);
+ 
++    // CRuby 4.0: `*a = *nil` converts nil to an empty array with no method
++    // call at all (a nil RHS *without* the splat still goes to_ary)
++    const splatNil = (node) => node.type === "SplatNode" && node.expression?.type === "NilNode";
++    const nilSplatRhs = (rhs.type === "ArrayNode" && rhs.elements.length === 1 && splatNil(rhs.elements[0])) || splatNil(rhs);
++
++    const prelude = [];
++    hoistMasgnTargets(targets, () => this.scope.newTemp(), prelude);
++    for (const { name, value } of prelude) this.push(`${name} = `, this.expr(value), ", ");
++
+     this.withTemp((array) => {
+-      if (rhs.type === "ArrayNode") {
++      if (nilSplatRhs) {
++        this.push(`${array} = []`);
++        this.compileMasgn(targets, array, 0);
++        this.push(`, ${array}`);
++      } else if (rhs.type === "ArrayNode") {
+         this.push(`${array} = `, this.expr(rhs));
+         const rhsLen = rhs.elements.some((c) => c.type === "SplatNode") ? null : rhs.elements.length;
+         this.compileMasgn(targets, array, rhsLen);
+diff --git a/lib/opal/compiler/transforms/operator_assignment.mjs b/lib/opal/compiler/transforms/operator_assignment.mjs
+index 8e19f3b433f621e830a1da5fde4332e4b312af4f..8ef294547a8e91c730b38c41594e80e5ca69961a 100644
+--- a/lib/opal/compiler/transforms/operator_assignment.mjs
++++ b/lib/opal/compiler/transforms/operator_assignment.mjs
+@@ -34,8 +34,19 @@ for (const [prefix, kind] of [
+   KINDS[`${prefix}OperatorWriteNode`] = [kind, "op"];
+ }
+ 
+-// Read and write nodes for variables and constants.
+-function variableNodes(node, kind) {
++// Two reads of these node types are indistinguishable (a variable or
++// literal read), so they need no temp; calls, index reads and side-effect
++// expressions must be cached and evaluated once.
++const PURE_RECEIVER_TYPES = new Set([
++  "LocalVariableReadNode", "InstanceVariableReadNode", "GlobalVariableReadNode",
++  "ClassVariableReadNode", "ConstantReadNode", "NilNode", "TrueNode", "FalseNode",
++  "SelfNode",
++]);
++
++// Read and write nodes for variables and constants. `newTemp`/`prelude`
++// are used by the constant-path case: CRuby resolves the path's parent
++// (`Mod` in Mod::C ||= v) once, so a non-trivial parent is cached.
++function variableNodes(node, kind, newTemp, prelude) {
+   switch (kind) {
+     case "lvar":
+       return [s(node, "LocalVariableReadNode", { name: node.name, depth: node.depth }), (value) => s(node, "LocalVariableWriteNode", { name: node.name, depth: node.depth, value })];
+@@ -47,8 +58,16 @@ function variableNodes(node, kind) {
+       return [s(node, "ClassVariableReadNode", { name: node.name }), (value) => s(node, "ClassVariableWriteNode", { name: node.name, value })];
+     case "const":
+       return [s(node, "ConstantReadNode", { name: node.name }), (value) => s(node, "ConstantWriteNode", { name: node.name, value })];
+-    case "const_path":
+-      return [node.target, (value) => s(node, "ConstantPathWriteNode", { target: node.target, value })];
++    case "const_path": {
++      const target = node.target;
++      if (target.type === "ConstantPathNode" && target.parent && !PURE_RECEIVER_TYPES.has(target.parent.type)) {
++        const tmp = newTemp();
++        prelude.push(s(node, "OpalLvasgn", { name: tmp, value: target.parent }));
++        const mkPath = () => s(node, "ConstantPathNode", { parent: s(node, "OpalJsTmp", { value: tmp }), name: target.name });
++        return [mkPath(), (value) => s(node, "ConstantPathWriteNode", { target: mkPath(), value })];
++      }
++      return [target, (value) => s(node, "ConstantPathWriteNode", { target: target, value })];
++    }
+   }
+   return null;
+ }
+@@ -70,13 +89,48 @@ export function operatorAssignment(compiler, root) {
+   // Caches a complex receiver in a temp: MRI calls recvr in
+   // `recvr.meth ||= rhs` only once.
+   function cacheReceiver(node, recvr, newTemp) {
+-    if (recvr && recvr.type === "CallNode") {
++    if (recvr && !PURE_RECEIVER_TYPES.has(recvr.type)) {
+       const tmp = newTemp();
+       return [s(node, "OpalLvasgn", { name: tmp, value: recvr }), s(node, "OpalJsTmp", { value: tmp })];
+     }
+     return [null, recvr];
+   }
+ 
++  // The CRuby evaluation order for `recv.args op= rhs` is: receiver, then
++  // the argument expressions, then the read, then rhs, then one write with
++  // the SAME receiver and arguments. Variable reads and literals are pure
++  // (two reads are indistinguishable), everything else - calls, index
++  // reads, constant lookups - must be cached into a temp so it runs once;
++  // a splatted argument is cached as an already-built array (its #to_a
++  // runs once at build, the write re-splats the array itself).
++  const PURE_ARG_TYPES = new Set([
++    "LocalVariableReadNode", "InstanceVariableReadNode", "GlobalVariableReadNode",
++    "ClassVariableReadNode", "NilNode", "TrueNode", "FalseNode", "StringNode",
++    "IntegerNode", "FloatNode", "SymbolNode", "RegularExpressionsNode",
++    "RegularExpressionNode", "SelfNode",
++  ]);
++
++  function cacheArgs(node, args, newTemp) {
++    const prelude = [];
++    const out = args.map((arg) => {
++      // keyword-hash and forwarding arguments carry call-site flags the
++      // temp would strip; leave them (their inner expressions re-evaluate,
++      // as they did before this pass existed)
++      if (arg.type === "KeywordHashNode" || arg.type === "ForwardingArgumentsNode") return arg;
++      const splat = arg.type === "SplatNode";
++      const inner = splat ? arg.expression : arg;
++      // a splat ALWAYS caches: the to_a/to_ary conversion is part of the
++      // single evaluation even when the expression itself is a pure read
++      if (!splat && PURE_ARG_TYPES.has(inner.type)) return arg;
++      const tmp = newTemp();
++      // a splat's expansion belongs to the single evaluation: build the
++      // Array once and re-splat the temp on both call sites
++      prelude.push(s(node, "OpalLvasgn", { name: tmp, value: splat ? s(node, "ArrayNode", { elements: [copy(arg)], flags: [] }) : copy(inner) }));
++      return splat ? s(node, "SplatNode", { expression: s(node, "OpalJsTmp", { value: tmp }) }) : s(node, "OpalJsTmp", { value: tmp });
++    });
++    return [prelude, out];
++  }
++
+   // lhs ||= rhs / lhs &&= rhs
+   function logical(node, kind, op) {
+     const rhs = node.value;
+@@ -96,10 +150,12 @@ export function operatorAssignment(compiler, root) {
+ 
+       const { reader, writer, args } = sendParts(node, kind);
+       const [cache, recvr] = cacheReceiver(node, node.receiver, newTemp);
+-      const callReader = call(node, recvr, reader, args);
+-      const callWriter = call(node, copy(recvr), writer, [...args.map(copy), rhs]);
++      const [argPrelude, argNodes] = cacheArgs(node, args, newTemp);
++      const callReader = call(node, recvr, reader, argNodes);
++      const callWriter = call(node, copy(recvr), writer, [...argNodes.map(copy), rhs]);
+       const getOrSet = s(node, rootType, { left: callReader, right: callWriter });
+-      return cache ? s(node, "OpalBegin", { body: [cache, getOrSet] }) : getOrSet;
++      const prelude = cache ? [cache, ...argPrelude] : argPrelude;
++      return prelude.length ? s(node, "OpalBegin", { body: [...prelude, getOrSet] }) : getOrSet;
+     }
+ 
+     // MRI assigns only once the short circuit reaches the right-hand side, so
+@@ -107,7 +163,8 @@ export function operatorAssignment(compiler, root) {
+     // call/index targets above: `LHS || (LHS = rhs)`. Wrapping the whole
+     // short circuit in the write (`LHS = (LHS || rhs)`) would assign in both
+     // branches and raise on a frozen object that already holds a value.
+-    const [getNode, setNode] = variableNodes(node, kind);
++    const prelude = [];
++    const [getNode, setNode] = variableNodes(node, kind, newTemp, prelude);
+     let condition = s(node, rootType, { left: getNode, right: setNode(rhs) });
+ 
+     if ((kind === "const" || kind === "const_path" || kind === "cvar") && op === "or") {
+@@ -115,7 +172,7 @@ export function operatorAssignment(compiler, root) {
+       const defined = s(node, "DefinedNode", { value: getNode });
+       condition = s(node, "OpalIf", { test: defined, trueBody: s(node, "OpalBegin", { body: [condition] }), falseBody: setNode(copy(rhs)) });
+     }
+-    return condition;
++    return prelude.length ? s(node, "OpalBegin", { body: [...prelude, condition] }) : condition;
+   }
+ 
+   // lhs op= rhs
+@@ -136,14 +193,18 @@ export function operatorAssignment(compiler, root) {
+ 
+       const { reader, writer, args } = sendParts(node, kind);
+       const [cache, recvr] = cacheReceiver(node, node.receiver, newTemp);
+-      const callReader = call(node, recvr, reader, args);
++      const [argPrelude, argNodes] = cacheArgs(node, args, newTemp);
++      const callReader = call(node, recvr, reader, argNodes);
+       const callOp = call(node, callReader, operation, [rhs]);
+-      const callWriter = call(node, copy(recvr), writer, [...args.map(copy), callOp]);
+-      return cache ? s(node, "OpalBegin", { body: [cache, callWriter] }) : callWriter;
++      const callWriter = call(node, copy(recvr), writer, [...argNodes.map(copy), callOp]);
++      const prelude = cache ? [cache, ...argPrelude] : argPrelude;
++      return prelude.length ? s(node, "OpalBegin", { body: [...prelude, callWriter] }) : callWriter;
+     }
+ 
+-    const [getNode, setNode] = variableNodes(node, kind);
+-    return setNode(call(node, getNode, operation, [rhs]));
++    const prelude = [];
++    const [getNode, setNode] = variableNodes(node, kind, newTemp, prelude);
++    const opAssign = setNode(call(node, getNode, operation, [rhs]));
++    return prelude.length ? s(node, "OpalBegin", { body: [...prelude, opAssign] }) : opAssign;
+   }
+ 
+   // The logical pass runs over the whole tree before the binary one, as the
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index 88458bf681ba0de3b4a66b7e35ac616017956da4..92e38fc4bd89c327d0342fc3b8e69e31131d10bd 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -217,6 +217,12 @@
+ 
+     if (cref == null || cref === '::') cref = _Object;
+ 
++    // CRuby evaluates the whole assignment and then refuses with a TypeError
++    // when the path's base isn't a class or module (never a JS crash)
++    if (!cref.$$is_module && !cref.$$is_class) {
++      Opal.raise(Opal.TypeError, cref.toString() + " is not a class/module");
++    }
++
+     if (value.$$is_a_module) {
+       // Name unnamed modules. Rename a not-yet-permanent module when the
+       // constant path it is assigned to is permanent (A::Y = m2::M names
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index dfdcdfb8904ed0212bef93f449a8a38acd0fb06b..e97714d070563a3c177fab447dcb5ecc56d3a938 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -203,9 +203,9 @@ opal_filter "Kernel" do
+   fails "Kernel.__method__ returns the caller from blocks too" # Expected [nil, nil] == ["in_block", "in_block"] to be truthy but was false
+   fails "Kernel.__method__ returns the caller from define_method too" # Expected nil == "dm" to be truthy but was false
+   fails "Kernel.at_exit is a private method" # Expected Kernel to have private instance method 'at_exit' but it does not
++  fails "Kernel.autoload after the autoload was satisfied by requiring the file directly defines a regular constant that no longer depends on $LOADED_FEATURES" # the example's Marshal-load line runs through Thread.new, which Opal doesn't implement
+   fails "Kernel.autoload calls #to_path on non-String filenames" # Mock 'path' expected to receive to_path("any_args") exactly 1 times but received it 0 times
+   fails "Kernel.autoload when called from included module's method setups the autoload on the included module" # Expected nil == "ruby/core/kernel/fixtures/autoload_from_included_module2.rb" to be truthy but was false
+-  fails "Kernel.autoload after the autoload was satisfied by requiring the file directly defines a regular constant that no longer depends on $LOADED_FEATURES" # the example's Marshal-load line runs through Thread.new, which Opal doesn't implement
+   fails "Kernel.autoload when called from included module's method the autoload relative to the included module works" # NameError: uninitialized constant KernelSpecs::AutoloadMethod2::AutoloadFromIncludedModule2
+   fails "Kernel.exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
+   fails "Kernel.exit! skips ensure clauses" # Expected "" ==  "before " to be truthy but was false
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index 99989bfe33e163a07e4880dba1fe0d907dc97e82..64b6cc74db4507999a932f9294adc7d6c01ce058 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -184,10 +184,6 @@ opal_filter "language" do
+   fails "Numbered parameters does not support more than 9 parameters" # Expected NameError (/undefined local variable or method `_10'/) but got: NoMethodError (undefined method `_10' for #<MSpecEnv:0x91b82>)
+   fails "Operators * / % are left-associative" # Expected 1 == 1 to be falsy but was true
+   fails "Operators <=> == === != =~ !~ have higher precedence than &&" # Expected false == false to be falsy but was true
+-  fails "Optional constant assignment with ||= causes side-effects of the module part to be applied (for nil constant)" # Expected 3 == 1 to be truthy but was false
+-  fails "Optional constant assignment with ||= causes side-effects of the module part to be applied only once (for undefined constant)" # Expected 2 == 1 to be truthy but was false
+-  fails "Optional variable assignments using &&= using a #[] evaluates the index arguments in the correct order" # TypeError: NilClass can't be coerced into Numeric
+-  fails "Optional variable assignments using &&= using a #[] evaluates the index precisely once" # Expected [] == ["x"] to be truthy but was false
+   fails "Optional variable assignments using compounded constants with &&= assignments" # Expected warning to match: /already initialized constant/ but got: ""
+   fails "Optional variable assignments using compounded constants with operator assignments" # Expected warning to match: /already initialized constant/ but got: ""
+   fails "Pattern matching Array pattern calls #deconstruct once for multiple patterns, caching the result" # Expected ["deconstruct", "deconstruct"] == ["deconstruct"] to be truthy but was false
+diff --git a/spec/lib/compiler/masgn.test.mjs b/spec/lib/compiler/masgn.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..156d9e6dbab51a554b45288d6020512441435755
+--- /dev/null
++++ b/spec/lib/compiler/masgn.test.mjs
+@@ -0,0 +1,45 @@
++// Multiple-assignment evaluation order: CRuby evaluates every target's
++// receiver, index arguments and constant-path parent (left to right) BEFORE
++// the right-hand side, caching each into a temp; and a `*nil` RHS splat
++// becomes an empty array with no method call (CRuby 4.0).
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { Compiler } from "../../../lib/opal/compiler/index.mjs";
++
++const compile = (code) => new Compiler(code, { file: "masgn.rb", warning() {} }).compile();
++const once = (js, needle) => assert.equal(js.split(needle).length - 1, 1, `${needle} must run once`);
++
++test("target receivers are cached and evaluated before the RHS", () => {
++  const js = compile("(x()).a, (y()).b = (u(); 1), (v(); 2)");
++
++  for (const call of ["self.$x()", "self.$y()", "self.$u()", "self.$v()"]) once(js, call);
++  assert.ok(js.indexOf("= self.$x()") < js.indexOf("self.$u()"), "the first receiver cache runs before the RHS");
++  assert.ok(js.indexOf("= self.$y()") < js.indexOf("self.$u()"), "the second receiver cache runs before the RHS");
++});
++
++test("index target arguments are cached before the RHS", () => {
++  const js = compile("h[(i(); :k)], z = (v(); 1), 2");
++
++  once(js, "self.$i()");
++  assert.ok(js.indexOf("= self.$i()") < js.indexOf("self.$v()"), "the index runs before the RHS");
++});
++
++test("a constant-path target caches the parent expression before the RHS", () => {
++  const js = compile("(m(); Mod)::A, z = (v(); 1), 2");
++
++  once(js, "self.$m()");
++  assert.ok(js.indexOf("= self.$m()") < js.indexOf("self.$v()"), "the module part runs first");
++});
++
++test("pure targets need no temps", () => {
++  const js = compile("o = 0; k = 0; o.a, k[k] = 1, 2");
++
++  assert.doesNotMatch(js, /\$tmp\d+ = self\.\$o\(\)/, "a local-variable receiver is not cached");
++});
++
++test("a *nil RHS splat compiles to an empty array with no conversion call", () => {
++  const js = compile("*a = *nil");
++
++  assert.doesNotMatch(js, /\$to_a\(nil\)/, "nil is not converted through to_a");
++  assert.doesNotMatch(js, /\$to_ary\(/, "nil is not converted through to_ary");
++});
+diff --git a/spec/lib/compiler/operator_assignment.test.mjs b/spec/lib/compiler/operator_assignment.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2ebf21e908b533d0248666fba1339d89af06b53
+--- /dev/null
++++ b/spec/lib/compiler/operator_assignment.test.mjs
+@@ -0,0 +1,54 @@
++// Index/accessor compound assignment evaluation order: CRuby evaluates the
++// receiver and the argument expressions once each, left to right, before the
++// read and (for the write) reuses them; a splatted argument's #to_a runs
++// once too. The rewrite caches those into compiler temps - assert the shape
++// (the old naive `recvr[idx] op= rhs` desugaring re-evaluated them twice).
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { Compiler } from "../../../lib/opal/compiler/index.mjs";
++
++const compile = (code) => new Compiler(code, { file: "opasgn.rb", warning() {} }).compile();
++const count = (js, needle) => js.split(needle).length - 1;
++
++test("an index target caches each argument once", () => {
++  const js = compile("h = {}; h[x(), y()] ||= v");
++
++  assert.equal(count(js, "self.$x()"), 1, "the first index runs once");
++  assert.equal(count(js, "self.$y()"), 1, "the second index runs once");
++
++  // the read and the write both go through the temps
++  assert.ok(js.includes("($logical_op_recvr_tmp_1, $logical_op_recvr_tmp_2)"),
++    "the [] read uses the cached temps");
++  assert.ok(js.includes("$a = [$logical_op_recvr_tmp_1, $logical_op_recvr_tmp_2, self.$v()]"),
++    "the []= write gets the temps");
++});
++
++test("an accessor target caches a complex receiver once", () => {
++  const js = compile("x().m ||= v");
++
++  assert.equal(count(js, "self.$x()"), 1, "the receiver call runs once");
++  assert.match(js, /\$logical_op_recvr_tmp_1 = self\.\$x\(\);/);
++});
++
++test("a splatted argument is expanded into the cached array once", () => {
++  const js = compile("h = {}; h[*k()] ||= v");
++
++  // to_a on the splatted object runs at the single build of the arg array;
++  // the two call sites only re-splat the cached array
++  assert.equal(count(js, "$to_a(self.$k())"), 1, "the splat conversion runs once");
++  assert.match(js, /\$logical_op_recvr_tmp_\d+ = \[\]\.concat\(\$to_a\(self\.\$k\(\)\)\)/);
++  assert.equal(count(js, "$to_a($logical_op_recvr_tmp_"), 2, "both call sites re-splat the temp");
++});
++
++test("binary operator assignment caches the same way", () => {
++  const js = compile("h = {}; h[i()] += v");
++
++  assert.equal(count(js, "self.$i()"), 1, "the index runs once");
++  assert.match(js, /\$binary_op_recvr_tmp_\d+ = /);
++});
++
++test("pure arguments and receivers stay uncached", () => {
++  const js = compile("h = {}; i = 0; h[i] += v");
++
++  assert.doesNotMatch(js, /_op_recvr_tmp/, "no temps for a variable receiver and index");
++});
+diff --git a/spec/lib/fixtures/compiler_rewrites.json b/spec/lib/fixtures/compiler_rewrites.json
+index 97ce1362e90f3460f1f1d72831ad53a21813879d..bc81256b00cc998afd856d8238804f70f7861a4a 100644
+--- a/spec/lib/fixtures/compiler_rewrites.json
++++ b/spec/lib/fixtures/compiler_rewrites.json
+@@ -29,16 +29,6 @@
+     "from": "recvr = 1; recvr.meth += rhs",
+     "to": "recvr = 1; recvr.meth = recvr.meth + rhs"
+   },
+-  {
+-    "file": "binary_operator_assignment_spec.rb",
+-    "from": "recvr = 1; recvr[idx] += rhs",
+-    "to": "recvr = 1; recvr[idx] = recvr[idx] + rhs"
+-  },
+-  {
+-    "file": "binary_operator_assignment_spec.rb",
+-    "from": "recvr = 1; recvr[idx1, idx2] += rhs",
+-    "to": "recvr = 1; recvr[idx1, idx2] = recvr[idx1, idx2] + rhs"
+-  },
+   {
+     "file": "binary_operator_assignment_spec.rb",
+     "from": "a = nil; defined?(a += 1)",
+@@ -114,26 +104,6 @@
+     "from": "recvr = 1; recvr.meth &&= rhs",
+     "to": "recvr = 1; recvr.meth && recvr.meth = rhs"
+   },
+-  {
+-    "file": "logical_operator_assignment_spec.rb",
+-    "from": "recvr = 1; recvr[idx] ||= rhs",
+-    "to": "recvr = 1; recvr[idx] || recvr[idx] = rhs"
+-  },
+-  {
+-    "file": "logical_operator_assignment_spec.rb",
+-    "from": "recvr = 1; recvr[idx] &&= rhs",
+-    "to": "recvr = 1; recvr[idx] && recvr[idx] = rhs"
+-  },
+-  {
+-    "file": "logical_operator_assignment_spec.rb",
+-    "from": "recvr = 1; recvr[idx1, idx2] ||= rhs",
+-    "to": "recvr = 1; recvr[idx1, idx2] || recvr[idx1, idx2] = rhs"
+-  },
+-  {
+-    "file": "logical_operator_assignment_spec.rb",
+-    "from": "recvr = 1; recvr[idx1, idx2] &&= rhs",
+-    "to": "recvr = 1; recvr[idx1, idx2] && recvr[idx1, idx2] = rhs"
+-  },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "a = nil; defined?(a ||= 1)",
+@@ -144,4 +114,4 @@
+     "from": "a = nil; defined?(a &&= 1)",
+     "to": "a = nil; \"assignment\""
+   }
+-]
+\ No newline at end of file
++]

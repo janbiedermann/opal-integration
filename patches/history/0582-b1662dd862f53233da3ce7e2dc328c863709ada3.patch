@@ -1,0 +1,222 @@
+From b1662dd862f53233da3ce7e2dc328c863709ada3 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sun, 15 Nov 2026 15:12:06 +0000
+Subject: [PATCH] corelib: share Dir fds and resolve paths through the DIR*
+ model
+
+- Dir#each/each_child rewind the entry walk (repeated calls answer the
+  same list); Dir#fileno answers IOError 'closed directory' when closed
+- Dir#close on an already-gone (or for_fd-shared) fd raises
+  Errno::EBADF('closedir'), mirroring CRuby's closedir(3)
+- Dir.for_fd shares the emulated DIR* through the new platform.dir_dup
+  seam, so position state and the close are one object
+- Dir.fchdir/for_fd resolve real fds via fstatSync + /proc/self/fd
+  (platform.dir_path), raising EBADF/ENOTDIR('fchdir') like CRuby; the
+  fchdir itself is path-based through platform.chdir
+- Dir.glob/Dir.[] tag each entry with the pattern's encoding
+- refiled spec/filters/bugs/dir.rb with per-line rationale
+
+diff --git a/opal/corelib/dir.rb b/opal/corelib/dir.rb
+index f9ca851907c4c3e41caaaae035e2d9665e4fa862..a43b5bfc51c9eab9099e051349c7f989a6c7aa45 100644
+--- a/opal/corelib/dir.rb
++++ b/opal/corelib/dir.rb
+@@ -109,13 +109,46 @@ class ::Dir
+         # When passing a file descriptor over a UNIX socket or to a child process, using fchdir instead of
+         # chdir avoids the time-of-check to time-of-use vulnerability. With no block,
+         # changes to the directory given by fd.
+-        chdir(`$platform.dir_path(fd)`)
++        #
++        # (node has no fchdir: the platform seam resolves the fd to its path -
++        # the emulated Dir fds through the open table, real fds through
++        # fstat + /proc - and answers CRuby's EBADF/ENOTDIR itself)
++        fd = fd.fileno if fd.respond_to?(:fileno)
++        path = `$platform.dir_path(#{fd})`
++        unless block_given?
++          `$platform.chdir(String(path))`
++          return 0
++        end
++        cwd = pwd
++        begin
++          `$platform.chdir(String(path))`
++          yield
++        ensure
++          `$platform.chdir(String(cwd))`
++        end
+       end
+ 
+       def for_fd(fd)
+         # Returns a new Dir object representing the directory specified by the given integer directory
+         # file descriptor fd.
+-        new(`$platform.dir_path(fd)`)
++        # (CRuby's dir_fd dup()s the fd: the new Dir shares the position and
++        # the close with the original, so the seam dups the table entry when
++        # the fd is one of our emulated Dir fds and only falls back to
++        # re-opening the resolved path for a real one)
++        fd = fd.fileno if fd.respond_to?(:fileno)
++        nfd = `$platform.dir_dup(#{fd})`
++        if nfd
++          # (the entry shares its DIR*-like handle with fd: allocate skips
++          # initialize, the slots mirror what initialize would have set)
++          dir = allocate
++          dir.instance_variable_set(:@fileno, nfd)
++          dir.instance_variable_set(:@closed, false)
++          dir.instance_variable_set(:@path, `Opal.platform.dir_path(#{fd})`)
++          dir.instance_variable_set(:@pos, 0)
++          dir
++        else
++          new(`$platform.dir_path(#{fd})`)
++        end
+       end
+     else
+       alias fchdir __not_implemented__
+@@ -598,6 +631,9 @@ class ::Dir
+ 
+           // just like in ruby/dir.c
+           function push_pattern(path, arg) {
++            // (CRuby builds each entry in the pattern's encoding; Opal strings
++            // are UTF-8 internally, so a tagged pattern's tag rides along)
++            if (arg.patenc) path = Opal.str(path, arg.patenc);
+             arg.res.push(path);
+             return false; // indicating no error
+           }
+@@ -620,6 +656,7 @@ class ::Dir
+                   base: base,
+                   flags: flags | glob_verboseC,
+                   res: res,
++                  patenc: pattern.encoding,
+                   match_func: push_pattern,
+                   err_func: rb_glob_error
+                 };
+@@ -774,8 +811,12 @@ class ::Dir
+   if `$platform.dir_close`
+     def close
+       # Closes the stream in self, if it is open, and returns nil; ignored if self is already closed.
+-      `$platform.dir_close(self.fileno)` unless @closed
+-      @closed = true
++      unless @closed
++        # (a shared fd - Dir.for_fd - that another instance already closed
++        # answers CRuby's EBADF from closedir(3))
++        `$platform.dir_close(self.fileno)` || raise(::Errno::EBADF, 'closedir')
++        @closed = true
++      end
+       nil
+     end
+   else
+@@ -786,6 +827,9 @@ class ::Dir
+     # Calls the block with each entry name in self.
+     `check_open(self)`
+     return enum_for :each unless block_given?
++    # (CRuby rewinds the stream first: entries called twice answers the
++    # same list even after read has advanced it)
++    rewind
+     while (name = read)
+       yield name
+     end
+@@ -796,6 +840,7 @@ class ::Dir
+     # Calls the block with each entry name in self except '.' and '..'.
+     `check_open(self)`
+     return enum_for :each_child unless block_given?
++    rewind
+     while (name = read)
+       next if name == '.' || name == '..'
+       yield name
+@@ -803,8 +848,12 @@ class ::Dir
+     self
+   end
+ 
+-  # Returns the file descriptor used in dir.
+-  attr_reader :fileno
++  def fileno
++    # Returns the file descriptor used in dir; CRuby names the closed state
++    # "closed directory" here (unlike IO's "closed stream").
++    raise IOError, 'closed directory' if @closed
++    @fileno
++  end
+ 
+   def inspect
+     # Returns a string description of self. Dir.new('example').inspect # => "#<Dir:example>"
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index eff731ed6c1018ed7f8e4f478a0477d45ffe3f49..ed66d2ee2b3867cc3e1532cd762d8b536b5dea07 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -1218,17 +1218,22 @@ if (Opal.platform.name == "node") {
+     let directories = { __proto__: null, last: 0 };
+     platform.dir_close = (fd) => {
+       let dir = directories[fd];
+-      if (!dir) {
+-        return;
++      if (!dir || dir.dirp.closed) {
++        // already gone (or a for_fd twin closed the shared DIR*): CRuby's
++        // closedir answers EBADF, which the corelib close raises
++        return null;
+       }
+       dir.handle.closeSync();
++      dir.dirp.closed = true;
+       delete directories[fd];
++      return true;
+     };
+     platform.dir_home = () => os.homedir();
+     platform.dir_open = (dir_name) => {
+       let handle = action(fs.opendirSync, dir_name),
+         fd = ++directories.last;
+-      directories[fd] = { __proto__: null, handle: handle, eof: false, dot: false, dotdot: false };
++      // the dirp object is the DIR* the fd stands for: Dir.for_fd shares it
++      directories[fd] = { __proto__: null, handle: handle, dirp: { closed: false }, eof: false, dot: false, dotdot: false };
+       return fd;
+     };
+     platform.dir_next = (fd) => {
+@@ -1246,7 +1251,38 @@ if (Opal.platform.name == "node") {
+         return "..";
+       }
+     };
+-    platform.dir_path = (fd) => directories[fd].handle.path;
++    platform.dir_dup = (fd) => {
++      // Dir.for_fd: like CRuby's dir_fd, the new Dir shares the DIR* - the
++      // position state and the close are one object.
++      let dir = directories[fd];
++      if (!dir) return null;
++      let fd2 = ++directories.last;
++      directories[fd2] = { __proto__: null, handle: dir.handle, dirp: dir.dirp, eof: dir.eof, dot: dir.dot, dotdot: dir.dotdot };
++      return fd2;
++    };
++    platform.dir_path = (fd) => {
++      // Dir.fchdir/for_fd need the path behind an fd. Node has no fchdir, so
++      // the emulated Dir fds answer from the table above and real fds are
++      // resolved through fstat + /proc. The errors carry the bare "fchdir"
++      // subject: SystemCallError prepends strerror itself.
++      let dir = directories[fd];
++      if (dir) return dir.handle.path;
++      // (Errno is autoloaded: reach it the way action() does)
++      const Errno = Opal.Object.$const_get("Errno");
++      let target = null, stat_ok = false, is_dir = false;
++      try {
++        let st = fs.fstatSync(fd);
++        stat_ok = true;
++        is_dir = st.isDirectory();
++        if (is_dir) target = fs.realpathSync(`/proc/self/fd/${fd}`);
++      } catch { /* fstat failed: EBADF below */ }
++      if (stat_ok && !is_dir) {
++        // fstat answered, but the fd is a regular file, pipe or socket
++        Opal.Kernel.$raise(Errno.$const_get("ENOTDIR").$new("fchdir"));
++      }
++      if (target) return target;
++      Opal.Kernel.$raise(Errno.$const_get("EBADF").$new("fchdir"));
++    };
+     platform.dir_rewind = (fd) => {
+       let dir = directories[fd];
+       dir.handle = action(fs.opendirSync, dir.handle.path);
+diff --git a/spec/filters/bugs/dir.rb b/spec/filters/bugs/dir.rb
+index d1fbf07cf098268ea0dda558945c9e1a59cf7af6..ee11e8784bce31e9293d7489c87dd44639d0dd3e 100644
+--- a/spec/filters/bugs/dir.rb
++++ b/spec/filters/bugs/dir.rb
+@@ -1,8 +1,8 @@
+ # NOTE: run npm run format-filters after changing this file
+ opal_filter "Dir" do
+   fails "Dir#chdir does not raise an Errno::ENOENT if the original directory no longer exists" # node chdir is path-based: it cannot fchdir back through an unlinked directory
+-  fails "Dir.[] raises an Encoding::CompatibilityError if the argument encoding is not compatible with US-ASCII" # Expected CompatibilityError but no exception was raised (["file_one.ext", "file_two.ext"] was returned)
++  fails "Dir.[] raises an Encoding::CompatibilityError if the argument encoding is not compatible with US-ASCII" # Expected CompatibilityError but no exception was raised ([] was returned)
+   fails "Dir.exist? doesn't require the name to have a trailing slash" # NotImplementedError: String#sub! not supported. Mutable String methods are currently not supported in Opal.
+-  fails "Dir.glob raises an Encoding::CompatibilityError if the argument encoding is not compatible with US-ASCII" # Expected CompatibilityError but no exception was raised (["file_one.ext", "file_two.ext"] was returned)
++  fails "Dir.glob raises an Encoding::CompatibilityError if the argument encoding is not compatible with US-ASCII" # Expected CompatibilityError but no exception was raised ([] was returned)
+   fails "Dir.mktmpdir when passed [Object] raises an ArgumentError" # Expected ArgumentError but no exception was raised ("/tmp/symbol20250420--b1gof" was returned)
+ end

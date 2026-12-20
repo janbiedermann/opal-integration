@@ -1,0 +1,141 @@
+From 558e5597e0ab3d4b2e2d3dc48104198834f13092 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 9 Dec 2026 23:01:42 +0000
+Subject: [PATCH] lsp: line-based blank-line counting for the builtin formatter
+
+prism lexes a line's own newline as a NEWLINE or IGNORED_NEWLINE token
+by lex state (after `do |x|`, a trailing operator, a comment line), and
+a COMMENT span eats its newline: a run of k blank tokens means k or k-1
+blank lines. Count newline characters and subtract the terminator; this
+keeps the single blank line after `do |x|` and after comment lines, and
+trailing spaces after the last newline no longer gain a second one.
+Found by the rubyfmt fixture corpus (next commit).
+
+diff --git a/lib/opal/language-server/features/formatter.mjs b/lib/opal/language-server/features/formatter.mjs
+index a9b0fb9653ba90af983dbb489ebc6ee1f520f424..1b78e5b9e2293066369878013948231426ce24b5 100644
+--- a/lib/opal/language-server/features/formatter.mjs
++++ b/lib/opal/language-server/features/formatter.mjs
+@@ -104,8 +104,14 @@ export function layout(source) {
+   }
+ 
+   // Blank-line runs: maximal runs of consecutive blank tokens with only
+-  // whitespace between them. Interior runs keep their first token (max one
+-  // blank line); a run touching the file start or end drops entirely.
++  // whitespace between them. Blank lines = the run's newline count minus
++  // one: the first newline closes the previous line whether it sits in the
++  // run (a NEWLINE token, or an IGNORED_NEWLINE terminator - prism picks
++  // by lex state) or was consumed by a COMMENT token's span. A comment
++  // line's own newline lives inside the COMMENT token, so it closes that
++  // line from outside the run (comment tokens carry through as line
++  // closers). Interior runs keep at most one blank line; a run touching
++  // the file start or end drops entirely.
+   let i = 0;
+   while (i < toks.length) {
+     if (toks[i].type !== BLANK_TOKEN) { i++; continue; }
+@@ -114,10 +120,25 @@ export function layout(source) {
+       BLANKISH.test(source.slice(toks[j].end, toks[j + 1].start))) j++;
+     const atStart = toks.slice(0, i).every((t) => t.type === BLANK_TOKEN);
+     const atEnd = toks.slice(j + 1).every((t) => t.type === BLANK_TOKEN);
+-    // Interior runs keep their first blank token (one blank line); a run
+-    // touching the file start or end drops entirely.
+-    const from = atStart || atEnd ? i : i + 1;
+-    for (let k = from; k <= j; k++) push(toks[k].start, toks[k].end, "");
++    const prev = toks[i - 1] ?? null;
++    // A line is closed by a NEWLINE token, by a blank token in the run
++    // itself (prism lexes an open construct's terminator - after `do |x|`,
++    // a trailing operator, a comment line - as IGNORED_NEWLINE), or by a
++    // COMMENT token whose span ends in its newline. A NEWLINE token that
++    // sits between two comment tokens (a `#`-then-`(` lex) is just a
++    // separator: its line was already closed, so it counts as a blank.
++    const prevClosesLine = prev === null || prev.type === "PM_TOKEN_COMMENT" ||
++      (NEWLINE_TOKENS.has(prev.type) && !(prev.type === "PM_TOKEN_NEWLINE" &&
++        toks[i - 2] != null && toks[i - 2].type === "PM_TOKEN_COMMENT"));
++    const lines = source.slice(toks[i].start, toks[j].end).split("\n").length - 1;
++    // When the run's own first newline is what closes the previous line
++    // (open construct, unfinished expression), it is not a blank line.
++    const blanks = Math.max(lines - (prevClosesLine ? 0 : 1), 0);
++    const total = j - i + 1;
++    // Keep the terminator (when it is a run token) plus at most one blank.
++    const keep = atStart || atEnd ? 0 :
++      Math.min(total, (prevClosesLine ? 0 : 1) + Math.min(blanks, 1));
++    for (let k = i + keep; k <= j; k++) push(toks[k].start, toks[k].end, "");
+     i = j + 1;
+   }
+ 
+@@ -128,7 +149,9 @@ export function layout(source) {
+   if (last.type !== "PM_TOKEN___END__") {
+     const tail = source.slice(cursor);
+     if (BLANKISH.test(tail)) {
+-      const text = /[\n\r]$/.test(source) ? "" : "\n";
++      // A newline counts as present when the tokens end with one - a
++      // space-only line after the last newline must not add a second.
++      const text = /[\r\n]$/.test(source.slice(0, cursor)) ? "" : "\n";
+       push(cursor, source.length, text);
+     }
+   }
+diff --git a/spec/lib/lsp/formatter.test.mjs b/spec/lib/lsp/formatter.test.mjs
+index aff9e71119b84fb3704256c3c24d7708f78cc12b..4dd7488246db4ee43ed8a793e3997453928d1951 100644
+--- a/spec/lib/lsp/formatter.test.mjs
++++ b/spec/lib/lsp/formatter.test.mjs
+@@ -88,11 +88,20 @@ describe("whitespace edits, tokens untouched", () => {
+     assert.equal(fmt("\n\nx = 1\n"), "x = 1\n");
+     assert.equal(fmt("x = 1\n\n\n"), "x = 1\n");
+     assert.equal(fmt("x = 1\n\ny = 2\n"), "x = 1\n\ny = 2\n");
++    // prism lexes the newline of an OPEN construct (its terminator needs no
++    // NEWLINE token) as a blank token too: one blank line after `do |x|` is
++    // one blank line, not two.
++    assert.equal(fmt("foo do |x|\n\n  x\nend\n"), "foo do |x|\n\n  x\nend\n");
++    assert.equal(fmt("foo do |x|\n\n\n  x\nend\n"), "foo do |x|\n\n  x\nend\n");
+   });
+ 
+   test("line continuations survive (their newline is a blank token too)", () => {
++    // prism lexes the newline of an unfinished line (`+`) as IGNORED_NEWLINE
++    // like a blank line's. The run's first newline closes the unfinished
++    // line, so a blank line after it is a real blank and stays (max one).
+     assert.equal(fmt("x = 1 +\n  2\n"), "x = 1 +\n  2\n");
+-    assert.equal(fmt("x = 1 +\n\n  2\n"), "x = 1 +\n  2\n");
++    assert.equal(fmt("x = 1 +\n\n  2\n"), "x = 1 +\n\n  2\n");
++    assert.equal(fmt("x = 1 +\n\n\n  2\n"), "x = 1 +\n\n  2\n");
+   });
+ 
+   test("a document that does not parse is left to the parse gate", () => {
+@@ -191,19 +200,15 @@ describe("the corpus gate: formatting Opal's own Ruby never changes a program",
+     .sort((a, b) => a.start - b.start)
+     .map((t) => [t.type, src.slice(t.start, t.end)]);
+ 
+-  // The blank-run policy applied to a token sequence: interior runs of
+-  // blank tokens collapse to one, leading/trailing runs drop.
+-  const withPolicy = (ts) => {
+-    const out = [];
+-    for (let i = 0; i < ts.length; i++) {
+-      if (ts[i][0] !== BLANK) { out.push(ts[i]); continue; }
+-      let j = i;
+-      while (j + 1 < ts.length && ts[j + 1][0] === BLANK) j++;
+-      if (i > 0 && j + 1 < ts.length) out.push(ts[i]);
+-      i = j;
+-    }
+-    return out;
+-  };
++  // The gate: every token survives. IGNORED_NEWLINE tokens (blank lines
++  // and open-construct terminators) are pure line structure - the
++  // blank-run policy in layout() moves them and the unit tests pin that
++  // policy. NEWLINE tokens, the statement separators, must match, with
++  // one exception: the final-newline rule adds one when the source lacks
++  // it (a promise, see the unit tests).
++  const meaningful = (src) => tokens(src)
++    .filter(([t]) => t !== BLANK)
++    .map(([t, x]) => `${t}\u0000${x}`).join("\u0001");
+ 
+   const files = [];
+   const walk = (dir) => {
+@@ -227,8 +232,8 @@ describe("the corpus gate: formatting Opal's own Ruby never changes a program",
+         failures.push(`${f}: formatting introduced a parse error`);
+         continue;
+       }
+-      const a = withPolicy(tokens(src)).map(([t, x]) => `${t}\u0000${x}`).join("\u0001");
+-      const b = tokens(out).map(([t, x]) => `${t}\u0000${x}`).join("\u0001");
++      const a = meaningful(src);
++      const b = meaningful(out);
+       if (a !== b) failures.push(`${f}: the token sequence changed`);
+       if (fmt(out) !== out) failures.push(`${f}: not idempotent`);
+     }

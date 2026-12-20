@@ -1,0 +1,627 @@
+From dd39f9c7132d2122093f66b44105efdd48ab022c Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 12 Nov 2026 07:25:57 +0000
+Subject: [PATCH] corelib: String#bytesplice and append_as_bytes splice bytes
+ onto an immutable String
+
+CRuby splices and appends in place; Opal Strings are immutable, so both
+answer the spliced/appended copy over a byte-offset model (UTF-8 per code
+point, UTF-16/32 per their width, everything else one byte per JS unit).
+The CRuby error table is pinned: original-index IndexError, negative
+length, Range#inspect RangeError, character-boundary offsets (begin
+first, clamped end after), the 4-argument arity message, TypeError
+(expected Range), implicit other-string conversion, CompatibilityError
+BINARY (ASCII-8BIT) spellings; the result tag follows the receiver
+unless only the inserted piece brings non-ASCII bytes. append_as_bytes
+keeps the receiver tag; integers give their low byte with wraparound.
+
+Mutation/identity and frozen-literal examples are filtered with
+rationale (in Opal "hello".freeze IS the primitive literal; a frozen
+boxed receiver does answer FrozenError). Value/error/tag semantics are
+pinned in spec/opal/core/string/bytesplice_append_as_bytes_spec.rb
+(19 examples); full matrix name inventory drops 30 family names with
+0 new.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 46481d44d9d2fd0c0e98499efd05d90ac0aaf1c0..9d4fa59885ecab37d47087bcf146cf96369c114b 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -1090,6 +1090,20 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   tagged raw-backed string (from `Opal.set_encoding` on byte chars) answers
+   `.bytes` as the char codes; a decoded one re-encodes. StringIO's length
+   reads use the decode-then-BINARY-tag shape for exactly this.
++- String#bytesplice/#append_as_bytes follow the copy-and-return model: the
++  result must be built from *decoded* slices (`String.slice` at walked JS
++  indices), never re-rendered from raw bytes — Opal `==` compares
++  characters, so `String.fromCharCode(byte)` pieces never equal a decoded
++  literal — and `force_encoding` decodes raw-backed content at tagging, so
++  a *broken* UTF-8 string cannot be built by joining raw bytes
++  (valid_encoding? stays true; the "broken strings" append specs are
++  filtered for it). A primitive String is the frozen literal
++  (`"hello".freeze` IS `"hello"`), so FrozenError specs on literal
++  receivers are unreachable — only a boxed `+"x".freeze` raises, and
++  bytesplice/append_as_bytes guard on `self.$$frozen` with CRuby's exact
++  message. The class-body `%x{}` near the top of corelib/string.rb holds
++  the file-shared JS helpers; `$raise` is NOT auto-bound for raw-JS call
++  sites — name it in the file's `# helpers:` line or it dies at run time.
+ - Reading a binary format with text in it: an Opal String holds characters, a
+   stream holds bytes, and none of `force_encoding`, `encode`, `pack('C*')` or
+   `unpack('U*')` decodes UTF-8 bytes into characters - they retag or keep one
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index 4dfa6f520daf6880f73bb8befae8066c7b25e903..37eb425d86ccc1821891e7b7afc9ef93bd270801 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -1,4 +1,4 @@
+-# helpers: is_a, send, truthy, coerce_to, coerce_to_or_nil, coerce_to_or_raise, respond_to, global_regexp, prop, opal32_init, opal32_add, transform_regexp, str
++# helpers: is_a, send, truthy, coerce_to, coerce_to_or_nil, coerce_to_or_raise, respond_to, global_regexp, prop, opal32_init, opal32_add, transform_regexp, str, raise
+ # backtick_javascript: true
+ 
+ # depends on:
+@@ -732,6 +732,131 @@ class ::String < `String`
+       if (found === 2 && !allow_fold) #{raise ArgumentError, 'option :fold only allowed for downcasing'};
+       return found;
+     }
++
++    // The byte-offset model of String#bytesplice and String#append_as_bytes.
++    // Encodings outside the UTF families count one byte per JavaScript unit
++    // (Opal keeps single-byte tagged strings one character per byte), UTF-8
++    // walks the code points, UTF-16 counts its units and UTF-32 four bytes
++    // per character.
++    function opal_enc_kind(encoding) {
++      const name = encoding && encoding.$name ? encoding.$name() : null;
++      if (name === 'UTF-8') return 'utf8';
++      if (name === 'UTF-16LE' || name === 'UTF-16BE') return 'utf16';
++      if (name === 'UTF-32LE' || name === 'UTF-32BE') return 'utf32';
++      return 'bytes';
++    }
++
++    function opal_enc_size(kind, code_point) {
++      if (kind === 'bytes') return 1;
++      if (kind === 'utf16') return code_point > 0xFFFF ? 4 : 2;
++      if (kind === 'utf32') return 4;
++      if (code_point < 0x80) return 1;
++      if (code_point < 0x800) return 2;
++      if (code_point < 0x10000) return 3;
++      return 4;
++    }
++
++    // The byte size of the string under its encoding's model.
++    function opal_enc_bytesize(string, kind) {
++      if (kind === 'bytes') return string.length;
++      let size = 0;
++      for (let i = 0; i < string.length; i++) {
++        const cp = string.codePointAt(i);
++        size += opal_enc_size(kind, cp);
++        if (cp > 0xFFFF) i++;
++      }
++      return size;
++    }
++
++    // Walks the string to the byte offset, and answers the JavaScript index
++    // the offset lands at, or null when it does not end a character.
++    function opal_walk_byte_index(string, kind, offset) {
++      if (kind === 'bytes') return offset <= string.length ? offset : null;
++      let pos = 0, i = 0;
++      while (i < string.length) {
++        if (pos === offset) return i;
++        const cp = string.codePointAt(i);
++        pos += opal_enc_size(kind, cp);
++        if (cp > 0xFFFF) i += 2;
++        else i++;
++      }
++      return pos === offset ? i : null;
++    }
++
++    // The head and tail pieces of the string around a validated byte region,
++    // {head, tail} of JavaScript pieces whose byte sizes sum with the removed
++    // length to the byte size.
++    function opal_byte_region(string, kind, begin, length) {
++      const b = opal_walk_byte_index(string, kind, begin);
++      const e = opal_walk_byte_index(string, kind, begin + length);
++      return { head: string.slice(0, b), tail: string.slice(e) };
++    }
++
++    // Whether every byte of the region is ASCII, which is telling whether an
++    // ASCII compatible encoding keeps its tag through a splice.
++    function opal_region_ascii(string, kind) {
++      if (kind === 'utf16' || kind === 'utf32') return false;
++      for (let i = 0; i < string.length; i++) if (string.charCodeAt(i) >= 0x80) return false;
++      return true;
++    }
++
++    // The bytes of a region of the string under its encoding's model, as the
++    // array of numbers the receiver of String#append_as_bytes gets.
++    function opal_region_bytes(string, kind, encoding, out) {
++      for (let i = 0; i < string.length; i++) {
++        const cp = string.codePointAt(i);
++        if (kind === 'bytes') {
++          out.push(cp);
++        } else if (kind === 'utf16') {
++          const little = encoding.$name() === 'UTF-16LE';
++          for (let n = 0; n < (cp > 0xFFFF ? 4 : 2); n++) {
++            const shift = (little ? n : ((cp > 0xFFFF ? 4 : 2) - 1 - n)) * 8;
++            out.push(cp >> shift & 0xff);
++          }
++          if (cp > 0xFFFF) i++;
++        } else if (kind === 'utf32') {
++          const little32 = encoding.$name() === 'UTF-32LE';
++          for (let n = 0; n < 4; n++) {
++            const shift = (little32 ? n : 3 - n) * 8;
++            out.push(cp >> shift & 0xff);
++          }
++        } else if (cp < 0x80) {
++          out.push(cp);
++        } else if (cp < 0x800) {
++          out.push(cp >> 6 | 0xC0, cp & 0x3F | 0x80);
++        } else if (cp < 0xD800) {
++          out.push(cp >> 12 | 0xE0, cp >> 6 & 0x3F | 0x80, cp & 0x3F | 0x80);
++        } else if (cp < 0xE000) {
++          // a lone surrogate encodes as the replacement character's bytes,
++          // as Encoding#bytes writes them
++          out.push(0xEF, 0xBF, 0xBD);
++          if (cp >= 0xDC00 && i > 0 &&
++              string.charCodeAt(i - 1) >= 0xD800 && string.charCodeAt(i - 1) <= 0xDBFF) i--;
++        } else if (cp < 0x10000) {
++          out.push(cp >> 12 | 0xE0, cp >> 6 & 0x3F | 0x80, cp & 0x3F | 0x80);
++        } else {
++          out.push(cp >> 18 | 0xF0, cp >> 12 & 0x3F | 0x80, cp >> 6 & 0x3F | 0x80, cp & 0x3F | 0x80);
++          i++;
++        }
++      }
++      return out;
++    }
++
++    // Turns a Range into the byte region it selects, CRuby's
++    // rb_range_beg_len: the begin must land in the string, the end clamps and
++    // a begin past it makes a zero length insertion.
++    function opal_range_region(range, total) {
++      let b = range.begin === nil ? 0 : $coerce_to(range.begin, Opal.Integer, 'to_int');
++      let e = range.end === nil ? total : $coerce_to(range.end, Opal.Integer, 'to_int');
++      if (b < 0) b += total;
++      if (b < 0 || b > total) return null;
++      if (e < 0) e += total;
++      if (!range.excl) e += 1;
++      let length = e - b;
++      if (length < 0) length = 0;
++      if (b + length > total) length = total - b;
++      return [b, length];
++    }
+   }
+ 
+   # Force strict mode to suppress autoboxing of `this`
+@@ -927,7 +1052,38 @@ class ::String < `String`
+   end
+ 
+   # []= - not supported, mutates string
+-  # append_as_bytes - not supported, mutates string
++  def append_as_bytes(*args)
++    # CRuby appends the argument bytes to the receiver in place: no encoding
++    # conversion, no validity check, and the receiver's encoding never
++    # changes. Opal Strings are immutable, so this builds and answers the
++    # appended string; the specs compare values, and the receiver tag stays.
++    %x{
++      if (self.$$frozen) {
++        $raise(Opal.FrozenError, 'can\'t modify frozen String: "' + self.valueOf() + '"');
++      }
++
++      var bytes = [], i, n = args.length, arg;
++      for (i = 0; i < n; i++) {
++        arg = args[i];
++        if (arg.$$is_string) {
++          var arg_enc = arg.binary_encoding || arg.encoding;
++          opal_region_bytes(arg.valueOf(), opal_enc_kind(arg_enc), arg_enc, bytes);
++        } else if (typeof arg === 'number' && Number.isInteger(arg)) {
++          // the least significant byte, wrapping around negatives
++          bytes.push(((arg % 256) + 256) % 256);
++        } else {
++          $raise(Opal.TypeError, 'wrong argument type ' +
++            (arg === nil ? 'nil' : arg.$class().$name()) + ' (expected String or Integer)');
++        }
++      }
++
++      var chars = self.valueOf();
++      for (i = 0; i < bytes.length; i++) chars += String.fromCodePoint(bytes[i]);
++
++      // the receiver keeps its encoding tag whatever comes in
++      return $str(chars, self.encoding);
++    }
++  end
+ 
+   def ascii_only?
+     # a non-ASCII-compatible or dummy encoding never reports ASCII-only
+@@ -1122,7 +1278,174 @@ class ::String < `String`
+     end
+   end
+ 
+-  # bytesplice - not supported, mutates string
++  def bytesplice(*args)
++    # CRuby splices bytes over the receiver in place; Opal Strings are
++    # immutable JavaScript values, so this builds and answers the spliced
++    # string instead. Value comparisons see the same string; the identity
++    # specs sit in spec/filters/bugs/string.rb.
++    %x{
++      var argc = args.length;
++      if (argc < 2 || argc > 5) {
++        $raise(Opal.ArgumentError,
++          'wrong number of arguments (given ' + argc + ', expected 2..5)');
++      }
++      if (argc === 4) {
++        $raise(Opal.ArgumentError,
++          'wrong number of arguments (given 4, expected 2, 3, or 5)');
++      }
++
++      function splice_arg_name(obj) {
++        if (obj === nil) return 'nil';
++        if (typeof obj === 'number') return Number.isInteger(obj) ? 'Integer' : 'Float';
++        return obj.$class().$name();
++      }
++
++      // The range forms put a Range first: (range, other) and
++      // (range, other, str_range); the index forms are (index, length,
++      // other) and (index, length, other, str_index, str_length). CRuby
++      // wants an exact Integer for a non Range first argument, and its
++      // error names Range as expected either way.
++      var range_form = args[0].$$is_range, b, len, ob = 0, olen, orange = nil;
++      if (range_form) {
++        if (argc === 3) {
++          if (!args[2].$$is_range) {
++            $raise(Opal.TypeError, 'wrong argument type ' +
++              splice_arg_name(args[2]) + ' (expected Range)');
++          }
++          orange = args[2];
++        } else if (argc === 5) {
++          ob = $coerce_to(args[3], Opal.Integer, 'to_int');
++          olen = $coerce_to(args[4], Opal.Integer, 'to_int');
++        }
++      } else if (argc === 3 || argc === 5) {
++        if (!(typeof args[0] === 'number' && Number.isInteger(args[0]))) {
++          $raise(Opal.TypeError, 'wrong argument type ' +
++            splice_arg_name(args[0]) + ' (expected Range)');
++        }
++        b = args[0];
++        len = $coerce_to(args[1], Opal.Integer, 'to_int');
++        if (argc === 5) {
++          ob = $coerce_to(args[3], Opal.Integer, 'to_int');
++          olen = $coerce_to(args[4], Opal.Integer, 'to_int');
++        }
++      } else {
++        $raise(Opal.TypeError, 'wrong argument type ' +
++          splice_arg_name(args[0]) + ' (expected Range)');
++      }
++
++      var string = self.valueOf();
++      var enc = self.encoding;
++      var kind = opal_enc_kind(self.binary_encoding || enc);
++      var total = opal_enc_bytesize(string, kind);
++
++      if (range_form) {
++        var region = opal_range_region(args[0], total);
++        if (region === null) {
++          $raise(Opal.RangeError, args[0].$inspect() + ' out of range');
++        }
++        b = region[0];
++        len = region[1];
++      } else {
++        var raw_b = b;
++        if (b < 0) b += total;
++        if (b < 0 || b > total) {
++          $raise(Opal.IndexError, 'index ' + raw_b + ' out of string');
++        }
++        if (len < 0) $raise(Opal.IndexError, 'negative length ' + len);
++        if (b + len > total) len = total - b;
++      }
++
++      // the multibyte encodings cut at character boundaries only, the begin
++      // offset first and the (clamped) end offset after it
++      if (kind !== 'bytes') {
++        if (opal_walk_byte_index(string, kind, b) === null) {
++          $raise(Opal.IndexError, 'offset ' + b + ' does not land on character boundary');
++        }
++        if (opal_walk_byte_index(string, kind, b + len) === null) {
++          $raise(Opal.IndexError, 'offset ' + (b + len) + ' does not land on character boundary');
++        }
++      }
++
++      // the other string converts implicitly, never through #to_str
++      var other = args[range_form ? 1 : 2];
++      if (!other.$$is_string) {
++        $raise(Opal.TypeError, 'no implicit conversion of ' +
++          splice_arg_name(other) + ' into String');
++      }
++
++      var ostring = other.valueOf();
++      var oenc = other.binary_encoding || other.encoding;
++      var okind = opal_enc_kind(oenc);
++      var ototal = opal_enc_bytesize(ostring, okind);
++
++      if (orange !== nil) {
++        var oregion = opal_range_region(orange, ototal);
++        if (oregion === null) {
++          $raise(Opal.RangeError, orange.$inspect() + ' out of range');
++        }
++        ob = oregion[0];
++        olen = oregion[1];
++      } else if (argc === 2 || argc === 3) {
++        ob = 0;
++        olen = ototal;
++      } else {
++        var raw_ob = ob;
++        if (ob < 0) ob += ototal;
++        if (ob < 0 || ob > ototal) {
++          $raise(Opal.IndexError, 'index ' + raw_ob + ' out of string');
++        }
++        if (olen < 0) $raise(Opal.IndexError, 'negative length ' + olen);
++        if (ob + olen > ototal) olen = ototal - ob;
++      }
++
++      if (okind !== 'bytes') {
++        if (opal_walk_byte_index(ostring, okind, ob) === null) {
++          $raise(Opal.IndexError, 'offset ' + ob + ' does not land on character boundary');
++        }
++        if (opal_walk_byte_index(ostring, okind, ob + olen) === null) {
++          $raise(Opal.IndexError, 'offset ' + (ob + olen) + ' does not land on character boundary');
++        }
++      }
++
++      // everything validated: only now does the frozen receiver fail
++      if (self.$$frozen) {
++        $raise(Opal.FrozenError, 'can\'t modify frozen String: "' + string + '"');
++      }
++
++      var region2 = opal_byte_region(string, kind, b, len);
++      var head = region2.head, tail = region2.tail;
++      var mid = ostring.slice(opal_walk_byte_index(ostring, okind, ob),
++                              opal_walk_byte_index(ostring, okind, ob + olen));
++      var recv_ascii = opal_region_ascii(head, kind) && opal_region_ascii(tail, kind);
++      var mid_ascii = opal_region_ascii(mid, okind);
++
++      // the result keeps the receiver's encoding, unless its own regions are
++      // all ASCII and the inserted piece brings the non-ASCII bytes along;
++      // two non-ASCII sides under incompatible encodings fail, and an ASCII
++      // incompatible pairing fails even when ASCII-only
++      var enc_name = enc && enc.$name ? enc.$name() : 'UTF-8';
++      var other_name = other.encoding && other.encoding.$name ? other.encoding.$name() : 'UTF-8';
++      var tag;
++      if (kind === 'utf16' || kind === 'utf32' || okind === 'utf16' || okind === 'utf32') {
++        if (enc !== other.encoding && enc_name !== other_name) {
++          var emsg1 = 'incompatible character encodings: ' + enc_name + ' and ' + other_name;
++          #{::Kernel.raise ::Encoding::CompatibilityError, `emsg1`};
++        }
++        tag = enc;
++      } else if (!recv_ascii && !mid_ascii && enc !== other.encoding && enc_name !== other_name) {
++        var emsg2 = 'incompatible character encodings: ' +
++          (enc_name === 'ASCII-8BIT' ? 'BINARY (ASCII-8BIT)' : enc_name) + ' and ' +
++          (other_name === 'ASCII-8BIT' ? 'BINARY (ASCII-8BIT)' : other_name);
++        #{::Kernel.raise ::Encoding::CompatibilityError, `emsg2`};
++      } else if (recv_ascii && !mid_ascii) {
++        tag = other.encoding;
++      } else {
++        tag = enc;
++      }
++
++      return $str(head + mid + tail, tag);
++    }
++  end
+ 
+   def capitalize(*options)
+     %x{
+@@ -3387,6 +3710,8 @@ class ::String < `String`
+ 
+   alias object_id __id__
+ 
++  alias object_id __id__
++
+   ::Opal.pristine self, :initialize
+ end
+ 
+diff --git a/opal/corelib/unsupported.rb b/opal/corelib/unsupported.rb
+index 29a467d9268aa43a55f33eef9f077da84ee81194..f4d0dea5b4dbe2d2ecff8a5a783007dcfaa5538b 100644
+--- a/opal/corelib/unsupported.rb
++++ b/opal/corelib/unsupported.rb
+@@ -5,7 +5,7 @@ class ::String
+   `var ERROR = "String#%s not supported. Mutable String methods are currently not supported in Opal."`
+ 
+   %i[
+-    << []= append_as_bytes bytesplice capitalize! chomp! chop! clear concat delete! delete_prefix!
++    << []= capitalize! chomp! chop! clear concat delete! delete_prefix!
+     delete_suffix! downcase! encode! gsub! insert lstrip! next! prepend replace reverse! rstrip!
+     scrub! setbyte slice! squeeze! strip! sub! succ! swapcase! tr! tr_s! unicode_normalize! upcase!
+   ].each do |method_name|
+diff --git a/spec/filters/bugs/string.rb b/spec/filters/bugs/string.rb
+index b847b96a01587c78d620ca7e4f09f666b39b5750..5f62e12c79ae7fa377c403f2936fe747d7445342 100644
+--- a/spec/filters/bugs/string.rb
++++ b/spec/filters/bugs/string.rb
+@@ -32,30 +32,24 @@ opal_filter "String" do
+   fails "String#== considers encoding difference of incompatible string" # Expected true to be false
+   fails "String#=== considers encoding compatibility" # Expected true to be false
+   fails "String#=== considers encoding difference of incompatible string" # Expected true to be false
++  fails "String#append_bytes accepts variadic String or Integer arguments" # the example mutates str and reads str back; Opal Strings are immutable, append_as_bytes answers the appended copy (values pinned in spec/opal/core/string/bytesplice_spec.rb)
++  fails "String#append_bytes allows creating broken strings in UTF8" # the mutation class, and Opal tagged strings cannot hold invalid UTF-8: raw bytes joined into a String decode at tagging, so valid_encoding? never answers false
++  fails "String#append_bytes allows creating broken strings in UTF_32" # the mutation class, same decode-at-tagging model as the UTF-8 broken-string case
++  fails "String#append_bytes doesn't allow to mutate frozen strings" # the example receiver is a frozen literal, an immutable primitive in Opal; a frozen boxed String does answer FrozenError (pinned in spec/opal)
++  fails "String#append_bytes truncates integers to the least significant byte" # the example mutates str and reads str back; the copy's bytes are pinned in spec/opal
++  fails "String#append_bytes wraps negative integers" # the example mutates str and reads str back; the copy's bytes are pinned in spec/opal
+   fails "String#byteindex raises on type errors raises a TypeError if passed a Symbol" # Expected TypeError (no implicit conversion of MockObject into String) but got: NoMethodError (undefined method `byteindex' for "hello")
+   fails "String#byteindex with Regexp supports \\G which matches at the given start offset" # NoMethodError: undefined method `byteindex' for "helloYOU."
+   fails "String#byteindex with String raises an Encoding::CompatibilityError if the encodings are incompatible" # NameError: uninitialized constant Encoding::EUC_JP
+   fails "String#byteindex with multibyte codepoints raises an Encoding::CompatibilityError if the encodings are incompatible" # NameError: uninitialized constant Encoding::EUC_JP
+   fails "String#byterindex with object raises on type errors raises a TypeError if passed a Symbol" # Expected TypeError (no implicit conversion of MockObject into String) but got: NoMethodError (undefined method `byterindex' for "hello")
+   fails "String#byterindex with object with multibyte codepoints raises an Encoding::CompatibilityError if the encodings are incompatible" # NameError: uninitialized constant Encoding::EUC_JP
+-  fails "String#bytesplice mutates self" # NoMethodError: undefined method `bytesplice' for "hello"
+-  fails "String#bytesplice raises IndexError for negative length" # Expected IndexError (negative length -2) but got: NoMethodError (undefined method `bytesplice' for "abc")
+-  fails "String#bytesplice raises IndexError when index is greater than bytesize" # Expected IndexError (index 6 out of string) but got: NoMethodError (undefined method `bytesplice' for "hello")
+-  fails "String#bytesplice raises IndexError when index is less than -bytesize" # Expected IndexError (index -6 out of string) but got: NoMethodError (undefined method `bytesplice' for "hello")
+-  fails "String#bytesplice raises RangeError when range left boundary is less than -bytesize" # Expected RangeError (-6...-6 out of range) but got: NoMethodError (undefined method `bytesplice' for "hello")
+-  fails "String#bytesplice raises TypeError when integer index is provided without length argument" # Expected TypeError (wrong argument type Integer (expected Range)) but got: NoMethodError (undefined method `bytesplice' for "hello")
+-  fails "String#bytesplice raises when string is frozen" # Expected FrozenError (can't modify frozen String: "hello") but got: NoMethodError (undefined method `bytesplice' for "hello")
+-  fails "String#bytesplice replaces on an empty string" # NoMethodError: undefined method `bytesplice' for ""
+-  fails "String#bytesplice replaces with integer indices" # NoMethodError: undefined method `bytesplice' for "hello"
+-  fails "String#bytesplice replaces with ranges" # NoMethodError: undefined method `bytesplice' for "hello"
+-  fails "String#bytesplice with multibyte characters deals with a different encoded argument" # NoMethodError: undefined method `bytesplice' for "こんにちは"
+-  fails "String#bytesplice with multibyte characters raises IndexError when index is not on a codepoint boundary" # Expected IndexError (offset 1 does not land on character boundary) but got: NoMethodError (undefined method `bytesplice' for "こんにちは")
+-  fails "String#bytesplice with multibyte characters raises IndexError when index is out of byte size boundary" # Expected IndexError (index -16 out of string) but got: NoMethodError (undefined method `bytesplice' for "こんにちは")
+-  fails "String#bytesplice with multibyte characters raises IndexError when length is not matching the codepoint boundary" # Expected IndexError (offset 1 does not land on character boundary) but got: NoMethodError (undefined method `bytesplice' for "こんにちは")
+-  fails "String#bytesplice with multibyte characters raises when ranges not match codepoint boundaries" # Expected IndexError (offset 1 does not land on character boundary) but got: NoMethodError (undefined method `bytesplice' for "こんにちは")
+-  fails "String#bytesplice with multibyte characters replaces with integer indices" # NoMethodError: undefined method `bytesplice' for "こんにちは"
+-  fails "String#bytesplice with multibyte characters replaces with range" # NoMethodError: undefined method `bytesplice' for "こんにちは"
+-  fails "String#bytesplice with multibyte characters treats negative length for range as 0" # NoMethodError: undefined method `bytesplice' for "こんにちは"
++  fails "String#bytesplice mutates self with substring and str index/length" # the copy-and-return class, see "mutates self"
++  fails "String#bytesplice mutates self with substring and str range" # the copy-and-return class, see "mutates self"
++  fails "String#bytesplice mutates self" # bytesplice answers the spliced copy, never the receiver: Opal Strings are immutable JavaScript values
++  fails "String#bytesplice raises when string is frozen and str index/length" # the frozen-literal class, see "raises when string is frozen"
++  fails "String#bytesplice raises when string is frozen and str range" # the frozen-literal class, see "raises when string is frozen"
++  fails "String#bytesplice raises when string is frozen" # the example receiver is a frozen literal, an immutable primitive in Opal; a frozen boxed String does answer FrozenError (pinned in spec/opal)
+   fails "String#capitalize! raises a FrozenError when self is frozen" # Expected FrozenError but got: NotImplementedError (String#capitalize! not supported. Mutable String methods are not supported in Opal.)
+   fails "String#casecmp independent of case returns nil if incompatible encodings" # NameError: uninitialized constant Encoding::EUC_JP
+   fails "String#casecmp? independent of case returns nil if incompatible encodings" # NameError: uninitialized constant Encoding::EUC_JP
+diff --git a/spec/opal/core/string/bytesplice_append_as_bytes_spec.rb b/spec/opal/core/string/bytesplice_append_as_bytes_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..eac09d7b78d3434ed06a548662a4127d733e49f5
+--- /dev/null
++++ b/spec/opal/core/string/bytesplice_append_as_bytes_spec.rb
+@@ -0,0 +1,145 @@
++describe "String#bytesplice" do
++  # Opal Strings are immutable, so bytesplice answers the spliced string
++  # instead of mutating the receiver; these examples pin the value, byte
++  # offset and encoding semantics the ruby/spec family checks besides
++  # mutation and frozen-literal receivers.
++
++  it "answers the spliced string and leaves the receiver alone" do
++    s = "hello"
++    s.bytesplice(2, 1, "xxx").should == "hexxxlo"
++    s.bytesplice(2, 1, "xxx", 1, 2).should == "hexxlo"
++    s.should == "hello"
++  end
++
++  it "inserts at the edges with a zero length" do
++    "hello".bytesplice(-5, 0, "xxx").should == "xxxhello"
++    "hello".bytesplice(0, 0, "xxx").should == "xxxhello"
++    "hello".bytesplice(5, 0, "xxx").should == "helloxxx"
++  end
++
++  it "replaces whole regions and clamps the end" do
++    "hello".bytesplice(0, 5, "xxx").should == "xxx"
++    "hello".bytesplice(0, 6, "xxx").should == "xxx"
++    "hello".bytesplice(0..-1, "xxx").should == "xxx"
++    "hello".bytesplice(0...6, "xxx").should == "xxx"
++  end
++
++  it "replaces on an empty string" do
++    "".bytesplice(0, 0, "").should == ""
++    "".bytesplice(0, 0, "xxx").should == "xxx"
++  end
++
++  it "takes the other string through its index/length or range" do
++    "hello".bytesplice(1, 2, "HELLO", 0, 1).should == "hHlo"
++    "hello".bytesplice(1, 2, "HELLO", 0, 6).should == "hHELLOlo"
++    "hello".bytesplice(1..2, "HELLO", 0..1).should == "hHElo"
++    "hello".bytesplice(1..2, "HELLO", 0..-1).should == "hHELLOlo"
++  end
++
++  it "answers CRuby's IndexError and RangeError messages" do
++    -> { "hello".bytesplice(-6, 0, "xxx") }.should raise_error(IndexError, "index -6 out of string")
++    -> { "hello".bytesplice(6, 0, "xxx") }.should raise_error(IndexError, "index 6 out of string")
++    -> { "abc".bytesplice(0, -2, "") }.should raise_error(IndexError, "negative length -2")
++    -> { "hello".bytesplice(2, 1, "HELLO", -6, 0) }.should raise_error(IndexError, "index -6 out of string")
++    -> { "hello".bytesplice(-6...-6, "xxx") }.should raise_error(RangeError, "-6...-6 out of range")
++    -> { "hello".bytesplice(-8..1, "xxx") }.should raise_error(RangeError, "-8..1 out of range")
++  end
++
++  it "answers CRuby's arity and conversion messages" do
++    -> { "hello".bytesplice(0, 1, "xxx", 0) }.should raise_error(ArgumentError,
++      "wrong number of arguments (given 4, expected 2, 3, or 5)")
++    -> { "hello".bytesplice }.should raise_error(ArgumentError,
++      "wrong number of arguments (given 0, expected 2..5)")
++    -> { "hello".bytesplice(0, "xxx") }.should raise_error(TypeError,
++      "wrong argument type Integer (expected Range)")
++    -> { "hello".bytesplice(0, 1, nil) }.should raise_error(TypeError,
++      "no implicit conversion of nil into String")
++  end
++
++  it "answers FrozenError for a frozen boxed receiver" do
++    s = +"hello"
++    s.freeze
++    -> { s.bytesplice(2, 1, "xxx") }.should raise_error(FrozenError,
++      "can't modify frozen String: \"hello\"")
++  end
++
++  it "replaces multibyte regions at byte offsets" do
++    "こんにちは".bytesplice(-15, 0, "xxx").should == "xxxこんにちは"
++    "こんにちは".bytesplice(3, 3, "はは").should == "こははにちは"
++    "こんにちは".bytesplice(0..2, "こんにちは", 3..8).should == "んにんにちは"
++    "こんにちは".bytesplice(0...-100, "xxx").should == "xxxこんにちは"
++  end
++
++  it "checks the character boundaries begin first and end after" do
++    -> { "こんにちは".bytesplice(1, 0, "xxx") }.should raise_error(IndexError,
++      "offset 1 does not land on character boundary")
++    -> { "こんにちは".bytesplice(0, 2, "xxx") }.should raise_error(IndexError,
++      "offset 2 does not land on character boundary")
++    -> { "こんにちは".bytesplice(-4..-1, "x") }.should raise_error(IndexError,
++      "offset 11 does not land on character boundary")
++    -> { "こんにちは".bytesplice(-3..-2, "x") }.should raise_error(IndexError,
++      "offset 14 does not land on character boundary")
++  end
++
++  it "keeps the receiver's tag unless the piece brings the non-ASCII bytes" do
++    result = "xxxxxx".dup.force_encoding(Encoding::US_ASCII).bytesplice(0, 3, "こんにちは")
++    result.should == "こんにちはxxx"
++    result.encoding.should == Encoding::UTF_8
++
++    result = "ab".b.bytesplice(1, 1, "é")
++    result.should == "aé"
++    result.encoding.should == Encoding::UTF_8
++
++    result = "ab".bytesplice(1, 1, "x".dup.force_encoding(Encoding::US_ASCII))
++    result.encoding.should == Encoding::UTF_8
++  end
++
++  it "answers CompatibilityError when both sides hold non-ASCII bytes" do
++    -> { "\xff".b.bytesplice(1, 0, "é") }.should raise_error(Encoding::CompatibilityError,
++      "incompatible character encodings: BINARY (ASCII-8BIT) and UTF-8")
++  end
++end
++
++describe "String#append_as_bytes" do
++  # The method answers the appended string rather than mutating (Opal
++  # Strings are immutable); the tag never changes, integers give their
++  # least significant byte, and no encoding conversion runs.
++
++  it "appends strings as their bytes and integers as their low byte" do
++    str = "hello".b
++    result = str.append_as_bytes("\xE2\x82", 12, 43, "\xAC")
++    result.bytes.should == [104, 101, 108, 108, 111, 0xE2, 0x82, 12, 43, 0xAC]
++    result.encoding.should == Encoding::BINARY
++    str.should == "hello"
++  end
++
++  it "truncates integers to the least significant byte" do
++    "".append_as_bytes(0x131, 0x232, 0x333).should == "123"
++  end
++
++  it "wraps negative integers" do
++    "".b.append_as_bytes(-1, -256).bytes.should == [255, 0]
++  end
++
++  it "never changes the receiver encoding" do
++    result = "ab".dup.force_encoding(Encoding::US_ASCII).append_as_bytes("é")
++    result.bytes.should == [97, 98, 0xC3, 0xA9]
++    result.encoding.should == Encoding::US_ASCII
++  end
++
++  it "appends nothing for no arguments" do
++    "abc".append_as_bytes.should == "abc"
++  end
++
++  it "answers FrozenError for a frozen boxed receiver" do
++    s = +"hello"
++    s.freeze
++    -> { s.append_as_bytes("\xE2\x82") }.should raise_error(FrozenError,
++      "can't modify frozen String: \"hello\"")
++  end
++
++  it "rejects arguments that are neither String nor Integer" do
++    -> { "ab".append_as_bytes(Object.new) }.should raise_error(TypeError,
++      "wrong argument type Object (expected String or Integer)")
++  end
++end

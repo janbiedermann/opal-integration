@@ -1,0 +1,609 @@
+From cfeb0f31f074e131c6e0e3d1bc49642b17dddd5b Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 6 Nov 2026 15:56:55 +0000
+Subject: [PATCH] compiler: add per-line coverage counters (--coverage)
+
+The `coverage` compiler option puts a $cov$[LINE]++ counter in front of
+every statement of a statement list (transforms/coverage.mjs), and the
+file's Int32Array of counters is registered by a $cov$ scope temp of the
+file function (nodes/top.mjs from compiler.coverageData) with the
+registry in opal/runtime/coverage.js. Counting works on every runner -
+node, Chrome and Firefox - because it is plain synchronous JavaScript;
+the engine-native coverage APIs (node:inspector, CDP) are async-only and
+Firefox's BiDi has no coverage module at all, which rules them out for
+the Ruby Coverage front-end that comes next.
+
+The pass runs first in PASSES: normalize's bodyOf unwraps a
+one-statement body, and the tail-rewriting passes fold a body's last
+statement into an expression, so instrumenting after them loses lines.
+
+Wiring: --coverage on the exe/opal and drill CLI tables (and through
+Program's compiler options), the boot line setting
+Opal.coverage.compile_enabled so the platform loaders instrument what
+the program requires at run time (platform.load_file and
+RuntimeLoader.compile_feature; exe/ruby also instruments the script
+itself under OPAL_COVERAGE, whose cache entries are keyed apart by the
+option), and node's load_file also reads an absolute require path that
+Opal.normalize unrooted, which the fixture re-requires need.
+
+Gates: spec/lib/compiler/coverage_tree.test.mjs compiles the whole
+corelib/stdlib tree instrumented and parses it, comparing against the
+uninstrumented output (~3 s); the CLI, drill and exe/ruby specs pin the
+flag, the counters and the cache key. Uninstrumented compiles stay
+byte-identical (fixtures regenerate "0 updated", tree and corpus hashes
+unchanged).
+
+diff --git a/AGENTS.md b/AGENTS.md
+index c060530cdc9ac4d336e4cadcefef50c731c393f8..2f2cb64b73c1276371b9c8cbe319f7a1099e7372 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -150,6 +150,35 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   parses as a method call (`undefined method 'path'`). And node's fs
+   rejects *any* Ruby-built path string — both interpolation and `String#+`
+   box (`typeof` says object) — wrap them as `String(#{x})` inside the JS.
++  But `xstringIsSingleLine` also answers true for a *multiline* block that
++  contains a `return` (`node.returning`), and such a block still splices as
++  its several statement lines (corelib/comparable's `normalize` splice) —
++  read the source span, not that helper. And a *single-line* body can be a
++  JS *statement* (the `inspect_stack` guards: `` `if (pushed) inspect_stack.pop()` ``).
++  BeginNode#isSimpleChildren now keeps IfNode and such spliced x-strings out
++  of the comma-inline path (they reach it via `ensure` bodies, and via
++  coverage hits turning a one-statement body into a list), and a spliced
++  x-string tail skips the `returns` wrap in returnedChildren (a prepended
++  `return` over a splice is a syntax error); before the coverage work that
++  shape was a latent miscompile.
++- Code coverage (P1): the `coverage` compiler option injects `$cov$[LINE]++`
++  before every statement (lib/opal/compiler/transforms/coverage.mjs) and
++  registers the file's Int32Array through a `$cov$` scope temp (nodes/top.mjs
++  reads `compiler.coverageData`); the registry is opal/runtime/coverage.js
++  (`Opal.coverage.counters`, keyed by the compiler's `file` - under drill
++  that is "corelib/array.rb", for a program its argv path). The pass runs
++  FIRST in PASSES: normalize's `bodyOf` unwraps one-statement bodies and the
++  tail-rewriting passes (returnableLogic, targetedPatches) swallow tail
++  statements, so instrumenting later loses lines. `--coverage` is an ENTRY
++  flag of both the opal and drill CLI tables (program.mjs also boots
++  `Opal.coverage.compile_enabled = true`, which the platform loaders and
++  lib/opal/exe/runtime_loader.rb read to instrument run-time requires;
++  exe/ruby honours `OPAL_COVERAGE` and keys its compile cache apart by the
++  flag). spec/lib/compiler/coverage_tree.test.mjs is the cheap gate: it
++  compiles every corelib/stdlib file instrumented and vm-parses it, only
++  reporting a file whose uninstrumented output parses (a few files - e.g.
++  corelib/comparable - have a top-level backtick block with `return` and
++  never parse standalone); ~3 s, and it is what catches the codegen traps.
+ - `tmp/` is gitignored scratch space. Some of it is created by the tasks:
+   `tmp/performance` (tasks/performance.mjs: the generated benchmark corpus
+   and the bench results),
+diff --git a/lib/opal/compiler/cli/options.mjs b/lib/opal/compiler/cli/options.mjs
+index 7aa7118d9132ded534d9ca3718e38a65ed0eb79f..cfb3c38bf0640befd8a2efcd0d87b23dd549d2a3 100644
+--- a/lib/opal/compiler/cli/options.mjs
++++ b/lib/opal/compiler/cli/options.mjs
+@@ -84,6 +84,7 @@ export const ENTRY = {
+   missingRequire: [null, "--missing-require LEVEL", "required", ["Set level of missing require severity.", `(default: error, values: ${SEVERITIES.join(", ")})`],
+     (o, v) => { o.missing_require_severity = choice(SEVERITIES, "--missing-require")(v); }],
+   enableSourceLocation: [null, "--enable-source-location", null, ["Compiles source location for each method definition."], set("enable_source_location")],
++  coverage: [null, "--coverage", null, ["Compiles per-line code-coverage counters (Opal.coverage, stdlib coverage library)."], set("coverage")],
+   parseComments: [null, "--parse-comments", null, ["Compiles comments for each method definition."], set("parse_comments")],
+   enableFileSourceEmbed: [null, "--enable-file-source-embed", null, ["Embeds file sources to be accessed by applications."], set("enable_file_source_embed")],
+   await: [null, "--await", null, ["Enable async/await support"], set("await")],
+@@ -135,6 +136,7 @@ export const OPAL_OPTIONS = [
+   ENTRY.dynamicRequire,
+   ENTRY.missingRequire,
+   ENTRY.enableSourceLocation,
++  ENTRY.coverage,
+   ENTRY.parseComments,
+   ENTRY.enableFileSourceEmbed,
+   ENTRY.await,
+diff --git a/lib/opal/compiler/cli/program.mjs b/lib/opal/compiler/cli/program.mjs
+index c8f15eb6dd3d85e40733c3f602da070e1d58cf26..7a35ca46becf08903a5693971c856a4fe75af436 100644
+--- a/lib/opal/compiler/cli/program.mjs
++++ b/lib/opal/compiler/cli/program.mjs
+@@ -17,7 +17,7 @@ import { decodeSource } from "../builder/path_reader.mjs";
+ const COMPILER_OPTION_NAMES = [
+   "method_missing", "arity_check", "dynamic_require_severity", "inline_operators",
+   "enable_source_location", "enable_file_source_embed", "use_strict", "parse_comments",
+-  "esm", "directory", "await",
++  "esm", "directory", "await", "coverage",
+ ];
+ 
+ export class Program {
+@@ -153,6 +153,12 @@ export class Program {
+     // --debug
+     if (this.debug) builder.buildStr("$DEBUG = true", "(flags)", { no_export: true });
+ 
++    // --coverage: the platform loaders read this to instrument the files
++    // the program runtime-requires (not only the ones built here)
++    if (this.compilerOptions.coverage) {
++      builder.buildStr("# backtick_javascript: true\n%x{\n  Opal.coverage.compile_enabled = true\n}\n", "(flags)", { no_export: true });
++    }
++
+     // --eval / stdin / file
+     const source = this.source;
+     if (source != null) builder.buildStr(source, this.file || this.filename);
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+index 540b3ef65a6c5811edec8da973edc3cd1171f35c..66d4bcefbfeb263fdac8c370568e754831e95b9d 100644
+--- a/lib/opal/compiler/compiler.mjs
++++ b/lib/opal/compiler/compiler.mjs
+@@ -85,6 +85,9 @@ const OPTIONS = {
+   // compiler emits no post-processor directives (see Builder#dce, which sets
+   // both this and cache_fragments).
+   dce: { default: false },
++  // Injects per-line code-coverage counters (transforms/coverage.mjs,
++  // opal/runtime/coverage.js); $cov$ is registered per file by nodes/top.mjs.
++  coverage: { default: false },
+   scope_variables: { default: [] },
+   // Enable async/await support and optionally enable auto-await.
+   await: { default: false, magicComment: true },
+@@ -130,6 +133,7 @@ export class Compiler {
+     this.autoloads = [];
+     this.eofContent = null;
+     this.whileLoop = null;
++    this.coverageData = null;
+   }
+ 
+   // Fetches and memoizes the value for an option.
+@@ -171,6 +175,7 @@ export class Compiler {
+   get isRuntimeMode() { return this.option("opal_runtime_mode"); }
+   get isCacheFragments() { return this.option("cache_fragments"); }
+   get isDce() { return this.option("dce"); }
++  get isCoverage() { return this.option("coverage"); }
+   get scopeVariables() { return this.option("scope_variables"); }
+ 
+   // Warn about impending compatibility break
+diff --git a/lib/opal/compiler/nodes/coverage.mjs b/lib/opal/compiler/nodes/coverage.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..053953798efaf926e2dd18ed41ed15149a8b95b3
+--- /dev/null
++++ b/lib/opal/compiler/nodes/coverage.mjs
+@@ -0,0 +1,15 @@
++// Emits the per-line counter hits injected by transforms/coverage.mjs (the
++// `coverage` compiler option). $cov$ is the file's hit-count array, a scope
++// temp of the file function (nodes/top.mjs), and the registry is
++// opal/runtime/coverage.js.
++import { Base } from "./base.mjs";
++
++export class CoverageHitNode extends Base {
++  static {
++    this.handle("OpalCoverageHit");
++  }
++
++  compile() {
++    this.push(this.fragment(`$cov$[${this.node.line}]++`));
++  }
++}
+diff --git a/lib/opal/compiler/nodes/index.mjs b/lib/opal/compiler/nodes/index.mjs
+index 0566b27714cf54368b162c671b36e4ada32ed6bb..3bd244804c7a70911a663f732ab1f33bbe1dd394 100644
+--- a/lib/opal/compiler/nodes/index.mjs
++++ b/lib/opal/compiler/nodes/index.mjs
+@@ -1,6 +1,7 @@
+ // Loads every code generator so it registers its node types.
+ import "./begin.mjs";
+ import "./top.mjs";
++import "./coverage.mjs";
+ import "./literal.mjs";
+ import "./variables.mjs";
+ import "./constants.mjs";
+diff --git a/lib/opal/compiler/nodes/top.mjs b/lib/opal/compiler/nodes/top.mjs
+index f6092a2752078f433e84b6284b80ebe3331de636..b71c5782b82d89636c4958308d3850fb6bdf061a 100644
+--- a/lib/opal/compiler/nodes/top.mjs
++++ b/lib/opal/compiler/nodes/top.mjs
+@@ -67,6 +67,13 @@ export class TopNode extends ScopeNode {
+         this.addTemp("nil = Opal.nil");
+         if (this.defineAbsoluteConst) this.addTemp("$$$ = Opal.$$$");
+ 
++        // The `coverage` option: the file's hit-count array, registered when
++        // this function runs (transforms/coverage.mjs collected the lines)
++        if (compiler.coverageData) {
++          const { total, lines } = compiler.coverageData;
++          this.addTemp(`$cov$ = Opal.coverage_register(${rubyInspect(compiler.file)}, ${total}, [${lines.join(",")}])`);
++        }
++
+         this.addUsedHelpers();
+         this.line(this.scope.toVars());
+ 
+diff --git a/lib/opal/compiler/transforms/coverage.mjs b/lib/opal/compiler/transforms/coverage.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..791e6ad8f14f4f0eb301c0fad8ab87bd82b7d92d
+--- /dev/null
++++ b/lib/opal/compiler/transforms/coverage.mjs
+@@ -0,0 +1,59 @@
++// Per-line code-coverage counters for the `coverage` compiler option.
++//
++// Every statement in a statement list gets a preceding OpalCoverageHit for
++// its starting line. The file's counter array is registered where the file
++// body starts: nodes/top.mjs turns compiler.coverageData into the $cov$
++// scope temp of the file function, which every hit in the file closes over.
++// The registry lives in opal/runtime/coverage.js.
++//
++// Interpolation and backtick bodies stay out (their statements are not the
++// file's line-executed statements), as do runtime-mode files (the
++// opal/runtime splice). A backtick block itself counts as a line like any
++// other statement: nodes/begin.mjs routes the lists holding one through the
++// paths that close themselves, where a hit is just another statement.
++import { mapChildren } from "./walk.mjs";
++
++// Nodes whose statements don't run as lines of the file.
++const OPAQUE = new Set(["EmbeddedStatementsNode", "XStringNode", "InterpolatedXStringNode"]);
++
++export function coverage(compiler, ast) {
++  if (!compiler.isCoverage || compiler.isRuntimeMode) return ast;
++
++  const source = compiler.source;
++  const lines = new Set();
++
++  // Skip compiler-made statements (no source location, or synthetic nodes of
++  // the earlier rewrites): their lines are not lines of the file.
++  const countable = (node) => node.location != null && node.synthetic !== true;
++
++  const walk = (node) => {
++    if (OPAQUE.has(node.type)) return node;
++
++    if (node.type === "StatementsNode") {
++      const body = [];
++      for (const stmt of node.body) {
++        if (countable(stmt)) {
++          const line = compiler.lineOf(stmt);
++          if (line != null) {
++            lines.add(line);
++            body.push({ type: "OpalCoverageHit", location: stmt.location, line });
++          }
++        }
++        body.push(walk(stmt));
++      }
++      node.body = body;
++      return node;
++    }
++
++    return mapChildren(node, walk);
++  };
++
++  ast = walk(ast);
++
++  // Ruby's count of the file's lines (the length of its result array).
++  let total = 0;
++  for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) === 10) total++;
++  if (total === 0 || !source.endsWith("\n")) total++;
++  compiler.coverageData = { total, lines: [...lines].sort((a, b) => a - b) };
++  return ast;
++}
+diff --git a/lib/opal/compiler/transforms/index.mjs b/lib/opal/compiler/transforms/index.mjs
+index f42896b6042cc776d9ca7610b6cb9bd7f94d8c9c..5d6ece2bcd415d516349e7532bbae61e4736e1af 100644
+--- a/lib/opal/compiler/transforms/index.mjs
++++ b/lib/opal/compiler/transforms/index.mjs
+@@ -10,6 +10,7 @@ import { patternMatching } from "./pattern_matching.mjs";
+ import { operatorAssignment } from "./operator_assignment.mjs";
+ import { throwerFinder } from "./thrower_finder.mjs";
+ import { rubyspecFilters } from "./rubyspec_filters.mjs";
++import { coverage } from "./coverage.mjs";
+ import { eachChild } from "./walk.mjs";
+ 
+ // What a pass needs to find in the parse tree to have anything to do (no
+@@ -19,6 +20,11 @@ const OPERATOR_WRITES = ["LocalVariable", "InstanceVariable", "GlobalVariable",
+   .flatMap((prefix) => [`${prefix}OrWriteNode`, `${prefix}AndWriteNode`, `${prefix}OperatorWriteNode`]);
+ 
+ const PASSES = [
++  // first, before every rewriter: Prism's own tree wraps every body in a
++  // StatementsNode (normalize's bodyOf unwraps single statements), and the
++  // later passes then keep the [OpalCoverageHit, statement] pairs inside the
++  // bodies they restructure. The pass no-ops unless the option is on.
++  [coverage, null],
+   [prePostExecution, has("PreExecutionNode", "PostExecutionNode")],
+   [normalize, null],
+   [opalEngineCheck, (census) => census.engineCheck],
+diff --git a/lib/opal/drill/options.mjs b/lib/opal/drill/options.mjs
+index 68724988dbb2c2d772517d163af5d4e00dc3db2b..3dad834cddb4b6e117e7d9578bb427b3ec2dd35e 100644
+--- a/lib/opal/drill/options.mjs
++++ b/lib/opal/drill/options.mjs
+@@ -58,6 +58,7 @@ export const DRILL_OPTIONS = [
+   ENTRY.dynamicRequire,
+   ENTRY.missingRequire,
+   ENTRY.enableSourceLocation,
++  ENTRY.coverage,
+   ENTRY.parseComments,
+   ENTRY.await,
+   ENTRY.noMethodMissing,
+diff --git a/lib/opal/exe/ruby.rb b/lib/opal/exe/ruby.rb
+index 5f057aaaf00b588e11a01ddb34831c1686e9c811..365ad1abbc43e2eaecb12e721ac4c131107e2a1f 100644
+--- a/lib/opal/exe/ruby.rb
++++ b/lib/opal/exe/ruby.rb
+@@ -188,7 +188,11 @@ module RubyCommand
+       # runs; the await only orders the async module body with the rest of
+       # the program.
+       begin
+-        js = RuntimeLoader.cached_compile(source, { file: file, await: ["require"] })
++        # Coverage runs instrument the script itself too (its $cov$ counters
++        # ride the same registry as the required features').
++        program_options = { file: file, await: ["require"] }
++        program_options[:coverage] = true if RuntimeLoader.coverage_enabled?
++        js = RuntimeLoader.cached_compile(source, program_options)
+       rescue Opal::SyntaxError => e
+         $stderr.puts "#{file}: #{e.message}"
+         exit 1
+diff --git a/lib/opal/exe/runtime_loader.rb b/lib/opal/exe/runtime_loader.rb
+index 15effa46ab959e1731680fa705b94278d43f0204..60429a027adb73aaafe4bbae41119d73ad11790a 100644
+--- a/lib/opal/exe/runtime_loader.rb
++++ b/lib/opal/exe/runtime_loader.rb
+@@ -73,10 +73,21 @@ module RuntimeLoader
+         `if (!Opal.modules[path]) Opal.modules[path] = function () {};`
+         return
+       end
+-      js = cached_compile(File.read(file), { file: path, requirable: true })
++      options = { file: path, requirable: true }
++      # Coverage runs (OPAL_COVERAGE, or a started Coverage session) must
++      # instrument uncompiled features too - and the cache key below tells
++      # an instrumented compile apart from a plain one of the same source.
++      options[:coverage] = true if coverage_enabled?
++      js = cached_compile(File.read(file), options)
+       `eval(js)`
+     end
+ 
++    # The JS-side flag of the coverage feature (opal/runtime/coverage.js),
++    # plus the environment switch the test harness sets for spawned probes.
++    def coverage_enabled?
++      ENV['OPAL_COVERAGE'] ? true : `!!(Opal.coverage && Opal.coverage.compile_enabled)`
++    end
++
+     # The compiled-JS cache, the runtime twin of the builder's FileCache
+     # (lib/opal/compiler/builder/cache.mjs): entries are keyed by the
+     # source, the compile options and the compiler baked into this
+@@ -115,7 +126,7 @@ module RuntimeLoader
+     def cache_entry(source, options)
+       dir = ENV['OPAL_CACHE_DIR'] ? File.join(ENV['OPAL_CACHE_DIR'], 'opal-ruby') : File.join(ENV['HOME'] || '', '.cache', 'opal-ruby')
+       kind = options[:requirable] ? 'requirable' : 'program'
+-      key = `require("crypto").createHash("sha256").update(String(#{[source, options[:file].to_s, kind, compiler_key].join("\0")})).digest("base64url").slice(0, 32)`
++      key = `require("crypto").createHash("sha256").update(String(#{[source, options[:file].to_s, kind, options[:coverage] ? 'coverage' : '', compiler_key].join("\0")})).digest("base64url").slice(0, 32)`
+       File.join(dir, "#{key}.js")
+     end
+ 
+diff --git a/opal/runtime/coverage.js b/opal/runtime/coverage.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..807f0fc3a0d6f5a59b62a89b019ab815d85e32fe
+--- /dev/null
++++ b/opal/runtime/coverage.js
+@@ -0,0 +1,26 @@
++// The counter registry of the compiler's `coverage` option: each
++// instrumented file's function registers itself with
++// Opal.coverage_register when it runs (the $cov$ scope temp, injected by
++// lib/opal/compiler/nodes/top.mjs from the lines transforms/coverage.mjs
++// collected) and counts its statement lines with $cov$[<line>]++. The Ruby
++// front-end is stdlib/coverage.rb; the session set (`Opal.coverage.session`)
++// is what makes only files that *run* while coverage is started show up in
++// the result.
++Opal.coverage = {
++  counters: Object.create(null), // file -> { file, total, lines, hits }
++  session: null, // { files: [], seen: Object.create(null) } while running
++};
++
++Opal.coverage_register = function (file, total, lines) {
++  var coverage = Opal.coverage;
++  var counters = coverage.counters;
++  if (!Object.hasOwn(counters, file)) {
++    counters[file] = { file: file, total: total, lines: lines, hits: new Int32Array(total + 1) };
++  }
++  var session = coverage.session;
++  if (session !== null && !Object.hasOwn(session.seen, file)) {
++    session.seen[file] = true;
++    session.files.push(file);
++  }
++  return counters[file].hits;
++};
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index 2e78b70e6c9495e87462a91c41a8e709b68ff17c..12719ad6cb72897767cf7e1bdea77c62f761e612 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -906,9 +906,20 @@ if (Opal.platform.name == "node") {
+       if (!Opal.Opal.Compiler) {
+         throw new Error("file '" + normalized_path + "' cannot be loaded, please require 'opal-parser' first");
+       }
+-      if (!fs.existsSync(normalized_path)) normalized_path += ".rb";
+-      let ruby = action(fs.readFileSync, normalized_path).toString(),
+-        compiler = Opal.Opal.Compiler.$new(ruby, new Map().set("requirable", true).set("file", normalized_path)),
++      // Opal.normalize dropped the leading "/" of an absolute require path
++      // (runtime_loader's search does the same dance): read the rooted file
++      // but compile under the normalized name, which is where boot.js will
++      // look for the module.
++      var read_path = normalized_path;
++      if (!fs.existsSync(read_path)) read_path += ".rb";
++      if (!fs.existsSync(read_path)) {
++        var rooted = "/" + normalized_path;
++        if (fs.existsSync(rooted)) read_path = rooted;
++        else if (fs.existsSync(rooted + ".rb")) read_path = rooted + ".rb";
++      }
++      let ruby = action(fs.readFileSync, read_path).toString(),
++        compiler = Opal.Opal.Compiler.$new(ruby, new Map().set("requirable", true).set("file", normalized_path)
++          .set("coverage", !!(Opal.coverage && Opal.coverage.compile_enabled))),
+         js = compiler.$compile(),
+         requires = compiler.$requires(),
+         path;
+diff --git a/opal/runtime/runtime.rb b/opal/runtime/runtime.rb
+index 1a0e1c53a0e6fe292eb74e2294d73cc851e1920c..7180c271f9c2cbd80eb1ee48721a2234473c0592 100644
+--- a/opal/runtime/runtime.rb
++++ b/opal/runtime/runtime.rb
+@@ -29,5 +29,6 @@ require 'runtime/bridge'
+ require 'runtime/misc'
+ require 'runtime/dir_file_io'
+ 
++require 'runtime/coverage'
+ require 'runtime/helpers'
+ require 'runtime/eval'
+diff --git a/spec/lib/compiler/cli.test.mjs b/spec/lib/compiler/cli.test.mjs
+index 2df81b6f2a28bbeaae5d18a334e599e1f9bd76c4..7ff467a9d35c58621692c72c0ddcafdb064f80d5 100644
+--- a/spec/lib/compiler/cli.test.mjs
++++ b/spec/lib/compiler/cli.test.mjs
+@@ -288,6 +288,19 @@ describe("CLI", () => {
+     assert.ok(output.includes("source_location_test.rb', 6]"));
+   });
+ 
++  test("counts statement lines with coverage", async () => {
++    const { output } = await compile({ coverage: true, evals: ["x = 1\nputs x\n"] });
++    // the file's counter array, registered where the file body runs, and a
++    // hit before each statement line (transforms/coverage.mjs)
++    assert.match(output, /\$cov\$ = Opal\.coverage_register\([\s\S]*?\[1,2]\)/);
++    assert.ok(output.includes("$cov$[1]++"));
++    assert.ok(output.includes("$cov$[2]++"));
++    // (the CLI's boot line turns on the runtime-side flag the platform
++    // loaders read for files the program requires at run time)
++    const withOpal = await outputOf({ coverage: true, no_exit: true, evals: ["puts 1"] });
++    assert.ok(withOpal.output.includes("Opal.coverage.compile_enabled = true"));
++  });
++
+   test("generates a source map visualization link with debug_source_map", async () => {
+     const { output } = await outputOf({ debug_source_map: true, evals: ["puts 123"] });
+     assert.ok(output.startsWith("https://sokra.github.io/source-map-visualization/#base64,"));
+diff --git a/spec/lib/compiler/coverage_tree.test.mjs b/spec/lib/compiler/coverage_tree.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..02c19f5daf59b148b99ebf916dfc036035ecd103
+--- /dev/null
++++ b/spec/lib/compiler/coverage_tree.test.mjs
+@@ -0,0 +1,65 @@
++// The `coverage` option over the whole tree: every corelib and stdlib file
++// must still compile to valid JavaScript once its statement lines carry the
++// $cov$ counters. Most files' plain (uninstrumented) output already parses,
++// and the few that don't (a top-level backtick block with `return` in it,
++// like corelib/comparable's) are compiled both ways and only reported when
++// the instrumented one breaks what the plain one got right - the exact
++// regression the first coverage runs found in corelib/array and corelib/hash
++// (the ensure-body splice comma-inlined into `($cov$[N]++, if (p) ...)`).
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { readFileSync, readdirSync } from "node:fs";
++import { join } from "node:path";
++import vm from "node:vm";
++import { Compiler } from "../../../lib/opal/compiler/index.mjs";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const DIRS = ["opal/corelib", "opal/io", "stdlib"];
++
++const compile = (source, file, coverage) =>
++  new Compiler(source, { file, requirable: true, coverage, warning: () => {} }).compile();
++
++const parses = (source) => {
++  try {
++    new vm.Script(source);
++    return true;
++  } catch {
++    return false;
++  }
++};
++
++function walk(dir, out = []) {
++  for (const entry of readdirSync(join(OPAL_ROOT, dir), { recursive: true })) {
++    const path = join(OPAL_ROOT, dir, String(entry));
++    if (String(entry).endsWith(".rb") && !path.includes("node_modules")) out.push(path);
++  }
++  return out;
++}
++
++const files = DIRS.flatMap((dir) => walk(dir));
++
++test(`${files.length} corelib and stdlib files compile with coverage`, () => {
++  assert.ok(files.length > 400, "the scan found the whole tree");
++  const broken = [];
++  for (const file of files) {
++    const name = file.slice(OPAL_ROOT.length + 1);
++    const source = readFileSync(file, "utf8");
++    let instrumented;
++    try {
++      instrumented = compile(source, name, true);
++    } catch (e) {
++      // a compile error is a hard failure either way
++      assert.fail(`${name}: instrumented compile raised: ${e.message}`);
++    }
++    if (parses(instrumented)) continue;
++    // (only a file whose uninstrumented output parses is a coverage bug)
++    let plain;
++    try {
++      plain = compile(source, name, false);
++    } catch {
++      plain = null;
++    }
++    if (plain !== null && parses(plain)) broken.push(name);
++  }
++  assert.deepEqual(broken, []);
++});
+diff --git a/spec/lib/drill/cli.test.mjs b/spec/lib/drill/cli.test.mjs
+index 91d0c1bf4d4ed4f1b4c28ad314301a30409ade7d..999fa9b75235f202927d8e0789ad272c51fa85b2 100644
+--- a/spec/lib/drill/cli.test.mjs
++++ b/spec/lib/drill/cli.test.mjs
+@@ -40,6 +40,35 @@ describe("exe/drill", () => {
+     assert.equal(spawned.status, 0);
+   });
+ 
++  test("--coverage instruments the program and the loaded corelib", () => {
++    const dir = mkdtempSync(join(tmpdir(), "drill-coverage-"));
++    try {
++      const file = join(dir, "cov.rb");
++      writeFileSync(file, [
++        "# backtick_javascript: true",
++        "def twice",
++        "  yield",
++        "  yield",
++        "end",
++        "n = 0",
++        "twice { n += 1 }",
++        "`var out = { probe: 0, core: 0 }`",
++        "`for (var k in Opal.coverage.counters) { if (k.indexOf('cov.rb') >= 0) out.probe++; else if (k.indexOf('corelib/') === 0) out.core++; }`",
++        "puts `out.probe`",
++        "puts `out.core > 0`",
++        "puts `Opal.coverage.compile_enabled`",
++      ].join("\n") + "\n");
++      const spawned = run(["--coverage", "--no-source-map", file]);
++      assert.equal(spawned.status, 0, spawned.stderr);
++      // one registered instrumented probe file, corelib instrumented too,
++      // and the boot line that lets the platform loaders instrument the
++      // run-time requires (lib/opal/compiler/cli/program.mjs)
++      assert.equal(spawned.stdout, "1\ntrue\ntrue\n", spawned.stderr);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
+   test("the node runner runs the program with the NODE_EXE executable", () => {
+     const dir = mkdtempSync(join(tmpdir(), "drill-node-exe-"));
+     try {
+diff --git a/spec/lib/fixtures/compiler/misc/coverage.rb b/spec/lib/fixtures/compiler/misc/coverage.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..422c740ba0a012600fc30ea2f94dbd2398dbe434
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/misc/coverage.rb
+@@ -0,0 +1,15 @@
++# opal-options: {"coverage": true, "requirable": true}
++class Counter
++  def run
++    x = 1
++    puts x
++  end
++
++  def never_called
++    nil
++  end
++end
++
++if Counter.new.run
++  puts "done"
++end
+diff --git a/spec/lib/ruby/ruby_exe.test.mjs b/spec/lib/ruby/ruby_exe.test.mjs
+index 2396a8d8c9870331dbe6e521dd4a4c40ffae91ad..e2ceaeca1b978ed2c1b3c46c1816fc6cb1911ee4 100644
+--- a/spec/lib/ruby/ruby_exe.test.mjs
++++ b/spec/lib/ruby/ruby_exe.test.mjs
+@@ -375,5 +375,21 @@ describe("the ruby command", () => {
+       assert.equal(r.out, "second\n");
+       assert.equal(cacheEntries().length, before);
+     });
++
++    test("OPAL_COVERAGE instruments runtime-required features, and its entries are keyed apart", () => {
++      const entriesBefore = cacheEntries().length;
++      writeFileSync(join(DIR, "cov_lib.rb"), "COV_MARK = 'ok'\n");
++      script("use_cov.rb", "# backtick_javascript: true\nrequire 'cov_lib'\nputs COV_MARK\nputs `Object.keys(Opal.coverage.counters).filter(function (k) { return k.indexOf('cov_lib') >= 0; }).length`\n");
++      // the coverage run registers the library and counts it
++      const covered = rubyEnv({ OPAL_COVERAGE: "1" }, "use_cov.rb");
++      assert.equal(covered.out, "ok\n1\n", covered.err);
++      // the same run uninstrumented answers 0 (Opal.coverage is always
++      // loaded, the counters only get registered by instrumented compiles)
++      assert.equal(ruby("use_cov.rb").out, "ok\n0\n");
++      // (and the plain run compiled fresh instead of reusing the instrumented
++      // entry: the script and the library each got a second entry, so the
++      // options' coverage flag is part of the cache key)
++      assert.equal(cacheEntries().length, entriesBefore + 4);
++    });
+   });
+ });

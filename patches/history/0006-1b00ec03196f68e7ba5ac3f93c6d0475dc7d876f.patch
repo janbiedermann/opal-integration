@@ -1,0 +1,2275 @@
+From 1b00ec03196f68e7ba5ac3f93c6d0475dc7d876f Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Sun, 4 Oct 2026 17:22:59 +0000
+Subject: [PATCH] compiler: source maps, byte-exact strings and the test-suite
+ bridge
+
+- source maps (source_map/vlq.mjs, file.mjs): ported from
+  lib/opal/source_map; Compiler#sourceMap
+- string literals are re-read from the raw source where potch's value
+  isn't enough (string_literal.mjs): bytes that aren't valid UTF-8, binary
+  sources and the parser gem's per-line split of multi-line literals and
+  heredocs, so they compile as the Ruby compiler compiled them
+- for loops and pattern matching (case/in, =>, in) as transform passes;
+  __FILE__/__LINE__/__ENCODING__ as literals; shareable constants
+- rubyspec support as compiler options: rubyspec_filters (the filters
+  rewriter) and rubyspec_specials (not_supported_on, platform_is, ...)
+- many small parity fixes found by comparing 12,752 files: rational
+  literals in lowest terms, regexp delimiters, binary symbols, named
+  captures, cbase fragments, safe-navigation conditions
+- plain calls take a direct path (call chains of ~1,500 links compile),
+  scope lookups use sets (methods with many locals)
+
+The temporary bridge (OPAL_JS_COMPILER=1, lib/opal/js_compiler_bridge.rb
+and tasks/compiler/bridge_server.mjs) lets the Ruby builder compile with
+the JS compiler. With it every Node.js suite passes with the same results
+as with the Ruby compiler: mspec_opal_nodejs 684 examples, mspec_ruby_nodejs
+14,619 examples, minitest_cruby_nodejs 208 runs, minitest_node_nodejs 80
+runs, all without failures.
+
+The JS compiler is 6-10x faster than the Ruby compiler on CRuby for the
+benchmark corpus (BASELINE.md, "The JS compiler").
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/BASELINE.md b/BASELINE.md
+index 18d9ad1b63026b53ae289d51ed435a727745eb74..ab9d8511e82e76f3e44ebc3a0999eebd17b89f6f 100644
+--- a/BASELINE.md
++++ b/BASELINE.md
+@@ -92,6 +92,38 @@ size, not because the output differs.
+ * potch parses the 2.5 MB file in 187 ms. For every file, potch's parse is
+   faster than CRuby's rewrite step alone.
+ 
++## The JS compiler (POTCH.md phase 2)
++
++The same corpus and run counts with the JS compiler in `lib/opal/compiler`
++on Node.js (`node benchmark/potch/bench_compiler.mjs tmp/bench_corpus`),
++measured on 2026-10-04. `parse_ms` is potch; `transform_ms` is the AST
++passes, measured on a separate parse; `codegen_ms` is the rest of the
++total, so it can come out negative when the run-to-run variance is larger
++than the code generation time.
++
++| file | bytes | parse_ms | transform_ms | codegen_ms | total_ms | out_bytes |
++|---|---:|---:|---:|---:|---:|---:|
++| s0_201b.rb | 201 | 0.07 | 0.09 | 0.04 | 0.19 | 262 |
++| synth_deep_nest.rb | 206 | 0.23 | 0.53 | -0.02 | 0.74 | 113 |
++| s1_324b.rb | 324 | 0.25 | 0.27 | 0.06 | 0.58 | 896 |
++| synth_method_chain.rb | 4006 | 0.72 | 1.35 | 0.16 | 2.22 | 7165 |
++| synth_binop_chain.rb | 5892 | 2.41 | 2.90 | -1.30 | 4.01 | 15038 |
++| s2_pack.rb | 6019 | 0.93 | 1.27 | 0.26 | 2.45 | 8009 |
++| s3_34kb.rb | 34065 | 4.36 | 7.32 | 3.03 | 14.71 | 44874 |
++| s4_114kb.rb | 114391 | 10.43 | 19.32 | 16.51 | 46.25 | 271218 |
++| synth_big_array.rb | 338895 | 45.34 | 52.60 | -32.26 | 65.68 | 289028 |
++| synth_many_locals.rb | 317790 | 66.53 | 114.38 | -29.85 | 151.06 | 646862 |
++| synth_many_methods.rb | 408902 | 106.24 | 270.32 | 64.19 | 440.75 | 1138055 |
++| s5_639kb.rb | 638935 | 47.86 | 100.03 | 85.74 | 233.63 | 863002 |
++| synth_many_strings.rb | 648890 | 154.50 | 434.80 | 112.95 | 702.25 | 1309070 |
++| s6_mega_2.5mb.rb | 2555740 | 191.11 | 523.57 | 178.19 | 892.87 | 3433887 |
++
++Compared with the Ruby compiler on CRuby (the "CRuby total" column above),
++the JS compiler is 6–10× faster on the real files: s3 14.7 vs 95.0 ms,
++s4 46.3 vs 411.6 ms, s5 233.6 vs 1,868.3 ms, s6 892.9 vs 8,428.1 ms. It
++compiles every corpus file, including s3, which fails with today's
++Node-hosted compiler.
++
+ ## How to reproduce
+ 
+ The scripts live in `benchmark/potch/`:
+diff --git a/POTCH.md b/POTCH.md
+index c4901028d7ce3a097433a1e735f2d3c7b93bf062..d9aceab223e6374b5f6e061728e0649e186a6af2 100644
+--- a/POTCH.md
++++ b/POTCH.md
+@@ -6,9 +6,11 @@ compiler built on **potch**, a pure-JS port of Prism 1.9.0. The result is an
+ Opal that parses and compiles in Node.js or the browser only, builds itself,
+ and accepts Ruby 4.0 syntax.
+ 
+-Status: **phase 1 done** (potch copied in, specs and lint wired up); phase 2
+-next. The performance baseline has been collected
+-in [`BASELINE.md`](BASELINE.md); section 8 summarises it.
++Status: **phase 1 done**; **phase 2 in progress**: the JS compiler covers
++everything the Ruby compiler does and passes Opal's test suites through
++the temporary bridge (see "Phase 2 progress" below). The performance
++baseline has been collected in [`BASELINE.md`](BASELINE.md); section 8
++summarises it.
+ 
+ ---
+ 
+@@ -322,6 +324,74 @@ other syntax change gets a spec.
+ * The compiler specs and the Ruby 4.0 specs pass.
+ * Compiler throughput meets the targets in section 8.
+ 
++#### Phase 2 progress
++
++**How it was built.** The code generators are ports of `lib/opal/nodes/*`
++working on Prism nodes. Where the Ruby compiler depends on the parser gem's
++tree shape, small passes over the Prism tree (`lib/opal/compiler/
++transforms/`) reproduce it: `normalize` (if/unless, begin/rescue/ensure,
++`__FILE__`/`__LINE__`/`__ENCODING__`), the engine check, `for` loops,
++targeted patches, the `.JS` syntax, pattern matching, operator
++assignment, returnable logic (`case`/`&&`/`||` into if-chains), the
++thrower finder and the rubyspec filters. The argument rewriters are a
++planning step (`nodes/args.mjs`). String literals are re-read from the raw
++source where potch's value isn't enough (`string_literal.mjs`): bytes
++that aren't valid UTF-8, binary sources, and the per-line split of
++multi-line literals.
++
++**Checks.**
++* `tasks/compiler/compare.mjs` compiles files with both compilers and
++  compares the output; `spec/lib/fixtures/compiler` (59 fixtures) keeps
++  the Ruby compiler's output as expected results for `bin/rake compiler`.
++* Output comparison over 12,752 files (`lib`, `spec/opal`, `test/opal`,
++  `spec/ruby`, `test/cruby`, `benchmark`, `examples`): 97.5 % identical
++  before the last round of fixes; opal/ and stdlib/ (201 files) are 100 %
++  identical.
++* The temporary bridge (`OPAL_JS_COMPILER=1`, `lib/opal/js_compiler_bridge.rb`
++  + `tasks/compiler/bridge_server.mjs`) lets the Ruby builder compile with
++  the JS compiler. All Node.js suites pass with the same results as with
++  the Ruby compiler: `mspec_opal_nodejs` 684 examples, 0 failures;
++  `mspec_ruby_nodejs` 14,619 examples, 0 failures; `minitest_cruby_nodejs`
++  208 runs, 717 assertions, 0 failures, 29 skips; `minitest_node_nodejs`
++  80 runs, 0 failures.
++* Performance (`BASELINE.md`, "The JS compiler"): 6–10× faster than the Ruby
++  compiler on CRuby for the real files; every corpus file compiles;
++  scaling is linear (s6 1.1× s5 per kB). The synthetic many-strings and
++  many-methods files are at 3.0× and 2.9× s5 per kB (target ≤ 3×), mostly
++  from the transform passes, which each walk the whole tree; merging or
++  speeding up those walks is the next optimization. Parse share on s5:
++  20 %. Chains of up to about 1,500 method calls compile (the JS stack is
++  the limit).
++
++**Intended differences from the Ruby compiler**
++* `it` (Ruby 3.4) is the implicit block parameter; the Ruby compiler made
++  it a method call.
++* `_1` outside a block is a method call (NameError at runtime), not a
++  bare JS variable.
++* Code the parser gem accepted but Ruby rejects (e.g. a variable capture
++  in an alternative pattern) is a syntax error; some constructs the Ruby
++  compiler crashed on (e.g. `/#@x/`) compile.
++* Source maps: positions of compiler-generated nodes point at the
++  construct they come from, generated columns are UTF-16 code units.
++* Temp counters (`$logical_op_recvr_tmp_N`, `$for_tmpN`, ...) restart for
++  every file (the Ruby compiler kept them per process).
++* potch works on JS strings: raw bytes in a source that aren't valid
++  UTF-8 become U+FFFD; sources in other encodings must be converted to
++  UTF-8 before compiling (the bridge does this; the phase 3 builder will
++  use TextDecoder).
++
++**Ruby compiler bugs kept for parity, to fix after phase 2** (each fix gets
++a `.potch.js` fixture):
++* `/a b/x` on a single line is not trimmed (only multi-part regexps are).
++* `break a, b` keeps only `a`.
++* `value => pattern` evaluates `value` twice.
++* `eval` with an assignment to an outer local shadows it instead of
++  assigning it.
++* A top-level `return`, `BEGIN { }` and `END { }` are not supported.
++
++**Also fixed in potch:** escaped non-ASCII bytes in `/.../n` regexps
++(`/\xff/n`) were reported as an encoding mismatch.
++
+ ### Phase 3: JS builder, CLI and the in-browser compiler
+ 
+ 1. Port to `lib/opal/compiler/builder/`:
+diff --git a/benchmark/potch/bench_compiler.mjs b/benchmark/potch/bench_compiler.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7f89d203d502362672aaf438528854e23d46ea2
+--- /dev/null
++++ b/benchmark/potch/bench_compiler.mjs
+@@ -0,0 +1,48 @@
++// The JS compiler (lib/opal/compiler) on the BASELINE.md corpus, warm,
++// in-process, with the same run counts as the baseline scripts:
++//   node benchmark/potch/bench_compiler.mjs tmp/bench_corpus
++// parse = potch, transform = the AST passes, codegen = the rest.
++import { readFileSync, readdirSync } from "node:fs";
++import { Compiler } from "../../lib/opal/compiler/index.mjs";
++import { parseWithMetadata } from "../../lib/opal/potch/index.mjs";
++import { transform } from "../../lib/opal/compiler/transforms/index.mjs";
++
++const dir = process.argv[2];
++const med = (a) => a.sort((x, y) => x - y)[a.length >> 1];
++
++console.log("| file | bytes | parse_ms | transform_ms | codegen_ms | total_ms | out_bytes |");
++console.log("|---|---:|---:|---:|---:|---:|---:|");
++for (const f of readdirSync(dir).filter((f) => f.endsWith(".rb")).sort()) {
++  const src = readFileSync(`${dir}/${f}`, "utf8");
++  const name = f.replace(/^\d+_/, "");
++  const big = src.length > 300000, mid = src.length > 30000;
++  const warm = big ? 1 : 3, runs = big ? 3 : (mid ? 5 : 11);
++  const p = [], t = [], tot = [];
++  let out = "";
++  try {
++    for (let i = 0; i < warm + runs; i++) {
++      let s = performance.now();
++      parseWithMetadata(src, null);
++      const pm = performance.now() - s;
++
++      // the passes, on a fresh parse (they change the tree)
++      const c = new Compiler(src, { file: name, warning() {} });
++      c.parse();
++      const program = c.envelope.ast;
++      s = performance.now();
++      transform(c, { type: "OpalTop", location: null, body: parseWithMetadata(src, null).ast.statements, kind: "main" });
++      const tm = performance.now() - s;
++      void program;
++
++      s = performance.now();
++      out = new Compiler(src, { file: name, warning() {} }).compile();
++      const total = performance.now() - s;
++      if (i < warm) continue;
++      p.push(pm); t.push(tm); tot.push(total);
++    }
++    const pm = med(p), tm = med(t), total = med(tot);
++    console.log(`| ${name} | ${Buffer.byteLength(src)} | ${pm.toFixed(2)} | ${tm.toFixed(2)} | ${(total - pm - tm).toFixed(2)} | ${total.toFixed(2)} | ${Buffer.byteLength(out)} |`);
++  } catch (e) {
++    console.log(`| ${name} | ${Buffer.byteLength(src)} | ERROR: ${e.message.slice(0, 90)} |`);
++  }
++}
+diff --git a/lib/opal/compiler.rb b/lib/opal/compiler.rb
+index 8ba69efee8a3936205830fed6804872d43eb9ed1..6e8e6fccd793344e8a33b93864959e72d5b2fb57 100644
+--- a/lib/opal/compiler.rb
++++ b/lib/opal/compiler.rb
+@@ -700,3 +700,10 @@ module Opal
+     end
+   end
+ end
++
++# Temporary: compile with the JS compiler (POTCH.md, phase 2). The engine
++# check keeps the require out of Opal-compiled builds of this file, so it
++# must stay a condition of its own.
++if RUBY_ENGINE != 'opal'
++  require 'opal/js_compiler_bridge' if ENV['OPAL_JS_COMPILER'] # rubocop:disable Style/SoleNestedConditional
++end
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+index 287e5ec54575149adcaf7bb0c57ad34ce49a8eea..345d9bbc7230c7fba586dea196f57fcd2db68fcc 100644
+--- a/lib/opal/compiler/compiler.mjs
++++ b/lib/opal/compiler/compiler.mjs
+@@ -3,6 +3,7 @@
+ import { parseWithMetadata } from "../potch/index.mjs";
+ import { pm_options_filepath_set, pm_options_version_set } from "../potch/options.mjs";
+ import { Fragment, flatten } from "./fragment.mjs";
++import { SourceMapFile } from "./source_map/file.mjs";
+ import { handlers } from "./nodes/base.mjs";
+ import { transform } from "./transforms/index.mjs";
+ import "./nodes/index.mjs";
+@@ -81,6 +82,9 @@ const OPTIONS = {
+   scope_variables: { default: [] },
+   // Enable async/await support and optionally enable auto-await.
+   await: { default: false, magicComment: true },
++  // ruby/spec support: filtered spec names and the mspec special calls
++  rubyspec_filters: { default: null },
++  rubyspec_specials: { default: false },
+ };
+ 
+ export class Compiler {
+@@ -204,6 +208,12 @@ export class Compiler {
+     return this.result;
+   }
+ 
++  // Returns a source map that can be used in the browser to map back to
++  // original ruby code.
++  get sourceMap() {
++    return new SourceMapFile(this.fragments, this.file, this.source, this.compile());
++  }
++
+   parse() {
+     const options = {};
+     pm_options_filepath_set(options, this.file);
+@@ -239,7 +249,8 @@ export class Compiler {
+     if (this.isRequirable) kind = "require";
+     else if (this.isEval) kind = "eval";
+ 
+-    this.ast = transform(this, { type: "OpalTop", location: program.location, body: program.statements, kind });
++    // the file top level has no location, as s(:top) in the Ruby compiler
++    this.ast = transform(this, { type: "OpalTop", location: null, body: program.statements, kind });
+   }
+ 
+   // Magic comment flags from the comments before the first line of code
+diff --git a/lib/opal/compiler/fragment.mjs b/lib/opal/compiler/fragment.mjs
+index 6fea59d800e63001b1e52bcbecd3c8c03e0d9a4c..648dac050a623a6b5c45d9189866007b7ba5203d 100644
+--- a/lib/opal/compiler/fragment.mjs
++++ b/lib/opal/compiler/fragment.mjs
+@@ -26,6 +26,7 @@ export class Fragment {
+     if (!node) return null;
+     switch (node.type) {
+       case "CallNode":
++      case "OpalCall":
+         return node.call_operator_loc || node.message_loc || node.location;
+       case "BlockNode":
+         return node.opening_loc || node.location;
+diff --git a/lib/opal/compiler/helpers.mjs b/lib/opal/compiler/helpers.mjs
+index 81d2fc43ec686b35b71a003998ff65a4fd19536d..8196e89f7bc9e634c059bb8244e870b9e5866b3a 100644
+--- a/lib/opal/compiler/helpers.mjs
++++ b/lib/opal/compiler/helpers.mjs
+@@ -52,10 +52,15 @@ export function rubyInspect(str) {
+ }
+ 
+ // Opal::Nodes::StringNode#sanitize_utf16 + #translate_escape_chars applied
+-// to an inspected string: JS has no \a or \e escapes, and \u{...} escapes
+-// that fit in UTF-16 are written as \uXXXX.
++// to a string: JS has no \a or \e escapes, and \u{...} escapes that fit in
++// UTF-16 are written as \uXXXX.
+ export function jsStringLiteral(str) {
+-  return rubyInspect(str)
++  return jsifyInspected(rubyInspect(str));
++}
++
++// The same for an already inspected string.
++export function jsifyInspected(inspected) {
++  return inspected
+     .replace(/\\u\{([0-9A-F]+)\}/g, (match, digits) => {
+       const cp = parseInt(digits, 16);
+       return cp <= 0xffff ? "\\u" + cp.toString(16).toUpperCase() : match;
+diff --git a/lib/opal/compiler/nodes/args.mjs b/lib/opal/compiler/nodes/args.mjs
+index e2a69cd6929dfd6bc522bdf3174e152a2bec3831..c4c401f2f5f3ac039af5c41792acd82778783271 100644
+--- a/lib/opal/compiler/nodes/args.mjs
++++ b/lib/opal/compiler/nodes/args.mjs
+@@ -371,7 +371,7 @@ export class InitializeShadowarg extends Base {
+ 
+   compile() {
+     const name = this.node.name;
+-    this.scope.locals.push(name);
++    this.scope.pushLocal(name);
+     this.scope.addArg(name);
+     this.push(`${name} = nil`);
+   }
+diff --git a/lib/opal/compiler/nodes/base.mjs b/lib/opal/compiler/nodes/base.mjs
+index ac76e96f490063244cf9ae05bb143a9f08e7f18c..193e178e754d00046a7a7e2f1f00a49d143c2308 100644
+--- a/lib/opal/compiler/nodes/base.mjs
++++ b/lib/opal/compiler/nodes/base.mjs
+@@ -60,7 +60,14 @@ export class Base {
+   }
+ 
+   fragment(str, { loc = true } = {}) {
+-    return new Fragment(str, this.scope, loc ? this.node : null);
++    // without a location the fragment is skipped in source maps
++    return new Fragment(str, this.scope, loc ? this.node : false);
++  }
++
++  // "'::'" for the top-level scope of a ::Const path (s(:cbase)).
++  cbaseFragment(constantPath) {
++    const location = constantPath.delimiter_loc || constantPath.location;
++    return new Fragment("'::'", this.scope, { type: "OpalCbase", location });
+   }
+ 
+   error(msg) {
+@@ -257,6 +264,8 @@ export class Base {
+   jsTruthyOptimize(node) {
+     switch (node.type) {
+       case "CallNode": {
++        // (a safe-navigation call was a s(:csend), which is not optimized)
++        if (node.flags && node.flags.includes("safe_navigation")) return null;
+         const { receiver, name: mid } = node;
+         const args = callArguments(node);
+         const handler = receiver && handlers.get(receiver.type);
+diff --git a/lib/opal/compiler/nodes/call.mjs b/lib/opal/compiler/nodes/call.mjs
+index d946c42d92e61a1650073e05a3e95eda746e87d5..0bcacd33b65c3cdd28581372fff33c80d7d8f725 100644
+--- a/lib/opal/compiler/nodes/call.mjs
++++ b/lib/opal/compiler/nodes/call.mjs
+@@ -72,21 +72,35 @@ export class CallNode extends Base {
+   compile() {
+     // handle some methods specially
+     // some special methods need to skip compilation, so we pass the default as a block
+-    this.handleSpecial(() => {
+-      this.compiler.recordMethodCall(this.meth);
+-
+-      this.withWrapper(() => {
+-        if (this.usingEval()) {
+-          // if trying to access an lvar in eval or irb mode
+-          this.compileEvalVar();
+-        } else if (this.usingIrb()) {
+-          // if trying to access an lvar in irb mode
+-          this.compileIrbVar();
+-        } else {
+-          this.defaultCompile();
+-        }
+-      });
+-    });
++    // (plain calls take the direct path, which keeps the JS stack shallow
++    // for long call chains)
++    if (SPECIALS.has(this.meth)) {
++      this.handleSpecial(() => this.compileCall());
++    } else {
++      this.compileCall();
++    }
++  }
++
++  compileCall() {
++    this.compiler.recordMethodCall(this.meth);
++
++    if (this.isCsend() || this.callIsWriterThatNeedsHandling()) {
++      this.withWrapper(() => this.compileCallBody());
++    } else {
++      this.compileCallBody();
++    }
++  }
++
++  compileCallBody() {
++    if (this.usingEval()) {
++      // if trying to access an lvar in eval or irb mode
++      this.compileEvalVar();
++    } else if (this.usingIrb()) {
++      // if trying to access an lvar in irb mode
++      this.compileIrbVar();
++    } else {
++      this.defaultCompile();
++    }
+   }
+ 
+   iterHasBreak() {
+@@ -207,7 +221,7 @@ export class CallNode extends Base {
+   }
+ 
+   compileSimpleCallChain() {
+-    this.compileReceiver();
++    this.push(this.conditionalRecvr || this.compiler.process(this.receiverNode(), "recv"));
+     this.push(this.dceUse(this.meth));
+     this.push(this.methodJsid(), "(", this.expr(this.arglistNode()), ")");
+   }
+diff --git a/lib/opal/compiler/nodes/call_specials.mjs b/lib/opal/compiler/nodes/call_specials.mjs
+index ad4d7b3fa66201c91103994731584e237558929e..ed2d23abb59c5eb6b8db97fdaf337d38ed5bd833 100644
+--- a/lib/opal/compiler/nodes/call_specials.mjs
++++ b/lib/opal/compiler/nodes/call_specials.mjs
+@@ -163,6 +163,11 @@ class DependencyResolver {
+   }
+ }
+ 
++// The path of a require from its argument node, or null.
++export function resolveRequire(compiler, node, missingDynamicRequire = null) {
++  return new DependencyResolver(compiler, node, missingDynamicRequire).resolve();
++}
++
+ addSpecial("require", function (compileDefault) {
+   const str = new DependencyResolver(this.compiler, this.arglist[0]).resolve();
+   if (str != null) this.compiler.trackRequire(str);
+diff --git a/lib/opal/compiler/nodes/constants.mjs b/lib/opal/compiler/nodes/constants.mjs
+index b14321880fc0f48d68d5888c37c234bd297b93a7..9684be48cd91d3196bd76b75a9032aa006e5e016 100644
+--- a/lib/opal/compiler/nodes/constants.mjs
++++ b/lib/opal/compiler/nodes/constants.mjs
+@@ -68,7 +68,7 @@ export class ConstAssignNode extends Base {
+       name = node.name;
+     } else {
+       name = node.target.name;
+-      base = node.target.parent || "cbase";
++      base = node.target.parent || this.cbaseFragment(node.target);
+     }
+     const value = node.value;
+     const chained = value.type === "ConstantWriteNode" || value.type === "ConstantPathWriteNode";
+@@ -78,13 +78,22 @@ export class ConstAssignNode extends Base {
+     // Constant definitions like: Separator = SEPARATOR = "/"
+     // can be unwittingly removed.
+     if (!chained) this.push(this.dceDefBegin(name, { type: "const" }));
+-    if (base === "cbase") {
+-      this.push("$const_set('::', ", `'${name}', `, this.expr(value), ")");
+-    } else if (base) {
+-      this.push("$const_set(", this.expr(base), `, '${name}', `, this.expr(value), ")");
++    if (base) {
++      this.push("$const_set(", base.type ? this.expr(base) : base, `, '${name}', `, this.expr(value), ")");
+     } else {
+       this.push(`$const_set(${this.scope.getNesting()}[0], '${name}', `, this.expr(value), ")");
+     }
+     if (!chained) this.push(this.dceDefEnd(name, { type: "const" }));
+   }
+ }
++
++// A constant write under a `# shareable_constant_value:` magic comment
++export class ShareableConstantNode extends Base {
++  static {
++    this.handle("ShareableConstantNode");
++  }
++
++  compileToFragments() {
++    return this.process(this.node.write, this.level);
++  }
++}
+diff --git a/lib/opal/compiler/nodes/index.mjs b/lib/opal/compiler/nodes/index.mjs
+index 2694a39854ea09215a6c0af5d84f85c3715c289c..0566b27714cf54368b162c671b36e4ada32ed6bb 100644
+--- a/lib/opal/compiler/nodes/index.mjs
++++ b/lib/opal/compiler/nodes/index.mjs
+@@ -22,3 +22,4 @@ import "./defined.mjs";
+ import "./regexp.mjs";
+ import "./js_property.mjs";
+ import "./call_specials.mjs";
++import "./rubyspec.mjs";
+diff --git a/lib/opal/compiler/nodes/literal.mjs b/lib/opal/compiler/nodes/literal.mjs
+index 274cb0d3fc999eb806feefcb0b849dac9f088bd1..623c2e15a856f26a4ec73cf41462b1011ee73065 100644
+--- a/lib/opal/compiler/nodes/literal.mjs
++++ b/lib/opal/compiler/nodes/literal.mjs
+@@ -1,7 +1,75 @@
+ // Literal values. Port of lib/opal/nodes/literal.rb (regular expressions
+ // live in regexp.mjs).
+ import { Base } from "./base.mjs";
+-import { jsStringLiteral, rubyInspect, rubyFloatToS } from "../helpers.mjs";
++import { jsStringLiteral, jsifyInspected, rubyInspect, rubyFloatToS } from "../helpers.mjs";
++import { literalKind, literalSegments, decodeUtf8, inspectBinary, inspectBrokenUtf8 } from "../string_literal.mjs";
++
++// The encoding of a string literal as the parser gem had it: binary in a
++// binary (ASCII-8BIT) source unless a \u escape forces UTF-8, otherwise
++// UTF-8 (whatever other encoding the source declares).
++function literalEncoding(compiler, node) {
++  const flags = node.flags || [];
++  if (flags.includes("forced_utf8_encoding")) return "UTF-8";
++  return compiler.envelope.encoding === "ASCII-8BIT" ? "ASCII-8BIT" : "UTF-8";
++}
++
++// The pieces of a string literal as the parser gem had them: one per
++// source line, each as { value } (a JS string) or { bytes, encoding }
++// when the value isn't representable as UTF-8 text. `opening` is the
++// literal's opening delimiter (of the enclosing literal for parts).
++export function stringPieces(compiler, node, opening) {
++  const value = { value: node.unescaped };
++  const loc = node.content_loc || node.location;
++  const kind = literalKind(opening);
++  if (!loc || kind === null || node.synthetic) return [value];
++
++  const encoding = literalEncoding(compiler, node);
++  const raw = compiler.source.slice(loc.start, loc.end);
++  const broken = node.unescaped.includes("\uFFFD");
++  // potch already splits the lines of squiggly heredocs (their raw lines
++  // still carry the removed indentation)
++  const squiggly = opening && opening.startsWith("<<~");
++  const multiLine = !squiggly && raw.indexOf("\n") !== -1 && raw.indexOf("\n") !== raw.length - 1;
++  if (!broken && encoding === "UTF-8" && !multiLine) return [value];
++  if (squiggly && !broken && encoding === "UTF-8") return [value];
++
++  const segments = squiggly ? [dedentedBytes(raw, node.unescaped, kind, opening)] : literalSegments(raw, kind, opening);
++  const decoded = segments.map(decodeUtf8);
++  if (!broken && decoded.join("") !== node.unescaped) return [value]; // be safe
++
++  return segments.map((bytes, i) => {
++    if (encoding === "UTF-8" && decoded[i] !== null) return { value: decoded[i] };
++    return { bytes, encoding };
++  });
++}
++
++// The bytes of a line of a squiggly heredoc: its raw source without the
++// indentation the heredoc removed.
++function dedentedBytes(raw, unescaped, kind, opening) {
++  const rawIndent = /^[ \t]*/.exec(raw)[0].length;
++  const indent = /^[ \t]*/.exec(unescaped)[0].length;
++  return literalSegments(raw.slice(Math.max(0, rawIndent - indent)), kind, opening).flat();
++}
++
++// The JS code of a string piece, using $str() for non UTF-8 strings.
++function pieceCode(node, piece) {
++  if (piece.value !== undefined) return jsStringLiteral(piece.value);
++
++  const { bytes, encoding } = piece;
++  if (encoding === "UTF-8") {
++    node.helper("str");
++    return `$str(${jsifyInspected(inspectBrokenUtf8(bytes))},"BINARY")`;
++  }
++  node.helper("str");
++  let code = `$str(${jsifyInspected(inspectBinary(bytes))},"${encoding}")`;
++  if (encoding === "US-ASCII" && bytes.some((b) => b > 0x7f)) code = `$str(${code},"BINARY")`;
++  return code;
++}
++
++// The literal delimiter that opens a node, e.g. '"', "%Q{", "<<~EOS".
++export function openingOf(compiler, node) {
++  return node.opening_loc ? compiler.source.slice(node.opening_loc.start, node.opening_loc.end) : null;
++}
+ 
+ export class ValueNode extends Base {
+   static {
+@@ -46,7 +114,7 @@ export class NumericNode extends Base {
+ 
+ export class StringNode extends Base {
+   static {
+-    this.handle("StringNode", "SourceFileNode", "OpalStr");
++    this.handle("StringNode", "SourceFileNode", "OpalStr", "OpalStrPiece");
+   }
+ 
+   get value() {
+@@ -56,7 +124,15 @@ export class StringNode extends Base {
+   }
+ 
+   compile() {
+-    this.push(jsStringLiteral(this.value));
++    if (this.type === "OpalStrPiece") return this.push(pieceCode(this, this.node.piece));
++    if (this.type !== "StringNode") return this.push(jsStringLiteral(this.value));
++
++    const pieces = stringPieces(this.compiler, this.node, openingOf(this.compiler, this.node));
++    if (pieces.length === 1) return this.push(pieceCode(this, pieces[0]));
++
++    // a multi-line literal was a s(:dstr) of its lines
++    const parts = pieces.map((piece) => this.s("OpalStrPiece", { piece }));
++    this.push(this.process(this.s("OpalDstr", { parts }), this.level));
+   }
+ }
+ 
+@@ -66,7 +142,13 @@ export class SymbolNode extends Base {
+   }
+ 
+   compile() {
+-    this.push(rubyInspect(this.type === "OpalSym" ? this.node.value : this.node.unescaped));
++    const value = this.type === "OpalSym" ? this.node.value : this.node.unescaped;
++    // a symbol in a binary source is a binary string
++    const flags = this.node.flags || [];
++    if (this.type === "SymbolNode" && this.compiler.envelope.encoding === "ASCII-8BIT" && !flags.includes("forced_utf8_encoding")) {
++      return this.push(inspectBinary([...new TextEncoder().encode(value)]));
++    }
++    this.push(rubyInspect(value));
+   }
+ }
+ 
+@@ -77,8 +159,22 @@ export class DynamicStringNode extends Base {
+     this.handle("InterpolatedStringNode", "InterpolatedSymbolNode", "OpalDstr");
+   }
+ 
++  // The parts, with string parts split into their lines.
++  get parts() {
++    const opening = openingOf(this.compiler, this.node);
++    const parts = [];
++    for (const part of this.node.parts) {
++      if (part.type === "StringNode") {
++        for (const piece of stringPieces(this.compiler, part, opening)) parts.push({ type: "OpalStrPiece", location: part.location, piece });
++      } else {
++        parts.push(part);
++      }
++    }
++    return parts;
++  }
++
+   compile() {
+-    const parts = this.node.parts;
++    const parts = this.type === "OpalDstr" ? this.node.parts : this.parts;
+     if (parts.length === 0) {
+       this.push('""');
+       return;
+@@ -102,7 +198,7 @@ export class DynamicStringNode extends Base {
+ }
+ 
+ export function isPlainString(node) {
+-  return node.type === "StringNode" || node.type === "OpalStr";
++  return node.type === "StringNode" || node.type === "OpalStr" || node.type === "OpalStrPiece";
+ }
+ 
+ // __ENCODING__ is Encoding::UTF_8
+@@ -139,6 +235,19 @@ export class RangeNode extends Base {
+   }
+ }
+ 
++function gcd(a, b) {
++  while (b !== 0n) [a, b] = [b, a % b];
++  return a < 0n ? -a : a;
++}
++
++// A rational literal in lowest terms (as Ruby's Rational value).
++export function reducedRational(node) {
++  const numerator = BigInt(node.numerator);
++  const denominator = BigInt(node.denominator);
++  const divisor = gcd(numerator, denominator) || 1n;
++  return [numerator / divisor, denominator / divisor];
++}
++
+ // 0b1111r -> Rational(15, 1)
+ export class RationalNode extends Base {
+   static {
+@@ -146,7 +255,7 @@ export class RationalNode extends Base {
+   }
+ 
+   compile() {
+-    const { numerator, denominator } = this.node;
++    const [numerator, denominator] = reducedRational(this.node);
+     this.push(`${this.topScope.absoluteConst()}('Rational').$new(${numerator}, ${denominator})`);
+   }
+ }
+@@ -164,9 +273,11 @@ export class ImaginaryNode extends Base {
+       case "FloatNode":
+         imag = rubyFloatToS(numeric.value);
+         break;
+-      case "RationalNode":
+-        imag = `${numeric.numerator}/${numeric.denominator}`;
++      case "RationalNode": {
++        const [numerator, denominator] = reducedRational(numeric);
++        imag = `${numerator}/${denominator}`;
+         break;
++      }
+       default:
+         imag = String(numeric.value);
+     }
+diff --git a/lib/opal/compiler/nodes/module.mjs b/lib/opal/compiler/nodes/module.mjs
+index 0c07defb55d75f71d3235426a066b31aed624d3c..7a386004769877fb1a1ba4e3bc9cf5ba12667c11 100644
+--- a/lib/opal/compiler/nodes/module.mjs
++++ b/lib/opal/compiler/nodes/module.mjs
+@@ -61,7 +61,7 @@ export class ModuleNode extends ScopeNode {
+     if (cpath.type === "ConstantReadNode") {
+       base = this.scope instanceof ModuleNode ? this.scope.getSelf() : `${this.scope.getNesting()}[0]`;
+     } else if (!cpath.parent) {
+-      base = "'::'";
++      base = this.cbaseFragment(cpath);
+     } else {
+       base = this.expr(cpath.parent);
+     }
+diff --git a/lib/opal/compiler/nodes/regexp.mjs b/lib/opal/compiler/nodes/regexp.mjs
+index f727fa4c239513bccdd690c5e3187428cf14aa43..5480c8be2c18480d8dcdf3d23b02ebfd27933abb 100644
+--- a/lib/opal/compiler/nodes/regexp.mjs
++++ b/lib/opal/compiler/nodes/regexp.mjs
+@@ -22,10 +22,13 @@ export function regexpFlags(node) {
+ 
+ const CLOSING = { "(": ")", "[": "]", "{": "}", "<": ">" };
+ 
+-// Removes the backslash of escaped delimiters, as the parser gem did.
++// Removes the backslash of escaped delimiters, as the parser gem did,
++// unless the delimiter is a regexp metacharacter (%r+\++ stays \+).
++const METACHARACTERS = ".*+?^$|()[]{}\\";
+ function unescapeDelimiters(text, opening) {
+   const close = CLOSING[opening] || opening;
+-  const delimiters = CLOSING[opening] ? [opening, close] : [close];
++  const delimiters = (CLOSING[opening] ? [opening, close] : [close]).filter((c) => !METACHARACTERS.includes(c));
++  if (delimiters.length === 0) return text;
+   let out = "";
+   for (let i = 0; i < text.length; i++) {
+     if (text[i] === "\\" && i + 1 < text.length) {
+@@ -212,8 +215,10 @@ export class Match3Node extends Base {
+     const lhs = node.call.receiver;
+ 
+     // Handle named matches like: /(?<abc>b)/ =~ 'b'
++    // (the Ruby compiler looked at the first part, i.e. the first line)
+     if (lhs.type === "RegularExpressionNode") {
+-      const source = this.compiler.source.slice(lhs.content_loc.start, lhs.content_loc.end);
++      const first = regexpParts(lhs, this.compiler.source)[0];
++      const source = first && first.type === "OpalStr" ? first.value : "";
+       const names = [...source.matchAll(/\(\?<([^>]*)>/g)].map((m) => m[1]);
+ 
+       if (names.length > 0) {
+diff --git a/lib/opal/compiler/nodes/rubyspec.mjs b/lib/opal/compiler/nodes/rubyspec.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4d7d23e27bcdb58f724a61f5937c2a0326af43b
+--- /dev/null
++++ b/lib/opal/compiler/nodes/rubyspec.mjs
+@@ -0,0 +1,45 @@
++// Special calls for running ruby/spec (mspec) with Opal, enabled by the
++// `rubyspec_specials` option. Port of tasks/testing/mspec_special_calls.rb:
++// rubyspec uses these features at runtime, which Opal can't do, so they
++// are handled during compilation.
++import { addSpecial } from "./call.mjs";
++import { isNode, eachChild } from "../transforms/walk.mjs";
++import { resolveRequire } from "./call_specials.mjs";
++
++const isOpalSym = (node) => node.type === "SymbolNode" && node.unescaped === "opal";
++
++function hasXstring(node) {
++  if (!isNode(node)) return false;
++  if (node.type === "XStringNode" || node.type === "InterpolatedXStringNode") return true;
++  let found = false;
++  eachChild(node, (child) => {
++    if (!found && hasXstring(child)) found = true;
++  });
++  return found;
++}
++
++function rubyspec(handler) {
++  return function (compileDefault) {
++    if (!this.compiler.options.rubyspec_specials) return compileDefault();
++    return handler.call(this, compileDefault);
++  };
++}
++
++addSpecial("not_supported_on", rubyspec(function (compileDefault) {
++  if (!this.arglist.some(isOpalSym)) compileDefault();
++}));
++
++addSpecial("platform_is_not", rubyspec(function (compileDefault) {
++  if (this.arglist.some(isOpalSym)) return;
++  if (this.arglist.some(hasXstring) || hasXstring(this.iter)) return;
++  compileDefault();
++}));
++
++addSpecial("platform_is", rubyspec(function (compileDefault) {
++  if (this.arglist.some(isOpalSym) || !(this.arglist.some(hasXstring) || hasXstring(this.iter))) compileDefault();
++}));
++
++addSpecial("requirable_spec_file", rubyspec(function () {
++  const str = resolveRequire(this.compiler, this.arglist[0]);
++  if (str != null) this.compiler.trackRequire(str);
++}));
+diff --git a/lib/opal/compiler/nodes/scope.mjs b/lib/opal/compiler/nodes/scope.mjs
+index e265e1106fdaed4f864bafda0d794e7693cb7e91..c24d2f8fc198a0928de6127b9b51ddc60e1c0dfa 100644
+--- a/lib/opal/compiler/nodes/scope.mjs
++++ b/lib/opal/compiler/nodes/scope.mjs
+@@ -51,6 +51,8 @@ export class ScopeNode extends Base {
+     this.locals = [];
+     this.temps = [];
+     this.args = [];
++    // Sets of the above for fast lookups (a method can have many locals)
++    this.known = new Set();
+     this.ivars = [];
+     this.gvars = [];
+     this.queue = [];
+@@ -197,17 +199,27 @@ export class ScopeNode extends Base {
+   }
+ 
+   addArg(arg) {
+-    if (!this.args.includes(arg)) this.args.push(arg);
++    if (!this.args.includes(arg)) {
++      this.args.push(arg);
++      this.known.add(arg);
++    }
+     return arg;
+   }
+ 
+   addScopeLocal(local) {
+     if (this.hasLocal(local)) return;
+     this.locals.push(local);
++    this.known.add(local);
++  }
++
++  // Adds a local even if it is known (a shadowing block-local variable).
++  pushLocal(local) {
++    this.locals.push(local);
++    this.known.add(local);
+   }
+ 
+   hasLocal(local) {
+-    if (this.locals.includes(local) || this.args.includes(local) || this.temps.includes(local)) return true;
++    if (this.known.has(local)) return true;
+     if (this.parent && this.scopeType === "iter") return this.parent.hasLocal(local);
+     return false;
+   }
+@@ -224,15 +236,24 @@ export class ScopeNode extends Base {
+   addScopeTemp(tmp) {
+     if (this.hasTemp(tmp)) return;
+     this.temps.push(tmp);
++    this.tempSet().add(tmp);
++    this.known.add(tmp);
+   }
+ 
+   prependScopeTemp(tmp) {
+     if (this.hasTemp(tmp)) return;
+     this.temps.unshift(tmp);
++    this.tempSet().add(tmp);
++    this.known.add(tmp);
+   }
+ 
+   hasTemp(tmp) {
+-    return this.temps.includes(tmp);
++    return this.tempSet().has(tmp);
++  }
++
++  tempSet() {
++    if (!this.tempsSet) this.tempsSet = new Set(this.temps);
++    return this.tempsSet;
+   }
+ 
+   newTemp() {
+@@ -240,6 +261,8 @@ export class ScopeNode extends Base {
+ 
+     const tmp = this.nextTemp();
+     this.temps.push(tmp);
++    this.tempSet().add(tmp);
++    this.known.add(tmp);
+     return tmp;
+   }
+ 
+diff --git a/lib/opal/compiler/source_map/file.mjs b/lib/opal/compiler/source_map/file.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1340c603f135fe81b0e47f0bb84eaba2ea3954e5
+--- /dev/null
++++ b/lib/opal/compiler/source_map/file.mjs
+@@ -0,0 +1,224 @@
++// The source map of a single compiled file. Port of
++// lib/opal/source_map/file.rb and map.rb.
++//
++// Lines and columns of the original source come from the fragments' node
++// locations (UTF-16 offsets) via the source's line table; generated
++// columns are counted in UTF-16 code units, as source map consumers expect.
++import { encodeMappings } from "./vlq.mjs";
++
++function lineStarts(source) {
++  const starts = [0];
++  for (let i = 0; i < source.length; i++) if (source.charCodeAt(i) === 10) starts.push(i + 1);
++  return starts;
++}
++
++export class SourceMapFile {
++  constructor(fragments, file, source, generatedCode = null) {
++    this.fragments = fragments;
++    this.file = file;
++    this.source = source;
++    this.generatedCodeValue = generatedCode;
++    this.namesMap = new Map();
++    this.starts = lineStarts(source);
++  }
++
++  get generatedCode() {
++    if (this.generatedCodeValue == null) this.generatedCodeValue = this.fragments.map((f) => f.code).join("");
++    return this.generatedCodeValue;
++  }
++
++  map({ sourceRoot = "" } = {}) {
++    return {
++      version: 3,
++      sourceRoot,
++      sources: [this.file],
++      sourcesContent: [this.source],
++      names: this.names(),
++      mappings: encodeMappings(this.relativeMappings()),
++    };
++  }
++
++  toJSON() {
++    return this.map();
++  }
++
++  toDataUriComment() {
++    const json = JSON.stringify(this.map());
++    return `//# sourceMappingURL=data:application/json;base64,${Buffer.from(json, "utf8").toString("base64")}`;
++  }
++
++  names() {
++    this.absoluteMappings(); // let the processing happen
++    return [...this.namesMap.keys()];
++  }
++
++  // [line (1-based), column (0-based)] of a source offset
++  position(offset) {
++    const starts = this.starts;
++    let low = 0;
++    let high = starts.length - 1;
++    while (low < high) {
++      const mid = (low + high + 1) >> 1;
++      if (starts[mid] <= offset) low = mid;
++      else high = mid - 1;
++    }
++    return [low + 1, offset - starts[low]];
++  }
++
++  segmentFromFragment(fragment, generatedColumn) {
++    const sourceIndex = 0; // always 0, we're dealing with a single file
++    const location = fragment.location;
++    let originalLine = 0;
++    let originalColumn = 0;
++    if (location) {
++      const [line, column] = this.position(location.start);
++      originalLine = line - 1; // fragments have 1-based lines
++      originalColumn = column;
++    }
++
++    const name = sourceMapName(fragment);
++    if (name != null) {
++      const key = String(name);
++      if (!this.namesMap.has(key)) this.namesMap.set(key, this.namesMap.size);
++      return [generatedColumn, sourceIndex, originalLine, originalColumn, this.namesMap.get(key)];
++    }
++    return [generatedColumn, sourceIndex, originalLine, originalColumn];
++  }
++
++  relativeMappings() {
++    if (this.relativeMappingsValue) return this.relativeMappingsValue;
++
++    let reference = [0, 0, 0, 0, 0];
++    let referenceNameIndex = 0;
++    this.relativeMappingsValue = this.absoluteMappings().map((absoluteMapping) => {
++      reference[0] = 0; // reset the generated_column at each new line
++
++      return absoluteMapping.map((absolute) => {
++        const segment = [
++          absolute[0] - reference[0],
++          absolute[1] - (reference[1] || 0),
++          absolute[2] - (reference[2] || 0),
++          absolute[3] - (reference[3] || 0),
++        ];
++
++        if (absolute[4] != null) {
++          segment[4] = absolute[4] - (reference[4] != null ? reference[4] : referenceNameIndex);
++          referenceNameIndex = absolute[4];
++        }
++
++        reference = absolute;
++        return segment;
++      });
++    });
++    return this.relativeMappingsValue;
++  }
++
++  absoluteMappings() {
++    if (this.absoluteMappingsValue) return this.absoluteMappingsValue;
++
++    this.absoluteMappingsValue = this.fragmentsByLine().map((rawSegments) => {
++      let generatedColumn = 0;
++      const segments = [];
++      for (const [generatedCode, fragment] of rawSegments) {
++        if (!(fragment.skipSourceMap && fragment.skipSourceMap())) {
++          segments.push(this.segmentFromFragment(fragment, generatedColumn));
++        }
++        generatedColumn += generatedCode.length;
++      }
++      return segments;
++    });
++    return this.absoluteMappingsValue;
++  }
++
++  fragmentsByLine() {
++    const rawMappings = [[]];
++    for (const fragment of this.fragments) {
++      const code = fragment.code;
++      const lines = code.split(/\r/.test(code) ? /\r?\n/ : "\n");
++      lines.forEach((line, index) => {
++        const rawSegment = [line, fragment];
++        if (index === 0 && line.length > 0) {
++          rawMappings[rawMappings.length - 1].push(rawSegment);
++        } else if (index === 0) {
++          // nothing
++        } else if (line.length === 0) {
++          rawMappings.push([]);
++        } else {
++          rawMappings.push([rawSegment]);
++        }
++      });
++    }
++    return rawMappings;
++  }
++}
++
++// The name of the Ruby construct a fragment maps to
++// (Fragment#source_map_name).
++export function sourceMapName(fragment) {
++  if (!fragment.node) return null;
++  return sourceMapNameFor(fragment, fragment.node);
++}
++
++function scopeName(fragment) {
++  return fragment.scope ? sourceMapNameFor(fragment, fragment.scope.node) : null;
++}
++
++function sourceMapNameFor(fragment, node) {
++  switch (node.type) {
++    case "OpalTop":
++      return { require: "<top (required)>", eval: "(eval)", main: "<main>" }[node.kind];
++    case "StatementsNode":
++    case "OpalBegin":
++    case "OpalKwbegin":
++    case "ParenthesesNode":
++    case "OpalJsReturn":
++      return scopeName(fragment);
++    case "BlockNode":
++    case "OpalLambdaIter": {
++      let scope = fragment.scope;
++      let iters = 1;
++      while (scope && scope.scopeType === "iter") {
++        iters += 1;
++        scope = scope.parent;
++      }
++      const level = iters > 1 ? ` (${iters} levels)` : "";
++      return `block${level} in ${scope ? sourceMapNameFor(fragment, scope.node) : ""}`;
++    }
++    case "SelfNode":
++      return "self";
++    case "ModuleNode":
++      return `<module:${sourceMapNameFor(fragment, node.constant_path)}>`;
++    case "ClassNode":
++      return `<class:${sourceMapNameFor(fragment, node.constant_path)}>`;
++    case "ConstantReadNode":
++      return node.name;
++    case "ConstantPathNode":
++      return node.parent ? `${sourceMapNameFor(fragment, node.parent)}::${node.name}` : node.name;
++    case "IntegerNode":
++      return node.value;
++    case "DefNode":
++    case "CallNode":
++    case "OpalCall":
++      return node.name;
++    case "LocalVariableReadNode":
++    case "LocalVariableWriteNode":
++    case "OpalLvar":
++    case "OpalLvasgn":
++    case "OpalLvdeclare":
++    case "InstanceVariableReadNode":
++    case "InstanceVariableWriteNode":
++    case "GlobalVariableReadNode":
++    case "GlobalVariableWriteNode":
++    case "ClassVariableReadNode":
++    case "ClassVariableWriteNode":
++    case "OpalArgNode":
++      return node.name;
++    case "StringNode":
++    case "XStringNode":
++    case "InterpolatedXStringNode":
++    case "OpalXstrPart":
++      return scopeName(fragment);
++    default:
++      return null;
++  }
++}
+diff --git a/lib/opal/compiler/source_map/vlq.mjs b/lib/opal/compiler/source_map/vlq.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b517bcfa8282a8c2c57896429c5902ac444f5ce
+--- /dev/null
++++ b/lib/opal/compiler/source_map/vlq.mjs
+@@ -0,0 +1,51 @@
++// Base64 VLQ encoding for source map mappings. Port of
++// lib/opal/source_map/vlq.rb.
++const VLQ_BASE_SHIFT = 5;
++const VLQ_BASE = 1 << VLQ_BASE_SHIFT;
++const VLQ_BASE_MASK = VLQ_BASE - 1;
++const VLQ_CONTINUATION_BIT = VLQ_BASE;
++
++const BASE64_DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++const BASE64_VALUES = new Map([...BASE64_DIGITS].map((c, i) => [c, i]));
++
++export function encode(ary) {
++  let result = "";
++  for (const n of ary) {
++    let vlq = n < 0 ? (-n << 1) + 1 : n << 1;
++    do {
++      let digit = vlq & VLQ_BASE_MASK;
++      vlq >>>= VLQ_BASE_SHIFT;
++      if (vlq > 0) digit |= VLQ_CONTINUATION_BIT;
++      result += BASE64_DIGITS[digit];
++    } while (vlq > 0);
++  }
++  return result;
++}
++
++export function decode(str) {
++  const result = [];
++  let i = 0;
++  while (i < str.length) {
++    let vlq = 0;
++    let shift = 0;
++    let continuation = true;
++    while (continuation) {
++      if (i >= str.length) throw new RangeError("unterminated VLQ value");
++      let digit = BASE64_VALUES.get(str[i++]);
++      if ((digit & VLQ_CONTINUATION_BIT) === 0) continuation = false;
++      digit &= VLQ_BASE_MASK;
++      vlq += digit * 2 ** shift;
++      shift += VLQ_BASE_SHIFT;
++    }
++    result.push(vlq & 1 ? -Math.floor(vlq / 2) : Math.floor(vlq / 2));
++  }
++  return result;
++}
++
++export function encodeMappings(ary) {
++  return ary.map((group) => group.map((segment) => encode(segment)).join(",")).join(";");
++}
++
++export function decodeMappings(str) {
++  return str.split(";").map((group) => (group === "" ? [] : group.split(",").map((segment) => decode(segment))));
++}
+diff --git a/lib/opal/compiler/string_literal.mjs b/lib/opal/compiler/string_literal.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..71ba698bb34dcefdee49b63936d864584da33b55
+--- /dev/null
++++ b/lib/opal/compiler/string_literal.mjs
+@@ -0,0 +1,242 @@
++// String literals at the byte level.
++//
++// potch gives a string literal's value as a JS string, which cannot hold
++// bytes that aren't valid UTF-8 (they come back as U+FFFD), and it keeps
++// multi-line literals in one piece, while the parser gem split them into
++// one part per line. This module re-reads a literal's raw source text:
++// literalSegments() unescapes it into the exact bytes, one segment per
++// source line, and the inspect functions print byte strings the way
++// Ruby's String#inspect does.
++import { rubyInspect } from "./helpers.mjs";
++
++const CLOSING = { "(": ")", "[": "]", "{": "}", "<": ">" };
++
++// The kind of a literal from its opening delimiter: "double" (escapes),
++// "single" ('...' and %q), "words" (%w, %i), "raw" (<<'EOS') or null for
++// literals handled elsewhere (regexps, x-strings).
++export function literalKind(opening) {
++  if (!opening) return "double";
++  if (opening.startsWith("<<")) {
++    const rest = opening.replace(/^<<[~-]?/, "");
++    return rest.startsWith("'") ? "raw" : "double";
++  }
++  if (opening.startsWith("%")) {
++    const type = opening[1];
++    if (type === "q" || type === "s") return "single";
++    if (type === "w" || type === "i") return "words";
++    if (type === "r" || type === "x") return null;
++    return "double";
++  }
++  if (opening === "'" || opening === ":'") return "single";
++  return "double";
++}
++
++// The delimiters that can be escaped in a literal opened with `opening`.
++function delimiters(opening) {
++  if (!opening) return [];
++  const last = opening[opening.length - 1];
++  if (CLOSING[last]) return [last, CLOSING[last]];
++  return [last];
++}
++
++function utf8Bytes(str, out) {
++  for (const ch of str) {
++    const cp = ch.codePointAt(0);
++    if (cp < 0x80) out.push(cp);
++    else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
++    else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
++    else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
++  }
++  return out;
++}
++
++const SIMPLE = { n: 0x0a, t: 0x09, s: 0x20, r: 0x0d, a: 0x07, b: 0x08, e: 0x1b, f: 0x0c, v: 0x0b };
++
++// Reads the escape sequence starting after a backslash at text[i]; returns
++// [bytes, nextIndex]. `meta`/`control` modify a single-byte result.
++function readEscape(text, i) {
++  const c = text[i];
++  if (c === undefined) return [[0x5c], i];
++
++  if (SIMPLE[c] !== undefined) return [[SIMPLE[c]], i + 1];
++
++  if (c >= "0" && c <= "7") {
++    let j = i;
++    let value = 0;
++    while (j < text.length && j < i + 3 && text[j] >= "0" && text[j] <= "7") value = value * 8 + Number(text[j++]);
++    return [[value & 0xff], j];
++  }
++
++  if (c === "x") {
++    let j = i + 1;
++    let digits = "";
++    while (j < text.length && digits.length < 2 && /[0-9a-fA-F]/.test(text[j])) digits += text[j++];
++    if (digits === "") return [[0x78], i + 1];
++    return [[parseInt(digits, 16)], j];
++  }
++
++  if (c === "u") {
++    if (text[i + 1] === "{") {
++      const close = text.indexOf("}", i + 2);
++      const body = text.slice(i + 2, close === -1 ? text.length : close);
++      const bytes = [];
++      for (const hex of body.trim().split(/\s+/)) {
++        if (hex !== "") utf8Bytes(String.fromCodePoint(parseInt(hex, 16)), bytes);
++      }
++      return [bytes, close === -1 ? text.length : close + 1];
++    }
++    const hex = text.slice(i + 1, i + 5);
++    return [utf8Bytes(String.fromCodePoint(parseInt(hex, 16)), []), i + 5];
++  }
++
++  if (c === "c" || (c === "C" && text[i + 1] === "-")) {
++    let j = c === "c" ? i + 1 : i + 2;
++    let byte;
++    if (text[j] === "\\") {
++      const [bytes, next] = readEscape(text, j + 1);
++      byte = bytes[0];
++      j = next;
++    } else if (text[j] === "?") {
++      return [[0x7f], j + 1];
++    } else {
++      byte = text.codePointAt(j);
++      j += byte > 0xffff ? 2 : 1;
++    }
++    return [[byte & 0x9f], j];
++  }
++
++  if (c === "M" && text[i + 1] === "-") {
++    let j = i + 2;
++    let byte;
++    if (text[j] === "\\") {
++      const [bytes, next] = readEscape(text, j + 1);
++      byte = bytes[0];
++      j = next;
++    } else {
++      byte = text.codePointAt(j);
++      j += byte > 0xffff ? 2 : 1;
++    }
++    return [[(byte & 0xff) | 0x80], j];
++  }
++
++  // any other escaped character is the character itself
++  const cp = text.codePointAt(i);
++  return [utf8Bytes(String.fromCodePoint(cp), []), i + (cp > 0xffff ? 2 : 1)];
++}
++
++// The bytes of a literal's raw source text, one segment per line as the
++// parser gem split it: a segment ends after each newline that is part of
++// the value (a backslash-newline continuation in a double-quoted literal
++// joins two lines without a split).
++export function literalSegments(raw, kind, opening = null) {
++  const segments = [];
++  let current = [];
++  const delims = delimiters(opening);
++  const endSegment = () => {
++    segments.push(current);
++    current = [];
++  };
++
++  for (let i = 0; i < raw.length;) {
++    const ch = raw[i];
++
++    if (ch === "\\" && kind !== "raw") {
++      const next = raw[i + 1];
++      if (kind === "double") {
++        if (next === "\n") {
++          i += 2;
++          continue;
++        }
++        const [bytes, j] = readEscape(raw, i + 1);
++        current.push(...bytes);
++        i = j;
++        continue;
++      }
++      // single-quoted and word lists: only \\, the delimiters (and
++      // whitespace in word lists) can be escaped
++      if (next === "\\" || delims.includes(next) || (kind === "words" && /\s/.test(next || ""))) {
++        utf8Bytes(next, current);
++        i += 2;
++        if (next === "\n") endSegment();
++        continue;
++      }
++      current.push(0x5c);
++      i += 1;
++      continue;
++    }
++
++    const cp = raw.codePointAt(i);
++    const char = String.fromCodePoint(cp);
++    utf8Bytes(char, current);
++    i += char.length;
++    if (char === "\n") endSegment();
++  }
++
++  if (current.length > 0 || segments.length === 0) endSegment();
++  return segments;
++}
++
++// Decodes bytes as UTF-8; returns null if they are not valid UTF-8.
++const decoder = new TextDecoder("utf-8", { fatal: true });
++export function decodeUtf8(bytes) {
++  try {
++    return decoder.decode(Uint8Array.from(bytes));
++  } catch {
++    return null;
++  }
++}
++
++const BYTE_ESCAPES = { 0x0a: "\\n", 0x09: "\\t", 0x0d: "\\r", 0x0c: "\\f", 0x0b: "\\v", 0x08: "\\b", 0x07: "\\a", 0x1b: "\\e", 0x22: '\\"', 0x5c: "\\\\" };
++
++function hexByte(b) {
++  return "\\x" + b.toString(16).toUpperCase().padStart(2, "0");
++}
++
++// String#inspect of a binary (ASCII-8BIT) or US-ASCII string.
++export function inspectBinary(bytes) {
++  let out = '"';
++  for (let i = 0; i < bytes.length; i++) {
++    const b = bytes[i];
++    if (BYTE_ESCAPES[b]) out += BYTE_ESCAPES[b];
++    else if (b === 0x23) {
++      const next = bytes[i + 1];
++      out += next === 0x7b || next === 0x24 || next === 0x40 ? "\\#" : "#";
++    } else if (b >= 0x20 && b < 0x7f) out += String.fromCharCode(b);
++    else out += hexByte(b);
++  }
++  return out + '"';
++}
++
++// Length of the valid UTF-8 sequence at bytes[i], or 0 if invalid.
++function utf8SequenceLength(bytes, i) {
++  const b = bytes[i];
++  let len;
++  if (b < 0x80) return 1;
++  if (b >= 0xc2 && b <= 0xdf) len = 2;
++  else if (b >= 0xe0 && b <= 0xef) len = 3;
++  else if (b >= 0xf0 && b <= 0xf4) len = 4;
++  else return 0;
++  if (i + len > bytes.length) return 0;
++  return decodeUtf8(bytes.slice(i, i + len)) === null ? 0 : len;
++}
++
++// String#inspect of a UTF-8 string with invalid bytes: valid characters as
++// usual, invalid bytes as \xHH.
++export function inspectBrokenUtf8(bytes) {
++  let out = '"';
++  for (let i = 0; i < bytes.length;) {
++    const len = utf8SequenceLength(bytes, i);
++    if (len === 0) {
++      out += hexByte(bytes[i]);
++      i += 1;
++    } else if (bytes[i] === 0x23) {
++      const next = bytes[i + 1];
++      out += next === 0x7b || next === 0x24 || next === 0x40 ? "\\#" : "#";
++      i += 1;
++    } else {
++      out += rubyInspect(decodeUtf8(bytes.slice(i, i + len))).slice(1, -1);
++      i += len;
++    }
++  }
++  return out + '"';
++}
+diff --git a/lib/opal/compiler/transforms/for_rewriter.mjs b/lib/opal/compiler/transforms/for_rewriter.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7f0a91372828903b3f5b1a2bc6f8794061c75f1
+--- /dev/null
++++ b/lib/opal/compiler/transforms/for_rewriter.mjs
+@@ -0,0 +1,79 @@
++// for loops. Port of lib/opal/rewriters/for_rewriter.rb.
++//
++//   for i in 0..3; j = i + 1; end
++//
++// In Ruby the loop variable and all locals of the body stay visible after
++// the loop, so this becomes:
++//
++//   j = nil
++//   i = nil
++//   (0..3).each { |$for_tmp1| i = $for_tmp1; j = i + 1 }
++//
++// and multiple loop variables (for i, j in ...) use a multiple assignment.
++import { mapChildren, eachChild, bodyOf } from "./walk.mjs";
++import { prependToBody } from "../nodes/args.mjs";
++import { assignmentTo } from "../nodes/masgn.mjs";
++
++const LVASGN_TYPES = new Set([
++  "LocalVariableWriteNode", "LocalVariableTargetNode", "LocalVariableOperatorWriteNode",
++  "LocalVariableOrWriteNode", "LocalVariableAndWriteNode",
++]);
++
++// Names of all local variables assigned in a tree, in order
++// (LocalVariableAssigns).
++function localVariableAssigns(node, out = new Set()) {
++  if (!node) return out;
++  if (LVASGN_TYPES.has(node.type)) out.add(node.name);
++  eachChild(node, (child) => localVariableAssigns(child, out));
++  return out;
++}
++
++export function forRewriter(compiler, root) {
++  let counter = 0;
++
++  function process(node) {
++    if (node.type !== "ForNode") return mapChildren(node, process);
++
++    const s = (type, props) => ({ type, location: node.location, ...props });
++    const loopVariable = node.index;
++    const loopBody = bodyOf(node.statements);
++
++    // Declare local variables used in the loop and the loop body at the outer scope
++    const names = localVariableAssigns(loopVariable);
++    localVariableAssigns(loopBody, names);
++    const outerAssignments = [...names].map((name) => s("OpalLvdeclare", { name }));
++
++    // Generate temporary loop variable
++    const tmp = `$for_tmp${++counter}`;
++    const getTmp = s("OpalJsTmp", { value: tmp });
++
++    // Assign the loop variables in the loop body
++    const assign = loopVariable.type === "MultiTargetNode"
++      ? s("MultiWriteNode", { lefts: loopVariable.lefts, rest: loopVariable.rest, rights: loopVariable.rights, value: getTmp })
++      : assignmentTo(loopVariable, getTmp);
++    const body = prependToBody(node, loopBody, [assign]);
++
++    // Transform the for-loop into each-loop with updated loop body
++    const each = s("CallNode", {
++      receiver: node.collection,
++      name: "each",
++      arguments: null,
++      flags: [],
++      block: s("BlockNode", {
++        locals: [tmp],
++        parameters: s("BlockParametersNode", {
++          parameters: s("ParametersNode", {
++            requireds: [s("RequiredParameterNode", { name: tmp })],
++            optionals: [], rest: null, posts: [], keywords: [], keyword_rest: null, block: null,
++          }),
++          locals: [],
++        }),
++        body: body && process(body),
++      }),
++    });
++
++    return s("OpalBegin", { body: [...outerAssignments, each] });
++  }
++
++  return process(root);
++}
+diff --git a/lib/opal/compiler/transforms/index.mjs b/lib/opal/compiler/transforms/index.mjs
+index 83fc2bf1a1fb61477ebc47af55883f7775d3e1a8..5097653e74ba070b7bb12240ddbdca4e964b6784 100644
+--- a/lib/opal/compiler/transforms/index.mjs
++++ b/lib/opal/compiler/transforms/index.mjs
+@@ -2,19 +2,25 @@
+ // of the Ruby compiler's rewriters (lib/opal/rewriter.rb).
+ import { normalize } from "./normalize.mjs";
+ import { opalEngineCheck, returnableLogic } from "./conditionals.mjs";
++import { forRewriter } from "./for_rewriter.mjs";
+ import { targetedPatches } from "./targeted_patches.mjs";
+ import { dotJsSyntax } from "./dot_js_syntax.mjs";
++import { patternMatching } from "./pattern_matching.mjs";
+ import { operatorAssignment } from "./operator_assignment.mjs";
+ import { throwerFinder } from "./thrower_finder.mjs";
++import { rubyspecFilters } from "./rubyspec_filters.mjs";
+ 
+ const PASSES = [
+   normalize,
+   opalEngineCheck,
++  forRewriter,
+   targetedPatches,
+   dotJsSyntax,
++  patternMatching,
+   operatorAssignment,
+   returnableLogic,
+   throwerFinder,
++  rubyspecFilters,
+ ];
+ 
+ export function transform(compiler, ast) {
+diff --git a/lib/opal/compiler/transforms/normalize.mjs b/lib/opal/compiler/transforms/normalize.mjs
+index be9b5469994559d0f3f479efd40b0fbd047c6062..24c7936b8584e5f40b356162d4df7528c48f2b4c 100644
+--- a/lib/opal/compiler/transforms/normalize.mjs
++++ b/lib/opal/compiler/transforms/normalize.mjs
+@@ -7,6 +7,8 @@
+ //   def/block/class bodies, become OpalEnsure > OpalRescue > OpalResbody,
+ //   wrapped in OpalKwbegin for an explicit begin/end; a plain begin/end
+ //   becomes OpalKwbegin. `a rescue b` becomes an OpalRescue.
++// - __FILE__ and __LINE__ become string and integer literals, __ENCODING__
++//   the constant Encoding::UTF_8
+ import { mapChildren, bodyOf } from "./walk.mjs";
+ 
+ const s = (origin, type, props) => ({ type, location: origin.location, ...props });
+@@ -85,6 +87,17 @@ export function beginBody(node) {
+ }
+ 
+ export function normalize(compiler, node) {
++  // a guard of a pattern (`in pattern if cond`) is an IfNode/UnlessNode
++  // around the pattern
++  if (node.type === "InNode" && (node.pattern.type === "IfNode" || node.pattern.type === "UnlessNode")) {
++    const guard = node.pattern;
++    node.pattern = s(guard, "OpalInGuard", {
++      kind: guard.type === "IfNode" ? "if" : "unless",
++      guard: guard.predicate,
++      pattern: guard.statements.body[0],
++    });
++  }
++
+   mapChildren(node, (child) => normalize(compiler, child));
+ 
+   switch (node.type) {
+@@ -101,6 +114,14 @@ export function normalize(compiler, node) {
+       if (hasClauses) return s(node, "OpalKwbegin", { body: [beginBody(node)] });
+       return s(node, "OpalKwbegin", { body: node.statements ? node.statements.body : [] });
+     }
++    // __FILE__ and __LINE__ are literals, as in the parser gem
++    case "SourceFileNode":
++      return s(node, "StringNode", { unescaped: compiler.file, flags: [], synthetic: true });
++    case "SourceLineNode":
++      return s(node, "IntegerNode", { value: compiler.lineOf(node), flags: [] });
++    // __ENCODING__ is Encoding::UTF_8
++    case "SourceEncodingNode":
++      return s(node, "ConstantPathNode", { parent: s(node, "ConstantReadNode", { name: "Encoding" }), name: "UTF_8" });
+     case "RescueModifierNode":
+       return s(node, "OpalRescue", {
+         body: node.expression,
+diff --git a/lib/opal/compiler/transforms/pattern_matching.mjs b/lib/opal/compiler/transforms/pattern_matching.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f3841462e10c62454521f0788287f770bae9a0f
+--- /dev/null
++++ b/lib/opal/compiler/transforms/pattern_matching.mjs
+@@ -0,0 +1,211 @@
++// Pattern matching: `case ... in`, `expr => pattern` and `expr in pattern`.
++// Port of lib/opal/rewriters/pattern_matching.rb.
++//
++// A pattern is converted into a data structure for the runtime's
++// ::PatternMatching.call(value, pattern), which returns the values of the
++// pattern's variables; those are assigned with a multiple assignment.
++import { mapChildren, bodyOf } from "./walk.mjs";
++
++const LITERALS = new Set([
++  "IntegerNode", "FloatNode", "ImaginaryNode", "RationalNode", "ArrayNode", "StringNode",
++  "InterpolatedStringNode", "XStringNode", "InterpolatedXStringNode", "SymbolNode", "RangeNode",
++  "ConstantReadNode", "ConstantPathNode", "RegularExpressionNode", "InterpolatedRegularExpressionNode",
++  "LambdaNode", "ParenthesesNode", "SourceFileNode", "SourceLineNode", "SourceEncodingNode",
++]);
++
++export function patternMatching(compiler, root) {
++  let depth = 0;
++
++  function process(node) {
++    const s = (type, props) => ({ type, location: node.location, ...props });
++
++    switch (node.type) {
++      // a => b
++      case "MatchRequiredNode": {
++        const from = process(node.value);
++        return s("OpalBegin", {
++          body: [
++            s("OpalLvasgn", { name: "$pmvar", value: from }),
++            s("OpalIf", { test: convertFullPattern(node, from, node.pattern), trueBody: null, falseBody: raiseNoMatchingPatternError(node, "$pmvar") }),
++          ],
++        });
++      }
++
++      // a in b
++      case "MatchPredicateNode":
++        return s("OpalIf", { test: convertFullPattern(node, process(node.value), node.pattern), trueBody: s("TrueNode", {}), falseBody: s("FalseNode", {}) });
++
++      // case a; in b; end
++      case "CaseMatchNode": {
++        depth += 1;
++        const cmvar = `$cmvar${depth}`;
++
++        let els;
++        if (!node.else_clause) els = raiseNoMatchingPatternError(node, cmvar);
++        else if (node.else_clause.statements) els = process(bodyOf(node.else_clause.statements));
++        else els = "empty_else";
++
++        return s("OpalBegin", {
++          body: [s("OpalLvasgn", { name: cmvar, value: process(node.predicate) }), singleCaseMatch(cmvar, node.conditions, els)],
++        });
++      }
++
++      default:
++        return mapChildren(node, process);
++    }
++  }
++
++  // raise ::NoMatchingPatternError, from
++  function raiseNoMatchingPatternError(origin, from) {
++    const s = (type, props) => ({ type, location: origin.location, ...props });
++    return s("CallNode", {
++      receiver: null,
++      name: "raise",
++      flags: [],
++      block: null,
++      arguments: s("ArgumentsNode", {
++        arguments: [s("ConstantPathNode", { parent: null, name: "NoMatchingPatternError" }), s("OpalLvar", { name: from })],
++      }),
++    });
++  }
++
++  // in b
++  function singleCaseMatch(from, cases, els) {
++    const [cas, ...rest] = cases;
++    const s = (type, props) => ({ type, location: cas.location, ...props });
++    let patternNode = cas.pattern;
++    let guard = null;
++    if (patternNode.type === "OpalInGuard") {
++      guard = patternNode;
++      patternNode = patternNode.pattern;
++    }
++
++    let pat = convertFullPattern(cas, s("OpalLvar", { name: from }), patternNode);
++    if (guard) {
++      const test = process(guard.guard);
++      pat = guard.kind === "if"
++        ? s("AndNode", { left: pat, right: test })
++        : s("AndNode", { left: pat, right: s("CallNode", { receiver: test, name: "!", arguments: null, block: null, flags: [] }) });
++    }
++
++    const body = bodyOf(cas.statements);
++    let falseBody = null;
++    if (rest.length > 0) falseBody = singleCaseMatch(from, rest, els);
++    else if (els !== "empty_else") falseBody = els;
++
++    return s("OpalIf", { test: pat, trueBody: body && process(body), falseBody });
++  }
++
++  // a, b, c = ::PatternMatching.(from, [...])
++  function convertFullPattern(origin, from, pat) {
++    const s = (type, props) => ({ type, location: origin.location, ...props });
++    const variables = [];
++    const pattern = convertPattern(pat, variables);
++
++    return s("MultiWriteNode", {
++      lefts: variables.map((name) => s("LocalVariableTargetNode", { name })),
++      rest: null,
++      rights: [],
++      value: s("CallNode", {
++        receiver: s("ConstantPathNode", { parent: null, name: "PatternMatching" }),
++        name: "call",
++        flags: [],
++        block: null,
++        arguments: s("ArgumentsNode", { arguments: [from, pattern] }),
++      }),
++    });
++  }
++
++  // PatternConverter
++  function convertPattern(pat, variables) {
++    const s = (type, props) => ({ type, location: pat.location, ...props });
++    const array = (...items) => s("ArrayNode", { elements: items });
++    const sym = (value) => s("OpalSym", { value });
++    const bool = (value) => s(value ? "TrueNode" : "FalseNode", {});
++    const int = (value) => s("IntegerNode", { value });
++    const lit = (node) => array(sym("lit"), process(node));
++    const convert = (node) => convertPattern(node, variables);
++
++    // MyStructName(...)
++    if ((pat.type === "ArrayPatternNode" || pat.type === "HashPatternNode" || pat.type === "FindPatternNode") && pat.constant) {
++      return array(sym("all"), lit(pat.constant), convert({ ...pat, constant: null }));
++    }
++
++    switch (pat.type) {
++      // a
++      case "LocalVariableTargetNode":
++        variables.push(pat.name);
++        return sym("var");
++
++      // [...] => a
++      case "CapturePatternNode": {
++        convert(pat.target);
++        return array(sym("save"), convert(pat.value));
++      }
++
++      // ^a
++      case "PinnedVariableNode":
++        return lit(pat.variable);
++      case "PinnedExpressionNode":
++        return lit(pat.expression);
++
++      // *
++      case "SplatNode":
++        return pat.expression ? array(sym("rest"), convert(pat.expression)) : array(sym("rest"));
++
++      // {} | []
++      case "AlternationPatternNode":
++        return array(sym("any"), convert(pat.left), convert(pat.right));
++
++      // [0, 1, 2] or [*, 0, 1] or [0, 1, *]
++      case "ArrayPatternNode": {
++        const children = [...pat.requireds];
++        if (pat.rest && pat.rest.type === "SplatNode") children.push(pat.rest);
++        children.push(...pat.posts);
++        // [0, 1, 2,]
++        if (pat.rest && pat.rest.type === "ImplicitRestNode") children.push(s("SplatNode", { expression: null }));
++
++        const fixedSize = !children.some((i) => i.type === "SplatNode");
++        const arraySize = children.filter((i) => i.type !== "SplatNode").length;
++        return array(sym("array"), bool(fixedSize), int(arraySize), array(...children.map(convert)));
++      }
++
++      // {a:, b:}
++      case "HashPatternNode": {
++        let anySize = bool(pat.elements.length > 0 || pat.rest != null);
++        const children = [];
++        for (const element of pat.elements) {
++          const value = element.value && element.value.type === "ImplicitNode" ? element.value.value : element.value;
++          if (value && value.type === "LocalVariableTargetNode" && element.value.type === "ImplicitNode") {
++            children.push(array(sym(value.name), convert(value)));
++          } else {
++            children.push(array(element.key, convert(value)));
++          }
++        }
++        if (pat.rest) {
++          if (pat.rest.type === "NoKeywordsParameterNode") {
++            anySize = bool(false);
++          } else if (pat.rest.value) {
++            // Capturing rest
++            anySize = convert(pat.rest.value);
++          } else {
++            anySize = bool(true);
++          }
++        }
++        return array(sym("hash"), anySize, array(...children));
++      }
++
++      // [*, a, b, *]
++      case "FindPatternNode": {
++        const children = [pat.left, ...pat.requireds, pat.right].map(convert);
++        return array(sym("find"), array(...children));
++      }
++
++      default:
++        if (LITERALS.has(pat.type)) return lit(pat);
++        return process(pat);
++    }
++  }
++
++  return process(root);
++}
+diff --git a/lib/opal/compiler/transforms/rubyspec_filters.mjs b/lib/opal/compiler/transforms/rubyspec_filters.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c85d1fc3dbf41b97ce66c455e0a20ae7a02b119
+--- /dev/null
++++ b/lib/opal/compiler/transforms/rubyspec_filters.mjs
+@@ -0,0 +1,64 @@
++// Support for running ruby/spec (mspec) with Opal. Port of
++// lib/opal/rewriters/rubyspec/filters_rewriter.rb: with the
++// `rubyspec_filters` option (an array of spec names), describe/it/context
++// blocks whose full name is filtered are compiled to nil, and
++// fixture(__FILE__, "name") calls with string arguments are expanded at
++// compile time.
++import { mapChildren } from "./walk.mjs";
++
++const RUBYSPEC_DSL = new Set(["describe", "it", "context"]);
++
++// Adapted from: spec/mspec/lib/mspec/helpers/fixture.rb
++function fixture(file, ...args) {
++  let path = file.lastIndexOf("/") === -1 ? "." : file.slice(0, file.lastIndexOf("/")) || "/";
++  if (path.endsWith("/shared")) path = path.slice(0, -7);
++  const fixtures = path.endsWith("/fixtures") ? "" : "fixtures";
++  return [path, fixtures, ...args].filter((p) => p !== "").join("/");
++}
++
++// The name a spec block contributes: its first argument when that is a
++// string or symbol.
++function specName(node) {
++  const first = node.arguments ? node.arguments.arguments[0] : null;
++  if (!first) return "";
++  if (first.type === "StringNode" || first.type === "SymbolNode") return first.unescaped;
++  if (first.type === "SourceFileNode") return null;
++  return "";
++}
++
++export function rubyspecFilters(compiler, root) {
++  const filters = compiler.options.rubyspec_filters;
++  if (!filters) return root;
++  const filtered = new Set(filters);
++  const specsStack = [];
++
++  function process(node) {
++    if (node.type === "CallNode" && RUBYSPEC_DSL.has(node.name)) {
++      compiler.dynamicCacheResult = true;
++      specsStack.push(specName(node));
++      try {
++        if (filtered.has(specsStack.join(" "))) return { type: "NilNode", location: node.location };
++        return mapChildren(node, process);
++      } finally {
++        specsStack.pop();
++      }
++    }
++
++    if (node.type === "CallNode" && node.name === "fixture") {
++      // We want to expand the fixture paths before autoload happens.
++      const args = node.arguments ? node.arguments.arguments : [];
++      const strings = args.map((arg) => {
++        if (arg.type === "StringNode") return arg.unescaped;
++        if (arg.type === "SourceFileNode") return compiler.file;
++        return null;
++      });
++      if (args.length > 0 && !strings.includes(null)) {
++        return { type: "OpalStr", location: node.location, value: fixture(...strings) };
++      }
++    }
++
++    return mapChildren(node, process);
++  }
++
++  return process(root);
++}
+diff --git a/lib/opal/js_compiler_bridge.rb b/lib/opal/js_compiler_bridge.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..f485604134e5ebe76a9b3e6734748bb301aec2bb
+--- /dev/null
++++ b/lib/opal/js_compiler_bridge.rb
+@@ -0,0 +1,117 @@
++# frozen_string_literal: true
++
++# Temporary bridge for POTCH.md phase 2: with OPAL_JS_COMPILER=1 the Ruby
++# tooling (builder, CLI, rake test tasks) compiles with the JS compiler in
++# lib/opal/compiler through a Node.js process
++# (tasks/compiler/bridge_server.mjs). Removed together with the Ruby
++# compiler in phase 5.
++
++require 'json'
++require 'open3'
++require 'opal/compiler'
++require 'opal/cache'
++require 'opal/source_map'
++
++module Opal
++  module JsCompilerBridge
++    SERVER = File.expand_path('../../tasks/compiler/bridge_server.mjs', __dir__)
++
++    # A source map received from the JS compiler, as a regular
++    # Opal::SourceMap::File (so cached compilers load without the bridge).
++    def self.source_map(map, generated_code)
++      source_map = ::Opal::SourceMap::File.allocate
++      source_map.marshal_load([map.transform_keys(&:to_sym), generated_code])
++      source_map
++    end
++
++    # Compilers from the JS compiler are cached apart from the Ruby
++    # compiler's.
++    module CacheKey
++      def runtime_key
++        "#{super}-js"
++      end
++    end
++    ::Opal::Cache.singleton_class.prepend CacheKey
++
++    @mutex = Mutex.new
++
++    # One server per process: the builder compiles in forked workers, which
++    # must not share the parent's pipes.
++    def self.server
++      if @server_pid != Process.pid
++        stdin, stdout, = Open3.popen2('node', SERVER)
++        at_exit { stdin.close unless stdin.closed? }
++        @server = [stdin, stdout]
++        @server_pid = Process.pid
++      end
++      @server
++    end
++
++    def self.compile(source, options)
++      # The JS compiler works on JS strings: a source in another encoding
++      # (`# encoding: iso-8859-9`) is converted to UTF-8 first, and raw bytes
++      # that aren't valid UTF-8 (in binary sources) arrive as U+FFFD.
++      encoding = ::Opal::Parser::SourceBuffer.recognize_encoding(source.b)
++      if encoding && ![Encoding::UTF_8, Encoding::BINARY, Encoding::US_ASCII].include?(encoding)
++        source = source.dup.force_encoding(encoding).encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
++      end
++      source = source.dup.force_encoding(Encoding::UTF_8)
++      source = source.scrub unless source.valid_encoding?
++
++      @mutex.synchronize do
++        stdin, stdout = server
++        stdin.puts JSON.generate(source: source, options: options)
++        stdin.flush
++        JSON.parse(stdout.gets)
++      end
++    end
++
++    # The options as the JS compiler takes them, with the rubyspec filters
++    # when the mspec special calls are loaded.
++    def self.js_options(compiler)
++      options = compiler.instance_variable_get(:@options).to_h do |k, v|
++        [k.to_s, v.is_a?(Symbol) ? v.to_s : v]
++      end
++      options.delete('cache_fragments')
++      if defined?(::Opal::Rubyspec::FiltersRewriter) && ::Opal::Rewriter.list.include?(::Opal::Rubyspec::FiltersRewriter)
++        options['rubyspec_filters'] = ::Opal::Rubyspec::FiltersRewriter.filters
++        options['rubyspec_specials'] = true
++      end
++      options
++    end
++
++    module CompilerOverrides
++      # rubocop:disable Naming/MemoizedInstanceVariableName
++      def compile
++        @result ||= begin
++          result = JsCompilerBridge.compile(@source, JsCompilerBridge.js_options(self))
++          result['warnings'].each { |w| warn w }
++          if result['error']
++            error = ::Opal::SyntaxError.new(result['error'])
++            error.location = ::Opal::OpalBacktraceLocation.new(result['file'] || file, result['line'], result['source_line'])
++            raise error
++          end
++          @requires = result['requires']
++          @required_trees = result['required_trees']
++          @autoloads = result['autoloads']
++          @dynamic_cache_result = result['dynamic_cache_result']
++          @source_map = JsCompilerBridge.source_map(result['source_map'], result['code'])
++          result['code']
++        end
++      end
++      # rubocop:enable Naming/MemoizedInstanceVariableName
++      alias result compile
++
++      def source_map
++        compile
++        @source_map
++      end
++
++      def fragments
++        raise NotImplementedError, 'fragments are not available with OPAL_JS_COMPILER'
++      end
++    end
++
++    ::Opal::Compiler.prepend CompilerOverrides
++  end
++end
+diff --git a/spec/lib/fixtures/compiler/literals/rationals.js b/spec/lib/fixtures/compiler/literals/rationals.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c944c15a4870e07f750887ae5e6804f09074171
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/literals/rationals.js
+@@ -0,0 +1,10 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $rb_divide = Opal.rb_divide, nil = Opal.nil, $$$ = Opal.$$$, x = nil;
++
++  Opal.add_stubs('/');
++  
++  x = $$$('Rational').$new(30864197469, 250000000000);
++  $rb_divide(4, $$$('Rational').$new(6, 1));
++  $$$('Complex').$new(0, 3/2);
++  return $$$('Complex').$new(0, 6/1);
++});
+diff --git a/spec/lib/fixtures/compiler/literals/rationals.rb b/spec/lib/fixtures/compiler/literals/rationals.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c6d3248d683c40ca3eafd1363f1157eb003fe61
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/literals/rationals.rb
+@@ -0,0 +1,4 @@
++x = 0.123456789876r
++4/6r
++1.5ri
++6ri
+diff --git a/spec/lib/fixtures/compiler/misc/edge_cases.js b/spec/lib/fixtures/compiler/misc/edge_cases.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..ced1931bcf59e18eb872c39ee971bacfdcb8810c
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/misc/edge_cases.js
+@@ -0,0 +1,16 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $truthy = Opal.truthy, $a, $b, $c, $d, self = Opal.top, $nesting = [], $$ = Opal.$r($nesting), nil = Opal.nil, $$$ = Opal.$$$;
++
++  Opal.add_stubs('==,[],a,i,b,x');
++  
++  ((($b = $$('Encoding', 'skip_raise')) && ($a = $$$($b, 'UTF_8', 'skip_raise'))) != null ? 'constant' : nil);
++  $$$($$('Encoding'), 'UTF_8');
++  while ($truthy(($c = self.$a()['$[]'](self.$i()), ($c === nil || $c == null) ? nil : $c['$=='](self.$b())))) {
++  
++  };
++  if ($truthy(($d = self.$x(), ($d === nil || $d == null) ? nil : $d['$=='](1)))) {
++    return nil
++  } else {
++    return nil
++  };
++});
+diff --git a/spec/lib/fixtures/compiler/misc/edge_cases.rb b/spec/lib/fixtures/compiler/misc/edge_cases.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4ee5dcf6bc248721ce99e65cb075e3ab1b7a778
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/misc/edge_cases.rb
+@@ -0,0 +1,4 @@
++defined?(__ENCODING__)
++__ENCODING__
++while a[i]&.==(b); end
++if x&.==(1); end
+diff --git a/spec/lib/fixtures/compiler/regexp/delimiters.js b/spec/lib/fixtures/compiler/regexp/delimiters.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..58116e6c4846a9c9474906068c1d5e677f444443
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/regexp/delimiters.js
+@@ -0,0 +1,10 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $annotate_regexp = Opal.annotate_regexp, $regexp = Opal.regexp, nil = Opal.nil;
++
++  
++  $annotate_regexp(/\+/u, null, "");
++  $annotate_regexp(/a\}b/u, null, "");
++  $annotate_regexp(/x\|y/u, null, "");
++  $annotate_regexp(/a\/b/u, null, "");
++  return $regexp(["a/b", 1]);
++});
+diff --git a/spec/lib/fixtures/compiler/regexp/delimiters.rb b/spec/lib/fixtures/compiler/regexp/delimiters.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..bab640c6d476ff6ae82c46dd2ba51b7ee1b274f9
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/regexp/delimiters.rb
+@@ -0,0 +1,5 @@
++%r+\++
++%r{a\}b}
++%r|x\|y|
++%r{a/b}
++/a\/b#{1}/
+diff --git a/spec/lib/fixtures/compiler/rubyspec/filters.potch.js b/spec/lib/fixtures/compiler/rubyspec/filters.potch.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..b96ea98f59142d47d4edf5c9a6e3d67206bf1be4
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/rubyspec/filters.potch.js
+@@ -0,0 +1,21 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $send = Opal.send, $return_val = Opal.return_val, self = Opal.top, nil = Opal.nil;
++
++  Opal.add_stubs('describe,it,not_supported_on,y,platform_is,z');
++  
++  $send(self, 'describe', ["A"], function $$1(){var self = $$1.$$s == null ? this : $$1.$$s;
++
++    
++    nil;
++    return $send(self, 'it', ["c"], $return_val(2));}, {$$s: self});
++  ;
++  $send(self, 'not_supported_on', ["other"], function $$2(){var self = $$2.$$s == null ? this : $$2.$$s;
++
++    return self.$y()}, {$$s: self});
++  $send(self, 'platform_is', ["opal"], function $$3(){var self = $$3.$$s == null ? this : $$3.$$s;
++
++    return self.$z()}, {$$s: self});
++  ;
++  "core/a/fixtures/f.txt";
++  return ;
++});
+diff --git a/spec/lib/fixtures/compiler/rubyspec/filters.rb b/spec/lib/fixtures/compiler/rubyspec/filters.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..27c57290a5195842fcaaa75666ca6fc25311ad8d
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/rubyspec/filters.rb
+@@ -0,0 +1,11 @@
++# opal-options: {"rubyspec_filters": ["A b"], "rubyspec_specials": true, "file": "core/a/b_spec.rb"}
++describe "A" do
++  it "b" do 1 end
++  it "c" do 2 end
++end
++not_supported_on :opal do x end
++not_supported_on :other do y end
++platform_is :opal do z end
++platform_is_not :windows do `w` end
++fixture(__FILE__, "f.txt")
++requirable_spec_file "a/b"
+diff --git a/spec/lib/fixtures/compiler/strings/binary_source.js b/spec/lib/fixtures/compiler/strings/binary_source.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1490c6de03a14e290c506fddfe841d148dc9dba
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/binary_source.js
+@@ -0,0 +1,10 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $str = Opal.str, $dstr = Opal.dstr, $to_s = Opal.to_s, nil = Opal.nil, x = nil;
++
++  
++  $str("\xC3\xA9\xFF","ASCII-8BIT");
++  $str("\xC3\xA9","ASCII-8BIT");
++  "sym";
++  "\x00";
++  return (x = $dstr($str("a","ASCII-8BIT"),$to_s(1),$str("b","ASCII-8BIT")));
++});
+diff --git a/spec/lib/fixtures/compiler/strings/binary_source.rb b/spec/lib/fixtures/compiler/strings/binary_source.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3f673306eb1f3a03a893b020d8fcb6bd800dfa2
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/binary_source.rb
+@@ -0,0 +1,6 @@
++# encoding: binary
++"é\xff"
++"é"
++:sym
++:"\0"
++x = "a#{1}b"
+diff --git a/spec/lib/fixtures/compiler/strings/bytes.js b/spec/lib/fixtures/compiler/strings/bytes.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..5632b11888755529f51301edf0d5bd84f513d7db
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/bytes.js
+@@ -0,0 +1,10 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $str = Opal.str, $dstr = Opal.dstr, $to_s = Opal.to_s, nil = Opal.nil, x = nil;
++
++  
++  $str("\xFF\xFE","BINARY");
++  $str("\xE1\u0002\xFF","BINARY");
++  "é";
++  $dstr("aé",$to_s(1),$str("\xFF","BINARY"));
++  return (x = $str("\xFF\n","BINARY"));
++});
+diff --git a/spec/lib/fixtures/compiler/strings/bytes.rb b/spec/lib/fixtures/compiler/strings/bytes.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e959ce5a702ae2b962d4372a70e1882093b8c61
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/bytes.rb
+@@ -0,0 +1,7 @@
++"\xff\xfe"
++"\M-a\C-b\777"
++"\xC3\xA9"
++"aé#{1}\xff"
++x = <<~X
++  \xff
++X
+diff --git a/spec/lib/fixtures/compiler/strings/multi_line.js b/spec/lib/fixtures/compiler/strings/multi_line.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd9b624ef7f9837be074d18df5433664f502c3c7
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/multi_line.js
+@@ -0,0 +1,12 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $dstr = Opal.dstr, $to_s = Opal.to_s, nil = Opal.nil, x = nil, y = nil, z = nil;
++
++  
++  $dstr("a\nb",$to_s(1),"c\n","d");
++  $dstr("x\n","y");
++  $dstr("p\n","q");
++  "ab";
++  x = $dstr("  one\n","  two\n");
++  y = "  raw\\n\n";
++  return (z = $dstr("a ",$to_s(1),"\n","  b\n"));
++});
+diff --git a/spec/lib/fixtures/compiler/strings/multi_line.rb b/spec/lib/fixtures/compiler/strings/multi_line.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..14208f1f3d40b25cc45f705688e19dbb1fba6319
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/multi_line.rb
+@@ -0,0 +1,19 @@
++"a\nb#{1}c
++d"
++'x
++y'
++%Q{p
++q}
++"a\
++b"
++x = <<-X
++  one
++  two
++X
++y = <<-'Y'
++  raw\n
++Y
++z = <<~Z
++  a #{1}
++    b
++Z
+diff --git a/spec/lib/fixtures/compiler/strings/us_ascii_source.js b/spec/lib/fixtures/compiler/strings/us_ascii_source.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..fba71b760d4c3b15610393dd37c0a40b95237ba9
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/us_ascii_source.js
+@@ -0,0 +1,7 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $str = Opal.str, nil = Opal.nil;
++
++  
++  "a";
++  return $str("\xFF","BINARY");
++});
+diff --git a/spec/lib/fixtures/compiler/strings/us_ascii_source.rb b/spec/lib/fixtures/compiler/strings/us_ascii_source.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..38226f3f65edf230fa2522e40ade6aa2af8bddd9
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/us_ascii_source.rb
+@@ -0,0 +1,3 @@
++# encoding: us-ascii
++"a"
++"\xff"
+diff --git a/tasks/compiler/bridge_server.mjs b/tasks/compiler/bridge_server.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..388bfbf034923799205d3a6b72c06429a3e74ea6
+--- /dev/null
++++ b/tasks/compiler/bridge_server.mjs
+@@ -0,0 +1,34 @@
++#!/usr/bin/env node
++// Compiles Ruby sources with the JS compiler for the Ruby-driven builder
++// while the Ruby tooling still exists (POTCH.md, phase 2; used by
++// lib/opal/js_compiler_bridge.rb when OPAL_JS_COMPILER=1).
++//
++// Protocol: one JSON request per line on stdin,
++//   {"source": "...", "options": {"file": "...", ...}}
++// answered by one JSON line on stdout,
++//   {"code", "requires", "required_trees", "autoloads", "source_map", "dynamic_cache_result"}
++// or {"error", "line", "file", "source_line"}.
++import { createInterface } from "node:readline";
++import { Compiler } from "../../lib/opal/compiler/index.mjs";
++
++const out = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
++
++createInterface({ input: process.stdin }).on("line", (line) => {
++  const { source, options } = JSON.parse(line);
++  const warnings = [];
++  try {
++    const compiler = new Compiler(source, { ...options, warning: (text) => warnings.push(text) });
++    const code = compiler.compile();
++    out({
++      code,
++      requires: compiler.requires,
++      required_trees: compiler.requiredTrees,
++      autoloads: compiler.autoloads,
++      source_map: compiler.sourceMap.map(),
++      dynamic_cache_result: compiler.dynamicCacheResult,
++      warnings,
++    });
++  } catch (error) {
++    out({ error: error.message, line: error.line || null, file: error.file || null, source_line: error.sourceLine || null, warnings });
++  }
++});
+diff --git a/tasks/compiler/ruby_sourcemap.rb b/tasks/compiler/ruby_sourcemap.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..d56075be2947c32eb77417ed944e5f1d0ff0deb3
+--- /dev/null
++++ b/tasks/compiler/ruby_sourcemap.rb
+@@ -0,0 +1,8 @@
++# frozen_string_literal: true
++# Prints the Ruby compiler's source map for stdin (for comparisons).
++$LOAD_PATH.unshift File.expand_path('../../lib', __dir__)
++require 'opal'
++require 'json'
++c = Opal::Compiler.new($stdin.read, file: ARGV[0] || 't.rb')
++c.compile
++puts JSON.generate(c.source_map.to_h)

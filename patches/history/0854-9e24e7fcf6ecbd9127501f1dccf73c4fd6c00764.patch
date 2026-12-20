@@ -1,0 +1,676 @@
+From 9e24e7fcf6ecbd9127501f1dccf73c4fd6c00764 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 10 Dec 2026 23:12:30 +0000
+Subject: [PATCH] stdlib: Opal asset compiler middleware (P1)
+
+Opal::Assets (stdlib/opal/assets.rb) compiles, bundles and serves
+.js requests as Rack middleware: map_request_prefix and
+project_load_path options, RACK_ENV dev (inline source map) vs prod
+(cached bytes), in-memory cache + ETag. Builder gains a fileFilter read
+gate plus paths/sourceFiles accessors (Ruby bridge in opal-builder);
+exe/up boots opal/assets so config.ru's 'use' needs no require (an
+awaited require inside the Builder block never joins). Specs:
+spec/lib/up/assets.test.mjs over exe/up, builder.test.mjs accessors.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 5e25a0adb6f151ea513d39a8e999bf8e22dfa352..2aeb8b51e226b75bb9e8beec7a0e7e2cb64dcc99 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -289,6 +289,22 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+    with the cheap form of the framesFor filter as the visibility test, a
+    hop cap, and the DAP `pause` request as the escape hatch that stops on
+    the hidden frame.
++- `exe/up` boots `opal/assets` into its bundle (tasks/up/bundle.mjs
++  bootNames): a config.ru's `use Opal::Assets` (stdlib/opal/assets.rb)
++  answers with no require, and it must not add one — up compiles the
++  config.ru wrapper with `await: ['require']`, so a require inside the
++  `Rack::Builder.new do … end` block compiles to an async arrow the
++  sync `instance_eval` never joins: `use`/`run` silently never execute
++  ("No app run" from the builder stand-in). The asset middleware builds
++  its graph with `Builder#build_require` (build()/build_str() mark the
++  entry's requires RUNTIME, so the bundle's `require 'greeter'` would
++  resolve to nothing); the whitelist (`project_load_path`) is enforced
++  by the `fileFilter` gate in builder.mjs #read — a refused file is
++  never read and answers as a missing require, so bare, `../` and
++  absolute requires that reach a blacklisted root file all fail the
++  build; Opal's own tree stays valid (the gate passes files outside
++  the project root). `Opal::Builder#append_paths` String()-coerces:
++  node's path API rejects boxed Ruby strings.
+ - The language server (`exe/lsp`, built by `tasks/lsp.mjs`/`tasks/lsp_exe.mjs`
+   from the plain-JS tree `lib/opal/language-server/` - the Ruby server
+   and `lib/opal/exe/lsp.rb` were replaced by this port in P8): the exe is
+diff --git a/lib/opal/compiler/builder/builder.mjs b/lib/opal/compiler/builder/builder.mjs
+index e36425c260d5b064009c223d995705b6b11cf857..9b87394ee301da52bf1d553913a2bba3634d48bc 100644
+--- a/lib/opal/compiler/builder/builder.mjs
++++ b/lib/opal/compiler/builder/builder.mjs
+@@ -139,6 +139,19 @@ export class Builder {
+     this.projects.appendPaths(...paths);
+   }
+ 
++  // The load paths in effect (absolute; the defaults when the Builder was
++  // built without explicit ones): what a bare require name is searched
++  // against.
++  get paths() {
++    return this.pathReader.paths;
++  }
++
++  // The source files of the processed graph, absolute where known: what a
++  // watcher or a revalidating server stats (stdlib/opal/assets.rb).
++  get sourceFiles() {
++    return this.postprocessed.map((p) => p.absPath ?? p.filename);
++  }
++
+   processRequire(relPath, autoloads, options) {
+     if (this.alreadyProcessed.has(relPath)) return;
+     this.alreadyProcessed.add(relPath);
+@@ -283,7 +296,18 @@ export class Builder {
+   }
+ 
+   read(path, autoload) {
+-    const source = this.pathReader.read(path);
++    // Optional gate on every file the build reads: (absolute path,
++    // logical path) => truthy to accept. A refused file is never read
++    // and counts as not found, so missingRequireSeverity decides the
++    // outcome (stdlib/opal/assets.rb confines a project build to its
++    // whitelisted paths).
++    let source = null;
++    if (this.fileFilter) {
++      const abs = this.expandPath(path);
++      if (abs == null || this.fileFilter(abs, path)) source = this.pathReader.read(path);
++    } else {
++      source = this.pathReader.read(path);
++    }
+     if (source != null) return source;
+ 
+     const list = (items) => `- ${items.join("\n- ")}\n`;
+@@ -301,12 +325,13 @@ export class Builder {
+ 
+   expandPath(path) {
+     if (this.isStub(path)) return null;
+-    const expanded = this.pathReader.expand(path) || resolve(path);
++    let expanded = this.pathReader.expand(path) || resolve(path);
+     try {
+-      return isAbsolute(expanded) ? expanded : resolve(expanded);
++      expanded = isAbsolute(expanded) ? expanded : resolve(expanded);
+     } catch {
+-      return expanded;
++      // keep the expanded form as it stands
+     }
++    return expanded;
+   }
+ 
+   isStub(path) {
+diff --git a/spec/lib/compiler/builder.test.mjs b/spec/lib/compiler/builder.test.mjs
+index f9dac4d7d6421e5572469a03e09c80e268127e36..bea76151688be790c835c5ec109371cf6f2d3804 100644
+--- a/spec/lib/compiler/builder.test.mjs
++++ b/spec/lib/compiler/builder.test.mjs
+@@ -179,6 +179,65 @@ describe("Builder", () => {
+     assert.equal(map.version, 3);
+     assert.deepEqual(map.sections[0].offset, { line: 0, column: 0 });
+   });
++
++  describe("paths, source files and the file filter (Opal::Assets support)", () => {
++    test("paths answers the defaults, then the appended ones", () => {
++      assert.deepEqual(newBuilder().paths, defaultPaths());
++      const builder = newBuilder();
++      builder.appendPaths(join(FIXTURES, "required_file.js"));
++      assert.ok(builder.paths.includes(resolve(join(FIXTURES, "required_file.js"))));
++    });
++
++    test("sourceFiles answers the processed graph, absolute", () => {
++      const builder = builderWithPaths();
++      builder.buildRequire("fixtures/require_tree_test");
++      const files = builder.sourceFiles;
++      assert.ok(files.includes(join(FIXTURES, "require_tree_test.rb")));
++      assert.ok(files.some((f) => f.endsWith("required_file1.rb")));
++      assert.ok(files.every((f) => resolve(f) === f));
++    });
++
++    test("a fileFilter gates every read: refused files fail as missing requires", () => {
++      const dir = mkdtempSync(join(tmpdir(), "opal-file-filter-"));
++      try {
++        mkdirSync(join(dir, "lib"));
++        writeFileSync(join(dir, "lib", "app.rb"), "require 'hidden'\nputs 1\n");
++        writeFileSync(join(dir, "hidden.rb"), "puts 'SECRET'\n");
++        const build = (severity) => {
++          const builder = newBuilder({ missingRequireSeverity: severity });
++          builder.appendPaths(join(dir, "lib"));
++          const seen = [];
++          builder.fileFilter = (file, logical) => {
++            seen.push([file, logical]);
++            return !file.startsWith(`${dir}/`) || file.startsWith(`${dir}/lib/`);
++          };
++          builder.buildRequire("app");
++          return { builder, seen };
++        };
++        // error severity: the refused require raises like any missing file
++        assert.throws(() => build("error"), MissingRequire);
++        // and the blacklisted file is never bundled
++        const { builder, seen } = build("ignore");
++        const out = builder.toString();
++        assert.ok(!out.includes("SECRET"));
++        assert.ok(!out.includes('Opal.modules["hidden"]'));
++        assert.ok(out.includes('Opal.modules["app"]'));
++        // the gate sees every read attempt with the logical name (the
++        // absolute path of an off-search-path name is the resolve()
++        // fallback, not a found file)
++        assert.ok(seen.some(([file, logical]) => logical === "hidden" && typeof file === "string"));
++        // an accepted sibling still builds
++        writeFileSync(join(dir, "lib", "hidden.rb"), "puts 'OK'\n");
++        const ok = newBuilder();
++        ok.appendPaths(join(dir, "lib"));
++        ok.fileFilter = (file) => !file.startsWith(`${dir}/`) || file.startsWith(`${dir}/lib/`);
++        ok.buildRequire("app");
++        assert.ok(ok.toString().includes("Opal.modules[\"hidden\"]"));
++      } finally {
++        rmSync(dir, { recursive: true, force: true });
++      }
++    });
++  });
+ });
+ 
+ describe("processors", () => {
+diff --git a/spec/lib/up/assets.test.mjs b/spec/lib/up/assets.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6f9199fb236024264cbb0a04878d5a154242c95
+--- /dev/null
++++ b/spec/lib/up/assets.test.mjs
+@@ -0,0 +1,255 @@
++// The Opal::Assets Rack middleware (stdlib/opal/assets.rb) served
++// through exe/up: config.ru files `use Opal::Assets` and the middleware
++// compiles, bundles and answers the .js requests. The runs use the rack
++// builder stand-in of up_exe.test.mjs, extended with `use`, and each
++// server lives in its own cwd (that cwd is the middleware's default
++// project root). The Builder finds Opal's own sources because the spec
++// runs the exe from the checkout (treeHome).
++import { test, describe, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { connect } from "node:net";
++import { spawnSync, spawn } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const UP = join(OPAL_ROOT, "exe", "up");
++const DIR = mkdtempSync(join(tmpdir(), "opal-up-assets-"));
++const CACHE = join(DIR, "cache");
++
++// Rack::Builder stand-in with use/run (rack is not vendored; the same
++// shape up_exe.test.mjs uses, plus the middleware chain).
++const RACK_SHIM = `
++module Rack
++  class Builder
++    def initialize(&block)
++      @app = nil
++      @middlewares = []
++      instance_eval(&block) if block
++    end
++
++    def run(app)
++      @app = app
++    end
++
++    def use(klass, *args, &block)
++      @middlewares << [klass, args, block]
++    end
++
++    def to_app
++      raise "No app run" if @app.nil?
++      app = @app
++      @middlewares.reverse.each { |(klass, args, block)| app = klass.new(app, *args, &block) }
++      app
++    end
++  end
++end
++`;
++
++const PONG_APP = `run lambda {|env|
++  [200, { 'content-type' => 'text/plain', 'content-length' => '4' }, ['pong']]
++}
++`;
++
++function upEnv(env) {
++  return {
++    ...process.env,
++    OPAL_CACHE_DIR: CACHE,
++    GEM_HOME: join(DIR, "gems"),
++    GEM_PATH: join(DIR, "gems"),
++    GEM_SPEC_CACHE: join(DIR, "spec-cache"),
++    GEM_SOURCES: "",
++    ...env,
++  };
++}
++
++function writeFile(dir, name, source) {
++  const path = join(dir, name);
++  mkdirSync(join(path, ".."), { recursive: true });
++  writeFileSync(path, source);
++}
++
++// A server run with its own project directory: RACK_SHIM + config.ru +
++// the asset files, then exe/up -p 0 in that cwd.
++function startServer(name, { configRu, files = {}, env = {} }) {
++  const dir = join(DIR, name);
++  mkdirSync(join(dir, "rack"), { recursive: true });
++  writeFile(dir, "rack/builder.rb", RACK_SHIM);
++  writeFile(dir, "config.ru", configRu);
++  for (const [file, source] of Object.entries(files)) writeFile(dir, file, source);
++  const proc = spawn(process.execPath, [UP, "-p", "0"], { cwd: dir, env: upEnv(env), stdio: ["ignore", "pipe", "pipe"] });
++  let log = "";
++  proc.stdout.on("data", (d) => { log += d; });
++  proc.stderr.on("data", (d) => { log += d; });
++  return {
++    dir,
++    log: () => log,
++    ready() {
++      return new Promise((resolve, reject) => {
++        const check = setInterval(() => {
++          const m = log.match(/running on http:\/\/[\d.]+:(\d+)/);
++          if (m) { clearInterval(check); resolve(Number(m[1])); }
++        }, 100);
++        const bail = setTimeout(() => { clearInterval(check); reject(new Error(`server did not start:\n${log}`)); }, 30000);
++        proc.on("exit", (code) => { clearInterval(check); clearTimeout(bail); reject(new Error(`server exited ${code}:\n${log}`)); });
++      });
++    },
++    stop() {
++      proc.kill("SIGKILL");
++      return new Promise((resolve) => { proc.once("exit", resolve); setTimeout(resolve, 3000); });
++    },
++  };
++}
++
++// A raw request (node:net): fetch/WHATWG URL normalizes ".." segments
++// client-side, so traversal probes must put the request target on the
++// wire as written.
++function rawGet(port, path) {
++  return new Promise((resolve, reject) => {
++    const sock = connect({ port, host: "127.0.0.1" });
++    let data = "";
++    sock.on("data", (d) => { data += d; });
++    sock.on("end", () => resolve(data));
++    sock.on("error", reject);
++    sock.end(`GET ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`);
++  });
++}
++
++// opal/assets boots with the exe/up bundle (tasks/up/bundle.mjs), so the
++// config.rus can `use Opal::Assets` with no require: a require inside
++// the Rack::Builder block compiles to an async arrow the sync
++// instance_eval never joins (the stdlib sweep keeps it requirable too).
++const ASSETS_APP = `use Opal::Assets
++
++${PONG_APP}`;
++
++const PROJECT_FILES = {
++  "app.rb": `require 'greeter'\nputs Greeter.new.greet\n`,
++  "greeter.rb": `class Greeter\n  def greet\n    'hello'\n  end\nend\n`,
++  "secret.rb": `puts 'SECRET-LEAK'\n`,
++};
++
++describe("the Opal::Assets middleware over up", () => {
++  before(() => {
++    const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "up.mjs")], { encoding: "utf8" });
++    assert.equal(build.status, 0, build.stderr);
++  });
++  after(() => rmSync(DIR, { recursive: true, force: true }));
++
++  test("compiles and serves a .js request, and passes the rest through", async (t) => {
++    const server = startServer("default", { configRu: ASSETS_APP, files: PROJECT_FILES });
++    t.after(() => server.stop());
++    const port = await server.ready();
++    const base = `http://127.0.0.1:${port}`;
++
++    const res = await fetch(`${base}/app.js`);
++    assert.equal(res.status, 200);
++    assert.equal(res.headers.get("content-type"), "application/javascript; charset=utf-8");
++    const js = await res.text();
++    assert.ok(js.includes('Opal.modules["app"]'), "entry module bundled");
++    assert.ok(js.includes('Opal.modules["greeter"]'), "require graph bundled");
++    assert.ok(!js.includes("sourceMappingURL"), "production mode: no source map");
++    assert.equal(res.headers.get("content-length"), Buffer.byteLength(js).toString());
++    assert.ok(res.headers.get("etag"));
++
++    // the cached answer is the same bytes: same etag
++    const again = await fetch(`${base}/app.js`);
++    assert.equal(again.headers.get("etag"), res.headers.get("etag"));
++
++    // a missing entry answers 500 as JavaScript that throws
++    const missing = await fetch(`${base}/nothere.js`);
++    assert.equal(missing.status, 500);
++    assert.match(await missing.text(), /^throw new Error\("/);
++
++    // non-asset requests reach the app
++    const html = await fetch(`${base}/index.html`);
++    assert.equal(html.status, 200);
++    assert.equal(await html.text(), "pong");
++  });
++
++  test("refuses traversal in the request target", async (t) => {
++    const server = startServer("traversal", { configRu: ASSETS_APP, files: PROJECT_FILES });
++    t.after(() => server.stop());
++    const port = await server.ready();
++    // a secret file one level ABOVE the project root: traversal must
++    // never read it (raw targets: fetch would normalize the segments)
++    writeFile(DIR, "secret.rb", PROJECT_FILES["secret.rb"]);
++    for (const path of ["/../secret.js", "/a/../secret.js", "/%2e%2e/secret.js", "/..%2Fsecret.js"]) {
++      const res = await rawGet(port, path);
++      assert.ok(!res.includes("SECRET-LEAK"), `${path} leaked the parent directory:\n${res.slice(0, 200)}`);
++    }
++  });
++
++  test("the prefix form only serves under map_request_prefix", async (t) => {
++    const server = startServer("prefix", {
++      configRu: `use Opal::Assets, map_request_prefix: '/assets'\n\n${PONG_APP}`,
++      files: PROJECT_FILES,
++    });
++    t.after(() => server.stop());
++    const port = await server.ready();
++    const base = `http://127.0.0.1:${port}`;
++
++    const hit = await fetch(`${base}/assets/app.js`);
++    assert.equal(hit.status, 200);
++    assert.match(await hit.text(), /Opal\.modules\["app"\]/);
++
++    const outside = await fetch(`${base}/app.js`);
++    assert.equal(outside.status, 200);
++    assert.equal(await outside.text(), "pong");
++
++    // the prefix ends at a path boundary: /assetsfoo is not under it
++    const near = await fetch(`${base}/assetsfoo/app.js`);
++    assert.equal(near.status, 200);
++    assert.equal(await near.text(), "pong");
++  });
++
++  test("the project_load_path form white lists the project search", async (t) => {
++    const files = {
++      "lib/app.rb": `require 'greeter'\nputs Greeter.new.greet\n`,
++      "lib/greeter.rb": PROJECT_FILES["greeter.rb"],
++      "lib/use_set.rb": `require 'set'\nputs Set.new([1]).size\n`,
++      "secret.rb": PROJECT_FILES["secret.rb"],
++    };
++    const server = startServer("whitelist", {
++      configRu: `use Opal::Assets, project_load_path: ['lib']\n\n${PONG_APP}`,
++      files,
++    });
++    t.after(() => server.stop());
++    const port = await server.ready();
++    const base = `http://127.0.0.1:${port}`;
++
++    // entries and requires resolve from lib/ only
++    const ok = await fetch(`${base}/app.js`);
++    assert.equal(ok.status, 200);
++    assert.match(await ok.text(), /Opal\.modules\["greeter"\]/);
++
++    // Opal's own load path stays valid: a stdlib require bundles
++    const stdlib = await fetch(`${base}/use_set.js`);
++    assert.equal(stdlib.status, 200);
++    assert.match(await stdlib.text(), /Opal\.modules\["set"\]/);
++
++    // a blacklisted root file is refused, not bundled: the entry
++    // outside lib is not even found
++    const secret = await fetch(`${base}/secret.js`);
++    assert.equal(secret.status, 500);
++    assert.match(await secret.text(), /throw new Error/);
++
++    // and a lib file requiring one fails the build
++    writeFile(server.dir, "lib/sneaky.rb", "require '../secret'\nputs 1\n");
++    const sneaky = await fetch(`${base}/sneaky.js`);
++    assert.equal(sneaky.status, 500);
++    assert.ok(!(await sneaky.text()).includes("SECRET-LEAK"));
++  });
++
++  test("RACK_ENV=development compiles with a source map", async (t) => {
++    const server = startServer("dev", { configRu: ASSETS_APP, files: PROJECT_FILES, env: { RACK_ENV: "development" } });
++    t.after(() => server.stop());
++    const port = await server.ready();
++    const res = await fetch(`http://127.0.0.1:${port}/app.js`);
++    assert.equal(res.status, 200);
++    const js = await res.text();
++    assert.ok(js.includes("sourceMappingURL=data:application/json"), "inline source map in dev mode");
++    assert.ok(js.includes('Opal.modules["app"]'));
++  });
++});
+diff --git a/stdlib/opal-builder.rb b/stdlib/opal-builder.rb
+index b9cd04d34f0ab37412463b627239a2888f4f5381..2801677faa029730e1f98bbbfbeb0ed6fba14e30 100644
+--- a/stdlib/opal-builder.rb
++++ b/stdlib/opal-builder.rb
+@@ -30,10 +30,36 @@ module Opal
+     end
+ 
+     def append_paths(*paths)
+-      `#{@js}.appendPaths(...#{paths})`
++      # node's path API rejects boxed Strings (Dir.pwd, File.join
++      # answers): the bridge hands primitives
++      `#{@js}.appendPaths(...#{paths}.map(function (p) { return String(p); }))`
+       nil
+     end
+ 
++    # Gate on every file the build reads (builder.mjs #read):
++    # (absolute path, logical path) => truthy to accept. The value is a
++    # JavaScript function living on the wrapped JS Builder.
++    def file_filter
++      `#{@js}.fileFilter || nil`
++    end
++
++    def file_filter=(fn)
++      `#{fn} == null ? delete #{@js}.fileFilter : #{@js}.fileFilter = #{fn}`
++      nil
++    end
++
++    # The load paths in effect (absolute): the Builder's defaults when
++    # none were given, plus anything appended.
++    def paths
++      `#{@js}.paths`.to_a
++    end
++
++    # The source files of the built graph, absolute where known: what a
++    # revalidating server stats (Opal::Assets).
++    def source_files
++      `#{@js}.sourceFiles`.to_a
++    end
++
+     def build(path, options = {})
+       `#{@js}.build(#{path}, #{::Opal::Compiler.js_options(options)})`
+       self
+diff --git a/stdlib/opal/assets.rb b/stdlib/opal/assets.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..26e26d76a1803acf09e8275e557f3127ddcc11d5
+--- /dev/null
++++ b/stdlib/opal/assets.rb
+@@ -0,0 +1,174 @@
++# backtick_javascript: true
++
++# Opal::Assets: the Rack middleware that compiles, bundles and serves
++# JavaScript built from Ruby, on request (the working plan: HANDLER.rb).
++#
++#   use Opal::Assets                        # /app.js -> app.rb from the
++#                                           # project root
++#   use Opal::Assets, map_request_prefix: "/assets"
++#                                           # /assets/app.js -> app.rb
++#   use Opal::Assets, project_load_path: ["lib"]
++#                                           # project files are searched
++#                                           # in lib/ only: everything
++#                                           # else under the root is
++#                                           # blacklisted
++#
++# The project root defaults to the current directory (where `up` runs).
++# Opal's own load path stays valid in every shape: stdlib, the gems and
++# the Opal runtime resolve from it; project_load_path whitelists the
++# PROJECT side of the search, and every file the build reads is gated:
++# a project file outside the whitelisted paths is black listed and
++# never read - a require that reaches it fails the build.
++#
++# RACK_ENV picks the mode:
++#   development  compile WITH source maps (inline data URI) and cache
++#                the bundle in memory; every request re-checks the
++#                graph's sources and recompiles on change.
++#   otherwise    the production mode: compile for delivery (minify and
++#                compression land with phase P2) and cache the result -
++#                no revalidation.
++#
++# The compile runs through Opal::Builder (stdlib/opal-builder.rb): the
++# entry file and its whole require graph are bundled; a bare `.js` URL
++# names the requirable entry (`/app.js` -> "app" -> app.rb).
++
++require 'opal-builder'
++
++module Opal
++  class Assets
++    def initialize(app, project_root: nil, map_request_prefix: nil, project_load_path: nil)
++      @app = app
++      @root = (project_root || Dir.pwd).to_s
++      @prefix = map_request_prefix&.to_s
++      @prefix = @prefix.sub(%r{/+\z}, '') if @prefix
++      # String(...) around the Ruby-built path: it is a boxed String and
++      # node's path API rejects non-primitives
++      @load_paths = Array(project_load_path).map { |p| `String(#{File.join(@root, p)})` }
++      # the gate is decided once: no whitelist means the whole project
++      # root is white; with one, project files outside it are black
++      @filter = whitelist_filter unless @load_paths.empty?
++      @cache = {}
++      @development = (ENV['RACK_ENV'] || 'production').to_s == 'development'
++    end
++
++    def call(env)
++      request_method = env['REQUEST_METHOD']
++      path = env['PATH_INFO']
++      if (request_method == 'GET' || request_method == 'HEAD') && path&.end_with?('.js')
++        entry = asset_entry(path)
++        return serve(entry) if entry
++      end
++      @app.call(env)
++    end
++
++    private
++
++    # The requirable name for a .js request path, or nil when this
++    # request is not an asset: with map_request_prefix only paths under
++    # the prefix answer, without it any .js path does (the default
++    # lookup from the project root). Percent-escapes are decoded (the
++    # Rack env spells PATH_INFO decoded); traversal, absolute and
++    # empty names are refused before any File call.
++    def asset_entry(path)
++      path = decode_uri(path)
++      if @prefix
++        return nil unless path.start_with?(@prefix)
++        path = path[@prefix.length..-1]
++        # the prefix must end at a path boundary: /assetsfoo is not
++        # under /assets (and the remainder must keep the URL-root "/")
++        return nil unless path.nil? || path.start_with?('/')
++      end
++      return nil unless path.end_with?('.js')
++      # the leading "/" is the URL root, not an absolute file path; the
++      # absolute names that stay (//x, ../x) and traversal are refused
++      return nil if path.start_with?('/.') || path.include?('..') || path.start_with?('//')
++      name = path[1...-3]
++      return nil if name.nil? || name.empty?
++      name
++    end
++
++    # The project-side roots a build may read: the whitelisted
++    # project_load_path entries (absolute, from initialize).
++    def allowed_roots
++      @load_paths
++    end
++
++    # The read gate: a file OUTSIDE the project root is Opal's or a
++    # gem's - always allowed (its load path stays valid). INSIDE the
++    # root, only files under a whitelisted entry pass: the root itself
++    # and every sibling are black listed (absolute requires, ../
++    # escapes, anything the search paths could otherwise reach).
++    def whitelist_filter
++      root = `String(#{@root})`
++      roots = allowed_roots
++      %x{ var filter = function (file) { file = String(file); if (!file.startsWith(#{root} + "/")) return true; return #{roots}.some(function (r) { return file.startsWith(String(r) + "/"); }); }; }
++      `filter`
++    end
++
++    def serve(entry)
++      asset = @cache[entry]
++      @cache[entry] = asset = compile(entry) if asset.nil? || changed?(asset)
++      body = asset[:source]
++      headers = {
++        'content-type' => 'application/javascript; charset=utf-8',
++        'cache-control' => @development ? 'no-cache' : 'public, max-age=3600',
++        'etag' => asset[:etag],
++        'content-length' => body.bytesize.to_s,
++      }
++      [200, headers, [body]]
++    rescue ::Exception => e
++      # the Builder's failures (can't find file, parse errors) are RAW
++      # JavaScript errors: they escape a StandardError rescue (Opal's
++      # rescue class test fails on them). Flow control keeps its way out;
++      # everything else answers as JavaScript that throws, so the browser
++      # console shows the message instead of a bare 500. JSON.stringify
++      # quotes it (multi-line messages would break a hand-built string).
++      raise if `Opal.is_a(#{e}, Opal.SystemExit) || Opal.is_a(#{e}, Opal.Interrupt)`
++      msg = `JSON.stringify(String(#{e.message}))`
++      js = "throw new Error(#{msg});"
++      [500, { 'content-type' => 'application/javascript; charset=utf-8',
++              'content-length' => js.bytesize.to_s }, [js]]
++    end
++
++    def compile(entry)
++      builder = ::Opal::Builder.new(missing_require_severity: :error)
++      if @load_paths.empty?
++        # default: Opal's load path plus the project root
++        builder.append_paths(`String(#{@root})`)
++      else
++        # whitelist: Opal's load path plus ONLY the listed project paths;
++        # the gate also stops absolute requires and ../ escapes from
++        # reaching anything else under the root
++        @load_paths.each { |p| builder.append_paths(p) }
++        builder.file_filter = @filter
++      end
++      # the entry as graph root: its require graph is bundled (build()
++      # / build_str() mark an entry's requires as runtime, leaving them
++      # to the browser's require table)
++      builder.build_require(entry)
++      source = builder.compiled_source(with_source_map: @development)
++      { source: source, etag: etag_for(source), files: builder.source_files }
++    end
++
++    # P3: stat the recorded graph sources and rebuild on change. The dev
++    # mode re-checks on every request; production never revalidates.
++    def changed?(_asset)
++      false
++    end
++
++    # FNV-1a over the bytes: stable across processes, cheap.
++    def etag_for(source)
++      h = 2166136261
++      source.each_byte do |b|
++        h = ((h ^ b) * 16777619) & 0xffffffff
++      end
++      %{"#{h.to_s(16)}"}
++    end
++
++    # Rack answers PATH_INFO decoded; the server seam answers the raw
++    # request target, so the middleware decodes the percent-escapes.
++    def decode_uri(path)
++      `String(#{path}).replace(/%([0-9A-Fa-f]{2})/g, function (_m, h) { return String.fromCharCode(parseInt(h, 16)); })`
++    end
++  end
++end
+diff --git a/tasks/up/bundle.mjs b/tasks/up/bundle.mjs
+index 7ef2be6c396c4bf2a43a5437bbfc8a5455a6030b..aa37728b1cf16916649897e6ca1e094c80a8d462 100644
+--- a/tasks/up/bundle.mjs
++++ b/tasks/up/bundle.mjs
+@@ -42,10 +42,15 @@ export async function buildUpBundle() {
+   // registers the handler with a rack that loads later.
+   builder.build("net/http/server", { requirable: true, load: true });
+   builder.build("rack/handler/up", { requirable: true, load: true });
++  // The asset middleware rides the boot too: an up bundle is a server
++  // for Opal projects, and a config.ru's `use Opal::Assets` must answer
++  // without a require (a require inside the Rack::Builder block would
++  // compile to an async arrow the sync instance_eval never joins).
++  builder.build("opal/assets", { requirable: true, load: true });
+   // The whole stdlib, compiled and requirable but not loaded, exactly as
+   // in tasks/ruby/bundle.mjs (see the reasoning there): the sweep dedups
+   // on the raw require name, so the boot entries above stay as expanded.
+-  const bootNames = new Set(["thread", "opal-parser", "opal-builder", "rubygems", "opal", "opal/full", "net/http/server", "rack/handler/up"]);
++  const bootNames = new Set(["thread", "opal-parser", "opal-builder", "rubygems", "opal", "opal/full", "net/http/server", "rack/handler/up", "opal/assets"]);
+   for (const name of treeRequireNames("stdlib")) {
+     if (!bootNames.has(name)) builder.buildRequire(name);
+   }

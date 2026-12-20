@@ -1,0 +1,332 @@
+From cd87c5522639da6b65d42a2345f69795bde8044d Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 19:21:41 +0000
+Subject: [PATCH] compiler: Shift_JIS and EUC-JP source literals
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+String literals in a source in Shift_JIS or EUC-JP (the multibyte
+encodings of Opal's optional corelib encodings) are strings in that
+encoding, as in CRuby, and __ENCODING__ is the source's encoding. They
+were UTF-8 strings of the decoded text.
+
+Opal's strings in these encodings hold the decoded text (the bytes come
+from the encoding's tables), so a literal compiles to
+$str("譌･譛ｬ","Shift_JIS"); byte escapes are decoded in the source encoding
+at compile time (with the ASCII characters around them, as a Shift_JIS
+trail byte can be ASCII), and a literal whose bytes aren't valid in it
+stays UTF-8. Such a source requires the corelib file of its encoding
+first (a require the compiler adds to the program, so the builder bundles
+it). A Windows-31J source (`# coding: sjis`) is compiled as Shift_JIS, as
+Opal has no Windows-31J.
+
+A Shift_JIS and an EUC-JP source give CRuby's encodings, bytes, lengths
+and conversions; only the 7 corpus files in these encodings compile
+differently. docs/encoding.md describes source encodings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/docs/encoding.md b/docs/encoding.md
+index d53aa52b323bd2e285df3e0534bf1472b8af3004..f5f6e24bfc1ab1c8619826de01890165754ea2ba 100644
+--- a/docs/encoding.md
++++ b/docs/encoding.md
+@@ -22,15 +22,24 @@ require 'corelib/string/encoding/sjis'  # for ShiftJIS
+ 
+ Sources are UTF-8 unless an encoding magic comment (`# encoding: ...` on the
+ first or second line) says otherwise; the builder and `opal` decode them
+-accordingly. As in CRuby:
++accordingly. An encoding name Ruby doesn't know is a syntax error ("unknown or
++invalid encoding in the magic comment"). As in CRuby:
+ 
+-* string literals in a source in `ASCII-8BIT` (`binary`), `ISO-8859-1` or
+-  `US-ASCII` have that encoding and the source's bytes (a `\u` escape makes a
++* string literals in a source in `ASCII-8BIT` (`binary`), `ISO-8859-1`,
++  `US-ASCII`, `Shift_JIS` or `EUC-JP` have that encoding (a `\u` escape makes a
+   literal UTF-8; a `\x` escape of a byte above `0x7F` in a US-ASCII source
+   makes it `ASCII-8BIT`)
+ * `__ENCODING__` is the source's encoding
++* a literal can't mix a `\u` escape with non-ASCII characters or `\x` escapes
++  of a source in another encoding than UTF-8 ("UTF-8 mixed within ISO-8859-1
++  source")
+ 
+-Sources in other encodings (e.g. `Windows-1252`, `Shift_JIS`, `EUC-JP`) are
+-decoded correctly, but their string literals are UTF-8 strings of the decoded
+-text. Symbols are always strings in Opal, so their encoding doesn't follow
+-the source.
++A source in `Shift_JIS` or `EUC-JP` requires the corelib file of its encoding
++(`corelib/string/encoding/sjis` or `corelib/string/encoding/eucjp`), which
++the builder bundles. A `Windows-31J` source (`# encoding: sjis`, `cp932`) is
++compiled as `Shift_JIS`, as Opal has no Windows-31J. A literal whose `\x`
++escapes aren't valid in the source encoding stays a UTF-8 string.
++
++Sources in other encodings (e.g. `Windows-1252`) are decoded correctly, but
++their string literals are UTF-8 strings of the decoded text. Symbols are
++always strings in Opal, so their encoding doesn't follow the source.
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+index 44b915c7302d4d1dfd2e010d3fc2f26d42238916..5dad8320677cd46990ebce82cc5ef519b67bb1e7 100644
+--- a/lib/opal/compiler/compiler.mjs
++++ b/lib/opal/compiler/compiler.mjs
+@@ -3,6 +3,7 @@
+ import { parseWithMetadata } from "../potch/index.mjs";
+ import { pm_options_filepath_set, pm_options_version_set } from "../potch/options.mjs";
+ import { Fragment, flatten, eachFragment, codeOf, lastFragment } from "./fragment.mjs";
++import { sourceTextEncoding } from "./nodes/literal.mjs";
+ import { cleanpath } from "./helpers.mjs";
+ import { SourceMapFile } from "./source_map/file.mjs";
+ import { handlers } from "./nodes/base.mjs";
+@@ -90,6 +91,13 @@ const OPTIONS = {
+ 
+ 
+ const PLAIN_TEMP_NAME = /^[\w$]*$/;
++
++// `require path` (a compiler-made call, with a plain string argument).
++function requireNode(path, location) {
++  const string = { type: "StringNode", location, unescaped: path, flags: [], synthetic: true };
++  const args = { type: "ArgumentsNode", location, arguments: [string], flags: [] };
++  return { type: "CallNode", location, receiver: null, name: "require", arguments: args, block: null, flags: ["ignore_visibility"] };
++}
+ export class Compiler {
+   // Path without extension, normalized (Compiler.module_name).
+   static moduleName(path) {
+@@ -294,6 +302,11 @@ export class Compiler {
+     this.magicComments = this.parseMagicComments(firstNode, envelope.comments);
+     this.eofContent = this.parseEofContent(envelope.data_loc);
+ 
++    // A source in Shift_JIS or EUC-JP requires the corelib file of its
++    // encoding first (its string literals are in that encoding).
++    const textEncoding = sourceTextEncoding(this);
++    if (textEncoding) body.unshift(requireNode(textEncoding.require, firstNode ? firstNode.location : { start: 0, end: 0 }));
++
+     let kind = "main";
+     if (this.isRequirable) kind = "require";
+     else if (this.isEval) kind = "eval";
+diff --git a/lib/opal/compiler/nodes/literal.mjs b/lib/opal/compiler/nodes/literal.mjs
+index 9eef222df6fdc88df1127e2d642dee84500fa75c..f282c15c845ddd0c274ab709c7d309bbb017556e 100644
+--- a/lib/opal/compiler/nodes/literal.mjs
++++ b/lib/opal/compiler/nodes/literal.mjs
+@@ -9,6 +9,24 @@ import { literalKind, literalSegments, latin1Bytes, decodeUtf8, inspectBinary, i
+ // UTF-8 strings of the decoded text.
+ const LITERAL_ENCODINGS = new Set(["ASCII-8BIT", "ISO-8859-1", "US-ASCII"]);
+ 
++// Multibyte source encodings of Opal's optional corelib encodings, whose
++// strings hold the decoded text (their bytes come from the encoding's
++// tables): the Opal encoding, the corelib file defining it (a source in
++// such an encoding requires it, see Compiler#parse) and the TextDecoder
++// label for byte escapes. Windows-31J (`# coding: sjis`) is
++// Shift_JIS in Opal, which has no Windows-31J (its Shift_JIS has the alias
++// SJIS).
++export const TEXT_ENCODINGS = {
++  "Shift_JIS": { name: "Shift_JIS", require: "corelib/string/encoding/sjis", label: "shift_jis" },
++  "Windows-31J": { name: "Shift_JIS", require: "corelib/string/encoding/sjis", label: "shift_jis" },
++  "EUC-JP": { name: "EUC-JP", require: "corelib/string/encoding/eucjp", label: "euc-jp" },
++};
++
++// The source's text encoding (see TEXT_ENCODINGS), or undefined.
++export function sourceTextEncoding(compiler) {
++  return TEXT_ENCODINGS[compiler.envelope.encoding];
++}
++
+ // The encoding of a string literal, as in CRuby: a \u escape forces UTF-8,
+ // a \x escape of a byte above 0x7F in a US-ASCII source ASCII-8BIT,
+ // otherwise the source's encoding (when Opal has it).
+@@ -17,9 +35,45 @@ function literalEncoding(compiler, node) {
+   if (flags.includes("forced_utf8_encoding")) return "UTF-8";
+   if (flags.includes("forced_binary_encoding")) return "ASCII-8BIT";
+   const encoding = compiler.envelope.encoding;
++  if (TEXT_ENCODINGS[encoding]) return TEXT_ENCODINGS[encoding].name;
+   return LITERAL_ENCODINGS.has(encoding) ? encoding : "UTF-8";
+ }
+ 
++// For a text encoding source: non-ASCII source characters as -(code point
++// + 1), ASCII ones as their byte (escapes give bytes), see decodeMarked.
++function markChars(char, out) {
++  const cp = char.codePointAt(0);
++  out.push(cp < 0x80 ? cp : -(cp + 1));
++  return out;
++}
++
++// The text of a segment made with markChars: runs of bytes decoded in the
++// source's encoding, marked characters as they are; null if the bytes
++// aren't valid in the encoding.
++function decodeMarked(segment, label) {
++  let text = "";
++  let run = [];
++  const flush = () => {
++    if (run.length === 0) return true;
++    try {
++      text += new TextDecoder(label, { fatal: true }).decode(Uint8Array.from(run));
++    } catch {
++      return false;
++    }
++    run = [];
++    return true;
++  };
++  for (const item of segment) {
++    if (item >= 0) {
++      run.push(item);
++      continue;
++    }
++    if (!flush()) return null;
++    text += String.fromCodePoint(-item - 1);
++  }
++  return flush() ? text : null;
++}
++
+ // The bytes of a literal's source characters: Latin-1 for an ISO-8859-1
+ // or US-ASCII source (decoded one byte per character), else UTF-8.
+ function charEncoder(compiler) {
+@@ -47,6 +101,15 @@ export function stringPieces(compiler, node, opening) {
+   if (!broken && encoding === "UTF-8" && !multiLine) return [value];
+   if (squiggly && !broken && encoding === "UTF-8") return [value];
+ 
++  const textEncoding = sourceTextEncoding(compiler);
++  if (textEncoding && encoding === textEncoding.name) {
++    // the decoded text, with byte escapes decoded in the source's encoding
++    const marked = squiggly ? [dedentedBytes(raw, node.unescaped, kind, opening, markChars)] : literalSegments(raw, kind, opening, markChars);
++    const texts = marked.map((segment) => decodeMarked(segment, textEncoding.label));
++    if (texts.includes(null)) return [value]; // (invalid bytes: as UTF-8)
++    return texts.map((text) => ({ text, encoding }));
++  }
++
+   const chars = charEncoder(compiler);
+   const segments = squiggly ? [dedentedBytes(raw, node.unescaped, kind, opening, chars)] : literalSegments(raw, kind, opening, chars);
+   const decoded = segments.map(decodeUtf8);
+@@ -69,6 +132,10 @@ function dedentedBytes(raw, unescaped, kind, opening, chars) {
+ // The JS code of a string piece, using $str() for non UTF-8 strings.
+ function pieceCode(node, piece) {
+   if (piece.value !== undefined) return jsStringLiteral(piece.value);
++  if (piece.text !== undefined) {
++    node.helper("str");
++    return `$str(${jsStringLiteral(piece.text)},"${piece.encoding}")`;
++  }
+ 
+   const { bytes, encoding } = piece;
+   if (encoding === "UTF-8") {
+@@ -249,6 +316,7 @@ export class DynamicStringNode extends Base {
+       const plain = isPlainString(part);
+       if (!plain) this.push("$to_s(");
+       if (encoding && part.type === "OpalStrPiece" && part.piece.bytes) this.push(jsifyInspected(inspectBinary(part.piece.bytes)));
++      else if (encoding && part.type === "OpalStrPiece" && part.piece.text !== undefined) this.push(jsStringLiteral(part.piece.text));
+       else this.push(this.expr(part.type === "EmbeddedVariableNode" ? embeddedVariable(part.variable) : part));
+       if (!plain) this.push(")");
+       if (index !== lastIndex) this.push(",");
+diff --git a/lib/opal/compiler/transforms/normalize.mjs b/lib/opal/compiler/transforms/normalize.mjs
+index b59636f995fb7a7e6f518406768afa8a9583c841..091c5d1be494993085ac4ec093f8d751565d104f 100644
+--- a/lib/opal/compiler/transforms/normalize.mjs
++++ b/lib/opal/compiler/transforms/normalize.mjs
+@@ -10,6 +10,7 @@
+ // - __FILE__ and __LINE__ become string and integer literals, __ENCODING__
+ //   the constant Encoding::UTF_8
+ import { mapChildren, bodyOf } from "./walk.mjs";
++import { sourceTextEncoding } from "../nodes/literal.mjs";
+ 
+ // __ENCODING__ for the source encodings Opal has (others are UTF-8)
+ const SOURCE_ENCODING_CONSTANTS = { "ASCII-8BIT": "ASCII_8BIT", "ISO-8859-1": "ISO_8859_1", "US-ASCII": "US_ASCII", "UTF-16LE": "UTF_16LE", "UTF-16BE": "UTF_16BE", "UTF-32LE": "UTF_32LE", "UTF-32BE": "UTF_32BE" };
+@@ -123,9 +124,12 @@ export function normalize(compiler, node) {
+     case "SourceLineNode":
+       return s(node, "IntegerNode", { value: compiler.lineOf(node), flags: [] });
+     // __ENCODING__ is Encoding::UTF_8
+-    case "SourceEncodingNode":
++    case "SourceEncodingNode": {
+       // the source's encoding (when Opal has it, else UTF-8)
+-      return s(node, "ConstantPathNode", { parent: s(node, "ConstantReadNode", { name: "Encoding" }), name: SOURCE_ENCODING_CONSTANTS[compiler.envelope.encoding] || "UTF_8" });
++      const textEncoding = sourceTextEncoding(compiler);
++      const name = textEncoding ? textEncoding.name.replaceAll("-", "_") : SOURCE_ENCODING_CONSTANTS[compiler.envelope.encoding] || "UTF_8";
++      return s(node, "ConstantPathNode", { parent: s(node, "ConstantReadNode", { name: "Encoding" }), name });
++    }
+     case "RescueModifierNode":
+       return s(node, "OpalRescue", {
+         body: node.expression,
+diff --git a/spec/lib/fixtures/compiler/strings/shift_jis_source.js b/spec/lib/fixtures/compiler/strings/shift_jis_source.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..80747aa6d962c58916ded55f3e3c5a77eb306842
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/shift_jis_source.js
+@@ -0,0 +1,12 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $str = Opal.str, self = Opal.top, $nesting = [], $$ = Opal.$r($nesting), nil = Opal.nil, $$$ = Opal.$$$;
++
++  Opal.add_stubs('require');
++  
++  self.$require("corelib/string/encoding/sjis");
++  $str("譌･譛ｬ","Shift_JIS");
++  $str("譌･","Shift_JIS");
++  $str("abc","Shift_JIS");
++  $str("x1蛟､","Shift_JIS");
++  return $$$($$('Encoding'), 'Shift_JIS');
++});
+diff --git a/spec/lib/fixtures/compiler/strings/shift_jis_source.rb b/spec/lib/fixtures/compiler/strings/shift_jis_source.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..66516799114d9189d4a244b0e27574d613c483b1
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/strings/shift_jis_source.rb
+@@ -0,0 +1,6 @@
++# encoding: shift_jis
++"日本"
++"\x93\xfa"
++"abc"
++"x1値"
++__ENCODING__
+diff --git a/spec/opal/core/string/euc_jp_source_spec.rb b/spec/opal/core/string/euc_jp_source_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..66fe4c30931fb299e8fb274f66e970ca6fda8f77
+--- /dev/null
++++ b/spec/opal/core/string/euc_jp_source_spec.rb
+@@ -0,0 +1,12 @@
++# encoding: euc-jp
++# A source in EUC-JP: string literals are EUC-JP strings, as in CRuby.
++describe "A source in EUC-JP" do
++  it "has EUC-JP string literals with CRuby's bytes" do
++    s = "ﾆ�ﾋﾜ"
++    s.encoding.should == Encoding::EUC_JP
++    s.bytes.should == [198, 252, 203, 220]
++    s.encode("UTF-8").should == "\u65E5\u672C"
++    "叱実叱芝".bytes.should == [142, 182, 142, 192, 142, 182, 142, 197]
++    __ENCODING__.should == Encoding::EUC_JP
++  end
++end
+diff --git a/spec/opal/core/string/shift_jis_source_spec.rb b/spec/opal/core/string/shift_jis_source_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..93bd0c2290e1b0e0d1980b8631a6093ab8ba1044
+--- /dev/null
++++ b/spec/opal/core/string/shift_jis_source_spec.rb
+@@ -0,0 +1,37 @@
++# encoding: shift_jis
++# A source in Shift_JIS: string literals are Shift_JIS strings (the source
++# requires the encoding), as in CRuby.
++describe "A source in Shift_JIS" do
++  it "has Shift_JIS string literals" do
++    s = "日本語"
++    s.encoding.should == Encoding::Shift_JIS
++    s.bytes.should == [147, 250, 150, 123, 140, 234]
++    s.length.should == 3
++    s.valid_encoding?.should == true
++    s.encode("UTF-8").should == "\u65E5\u672C\u8A9E"
++    "abc".encoding.should == Encoding::Shift_JIS
++  end
++
++  it "decodes byte escapes in the source encoding" do
++    "\x93\xfa".should == "日"
++    "\x93z".bytes.should == [147, 122]
++  end
++
++  it "keeps the encoding with interpolation and heredocs" do
++    x = 1
++    "値#{x}です".encoding.should == Encoding::Shift_JIS
++    "値#{x}です".bytes.should == [146, 108, 49, 130, 197, 130, 183]
++    h = <<~E
++      日本
++    E
++    h.bytes.should == [147, 250, 150, 123, 10]
++  end
++
++  it "has UTF-8 strings with \\u escapes" do
++    "\u00e9".encoding.should == Encoding::UTF_8
++  end
++
++  it "has __ENCODING__ Shift_JIS" do
++    __ENCODING__.should == Encoding::Shift_JIS
++  end
++end

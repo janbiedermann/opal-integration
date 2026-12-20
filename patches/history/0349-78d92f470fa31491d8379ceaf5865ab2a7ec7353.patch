@@ -1,0 +1,220 @@
+From 78d92f470fa31491d8379ceaf5865ab2a7ec7353 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 26 Oct 2026 08:36:35 +0000
+Subject: [PATCH] corelib: the TOPLEVEL_BINDING eval bridge that keeps IRB
+ locals (P1)
+
+Binding carries an irb_vars flag: corelib's TOPLEVEL_BINDING is flagged
+at creation, and local_variable_get/set/defined?/variables read and write
+Opal.irb_vars through it. Kernel#eval (opal-parser) compiles such a
+binding's eval with the compiler's irb: option - top-level locals land
+in Opal.irb_vars and persist across evals, the way CRuby's toplevel
+binding keeps them - and runs the emitted
+`(function (Opal, self) { ... })(Opal, self);` program. The line
+argument is honored by newline padding; sourceURL labels the frames
+(irb):N in backtraces.
+
+This is the eval half of the ruby/irb port: IRB::TOPLEVEL_BINDING is
+corelib's constant (stdlib/irb/workspace.rb patched to use it), so a
+session's x = 41 / x + 1 pair answers 42.
+
+diff --git a/opal/corelib/binding.rb b/opal/corelib/binding.rb
+index ac3c86c9f4ba4b51828797e081f34d46b5653f47..d12bf7bd7faa1e4e45dc6855e84207bbb54e0344 100644
+--- a/opal/corelib/binding.rb
++++ b/opal/corelib/binding.rb
+@@ -2,13 +2,21 @@
+ 
+ class ::Binding
+   # @private
+-  def initialize(jseval, scope_variables = [], receiver = undefined, source_location = nil)
++  def initialize(jseval, scope_variables = [], receiver = undefined, source_location = nil, irb_vars: nil)
+     @jseval, @scope_variables, @receiver, @source_location = \
+       jseval, scope_variables, receiver, source_location
++    @irb_vars = irb_vars
+ 
+     receiver = js_eval('self') if `typeof receiver === "undefined"`
+   end
+ 
++  # @api private
++  # Set on TOPLEVEL_BINDING: an eval through this binding compiles with the
++  # compiler's irb: option, whose locals live in Opal.irb_vars and therefore
++  # persist across evals - the semantics irb.rb has (and that Kernel#eval
++  # and the local_variable_* methods below follow this flag).
++  attr_reader :irb_vars
++
+   def js_eval(*args)
+     if @jseval
+       args.map! { |arg| `(typeof arg === "object" && arg.$$is_string)` ? `arg.toString()` : arg }
+@@ -19,12 +27,26 @@ class ::Binding
+   end
+ 
+   def local_variable_get(symbol)
++    if @irb_vars
++      name = symbol.to_s
++      unless `Object.prototype.hasOwnProperty.call(Opal.irb_vars || {}, name)`
++        ::Kernel.raise ::NameError, "local variable `#{symbol}' is not defined for #{inspect}"
++      end
++      return `Opal.irb_vars[name]`
++    end
+     js_eval(symbol)
+   rescue ::Exception
+     ::Kernel.raise ::NameError, "local variable `#{symbol}' is not defined for #{inspect}"
+   end
+ 
+   def local_variable_set(symbol, value)
++    if @irb_vars
++      %x{
++        if (!Opal.irb_vars) { Opal.irb_vars = {}; }
++        Opal.irb_vars[#{symbol.to_s}] = #{value};
++      }
++      return value
++    end
+     `Opal.Binding.tmp_value = value`
+     js_eval("#{symbol} = Opal.Binding.tmp_value")
+     `delete Opal.Binding.tmp_value`
+@@ -32,10 +54,12 @@ class ::Binding
+   end
+ 
+   def local_variables
++    return `Object.keys(Opal.irb_vars || {})` if @irb_vars
+     @scope_variables
+   end
+ 
+   def local_variable_defined?(value)
++    return `Object.prototype.hasOwnProperty.call(Opal.irb_vars || {}, #{value.to_s})` if @irb_vars
+     @scope_variables.include?(value)
+   end
+ 
+@@ -60,5 +84,6 @@ TOPLEVEL_BINDING = ::Binding.new(
+       return (new Function("self", "return " + js))(self);
+     }
+   },
+-  [], self, ['<main>', 0]
++  [], self, ['<main>', 0],
++  irb_vars: true
+ )
+diff --git a/spec/opal/core/kernel/eval_toplevel_binding_spec.rb b/spec/opal/core/kernel/eval_toplevel_binding_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae56f2a24c5d10ef3a7148f8bf15962888d77ee9
+--- /dev/null
++++ b/spec/opal/core/kernel/eval_toplevel_binding_spec.rb
+@@ -0,0 +1,85 @@
++require 'opal-parser'
++
++# TOPLEVEL_BINDING is flagged for the irb bridge: an eval through it
++# compiles with the compiler's irb: option, so its locals live in
++# Opal.irb_vars and persist across evals (the semantics irb.rb runs on).
++
++OpalBridgeError = Class.new(StandardError)
++
++describe 'Kernel#eval with TOPLEVEL_BINDING' do
++  it 'keeps locals across separate evals' do
++    eval("opal_bridge_a = 41", TOPLEVEL_BINDING, "(irb)")
++    eval("opal_bridge_a + 1", TOPLEVEL_BINDING).should == 42
++  end
++
++  it 'reads locals installed through Binding#local_variable_set' do
++    TOPLEVEL_BINDING.local_variable_set(:opal_bridge_b, 2)
++    eval("opal_bridge_b", TOPLEVEL_BINDING).should == 2
++  end
++
++  it 'answers the value of the last expression' do
++    eval("opal_bridge_v = 1\nopal_bridge_v += 41", TOPLEVEL_BINDING).should == 42
++  end
++
++  it 'evaluates multi-line input with defs and returns its value' do
++    eval("def opal_bridge_greet\n  'hello'\nend\nopal_bridge_greet", TOPLEVEL_BINDING).should == 'hello'
++  end
++
++  it 'keeps definitions' do
++    eval("class OpalBridgeKlass; end", TOPLEVEL_BINDING)
++    Object.const_defined?(:OpalBridgeKlass).should == true
++    eval("OpalBridgeKlass.new.class.name", TOPLEVEL_BINDING).should == 'OpalBridgeKlass'
++  end
++
++  it 'keeps instance variables on the receiver' do
++    eval("@opal_bridge_iv = 7", TOPLEVEL_BINDING)
++    eval("@opal_bridge_iv", TOPLEVEL_BINDING).should == 7
++  end
++
++  it 'works through a dup of the binding' do
++    b = TOPLEVEL_BINDING.dup
++    b.eval("opal_bridge_d = 1")
++    eval("opal_bridge_d + 1", TOPLEVEL_BINDING).should == 2
++  end
++
++  it 'propagates exceptions raised in the evaluated code' do
++    -> { eval("raise OpalBridgeError, 'boom'", TOPLEVEL_BINDING, "(irb)", 3) }
++      .should raise_error(OpalBridgeError, 'boom')
++  end
++
++  it 'evaluates with self as the binding receiver' do
++    TOPLEVEL_BINDING.eval("self").should == TOPLEVEL_BINDING.receiver
++  end
++end
++
++describe 'Binding local variable methods on TOPLEVEL_BINDING' do
++  it 'lists the locals of the irb scope' do
++    eval("opal_bridge_l = 1", TOPLEVEL_BINDING)
++    TOPLEVEL_BINDING.local_variables.should include('opal_bridge_l')
++  end
++
++  it 'reports defined? after an eval assignment and after local_variable_set' do
++    eval("opal_bridge_e = 1", TOPLEVEL_BINDING)
++    TOPLEVEL_BINDING.local_variable_defined?('opal_bridge_e').should == true
++    TOPLEVEL_BINDING.local_variable_set(:'opal_bridge_f', 2)
++    TOPLEVEL_BINDING.local_variable_defined?('opal_bridge_f').should == true
++    TOPLEVEL_BINDING.local_variable_defined?('opal_bridge_missing').should == false
++  end
++
++  it 'gets the value of an irb local' do
++    TOPLEVEL_BINDING.local_variable_set('opal_bridge_g', 3)
++    TOPLEVEL_BINDING.local_variable_get('opal_bridge_g').should == 3
++    eval("opal_bridge_g = 4", TOPLEVEL_BINDING)
++    TOPLEVEL_BINDING.local_variable_get('opal_bridge_g').should == 4
++  end
++
++  it 'raises NameError for an undefined local' do
++    -> { TOPLEVEL_BINDING.local_variable_get('opal_bridge_missing') }
++      .should raise_error(NameError)
++  end
++
++  it 'round-trips the _ last-value convention' do
++    TOPLEVEL_BINDING.local_variable_set(:_, 42)
++    eval("_", TOPLEVEL_BINDING).should == 42
++  end
++end
+diff --git a/stdlib/opal-parser.rb b/stdlib/opal-parser.rb
+index ef5992de3526657bfd58ecc32a798ac70f2c62d6..4290843f291ab0594781e9ec53094e42a66f6674 100644
+--- a/stdlib/opal-parser.rb
++++ b/stdlib/opal-parser.rb
+@@ -163,6 +163,29 @@ end
+ module Kernel
+   def eval(str, binding = nil, file = nil, line = nil)
+     str = `Opal.coerce_to_or_raise(#{str}, Opal.String, "to_str")`
++    if binding && binding.irb_vars
++      # The irb bridge (TOPLEVEL_BINDING and dups): compile with the
++      # compiler's irb: option so top-level locals live in Opal.irb_vars
++      # and persist across evals, and run the resulting
++      # `(function (Opal, self) { ... })(Opal, self);` (irb mode pins self
++      # to Opal.top, which for TOPLEVEL_BINDING *is* the receiver; a custom
++      # IRB __MAIN__ keeps its object but not its scope). The line argument
++      # is honored by padding newlines: the compiler takes no line offset,
++      # and the source shift moves the line table the same way (backtraces
++      # included).
++      source = line && line > 1 ? ("\n" * (line - 1)) + str : str
++      compiling_options = __OPAL_COMPILER_CONFIG__.merge(file: file || '(eval)', irb: true)
++      compiler = Opal::Compiler.new(source, compiling_options)
++      code = compiler.compile
++      code += compiler.source_map.to_data_uri_comment unless compiling_options[:no_source_map]
++      recv = binding.receiver
++      fname = file || '(eval)'
++      # sourceURL names the Function frames `(irb):N` in backtraces like
++      # CRuby eval does; the sourceMappingURL comment above is for tooling.
++      %x{
++        return new Function("self", "return " + String(code) + "\n//# sourceURL=" + fname)(recv)
++      }
++    end
+     default_eval_options = { file: file || '(eval)', eval: true }
+     compiling_options = __OPAL_COMPILER_CONFIG__.merge(default_eval_options)
+     # the code can use and assign the binding's local variables

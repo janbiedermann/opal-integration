@@ -1,0 +1,267 @@
+From 51ba9d3bce37c5f604162c1f340ed398cff12063 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 18 Nov 2026 21:59:11 +0000
+Subject: [PATCH] runtime: carry definition stamps and CRuby's class-definition
+ guards
+
+Opal.const_locations records ['file', line] stamps keyed by qualified
+name, and Opal.klass/Opal.module/const_set thread them through. The
+class/module keywords now raise CRuby's exact messages: a non-module
+cref base answers '<inspect> is not a class/module' (the old silent
+object->class re-scope is gone), a singleton class superclass answers
+"can't make subclass of singleton class", and a non-Class superclass is
+named by class (spec/opal's bridged_classes message follows CRuby's
+wording). The singleton guard keeps CRuby's frozen-primitive rule:
+class << on a non-frozen String stays allowed.
+
+diff --git a/opal/corelib/class.rb b/opal/corelib/class.rb
+index 8b8a4779db0b04974a622c5bb418a27f16b616c0..c13974ea7fea98d2cff71ab420a44ec58d595fd3 100644
+--- a/opal/corelib/class.rb
++++ b/opal/corelib/class.rb
+@@ -7,7 +7,7 @@ class ::Class
+   def self.new(superclass = Object, &block)
+     %x{
+       if (!superclass.$$is_class) {
+-        throw Opal.TypeError.$new("superclass must be a Class");
++        throw Opal.TypeError.$new("superclass must be an instance of Class (given an instance of " + (superclass.$$class && superclass.$$class.$$name || typeof superclass) + ")");
+       }
+ 
+       var klass = Opal.allocate_class(nil, superclass);
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index 92e38fc4bd89c327d0342fc3b8e69e31131d10bd..e44165df96540843097098dc8468b80a0f1cb812 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -210,9 +210,31 @@
+   // Initialize the top level constant cache generation counter
+   Opal.const_cache_version = 1;
+ 
++  // CRuby's class/module keywords reusing a constant of the wrong kind
++  // ("class X" over a Module, "module X" over a Class) append the definition
++  // site of the previous constant to the TypeError ("path/X.rb:40: previous
++  // definition of X was here"). This registry carries ['file', line] stamps
++  // for class and module definitions, keyed by the qualified name.
++  Opal.const_locations = Object.create(null);
++
++  // The registry key for a constant at (cref, name): the qualified path.
++  // Answers null for an anonymous base, where no stable key exists.
++  function $const_loc_key(cref, name) {
++    if (cref === _Object) return name;
++    if (!cref.$$is_module && !cref.$$is_class) return null;
++    var base = cref.$$full_name != null && cref.$$full_name !== Opal.nil
++      ? cref.$$full_name : (cref.$$name || '');
++    if (base === '') return name;
++    if (!base) return null;
++    return base + '::' + name;
++  }
++  Opal.const_loc_key = $const_loc_key;
++
+   // Register the constant on a cref and opportunistically set the name of
+-  // unnamed classes/modules.
+-  function $const_set(cref, name, value) {
++  // unnamed classes/modules. `file` and `line` are the definition stamp the
++  // class/module keyword nodes and constant assignments pass (a per-file
++  // temp plus a literal line at the call sites).
++  function $const_set(cref, name, value, file, line) {
+     var new_const = true;
+ 
+     if (cref == null || cref === '::') cref = _Object;
+@@ -223,6 +245,14 @@
+       Opal.raise(Opal.TypeError, cref.toString() + " is not a class/module");
+     }
+ 
++    // Remember where a class, module or constant was defined (CRuby's
++    // "previous definition of X was here" line); a definition with no
++    // stamp passed (the runtime paths) keeps the previous entry.
++    if (file != null) {
++      var loc_key = $const_loc_key(cref, name);
++      if (loc_key != null) Opal.const_locations[loc_key] = [file, line];
++    }
++
+     if (value.$$is_a_module) {
+       // Name unnamed modules. Rename a not-yet-permanent module when the
+       // constant path it is assigned to is permanent (A::Y = m2::M names
+diff --git a/opal/runtime/class.rb b/opal/runtime/class.rb
+index 2f330ebde360b6c7f6baa8c31d80ef732cfcef28..1218148fe84aff61dc6bbc70b1948c3681f9caee 100644
+--- a/opal/runtime/class.rb
++++ b/opal/runtime/class.rb
+@@ -1,9 +1,20 @@
+ # backtick_javascript: true
+ # use_strict: true
+ # opal_runtime_mode: true
+-# helpers: raise, prop, Object, BasicObject, Class, Module, set_proto, allocate_class, const_get_name, const_set, has_own, ancestors, jsid, invoke_tracers_for_class, type_error
++# helpers: raise, prop, Object, BasicObject, Class, Module, set_proto, allocate_class, const_get_name, const_set, has_own, ancestors, jsid, invoke_tracers_for_class, type_error, const_loc_key
+ 
+ module ::Opal
++  %x{
++    // CRuby names a non-Class superclass by its Ruby class for the
++    // "superclass must be an instance of Class (given an instance of X)"
++    // TypeError.
++    function $superclass_label(superclass) {
++      return (superclass.$$class && superclass.$$class.$$name) ||
++        (superclass.constructor && superclass.constructor.name) ||
++        typeof(superclass);
++    }
++  }
++
+   def self.find_existing_class(scope, name)
+     %x{
+       // Try to find the class in the current scope
+@@ -13,7 +24,11 @@ module ::Opal
+       if (klass) {
+         // Make sure the existing constant is a class, or raise error
+         if (!klass.$$is_class) {
+-          $raise(Opal.TypeError, name + " is not a class");
++          // CRuby appends the previous definition's site when it is known
++          var msg = name + " is not a class";
++          var loc = Opal.const_locations[$const_loc_key(scope, name)];
++          if (loc) msg += "\n" + loc[0] + ":" + loc[1] + ": previous definition of " + name + " was here";
++          $raise(Opal.TypeError, msg);
+         }
+ 
+         return klass;
+@@ -29,7 +44,7 @@ module ::Opal
+     }
+   end
+ 
+-  def self.klass(scope, superclass, name)
++  def self.klass(scope, superclass, name, loc)
+     %x{
+       var bridged;
+ 
+@@ -37,8 +52,15 @@ module ::Opal
+         // Global scope
+         scope = $Object;
+       } else if (!scope.$$is_class && !scope.$$is_module) {
+-        // Scope is an object, use its class
+-        scope = scope.$$class;
++        // CRuby refuses a constant path whose base is not a class/module
++        // (a plain object is not a cref; the old code silently re-scoped to
++        // its class, which CRuby never does)
++        $raise(Opal.TypeError, Opal.$inspect(scope) + " is not a class/module");
++      }
++
++      // CRuby refuses a metaclass as a superclass
++      if (superclass != null && superclass.$$is_class && superclass.$$is_singleton) {
++        $raise(Opal.TypeError, "can't make subclass of singleton class");
+       }
+ 
+       // If the superclass is not an Opal-generated class then we're bridging a native JS class
+@@ -49,10 +71,7 @@ module ::Opal
+           bridged = superclass;
+           superclass = $Object;
+         } else {
+-          $raise(Opal.TypeError, "superclass must be a Class (" + (
+-            (superclass.constructor && (superclass.constructor.name || superclass.constructor.$$name)) ||
+-            typeof(superclass)
+-          ) + " given)");
++          $raise(Opal.TypeError, "superclass must be an instance of Class (given an instance of " + $superclass_label(superclass) + ")");
+         }
+       }
+ 
+@@ -74,7 +93,7 @@ module ::Opal
+ 
+         // Create the class object (instance of Class)
+         klass = $allocate_class(name, superclass);
+-        $const_set(scope, name, klass);
++        $const_set(scope, name, klass, loc == null ? null : loc[0], loc == null ? null : loc[1]);
+ 
+         // Call .inherited() hook with new class on the superclass
+         if (superclass.$inherited) {
+@@ -219,9 +238,9 @@ module ::Opal
+   # updated `$nesting` array. The return value of the callback becomes the
+   # value of the class expression; when no callback is given the expression
+   # evaluates to `nil` (to match Ruby semantics for `class X; end`).
+-  def self.klass_def(scope, superclass, name, body, parent_nesting)
++  def self.klass_def(scope, superclass, name, body, parent_nesting, file, line)
+     %x{
+-      var klass = Opal.klass(scope, superclass, name);
++      var klass = Opal.klass(scope, superclass, name, file == null ? null : [file, line]);
+ 
+       if (body != null) {
+         var ret;
+diff --git a/opal/runtime/module.rb b/opal/runtime/module.rb
+index 17c23f18d2be169ce06e20c4b051976b46729ee2..3683f4b7848b47eeec012c782e69bc3496bb7b3f 100644
+--- a/opal/runtime/module.rb
++++ b/opal/runtime/module.rb
+@@ -1,7 +1,7 @@
+ # backtick_javascript: true
+ # use_strict: true
+ # opal_runtime_mode: true
+-# helpers: prop, raise, Object, allocate_module, const_get_name, const_lookup_ancestors, ancestors, const_set, set_proto, has_own
++# helpers: prop, raise, Object, allocate_module, const_get_name, const_lookup_ancestors, ancestors, const_set, set_proto, has_own, const_loc_key
+ 
+ module ::Opal
+   %x{
+@@ -41,9 +41,12 @@ module ::Opal
+   # updated `$nesting` array. The return value of the callback becomes the
+   # value of the module expression; when no callback is given the expression
+   # evaluates to `nil`.
+-  def self.module_def(scope, name, body, parent_nesting)
++  # The +file+ and +line+ arguments (one file-level temp and a literal line
++  # at each call site) build the ['file', line] stamp the constant registry
++  # keeps for CRuby's "previous definition of X was here" TypeError line.
++  def self.module_def(scope, name, body, parent_nesting, file, line)
+     %x{
+-      var module = Opal.module(scope, name);
++      var module = Opal.module(scope, name, file == null ? null : [file, line]);
+ 
+       if (body != null) {
+         var ret;
+@@ -79,7 +82,11 @@ module ::Opal
+ 
+       if (module) {
+         if (!module.$$is_module && module !== $Object) {
+-          $raise(Opal.TypeError, name + " is not a module");
++          // CRuby appends the previous definition's site when it is known
++          var msg = name + " is not a module";
++          var prev = Opal.const_locations[$const_loc_key(scope, name)];
++          if (prev) msg += "\n" + prev[0] + ":" + prev[1] + ": previous definition of " + name + " was here";
++          $raise(Opal.TypeError, msg);
+         }
+       }
+ 
+@@ -87,7 +94,9 @@ module ::Opal
+     }
+   end
+ 
+-  def self.module(scope, name)
++  # The +loc+ argument is the ['file', line] definition stamp kept for
++  # CRuby's "previous definition of X was here" TypeError line.
++  def self.module(scope, name, loc)
+     %x{
+       var module;
+ 
+@@ -95,8 +104,8 @@ module ::Opal
+         // Global scope
+         scope = $Object;
+       } else if (!scope.$$is_class && !scope.$$is_module) {
+-        // Scope is an object, use its class
+-        scope = scope.$$class;
++        // CRuby refuses a constant path whose base is not a class/module
++        $raise(Opal.TypeError, Opal.$inspect(scope) + " is not a class/module");
+       }
+ 
+       module = Opal.find_existing_module(scope, name);
+@@ -104,7 +113,7 @@ module ::Opal
+       if (module == null) {
+         // Module doesnt exist, create a new one...
+         module = $allocate_module(name);
+-        $const_set(scope, name, module);
++        $const_set(scope, name, module, loc == null ? null : loc[0], loc == null ? null : loc[1]);
+       }
+ 
+       if (Opal.trace_class) { Opal.invoke_tracers_for('class', module); }
+diff --git a/spec/opal/core/runtime/bridged_classes_spec.rb b/spec/opal/core/runtime/bridged_classes_spec.rb
+index 50489f3ccebf217f0871e36b58020a626abeea65..e347d0a50150b1e6d98a6ca3c4cf2e54c72db729 100644
+--- a/spec/opal/core/runtime/bridged_classes_spec.rb
++++ b/spec/opal/core/runtime/bridged_classes_spec.rb
+@@ -163,7 +163,8 @@ end
+ 
+ describe 'Invalid bridged classes' do
+   it 'raises a TypeError when trying to extend with non-Class' do
+-    error_msg = /superclass must be a Class/
++    # CRuby's wording: the receiver class of the non-Class superclass
++    error_msg = /superclass must be an instance of Class \(given an instance of .*\)/
+     -> { class TestClass < `""`;                  end }.should raise_error(TypeError, error_msg)
+     -> { class TestClass < `3`;                   end }.should raise_error(TypeError, error_msg)
+     -> { class TestClass < `true`;                end }.should raise_error(TypeError, error_msg)

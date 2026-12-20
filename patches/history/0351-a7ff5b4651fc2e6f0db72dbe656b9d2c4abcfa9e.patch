@@ -1,0 +1,124 @@
+From a7ff5b4651fc2e6f0db72dbe656b9d2c4abcfa9e Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 26 Oct 2026 08:37:14 +0000
+Subject: [PATCH] opal/io/console: winsize and raw over node's tty primitives,
+ plus io/console/size
+
+The node driver now marks platform.ioctl true (the marker opal/io/
+console.rb gates its termios branch on) and answers three primitives:
+tty_isatty, tty_winsize (from node's TTY rows/columns) and tty_raw
+(setRawMode on the stdin tty). IO#winsize and IO#raw/raw! consult them
+instead of the placeholder yield/[25,80] behavior, raising
+NotImplementedError where there is no tty.
+
+io/console/size is the new stdlib file: IO.console_size over IO#console
+and IO#winsize, [24, 80] fallback - irb/debug/ui.rb requires it (it is
+build-linked through irb/debug.rb's literal require).
+
+diff --git a/opal/io/console.rb b/opal/io/console.rb
+index 98dd98c46c579bcc6da4eb937b0f383396a3ac11..69dc85f3c14a5319fb1bde98f6d9a1300f0909c0 100644
+--- a/opal/io/console.rb
++++ b/opal/io/console.rb
+@@ -211,11 +211,22 @@ class ::IO
+   if `$platform.ioctl`
+     def raw(min: nil, time: nil, intr: nil)
+       # Yields self within raw mode, and returns the result of the block.
+-      yield self
++      # Opal: platforms that answer platform.tty_raw (node) toggle the real
++      # tty raw mode around the block; the rest of this ioctl branch keeps
++      # the yield-only behavior (termios is not otherwise emulated).
++      fd = fileno
++      changed = `$platform.tty_raw ? $platform.tty_raw(#{fd}, true) : false`
++      begin
++        return yield self
++      ensure
++        `$platform.tty_raw(#{fd}, false)` if `changed === true`
++      end
+     end
+ 
+     def raw!(min: nil, time: nil, intr: nil)
+       # Enables raw mode, and returns io.
++      # Opal: see the raw patch - node toggles the tty via platform.tty_raw.
++      `if ($platform.tty_raw) { $platform.tty_raw(self.$fileno(), true); }`
+       self
+     end
+   else
+@@ -243,8 +254,11 @@ class ::IO
+   if `$platform.ioctl`
+     def winsize
+       # Returns console size.
+-      # something like: ioctl 0x00005413, buf
+-      [25, 80]
++      # Opal: the ioctl placeholder predates the platform tty primitives;
++      # the node driver answers platform.tty_winsize from its TTY getters.
++      size = `$platform.tty_winsize ? $platform.tty_winsize(self.$fileno()) : null`
++      return size unless size == nil
++      raise NotImplementedError, "IO#winsize: not a terminal, or the platform has no tty_winsize"
+     end
+ 
+     def winsize=(arr)
+diff --git a/opal/io/console/size.rb b/opal/io/console/size.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..0be98e6f5da1ef11aacfb50de103279afa208aee
+--- /dev/null
++++ b/opal/io/console/size.rb
+@@ -0,0 +1,25 @@
++# Opal port of CRuby's io/console/size: IO.console_size on top of
++# IO#winsize (opal/io/console.rb, answered on node by the platform's
++# tty_winsize primitive).
++require 'io/console'
++
++class IO
++  def self.console_size
++    console = self.console
++    unless console
++      begin
++        console = $stdin
++      rescue ArgumentError
++      end
++    end
++    if console
++      begin
++        ws = console.winsize
++      rescue SystemCallError, NotImplementedError
++        # Opal: a platform without the tty primitives answers
++        # NotImplementedError where CRuby raises ENOTTY.
++      end
++    end
++    ws || [24, 80]
++  end
++end
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index 6c527f8136fd377e67e6a78be112effe46c6d65c..d9ed048a91115c50cfb10e4f7da409f24024a5c2 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -585,6 +585,29 @@ if (Opal.platform.name == "node") {
+       }
+     };
+     platform.io_tty_goto = (fd, col, lin) => {};
++    // io/console tty primitives. opal/io/console.rb gates its termios methods
++    // on platform.ioctl; node's driver answers their real work through these:
++    // winsize comes from node's TTY getters (rows/columns), raw mode toggles
++    // the tty stream so fs.readSync(0) hands over one key at a time, and the
++    // reads themselves stay on platform.io_read.
++    platform.ioctl = true;
++    platform.tty_isatty = (fd) => {
++      const channel = fd === 0 ? process.stdin : fd === 1 ? process.stdout : fd === 2 ? process.stderr : null;
++      return !!(channel && channel.isTTY);
++    };
++    platform.tty_winsize = (fd) => {
++      const channel = fd === 0 ? process.stdin : fd === 1 ? process.stdout : fd === 2 ? process.stderr : null;
++      if (!channel || !channel.isTTY) return null;
++      const rows = channel.rows, cols = channel.columns;
++      if (!rows || !cols) return null;
++      return [rows, cols];
++    };
++    platform.tty_raw = (fd, on) => {
++      // setRawMode exists only on the stdin tty; raw output is not a thing.
++      if (fd !== 0 || !process.stdin.isTTY || !process.stdin.setRawMode) return false;
++      process.stdin.setRawMode(!!on);
++      return true;
++    };
+     platform.io_write = (fd, io_buffer, buffer_offset, pos, count) => {
+       let data = io_buffer.data_view;
+       // Also in theory its possible to use fs.writeSync for std*, but in reality that works only half the time and

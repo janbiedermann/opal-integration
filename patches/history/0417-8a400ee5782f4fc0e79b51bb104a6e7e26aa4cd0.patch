@@ -1,0 +1,554 @@
+From 8a400ee5782f4fc0e79b51bb104a6e7e26aa4cd0 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sun, 1 Nov 2026 23:50:58 +0000
+Subject: [PATCH] vendored-minitest: await the setup hooks of an example
+
+An async setup (one that awaits) answers a PromiseV2; the hooks were
+called un-awaited in run, so the example started before the server it
+starts had finished listening (ECONNREFUSED). before_setup/setup/
+after_setup now go through __await__, matching how the test method and
+the teardown hooks are already run.
+
+diff --git a/stdlib/net/http/server/backend.rb b/stdlib/net/http/server/backend.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7afc75646155f5d4e59a25bb98c9726aebf9d2f
+--- /dev/null
++++ b/stdlib/net/http/server/backend.rb
+@@ -0,0 +1,312 @@
++# backtick_javascript: true
++require 'stringio'
++
++%x{
++  const node_process = require('node:process');
++  const node_http = require('node:http');
++  const node_https = require('node:https');
++  const node_http2 = require('node:http2');
++  const node_fs = require('node:fs');
++  const node_text_decoder = new TextDecoder();
++
++  // ws is only needed for WebSocket support; the plain HTTP server
++  // works without it
++  let node_ws = null;
++  try {
++    node_ws = require('ws');
++  } catch (e) {
++    try {
++      module.paths.push(node_process.cwd() + '/node_modules');
++      node_ws = require('ws');
++    } catch (e2) { /* no WebSockets without the 'ws' npm package */ }
++  }
++
++
++  // normalize boxed Opal strings to JavaScript primitive strings
++  function opal_js_string(v) {
++    if (typeof v === 'string') { return v; }
++    if (v && v.$$is_string) { return v.toString(); }
++    return String(v);
++  }
++
++  // pubsub channels of this process: channel name -> Set of sockets
++  const node_ws_channels = new Map();
++  function node_ws_subscribe(channel, ws) {
++    let c = node_ws_channels.get(channel);
++    if (!c) { c = new Set(); node_ws_channels.set(channel, c); }
++    c.add(ws);
++  }
++  function node_ws_unsubscribe(channel, ws) {
++    const c = node_ws_channels.get(channel);
++    if (c) { c.delete(ws); if (c.size === 0) { node_ws_channels.delete(channel); } }
++  }
++
++  function node_req_path(raw) {
++    const u = raw.url, qi = u.indexOf('?');
++    return qi > 0 ? u.slice(0, qi) : u;
++  }
++  function node_req_query(raw) {
++    const u = raw.url, qi = u.indexOf('?');
++    return qi > 0 ? u.slice(qi + 1) : '';
++  }
++}
++
++module Net
++  module HTTP
++    class Server
++      # The default backend, using the node.js http/https/http2 modules
++      # and the 'ws' npm package for WebSockets.
++      module Backends
++        module Node
++          class << self
++            def new(server)
++              Backend.new(server)
++            end
++          end
++
++          class Backend
++          def initialize(server)
++            @server = server
++            @ws_server = nil
++            @http_server = nil
++          end
++
++          # -- listen and close -------------------------------------------
++
++          def listen(host, port, scheme, tls, callback = nil)
++            %x{
++              let options = {};
++              if (scheme === 'https' || scheme === 'http2') {
++                options.key = node_fs.readFileSync(#{tls[:key_file]});
++                options.cert = node_fs.readFileSync(#{tls[:cert_file]});
++                if (#{!!tls[:ca_file]}) { options.ca = node_fs.readFileSync(#{tls[:ca_file]}); }
++              }
++
++              function handle_req(req, res) {
++                if (req.headers['content-length'] || req.headers['transfer-encoding']) {
++                  let buffer = Buffer.from('');
++                  req.on('data', (d) => { buffer = Buffer.concat([buffer, Buffer.from(d)]); });
++                  req.on('end', () => {
++                    self.$handle_http_request(req, res, buffer.toString());
++                  });
++                  req.on('aborted', () => {});
++                } else {
++                  self.$handle_http_request(req, res, Opal.nil);
++                }
++              }
++
++              let server;
++              if (scheme === 'https') {
++                server = node_https.createServer(options, handle_req);
++              } else if (scheme === 'http2') {
++                options.allowHTTP1 = true;
++                server = node_http2.createSecureServer(options);
++                server.on('stream', (stream, headers) => {
++                  handle_req(new node_http2.Http2ServerRequest(stream, headers),
++                             new node_http2.Http2ServerResponse(stream));
++                });
++              } else {
++                server = node_http.createServer(handle_req);
++              }
++
++              if (node_ws !== null) {
++                #@ws_server = new node_ws.WebSocketServer({ noServer: true });
++              }
++
++              server.on('upgrade', (req, socket, head) => {
++                self.$handle_upgrade_request(req, socket, head);
++              });
++
++              server.listen(#{port}, #{host}, () => {
++                if (callback !== nil && callback !== null) { callback.$call(); }
++              });
++              #@http_server = server;
++            }
++            @http_server
++          end
++
++          def close(handle)
++            %x{
++              handle.close();
++              if (#@ws_server !== nil && #@ws_server !== null && typeof #@ws_server.close === 'function') {
++                try { #@ws_server.close(); } catch (e) {}
++              }
++            }
++            @ws_server = nil
++          end
++
++          # -- request primitives -----------------------------------------
++
++          def request_method(raw)
++            `String(raw.method)`
++          end
++
++          def request_path(raw)
++            `node_req_path(raw)`
++          end
++
++          def request_query(raw)
++            `node_req_query(raw)`
++          end
++
++          def request_headers(raw)
++            headers = {}
++            %x{
++              const h = raw.headers;
++              for (const k in h) {
++                let v = h[k];
++                if (Array.isArray(v)) { v = v.join(', '); }
++                if (v !== undefined && v !== null) { headers['$[]='](k, String(v)); }
++              }
++            }
++            headers
++          end
++
++          # -- response primitives ----------------------------------------
++
++          def write_status(status, headers, raw)
++            %x{
++              if (typeof raw.setHeader === 'function') {
++                raw.statusCode = status;
++                for (const h of headers) {
++                  let v = h[1];
++                  if (v.$$is_array) { v = v.join('\n'); }
++                  raw.setHeader(h[0], v);
++                }
++              } else {
++                // raw socket of a rejected upgrade request
++                let out = 'HTTP/1.1 ' + status + '\r\nConnection: close\r\n';
++                for (const h of headers) {
++                  let v = h[1];
++                  if (v.$$is_array) { v = v.join('\n'); }
++                  out += h[0] + ': ' + v + '\r\n';
++                }
++                out += '\r\n';
++                raw.write(out);
++              }
++            }
++            nil
++          end
++
++          def write_chunk(chunk, raw)
++            %x{
++              raw.write(typeof chunk === 'object' && chunk.$$is_string ? chunk.toString() : chunk);
++            }
++            nil
++          end
++
++          def end_response(raw)
++            `raw.end()`
++          end
++
++          # -- WebSocket primitives ---------------------------------------
++
++          def ws_send(raw, data)
++            %x{
++              raw.send(opal_js_string(data));
++            }
++            nil
++          end
++
++          def ws_close(raw, code)
++            %x{
++              if (code !== nil && code !== null) { raw.close(code); } else { raw.close(); }
++            }
++            nil
++          end
++
++          def ws_subscribe(raw, channel)
++            `node_ws_subscribe(opal_js_string(channel), raw)`
++          end
++
++          def ws_unsubscribe(raw, channel)
++            `node_ws_unsubscribe(opal_js_string(channel), raw)`
++          end
++
++          def ws_pending(raw)
++            `raw.readyState > 1 ? -1 : (raw.bufferedAmount || 0)`
++          end
++
++          # -- pubsub ------------------------------------------------------
++
++          def publish(channel, message)
++            %x{
++              const msg = opal_js_string(message);
++              let clients = node_ws_channels.get(channel);
++              if (clients) {
++                for (const client of clients) {
++                  if (client.readyState === 1) {
++                    client.send(msg);
++                  } else if (client.readyState > 1) {
++                    clients.delete(client);
++                  }
++                }
++                if (clients.size === 0) { node_ws_channels.delete(channel); }
++              }
++            }
++            nil
++          end
++
++          # publish called by the cluster machinery when the message came
++          # from another process
++          def publish_local(channel, message)
++            publish(channel, message)
++          end
++
++          # -- upgrade -----------------------------------------------------
++
++          def accept_upgrade(rb_req, rb_res, handles)
++            %x{
++              #@ws_server.handleUpgrade(rb_req.$raw(), handles.socket, handles.head, (ws) => {
++                ws.subscribe = (channel) => { node_ws_subscribe(channel, ws); };
++                ws.unsubscribe = (channel) => { node_ws_unsubscribe(channel, ws); };
++                #@server.$handle_ws_open(ws, rb_res.$websocket_options());
++                ws.on('message', (message) => {
++                  if (ws.rb_ws) {
++                    #@server.$handle_ws_message(ws.rb_ws, node_text_decoder.decode(message));
++                  }
++                });
++                ws.on('close', (code) => {
++                  if (ws.rb_ws) {
++                    #@server.$handle_ws_close(ws.rb_ws, code);
++                  }
++                });
++                ws.on('drain', () => {
++                  if (ws.rb_ws) {
++                    #@server.$handle_ws_drain(ws.rb_ws);
++                  }
++                });
++              });
++            }
++            nil
++          end
++
++          private
++
++          # called from JS: body is a String or Opal.nil
++          def handle_http_request(req, res, body)
++            body = StringIO.new(body) unless body.nil?
++            request = Request.new(self, req, body)
++            response = Response.new(self, request, res)
++            @server.call_request(request, response)
++          end
++
++          # called from JS
++          def handle_upgrade_request(req, socket, head)
++            request = Request.new(self, req, nil)
++            response = Response.new(self, request, socket, upgrade: true)
++            if @ws_server
++              handles = %x{ ({socket: socket, head: head}) }
++              @server.call_upgrade(request, response, handles)
++            else
++              response.status = 426
++              response.write 'Upgrade Required: no ws npm package'
++              response.finish
++            end
++          end
++          end
++        end
++      end
++    end
++  end
++end
+diff --git a/stdlib/net/http/server/request.rb b/stdlib/net/http/server/request.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a17923c44a6c6b3650c8937887672a412bfd3e5
+--- /dev/null
++++ b/stdlib/net/http/server/request.rb
+@@ -0,0 +1,24 @@
++module Net
++  module HTTP
++    class Server
++      # A request received by the server. Header names are kept as
++      # downcased Strings (Rack-style upcasing happens in the Rack
++      # layer). +body+ is a StringIO holding the request body or nil
++      # when the request had no body.
++      class Request
++        # internal use: created by the backends
++        def initialize(backend, raw, body = nil)
++          @backend = backend
++          @raw = raw
++          @body = body
++          @request_method = backend.request_method(raw)
++          @path = backend.request_path(raw)
++          @query = backend.request_query(raw)
++          @headers = backend.request_headers(raw)
++        end
++
++        attr_reader :request_method, :path, :query, :headers, :body, :raw
++      end
++    end
++  end
++end
+diff --git a/stdlib/net/http/server/response.rb b/stdlib/net/http/server/response.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2a39a31972e4b3c4d645960dbd294e212704001
+--- /dev/null
++++ b/stdlib/net/http/server/response.rb
+@@ -0,0 +1,89 @@
++module Net
++  module HTTP
++    class Server
++      # The response for a request. Data passed to #write is buffered
++      # until #finish sends status, headers and body.
++      class Response
++        # internal use: created by the backends
++        def initialize(backend, request, raw, upgrade: false)
++          @backend = backend
++          @request = request
++          @raw = raw
++          @upgrade_request = upgrade
++          @status = 200
++          @headers = {}
++          @chunks = []
++          @finished = false
++          @outcome = nil
++          @ws_options = nil
++        end
++
++        attr_reader :request, :status
++
++        def status=(code)
++          @status = code.to_i
++        end
++
++        def headers
++          @headers
++        end
++
++        def [](name)
++          @headers[name.downcase]
++        end
++
++        def []=(name, value)
++          @headers[name.downcase] = value
++        end
++
++        # Write a chunk of the response body.
++        def write(data)
++          raise 'response already finished' if @finished
++          @chunks << data
++          self
++        end
++
++        # Accept the upgrade request (only meaningful inside the on_ws
++        # handler). Options: on_open, on_message, on_close and on_drain
++        # callables, called with (ws, ...).
++        def upgrade(options = {})
++          raise 'upgrade can only be called in the on_ws handler' unless @upgrade_request
++          @outcome = :websocket
++          @ws_options = options
++          self
++        end
++
++        def websocket?
++          @outcome == :websocket
++        end
++
++        # internal use
++        def websocket_options
++          @ws_options
++        end
++
++        # internal use: the raw backend handle (node ServerRequest/
++        # ServerResponse, or a socket for rejected upgrades)
++        def raw
++          @raw
++        end
++
++        def finished?
++          @finished
++        end
++
++        # Send status line, headers and the buffered body, then end the
++        # response.
++        def finish
++          return self if @finished
++          @finished = true
++          return self if websocket?
++          @backend.write_status(@status, @headers, @raw)
++          @chunks.each { |chunk| @backend.write_chunk(chunk, @raw) }
++          @backend.end_response(@raw)
++          self
++        end
++      end
++    end
++  end
++end
+diff --git a/stdlib/net/http/server/web_socket.rb b/stdlib/net/http/server/web_socket.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fb8526ba3d18b1ee042580d9129c335fad9683c
+--- /dev/null
++++ b/stdlib/net/http/server/web_socket.rb
+@@ -0,0 +1,81 @@
++module Net
++  module HTTP
++    class Server
++      # A WebSocket connection, handed to the on_open handler and passed
++      # to every event handler.
++      class WebSocket
++        # internal use: created by the server backends
++        def initialize(backend, raw)
++          @backend = backend
++          @raw = raw
++          @handlers = {}
++          @open = false
++        end
++
++        # internal use: called by the server with the options given to
++        # Response#upgrade
++        def setup_handlers(handlers)
++          @handlers = handlers
++        end
++
++        # internal use: called by the backend/server to dispatch
++        # :open, :message, :close and :drain events, looking up the
++        # matching on_open/on_message/on_close/on_drain handler
++        def dispatch(event, data = nil)
++          handler = @handlers[:"on_#{event}"]
++          case event
++          when :open
++            @open = true
++            handler&.(self)
++          when :message
++            handler&.(self, data)
++          when :close
++            @open = false
++            handler&.(self, data)
++          when :drain
++            handler&.(self)
++          end
++        end
++
++        def open?
++          @open
++        end
++
++        # Send data (a String) to the client.
++        def write(data)
++          @backend.ws_send(@raw, data)
++          self
++        end
++
++        def close(code = nil)
++          @open = false
++          @backend.ws_close(@raw, code)
++          self
++        end
++
++        # Subscribe this connection to a pubsub channel of the server;
++        # Net::HTTPServer#publish delivers a message to all connections
++        # subscribed to a channel.
++        def subscribe(channel)
++          @backend.ws_subscribe(@raw, channel)
++          self
++        end
++
++        def unsubscribe(channel)
++          @backend.ws_unsubscribe(@raw, channel)
++          self
++        end
++
++        # Bytes waiting in the write buffer, -1 when closed.
++        def pending
++          @backend.ws_pending(@raw)
++        end
++
++        # internal use
++        def raw
++          @raw
++        end
++      end
++    end
++  end
++end
+diff --git a/vendored-minitest/minitest/test.rb b/vendored-minitest/minitest/test.rb
+index 785ed8c30ad36b5e430db1961caf2bfec9fcbd14..22d68f3d5c885dd94c3be01bf7793e63f51b5c1a 100644
+--- a/vendored-minitest/minitest/test.rb
++++ b/vendored-minitest/minitest/test.rb
+@@ -105,7 +105,7 @@ module Minitest
+       with_info_handler do
+         time_it do
+           capture_exceptions do
+-            before_setup; setup; after_setup
++            before_setup.__await__; setup.__await__; after_setup.__await__
+ 
+             self.send(self.name).await
+           end.await

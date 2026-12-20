@@ -1,0 +1,213 @@
+From aa65b4af53b9360d8902e5466d9ce78bfcb030e8 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 16 Oct 2026 07:54:31 +0000
+Subject: [PATCH] corelib/struct: read $$data instead of calling [] per member
+
+each, each_pair, to_h, to_a and initialize all walked the class members and
+reached every value through self[name] - a full [] call, which re-checks the
+argument type and re-reads self.class.members three times, 363 ns on its
+own. The values are already in $$data under those member names, so the loops
+read them directly. Struct#inspect builds its "name=value" pieces in one pass
+rather than through each_pair.map {}.join, and [] and []= ask for the members
+once instead of three times.
+
+Warm ns per call in node: to_a 1956 -> 226, each 1932 -> 320, to_h
+2344 -> 343, each_pair 2284 -> 584, Struct.new 4598 -> 1407, inspect
+12360 -> 5229, and hash/==/eql? follow to_a at 1.8-2.4x. The benchmark file
+is 2.46x faster overall.
+
+Struct is autoloaded, so the codesize bundles are unchanged; the file itself
+shrinks 662 bytes of generated code.
+
+Passed `node tasks/test.mjs`, the same suites on chromium and Firefox, and
+`node tasks/lint.mjs`.
+
+diff --git a/opal/corelib/struct.rb b/opal/corelib/struct.rb
+index 79511d54f8055f5ab3d8fe9454ee602adc272f3b..a64195a1b7f84c6b8fbf4cc206f31dc74dd69f23 100644
+--- a/opal/corelib/struct.rb
++++ b/opal/corelib/struct.rb
+@@ -1,5 +1,5 @@
+ # backtick_javascript: true
+-# helpers: coerce_to_or_raise
++# helpers: coerce_to_or_raise, yield1
+ 
+ require 'corelib/enumerable'
+ 
+@@ -97,17 +97,25 @@ class ::Struct
+         ::Kernel.raise ::ArgumentError, "unknown keywords: #{extra.join(', ')}"
+       end
+ 
+-      self.class.members.each do |name|
+-        self[name] = kwargs[name]
+-      end
++      %x{
++        const members = self['$class']()['$members']();
++
++        for (let i = 0, length = members.length; i < length; i++) {
++          self.$$data[members[i]] = kwargs['$[]'](members[i]);
++        }
++      }
+     else
+       if args.length > self.class.members.length
+         ::Kernel.raise ::ArgumentError, 'struct size differs'
+       end
+ 
+-      self.class.members.each_with_index do |name, index|
+-        self[name] = args[index]
+-      end
++      %x{
++        const members = self['$class']()['$members']();
++
++        for (let i = 0, length = members.length; i < length; i++) {
++          self.$$data[members[i]] = args[i] === undefined ? nil : args[i];
++        }
++      }
+     end
+   end
+ 
+@@ -136,10 +144,14 @@ class ::Struct
+ 
+   def [](name)
+     if ::Integer === name
+-      ::Kernel.raise ::IndexError, "offset #{name} too small for struct(size:#{self.class.members.size})" if name < -self.class.members.size
+-      ::Kernel.raise ::IndexError, "offset #{name} too large for struct(size:#{self.class.members.size})" if name >= self.class.members.size
++      # the members and their count are asked three times over otherwise
++      members = self.class.members
++      size = members.size
+ 
+-      name = self.class.members[name]
++      ::Kernel.raise ::IndexError, "offset #{name} too small for struct(size:#{size})" if name < -size
++      ::Kernel.raise ::IndexError, "offset #{name} too large for struct(size:#{size})" if name >= size
++
++      name = members[name]
+     elsif ::String === name
+       %x{
+         if(!self.$$data.hasOwnProperty(name)) {
+@@ -155,13 +167,17 @@ class ::Struct
+   end
+ 
+   def []=(name, value)
++    members = self.class.members
++
+     if ::Integer === name
+-      ::Kernel.raise ::IndexError, "offset #{name} too small for struct(size:#{self.class.members.size})" if name < -self.class.members.size
+-      ::Kernel.raise ::IndexError, "offset #{name} too large for struct(size:#{self.class.members.size})" if name >= self.class.members.size
++      size = members.size
++
++      ::Kernel.raise ::IndexError, "offset #{name} too small for struct(size:#{size})" if name < -size
++      ::Kernel.raise ::IndexError, "offset #{name} too large for struct(size:#{size})" if name >= size
+ 
+-      name = self.class.members[name]
++      name = members[name]
+     elsif ::String === name
+-      ::Kernel.raise ::NameError.new("no member '#{name}' in struct", name) unless self.class.members.include?(name.to_sym)
++      ::Kernel.raise ::NameError.new("no member '#{name}' in struct", name) unless members.include?(name.to_sym)
+     else
+       ::Kernel.raise ::TypeError, "no implicit conversion of #{name.class} into Integer"
+     end
+@@ -242,18 +258,32 @@ class ::Struct
+     }
+   end
+ 
+-  def each
++  def each(&block)
+     return enum_for(:each) { size } unless block_given?
+ 
+-    self.class.members.each { |name| yield self[name] }
+-    self
++    %x{
++      const members = self['$class']()['$members']();
++
++      for (let i = 0, length = members.length; i < length; i++) {
++        $yield1(block, self.$$data[members[i]]);
++      }
++
++      return self;
++    }
+   end
+ 
+-  def each_pair
++  def each_pair(&block)
+     return enum_for(:each_pair) { size } unless block_given?
+ 
+-    self.class.members.each { |name| yield [name, self[name]] }
+-    self
++    %x{
++      const members = self['$class']()['$members']();
++
++      for (let i = 0, length = members.length; i < length; i++) {
++        $yield1(block, [members[i], self.$$data[members[i]]]);
++      }
++
++      return self;
++    }
+   end
+ 
+   def length
+@@ -261,11 +291,35 @@ class ::Struct
+   end
+ 
+   def to_a
+-    self.class.members.map { |name| self[name] }
++    %x{
++      const members = self['$class']()['$members'](),
++            result = new Array(members.length);
++
++      for (let i = 0, length = members.length; i < length; i++) {
++        result[i] = self.$$data[members[i]];
++      }
++
++      return result;
++    }
+   end
+ 
+   `var inspect_stack = []`
+ 
++  %x{
++    // The "name=value" pieces of Struct#inspect: reading $$data directly
++    // avoids a [] call per member, which is most of that method's time.
++    function inspect_pairs(struct) {
++      const members = struct['$class']()['$members'](),
++            out = [];
++
++      for (let i = 0, length = members.length; i < length; i++) {
++        out.push(members[i] + '=' + Opal.$inspect(struct.$$data[members[i]]));
++      }
++
++      return out;
++    }
++  }
++
+   def inspect
+     result = '#<struct '
+ 
+@@ -279,9 +333,7 @@ class ::Struct
+         result += "#{self.class} "
+       end
+ 
+-      result += each_pair.map do |name, value|
+-        "#{name}=#{Opal.inspect(value)}"
+-      end.join ', '
++      result += `inspect_pairs(self)`.join ', '
+ 
+       result += '>'
+ 
+@@ -294,7 +346,17 @@ class ::Struct
+   def to_h(*args, &block)
+     return map(&block).to_h(*args) if block_given?
+ 
+-    self.class.members.each_with_object({}) { |name, h| h[name] = self[name] }
++    %x{
++      const members = self['$class']()['$members'](),
++            hash = new Map();
++
++      for (let i = 0, length = members.length; i < length; i++) {
++        // member names are plain strings, so this is what $hash_put does for them
++        hash.set(members[i], self.$$data[members[i]]);
++      }
++
++      return hash;
++    }
+   end
+ 
+   def values_at(*args)

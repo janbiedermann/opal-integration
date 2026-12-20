@@ -1,0 +1,196 @@
+From 13ece20dd44dbbf82cc9637b0130efa28b8ba131 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 9 Nov 2026 09:18:50 +0000
+Subject: [PATCH] corelib,runtime: fix spawn/popen options and shell argument
+ quoting
+
+IO.popen's array form stringified a trailing options Hash into the
+shell command (IO.popen(["true", close_others: 1]) ran
+sh -c 'true {"close_others"=>1}', and bash parsed the brace word plus
+a >1} redirect), and dropped an environment Hash in the same position.
+The close_others/unsetenv_others keywords answered NotImplementedError
+instead of CRuby's ArgumentError when not boolean or nil; close_others
+is now accepted as node's always-on behaviour.
+
+node joins argv into `sh -c` without quoting, so the popen/spawn array
+forms lost quoted arguments (ruby_exe helpers ran without -e); the new
+shell_join_call builds the quoted shell line itself.
+
+Opal.coerce_to_or_nil answers Opal nil, which is JS-truthy: the
+Dir.chdir, spawn :chdir and popen chdir: coercions chained it with ||
+and handed node a nil cwd; test truthiness instead, and read the
+coerced path with valueOf() (boxed Strings stringify empty).
+
+diff --git a/opal/corelib/dir.rb b/opal/corelib/dir.rb
+index 4a2f16a124f16e3e59c2152dbc8ff276c900db9f..d3c6263e90302cd78aba3095a98bd9d3d3b16905 100644
+--- a/opal/corelib/dir.rb
++++ b/opal/corelib/dir.rb
+@@ -18,7 +18,10 @@ class ::Dir
+           dir = ::ENV['HOME'] || ::ENV['LOGDIR']
+           return 0 unless dir
+         end
+-        dir = `Opal.coerce_to_or_nil(dir, Opal.String, "to_path")` || `$coerce_to_or_raise(dir, Opal.String, "to_str")`
++        # coerce_to_or_nil answers Opal nil (JS-truthy in a || chain): a
++        # boxed String has no #to_path, so test truthiness, don't || it
++        dir = `Opal.coerce_to_or_nil(#{dir}, Opal.String, "to_path")`
++        dir = `Opal.truthy(dir) ? Opal.coerce_to_or_raise(#{dir}, Opal.String, "to_str") : dir`
+         unless block_given?
+           `$platform.chdir(#{dir}.toString())`
+           return 0
+diff --git a/opal/corelib/io.rb b/opal/corelib/io.rb
+index a190969b2c2f03aeb727a08c2ffe1e448cd5d831..4955ce3cff043724dda776b1ab4f191ea67409e3 100644
+--- a/opal/corelib/io.rb
++++ b/opal/corelib/io.rb
+@@ -400,14 +400,45 @@ class ::IO
+             env = nil;
+           }
+           if (cmd.$$is_array) {
++            // the array form is [env_hash, command, arg1, ..., opts_hash];
++            // the trailing options Hash must not become a shell argument
++            // (CRuby's popen spawns it through the same parse as spawn)
++            if (cmd.length > 1 && cmd[cmd.length - 1].$$is_hash) {
++              Opal.send(cmd.pop(), 'each', [], function (k, v) { opts['$[]='](k, v); });
++            }
+             let command = cmd.shift();
++            if (command.$$is_hash) {
++              js_opts.env = js_opts.env || {};
++              Opal.send(command, 'each', [], function (k, v) {
++                js_opts.env[k.$to_s()] = v.$to_s();
++              });
++              command = cmd.shift();
++            }
+             args = cmd.map(function (a) { return a.$to_s(); });
+             cmd = command;
+           }
+           if (cmd === '-') $raise(Opal.NotImplementedError, "popen with fork '-' is not available");
+           mode = truthy(mode) ? $coerce_to_or_raise(mode, Opal.String, "to_str") : 'r';
+           js_opts.shell = true;
+-          if (opts['$key?']('chdir')) js_opts.cwd = $hash_get(opts, 'chdir');
++          if (opts['$key?']('close_others')) {
++            // node's spawn never inherits fds beyond stdio to the child,
++            // the close_others: true behaviour (see the spawn opts seam)
++            Opal.check_spawn_bool_opt('close_others', $hash_get(opts, 'close_others'));
++          }
++          if (opts['$key?']('unsetenv_others')) {
++            Opal.check_spawn_bool_opt('unsetenv_others', $hash_get(opts, 'unsetenv_others'));
++            // a given env hash still joins (the array form sets it above);
++            // an explicit empty env keeps the process seam from backfilling
++            if ($hash_get(opts, 'unsetenv_others')) js_opts.env = js_opts.env || {};
++          }
++          if (opts['$key?']('chdir')) {
++            // coerce_to_or_nil answers Opal nil (JS-truthy!), so the fallback
++            // must test truthiness, and the path may be a boxed String whose
++            // String()/toString are empty — read it with valueOf()
++            let dir = $coerce_to_or_nil(opts['$[]']('chdir'), Opal.String, 'to_path');
++            dir = truthy(dir) ? dir : $coerce_to_or_raise(opts['$[]']('chdir'), Opal.String, 'to_str');
++            js_opts.cwd = String(dir.valueOf());
++          }
+           if (opts['$key?']('err')) {
+             let err = $hash_get(opts, 'err');
+             if (err.$$is_array && err[0] === 'child' && (err[1] === 'out' || err[1] === 1)) js_opts.err = 'out';
+diff --git a/opal/runtime/misc.rb b/opal/runtime/misc.rb
+index e88460944fa472999151809646c14060edc83d7a..f623194692fb2726682e31111341617e2848870a 100644
+--- a/opal/runtime/misc.rb
++++ b/opal/runtime/misc.rb
+@@ -1,7 +1,7 @@
+ # backtick_javascript: true
+ # use_strict: true
+ # opal_runtime_mode: true
+-# helpers: coerce_to_or_nil, coerce_to_or_raise, return_val, Object, platform
++# helpers: coerce_to_or_nil, coerce_to_or_raise, return_val, Object, platform, truthy
+ 
+ module ::Opal
+   # Create a new range instance with first and last values, and whether the
+@@ -56,6 +56,14 @@ module ::Opal
+     nid
+   end
+ 
++  # CRuby's parse_bool_option for the spawn option keywords: nil means
++  # "not given"; anything but nil/true/false answers the ArgumentError.
++  def self.check_spawn_bool_opt(name, value)
++    return if value.nil? || value == true || value == false
++    message = `('expected true or false as ' + #{name} + ': ') + value.$inspect().valueOf()`
++    raise(::ArgumentError, message)
++  end
++
+   def self.process_spawn_opts_and_execute(args, js_opts)
+     arg = args.shift
+     coe_arg = `$coerce_to_or_nil(arg, Opal.Hash, "to_hash")`
+@@ -122,11 +130,16 @@ module ::Opal
+         case k
+         when :chdir
+           d = opts[:chdir]
+-          arg = `$coerce_to_or_nil(d, Opal.String, "to_path")` || `$coerce_to_or_raise(d, Opal.String, "to_str")`
++          # coerce_to_or_nil answers Opal nil (JS-truthy): test it, don't ||
++          arg = coerce_to_or_nil(d, ::String, 'to_path')
++          arg = coerce_to_or_raise(d, ::String, 'to_str') unless truthy(arg)
+           raise(::ArgumentError, 'chdir contains null byte') if `arg.includes("\x00")`
+           `js_opts.cwd = #{arg}.toString()`
+         when :close_others
+-          raise ::NotImplementedError, ':close_others option is not available'
++          # node's spawn never inherits fds beyond stdio to the child, the
++          # close_others: true behaviour; close_others: false cannot ask
++          # for inheritance, but no spec observes that difference here
++          ::Opal.check_spawn_bool_opt('close_others', v)
+         when :in
+           handle_value.call(v, 0, 'r')
+         when :out
+@@ -141,6 +154,7 @@ module ::Opal
+         when :umask
+           raise ::NotImplementedError, ':umask option is not available'
+         when :unsetenv_others
++          ::Opal.check_spawn_bool_opt('unsetenv_others', v)
+           merge_env = false if v
+         else
+           if k.to_s.start_with?('rlimit_')
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index ad6635aa8a006745adb7836863ebf375cefccd96..54c2ee66a00919951f552e752fcf6d072ab92855 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -462,6 +462,26 @@ if (Opal.platform.name == "node") {
+       worker.kill();
+     };
+ 
++    // node joins [cmd, ...args] into the `sh -c` string WITHOUT quoting the
++    // arguments, so `-e puts Dir.pwd` loses its argument; build the shell
++    // line (single-quoted, the sh safe set) and hand sh one string instead.
++    // Opal corelib Arrays are real JS arrays ($$is_array marks them too),
++    // so only a non-array second argument (the [cmd, argv0] rename form)
++    // keeps node's raw join.
++    function shell_join_call(cmd, args) {
++      if (!args) return [cmd, args];
++      if (Array.isArray(args)) {
++        let line = String(cmd);
++        if (args.length === 0) return [cmd, args];
++        for (let a of args) {
++          a = String(a);
++          line += " " + (/^[A-Za-z0-9_@%+=:,./-]+$/.test(a) ? a : "'" + a.replace(/'/g, `'\\''`) + "'");
++        }
++        return [line, null];
++      }
++      return [String(cmd) + " " + String(args), null];
++    }
++
+     platform.process_spawn = function () {
+       let res,
+         opts = arguments[arguments.length - 1],
+@@ -475,6 +495,11 @@ if (Opal.platform.name == "node") {
+       }
+       if (platform.windows) opts.windowsHide = true;
+       else opts.shell = "sh";
++      if (!platform.windows) {
++        let [c, a] = shell_join_call(arguments[0], arguments[1]);
++        arguments[0] = c;
++        arguments[1] = a;
++      }
+       if (wait) {
+         res = child_process.spawnSync.apply(null, arguments);
+         return {
+@@ -600,6 +625,7 @@ if (Opal.platform.name == "node") {
+           this.err = options.err;
+           delete options.err;
+         }
++        [cmd, args] = shell_join_call(cmd, args);
+         if (mode == "r") {
+           // simply spawnSync and read data afterwards
+           this.chpr = child_process.spawnSync(cmd, args, options);

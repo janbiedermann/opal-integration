@@ -1,0 +1,161 @@
+From f40eb59ed174bc2ed017e9268115ad1ebe0baa3b Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 5 Dec 2026 15:39:45 +0000
+Subject: [PATCH] lsp: --check --json, the machine form of the parse gate for
+ editors
+
+One JSON document ({files: [{path, diagnostics}], summary}) with
+untouched LSP shapes - 0-based positions, numeric severities, source,
+code - and every scanned file listed, empty arrays included, so an
+editor publishes straight to a DiagnosticCollection. The human output
+and its exit codes are unchanged; the vscode extension's Lint Workspace
+runs the vendored bundle this way (pinned end to end in vscode/test).
+
+diff --git a/lib/opal/language-server/check.mjs b/lib/opal/language-server/check.mjs
+index bf1544442052f9c373c322964408ac4bde4371c2..db652d7bce75cfed1b5d7114675fe7cef99b100c 100644
+--- a/lib/opal/language-server/check.mjs
++++ b/lib/opal/language-server/check.mjs
+@@ -33,26 +33,51 @@ function rubyFiles(dir) {
+   return found;
+ }
+ 
+-export function run(dir) {
++// Every .rb under dir with its parse-gate and x-string diagnostics, files in
++// the same sorted order the human output uses. Diagnostics keep their LSP
++// shape (0-based positions, numeric severities, source, code).
++export function collect(dir) {
+   const files = rubyFiles(dir);
+-  let errors = 0;
+-  let warnings = 0;
+-
++  const out = [];
+   for (const file of files) {
+     const document = new Document({ uri: file, source: readFileSync(file, "utf8") });
+     // The x-string gate answers [] when the file does not parse, so a broken
+     // file is still reported once, by the parse gate.
+     const diagnostics = document.diagnostics.concat(xstringDiagnostics(document));
++    out.push({ path: file, diagnostics });
++  }
++  return out;
++}
++
++export function run(dir, { json = false } = {}) {
++  const files = collect(dir);
++  let errors = 0;
++  let warnings = 0;
++  for (const { diagnostics } of files) {
++    for (const diagnostic of diagnostics) {
++      if (diagnostic.severity === 1) errors++;
++      if (diagnostic.severity === 2) warnings++;
++    }
++  }
++
++  if (json) {
++    // The editor contract (VS CODE.md §6 S3): one JSON document, LSP-shaped
++    // diagnostics, no human text to parse. One trailing newline, nothing else.
++    process.stdout.write(`${JSON.stringify({
++      files,
++      summary: { files: files.length, errors, warnings },
++    })}\n`);
++    return errors === 0 ? 0 : 1;
++  }
++
++  for (const { path, diagnostics } of files) {
+     for (const diagnostic of diagnostics) {
+-      const severity = diagnostic.severity;
+-      if (severity === 1) errors++;
+-      if (severity === 2) warnings++;
+       const start = diagnostic.range.start;
+       // human output is 1-based, LSP positions are 0-based;
+       // process.stdout.write, not console.log: terser drops console.*
+       // out of the exe bundle.
+-      process.stdout.write(`${file}:${start.line + 1}:${start.character + 1}: ` +
+-        `${SEVERITIES[severity]}: ${diagnostic.message} [${diagnostic.code}]\n`);
++      process.stdout.write(`${path}:${start.line + 1}:${start.character + 1}: ` +
++        `${SEVERITIES[diagnostic.severity]}: ${diagnostic.message} [${diagnostic.code}]\n`);
+     }
+   }
+ 
+diff --git a/lib/opal/language-server/main.mjs b/lib/opal/language-server/main.mjs
+index 558580f142be9d5f68e25d22e3d29aa79f7be8ff..2850416cea99f1a0cd91fbb53ec1e51e229bd4a6 100644
+--- a/lib/opal/language-server/main.mjs
++++ b/lib/opal/language-server/main.mjs
+@@ -9,11 +9,14 @@ import * as Check from "./check.mjs";
+ import { OPAL_VERSION } from "../../../opal/corelib/version.mjs";
+ 
+ function usage() {
+-  return `Usage: opal-lsp [--stdio] [--check DIR] [--version] [--help]
++  return `Usage: opal-lsp [--stdio] [--check DIR [--json]] [--version] [--help]
+ 
+     --stdio                      Speak LSP over stdin/stdout (default)
+     --check DIR                  Parse-gate every .rb under DIR,
+                                  print them, exit 1 on any error
++    --json                       With --check: answer one JSON document
++                                 ({files: [{path, diagnostics}], summary})
++                                 with LSP-shaped diagnostics, for editors
+     --version, -v                Print the version
+     --help, -h                   Print this help
+ 
+@@ -31,11 +34,14 @@ switch (args[0]) {
+     // it. --stdio names it explicitly, as other language servers do.
+     new Server().run();
+     break;
+-  case "--check":
++  case "--check": {
+     // Parse gate over a tree, no protocol (LSP.md §6): exit 1 when any
+-    // file fails to parse under Opal's parser.
+-    process.exit(Check.run(args[1] ?? process.cwd()));
++    // file fails to parse under Opal's parser. --json answers the machine
++    // form for editors (VS CODE.md §6 S3).
++    const rest = args.slice(1).filter((arg) => arg !== "--json");
++    process.exit(Check.run(rest[0] ?? process.cwd(), { json: args.includes("--json") }));
+     break;
++  }
+   case "--version":
+   case "-v":
+     process.stdout.write(`opal-language-server ${OPAL_VERSION} (Opal ${OPAL_VERSION})\n`);
+diff --git a/spec/lib/lsp/lsp_cli.test.mjs b/spec/lib/lsp/lsp_cli.test.mjs
+index a7139e5900bd198f3aa04dfb56ea0cea0a22e881..0f0671ee7bf843123329819a3970b58d86e01995 100644
+--- a/spec/lib/lsp/lsp_cli.test.mjs
++++ b/spec/lib/lsp/lsp_cli.test.mjs
+@@ -291,6 +291,40 @@ describe("the opal-language-server command", () => {
+     }
+   });
+ 
++  test("--check --json answers the machine form editors consume (S3)", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-lsp-jsoncheck-"));
++    try {
++      writeFileSync(join(dir, "bad.rb"), "def foo(\nputs 1\n");
++      writeFileSync(join(dir, "clean.rb"), "# backtick_javascript: true\nputs %x{ foo(bar }\n");
++      writeFileSync(join(dir, "good.rb"), "puts 1\n");
++      const run = spawnSync(process.execPath, [LSP, "--check", dir, "--json"], { encoding: "utf8" });
++      assert.equal(run.status, 1);
++      const payload = JSON.parse(run.stdout); // stdout is exactly one JSON document
++      assert.deepEqual(payload.summary, { files: 3, errors: 4, warnings: 1 });
++      const byPath = new Map(payload.files.map((f) => [f.path, f.diagnostics]));
++      assert.deepEqual([...byPath.keys()].sort(), [join(dir, "bad.rb"), join(dir, "clean.rb"), join(dir, "good.rb")]);
++      assert.deepEqual(byPath.get(join(dir, "good.rb")), []); // scanned, nothing found
++      const bad = byPath.get(join(dir, "bad.rb"));
++      assert.equal(bad.length, 4);
++      // LSP shapes, not the human 1-based text: 0-based positions, numeric
++      // severity, source, code.
++      const byCode = new Map(bad.map((d) => [d.code, d]));
++      assert.equal(byCode.get("void_statement").severity, 2);
++      for (const code of ["def_term", "def_params_term_paren", "unexpected_token_close_context"]) {
++        assert.equal(byCode.get(code).severity, 1);
++      }
++      for (const d of bad) assert.equal(d.source, "opal");
++      assert.deepEqual([byCode.get("def_term").range.start.line, byCode.get("def_term").range.start.character], [0, 0]);
++      assert.deepEqual([byCode.get("def_params_term_paren").range.start.line,
++        byCode.get("def_params_term_paren").range.start.character], [1, 5]);
++      const xstring = byPath.get(join(dir, "clean.rb"));
++      assert.deepEqual(xstring.map((d) => d.code), ["xstring-syntax"]);
++      assert.deepEqual([xstring[0].range.start.line, xstring[0].range.start.character], [1, 16]); // 0-based where the human line says 2:17
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
+   // ---- P2: AST features ----
+ 
+   const TREE_SRC = [

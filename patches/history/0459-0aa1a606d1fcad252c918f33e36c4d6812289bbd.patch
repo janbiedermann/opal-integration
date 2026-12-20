@@ -1,0 +1,284 @@
+From 0aa1a606d1fcad252c918f33e36c4d6812289bbd Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 6 Nov 2026 01:41:15 +0000
+Subject: [PATCH] stdlib: WebSocket#on(:event) sugar and a Response#upgrade
+ block
+
+The upgrade handlers could only be handed as an options hash. Add the
+sugar form: Response#upgrade takes a block that runs with the new
+connection before the :open event, and WebSocket#on(:open|:message|
+:close|:drain, &handler) registers a handler there. Handlers now live
+in a per-event list, so the options callables and #on handlers coexist
+and run in registration order (options first); an unknown event raises
+ArgumentError.
+
+Specs: the sugar round trip over a real upgrade (echo, :open ordering,
+:on_close code 1005 after the client's close frame) and the ArgumentError
+answer. The minitest_cruby and up suites are green and lint is clean.
+
+diff --git a/docs/net_http.md b/docs/net_http.md
+index 4e2da87b07d70660e09971610731d84ee1fe0356..88cb9cd7f13dba60208d24275f0fd1ea77cfa37e 100644
+--- a/docs/net_http.md
++++ b/docs/net_http.md
+@@ -268,8 +268,9 @@ There is **no `backend:` argument**: the platform seam is the backend.
+   done, see async below); with no handler registered every request is
+   answered 501.
+ - `on_ws { |req, res| … }` — every `Upgrade: websocket` request. The
+-  handler decides whether to accept by calling `res.upgrade(options)`;
+-  without it, upgrades are answered 426.
++  handler decides whether to accept by calling `res.upgrade(options)`
++  (or `res.upgrade { |ws| ws.on(…) }`, see below); without it, upgrades
++  are answered 426.
+ - Handlers **may be async**: whatever the handler returns goes through
+   `Promise.resolve`, so a handler that awaited something (in an
+   await-capable file) finishes its response when the Promise settles —
+@@ -298,14 +299,33 @@ platform handle).
+   handlers and error recovery still produce a clean response).
+ - `finish` sends status, headers and body and ends the response
+   (idempotent; `finished?` reads it). Writing after finish raises.
+-- `upgrade(options)` — only inside `on_ws`; the options Hash carries
+-  `on_open`, `on_message`, `on_close`, `on_drain` callables.
+-  `websocket?` says whether the upgrade was accepted.
++- `upgrade(options = {}) { |ws| … }` — only inside `on_ws`; the options
++  Hash carries `on_open`, `on_message`, `on_close`, `on_drain`
++  callables. With a block, it runs with the new connection before the
++  `:open` event fires, which is where `WebSocket#on` registers handlers
++  (see below). `websocket?` says whether the upgrade was accepted.
+ 
+ ### WebSocket (`Net::HTTP::Server::WebSocket`)
+ 
+ Handed to every event handler alongside its data:
+ 
++- `on(event, &handler)` — registers a handler for `:open`, `:message`,
++  `:close` or `:drain` (the same arguments as the matching option of
++  `#upgrade`, and an `on_<event>` key is accepted too). Several handlers
++  per event are allowed and run in registration order, after the
++  options-hash ones:
++
++  ```ruby
++  server.on_ws do |req, res|
++    res.upgrade do |ws|
++      ws.on(:open)    { |ws| ws.subscribe('news') }
++      ws.on(:message) {|ws, msg| ws.write(msg) }   # echo
++      ws.on(:close)   {|ws, code| }
++    end
++  end
++  ```
++
++  An unknown event raises `ArgumentError`.
+ - `write(data)` sends a String frame; `pending` answers the bytes
+   waiting in the write buffer (`-1` once closed) — watch it before
+   writing in a loop, and use `on_drain` to resume.
+diff --git a/stdlib/net/http/server.rb b/stdlib/net/http/server.rb
+index 464a386da4a149208cb2b5ba12fc5efa28318608..8b1bbf09017aea1cab35e7846f4b60abb20fc3f7 100644
+--- a/stdlib/net/http/server.rb
++++ b/stdlib/net/http/server.rb
+@@ -233,8 +233,11 @@ module Net
+ 
+       # Called by the backend after a WebSocket upgrade completed. ws_js
+       # must carry a reference to its Ruby Net::HTTP::Server::WebSocket in
+-      # the property rb_ws (see the backend).
+-      def handle_ws_open(ws_js, options)
++      # the property rb_ws (see the backend). +options+ is the options
++      # hash and +block+ the block given to Response#upgrade; both
++      # register handlers, the block first, and the :open event fires
++      # after them.
++      def handle_ws_open(ws_js, options, block = nil)
+         ws = WebSocket.new(@backend, ws_js)
+         %x{
+           ws_js.rb_ws = #{ws};
+@@ -242,6 +245,7 @@ module Net
+           ws_js.unsubscribe = (channel) => { #{ws}.$unsubscribe(channel); };
+         }
+         ws.setup_handlers(options.is_a?(Hash) ? options : {})
++        block&.call(ws)
+         ws_event(ws, :open)
+         ws
+       end
+diff --git a/stdlib/net/http/server/backend.rb b/stdlib/net/http/server/backend.rb
+index c66c15293ec8567a4e12e6394bdfca0ad9ae9367..e560821560af921edc95b6450edb38159d3309f8 100644
+--- a/stdlib/net/http/server/backend.rb
++++ b/stdlib/net/http/server/backend.rb
+@@ -199,7 +199,7 @@ module Net
+         def accept_upgrade(rb_req, rb_res, handles)
+           %x{
+             #@ws_server.handleUpgrade(rb_req.$raw(), handles.socket, handles.head, (ws) => {
+-              #@server.$handle_ws_open(ws, rb_res.$websocket_options());
++              #@server.$handle_ws_open(ws, rb_res.$websocket_options(), rb_res.$websocket_block());
+               ws.on('message', (message) => {
+                 if (ws.rb_ws) {
+                   #@server.$handle_ws_message(ws.rb_ws, new TextDecoder().decode(message));
+diff --git a/stdlib/net/http/server/response.rb b/stdlib/net/http/server/response.rb
+index e2a39a31972e4b3c4d645960dbd294e212704001..32095c9f901f40b96ce7ad3db1757a6343528b0e 100644
+--- a/stdlib/net/http/server/response.rb
++++ b/stdlib/net/http/server/response.rb
+@@ -16,6 +16,7 @@ module Net
+           @finished = false
+           @outcome = nil
+           @ws_options = nil
++          @ws_block = nil
+         end
+ 
+         attr_reader :request, :status
+@@ -45,11 +46,16 @@ module Net
+ 
+         # Accept the upgrade request (only meaningful inside the on_ws
+         # handler). Options: on_open, on_message, on_close and on_drain
+-        # callables, called with (ws, ...).
+-        def upgrade(options = {})
++        # callables, called with (ws, ...). With a block instead (or as
++        # well), the block runs with the new connection before the :open
++        # event, so handlers go through WebSocket#on:
++        #
++        #   res.upgrade {|ws| ws.on(:message) {|ws, m| ws.write(m) } }
++        def upgrade(options = {}, &block)
+           raise 'upgrade can only be called in the on_ws handler' unless @upgrade_request
+           @outcome = :websocket
+           @ws_options = options
++          @ws_block = block
+           self
+         end
+ 
+@@ -62,6 +68,11 @@ module Net
+           @ws_options
+         end
+ 
++        # internal use: the block given to #upgrade
++        def websocket_block
++          @ws_block
++        end
++
+         # internal use: the raw backend handle (node ServerRequest/
+         # ServerResponse, or a socket for rejected upgrades)
+         def raw
+diff --git a/stdlib/net/http/server/web_socket.rb b/stdlib/net/http/server/web_socket.rb
+index e685c6e9fff1da4eab352f2d7d6e5c35e100dfde..1317811aa0034cd68b06e99a4dd437f283a1ebb1 100644
+--- a/stdlib/net/http/server/web_socket.rb
++++ b/stdlib/net/http/server/web_socket.rb
+@@ -12,28 +12,56 @@ module Net
+           @open = false
+         end
+ 
++        # The events #on accepts (the matching option of Response#upgrade
++        # is named on_<event>).
++        EVENTS = %w[open message close drain].freeze
++
++        # Register a handler for one event: :open, :message, :close or
++        # :drain, taking the same arguments as the matching option of
++        # Response#upgrade. Handlers run in registration order, after the
++        # options given to #upgrade, and #on is the sugar form:
++        #
++        #   res.upgrade do |ws|
++        #     ws.on(:message) {|ws, message| ws.write(message) }
++        #   end
++        def on(event, &handler)
++          event = event.to_s.delete_prefix('on_')
++          unless EVENTS.include?(event)
++            raise ArgumentError, "unknown WebSocket event #{event.inspect}, expected one of #{EVENTS.join(', ')}"
++          end
++          ((@handlers[event] ||= []) << handler)
++          self
++        end
++
+         # internal use: called by the server with the options given to
+-        # Response#upgrade
++        # Response#upgrade (on_open, on_message, on_close, on_drain)
+         def setup_handlers(handlers)
+-          @handlers = handlers
++          handlers.each do |name, handler|
++            next if handler.nil?
++            event = name.to_s.delete_prefix('on_')
++            if EVENTS.include?(event)
++              (@handlers[event] ||= []) << handler
++            end
++          end
++          nil
+         end
+ 
+         # internal use: called by the backend/server to dispatch
+-        # :open, :message, :close and :drain events, looking up the
+-        # matching on_open/on_message/on_close/on_drain handler
++        # :open, :message, :close and :drain events to the handlers
++        # registered by #on and by Response#upgrade's options
+         def dispatch(event, data = nil)
+-          handler = @handlers[:"on_#{event}"]
++          handlers = @handlers[event.to_s]
+           case event
+           when :open
+             @open = true
+-            handler&.(self)
++            handlers&.each { |handler| handler&.(self) }
+           when :message
+-            handler&.(self, data)
++            handlers&.each { |handler| handler&.(self, data) }
+           when :close
+             @open = false
+-            handler&.(self, data)
++            handlers&.each { |handler| handler&.(self, data) }
+           when :drain
+-            handler&.(self)
++            handlers&.each { |handler| handler&.(self) }
+           end
+         end
+ 
+diff --git a/test/opal/test_net_http_server.rb b/test/opal/test_net_http_server.rb
+index f84228a570d4a5f5379d9e176c2110f0fbc3da8f..81f1db6060c7e2fddf4b48d59d4dd18c0bc3d3c4 100644
+--- a/test/opal/test_net_http_server.rb
++++ b/test/opal/test_net_http_server.rb
+@@ -187,9 +187,11 @@ class TestNetHttpServer < Test::Unit::TestCase
+   # -- WebSockets through the vendored ws ------------------------------------
+ 
+   # connects with node's own WebSocket client, sends each message, and
+-  # answers the Promise of everything received (as Strings)
+-  def ws_exchange(messages)
+-    promise = `(() => { var port = #{port}; var sends = #{messages}; return new Promise((resolve) => { const ws = new WebSocket("ws://127.0.0.1:" + port + "/"); const got = []; ws.addEventListener("open", () => { sends.forEach((m) => ws.send(m)); }); ws.addEventListener("message", (e) => { got.push(String(e.data)); }); ws.addEventListener("error", () => { got.push("ws-error"); }); setTimeout(() => { try { ws.close(); } catch (e) {} resolve(got); }, 600); }); })()`
++  # answers the Promise of everything received (as Strings). The port
++  # parameter must not be named port: the IIFE's own `var port` shadows it
++  # (var hoisting), and the URL would read "...:undefined/".
++  def ws_exchange(messages, ws_port = @server.listening_port)
++    promise = `(() => { var port = #{ws_port}; var sends = #{messages}; return new Promise((resolve) => { const ws = new WebSocket("ws://127.0.0.1:" + port + "/"); const got = []; ws.addEventListener("open", () => { sends.forEach((m) => ws.send(m)); }); ws.addEventListener("message", (e) => { got.push(String(e.data)); }); ws.addEventListener("error", () => { got.push("ws-error"); }); setTimeout(() => { try { ws.close(); } catch (e) {} resolve(got); }, 600); }); })()`
+     promise.await
+   end
+ 
+@@ -218,4 +220,41 @@ class TestNetHttpServer < Test::Unit::TestCase
+     got = promise.await
+     assert_equal ["pushed"], got
+   end
++
++  # -- the WebSocket#on sugar API ---------------------------------------------
++
++  # the block of Response#upgrade runs with the connection before the
++  # :open event, so ws.on(...) registers the handlers; the options hash
++  # still works and its handlers run first
++  def test_websocket_on_sugar_and_handler_order
++    log = StringIO.new
++    seen = []
++    sugar = Net::HTTPServer.new(host: "127.0.0.1", port: 0, logger: Logger.new(log))
++    sugar.on_ws do |req, res|
++      assert_equal "GET", req.request_method
++      res.upgrade({ on_open: ->(_ws) { seen << 'options-open' } }) do |ws|
++        ws.on(:open) { |_ws| seen << "open=#{_ws.open?}" }
++        ws.on(:message) { |_ws, message| seen << "seen:#{message}" }
++        ws.on(:message) { |_ws, message| ws.write("sugar:#{message}") }
++        ws.on(:close) { |_ws, code| seen << "close:#{code}" }
++      end
++    end
++    start_listening(sugar).await
++    begin
++      got = ws_exchange(["ping"], sugar.listening_port).await
++      assert_equal ["sugar:ping"], got
++      # the client's close frame needs a moment to arrive
++      sleep(0.2).await
++      assert_equal ["options-open", "open=true", "seen:ping", "close:1005"], seen
++    ensure
++      sugar.stop
++    end
++  end
++
++  def test_websocket_on_rejects_an_unknown_event
++    ws = Net::HTTP::Server::WebSocket.new(nil, nil)
++    error = assert_raises(ArgumentError) { ws.on(:bogus) {} }
++    assert_match(/unknown WebSocket event/, error.message)
++    assert_equal ws, ws.on(:drain) {}
++  end
+ end

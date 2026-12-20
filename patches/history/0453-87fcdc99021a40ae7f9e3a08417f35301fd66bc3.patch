@@ -1,0 +1,532 @@
+From 87fcdc99021a40ae7f9e3a08417f35301fd66bc3 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 5 Nov 2026 02:25:13 +0000
+Subject: [PATCH] corelib: Regexp.union merges per-part flags, faithful capture
+ names
+
+Regexp.union no longer refuses mixed options: of Opal's three flags
+only i has a per-part meaning the JavaScript engine cannot carry, so
+parts that disagree on i have their ASCII letters case-folded into the
+pattern text (the fold bails to the old TypeError on non-ASCII case
+pairs and backreferences, which it cannot keep); a shared i stays a
+flag, quoted strings stay case sensitive among i parts as in CRuby,
+and x parts are stripped per part. Regexp.try_convert comes with it.
+The name plumbing rack's AUTHORITY exposed: named_captures numbers
+named groups among ALL capture groups, reads hyphenated names, ignores
+bare <word> text (a \g<name> call is not a definition), and answers a
+repeated name like Onigmo (the group that captured, last wins); the
+scanner tests characters without =~ so MatchData#[] on a name no
+longer clobbers $~ - Regexp.last_match(uncoercible) answers its
+TypeError again. Opal.regexp groups each interpolated part as (?:...)
+in the engine pattern and the shown source, CRuby's (?flags:) wrapper
+equivalent: rack's /\A127#{ipv4}{3}\z/ needs the quantifier scope to
+survive re-embedding through Regexp#source. Removes five stale filters.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 89d394f0e2eb6192a299a3836ee49bc653efb6c6..206928109f20b3d5c1dbc20c196e8edc052b903d 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -977,6 +977,21 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   literals (`'\)'` escapes under the `/u` flag, as in addressable) into a JS
+   expression JavaScript rejects, so `require 'addressable/uri'` dies in the
+   loader while `require 'public_suffix'` from the same install works.
++- Regexp name plumbing (corelib + transpiler traps, each found by a rack
++  probe): `Regexp#named_captures` numbers a named group among ALL capture
++  groups (rack's `(?:(:(?<port>\d+)))?` - the unnamed one shifts port to 5),
++  and its scanner must not use `=~`: it runs through `MatchData#[]` on a
++  name, and a `=~` miss answers `$~` nil over there, which turned
++  `Regexp.last_match(uncoercible)`'s TypeError into nil (test with a frozen
++  char-list `include?`). Onigmo allows one group name twice where JS
++  rejects it: the transpiler renames later definitions `name_<n>` (only the
++  definitions - `\k<`/`\g<` keep the name, which stays the first) and
++  `MatchData#named_captures` answers the group of that name that captured,
++  last when several did. `\g<name>` re-expands the *pattern*, so
++  `/(?<d>\d)\g<d>/` matches "56" while `\k<d>` needs "55" - write specs
++  against CRuby, not intuition. Literal specs (`/(?<a>x)/`-style) exercise
++  the runtime `$regexp` assembler, not compile-time literals: the compiler
++  routes `/\(\?[(<>#]|[*+?]\+|\\G/` patterns to it (nodes/regexp.mjs).
+ - If an agent discovers information that required significant setup time, condense
+   the result into a short bullet in this file so later agents can skip the same
+   work.
+diff --git a/opal/corelib/regexp.rb b/opal/corelib/regexp.rb
+index def6cbf89eb51b3c8dd594e25f71fa1fd23ba172..0b8a5dd0fed48e78bea3b1e6ab5173ae1d5ee293 100644
+--- a/opal/corelib/regexp.rb
++++ b/opal/corelib/regexp.rb
+@@ -41,23 +41,12 @@ class ::Regexp < `RegExp`
+ 
+     def union(*parts)
+       %x{
+-        function exclude_compatible(flags) {
+-          return (flags || 0) & ~#{MULTILINE} & ~#{EXTENDED};
+-        }
+-        function compatible_flags(first, second) {
+-          return exclude_compatible(first) == exclude_compatible(second)
+-        }
+-
+-        var is_first_part_array, quoted_validated, part, options, each_part_options;
++        var part, source, bits, item, items = [], i;
+         if (parts.length == 0) {
+           return /(?!)/;
+         }
+-        // return fast if there's only one element
+-        if (parts.length == 1 && parts[0].$$is_regexp) {
+-          return parts[0];
+-        }
+         // cover the 2 arrays passed as arguments case
+-        is_first_part_array = parts[0].$$is_array;
++        var is_first_part_array = parts[0].$$is_array;
+         if (parts.length > 1 && is_first_part_array) {
+           #{::Kernel.raise ::TypeError, 'no implicit conversion of Array into String'}
+         }
+@@ -65,23 +54,81 @@ class ::Regexp < `RegExp`
+         if (is_first_part_array) {
+           parts = parts[0];
+         }
+-        options = undefined;
+-        quoted_validated = [];
+-        for (var i=0; i < parts.length; i++) {
++
++        // Turn every part into [pattern text, options bits or null]; parts
++        // that answer to_regexp convert, as CRuby's union converts them.
++        for (i = 0; i < parts.length; i++) {
++          part = parts[i];
++          if (!part.$$is_string && !part.$$is_regexp && part['$respond_to?']('to_regexp')) {
++            parts[i] = part = #{::Regexp.try_convert(`part`)};
++          }
++        }
++
++        // return fast if there's only one element, conversion included
++        if (parts.length == 1 && parts[0].$$is_regexp) {
++          return parts[0];
++        }
++
++        items = [];
++        for (i = 0; i < parts.length; i++) {
+           part = parts[i];
+           if (part.$$is_string) {
+-            quoted_validated.push(#{escape(`part`)});
++            items.push([#{escape(`part`)}, null]);
+           }
+           else if (part.$$is_regexp) {
+-            each_part_options = #{`part`.options};
+-            if (options != undefined && !compatible_flags(options, each_part_options)) {
++            items.push([(part.$$source != null ? part.$$source : part.source), #{`part`.options}]);
++          }
++          else {
++            items.push([#{escape(`part`.to_str)}, null]);
++          }
++        }
++
++        var any_i = false, all_i = true, plain = false, last_bits, fold_i;
++        for (i = 0; i < items.length; i++) {
++          bits = items[i][1];
++          if (bits === null) { plain = true; continue; }
++          if (bits & #{IGNORECASE}) { any_i = true; } else { all_i = false; }
++          last_bits = bits;
++        }
++
++        // CRuby keeps each part's flags in its own (?flags:...) group, and
++        // of Opal's three flags only i has a per-part meaning the JavaScript
++        // engine can not carry: m only ever reaches the engine as the flag
++        // string of the last part (as it did before), and x an assembly can
++        // strip per part with the language preserved (Opal's own literal
++        // handling is that same strip). So when the parts disagree on i -
++        // or a case sensitive quoted string sits among i parts, as CRuby
++        // keeps them - every i part has its ASCII letters case-folded into
++        // the pattern text, and the result carries no i. A part that will
++        // not fold that way keeps the old refusal.
++        fold_i = any_i && (!all_i || plain);
++
++        var quoted_validated = [], options, folded;
++        for (i = 0; i < items.length; i++) {
++          item = items[i];
++          source = item[0];
++          bits = item[1];
++          if (bits === null) {
++            quoted_validated.push(source);
++            continue;
++          }
++          if (bits & #{EXTENDED}) {
++            source = #{::Opal.strip_extended(`source`)};
++          }
++          if (fold_i && (bits & #{IGNORECASE})) {
++            folded = #{::Opal.fold_case_ascii(`source`)};
++            if (folded === nil) {
+               #{::Kernel.raise ::TypeError, 'All expressions must use the same options'}
+             }
+-            options = each_part_options;
+-            quoted_validated.push('(?:'+#{`part`.source}+')');
++            source = folded;
+           }
+-          else {
+-            quoted_validated.push(#{escape(`part`.to_str)});
++          quoted_validated.push('(?:' + source + ')');
++        }
++
++        if (last_bits !== undefined) {
++          options = last_bits & ~#{EXTENDED};
++          if (fold_i) {
++            options &= ~#{IGNORECASE};
+           }
+         }
+       }
+@@ -89,6 +136,22 @@ class ::Regexp < `RegExp`
+       new(`quoted_validated`.join('|'), `options`)
+     end
+ 
++    def try_convert(object)
++      %x{
++        if (object.$$is_regexp) {
++          return object;
++        }
++        if (object['$respond_to?']('to_regexp')) {
++          var converted = object.$to_regexp();
++          if (converted.$$is_regexp) {
++            return converted;
++          }
++          #{::Kernel.raise ::TypeError, "can't convert #{`object`.class} to Regexp (#{`object`.class}#to_regexp gives #{`converted`.class})"}
++        }
++        return nil;
++      }
++    end
++
+     def new(regexp, options = undefined)
+       %x{
+         if (regexp.$$is_regexp) {
+@@ -263,18 +326,75 @@ class ::Regexp < `RegExp`
+     }
+   end
+ 
+-  def names
+-    source.scan(/\(?<(\w+)>/, no_matchdata: true).map(&:first).uniq
+-  end
++  # The capture indexes of every named group, in pattern order. A named
++  # group's index is its position among ALL capture groups, unnamed ones
++  # counted too (rack's AUTHORITY pattern, for one, wraps the port group in
++  # an unnamed one). The paren is required, not optional: a bare <name> in
++  # the pattern (a \g<name> subexpression call, for one) is not a group
++  # definition, and Onigmo names may hold hyphens where JavaScript
++  # identifiers stop.
++  #
++  # Name characters are tested against this frozen string, not with =~:
++  # this method runs through MatchData#[] on a name, and a =~ that misses
++  # would answer $~ nil over there and break Regexp.last_match.
++  NAME_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-'
+ 
+   def named_captures
+-    source.scan(/\(?<(\w+)>/, no_matchdata: true) # Scan for capture groups
+-          .map(&:first)                           # Get the first regexp match (\w+)
+-          .each_with_index                        # Add index to an iterator
+-          .group_by(&:first)                      # Group by the capture group names
+-          .transform_values do |i|                # Convert hash values
+-            i.map { |j| j.last + 1 }              # Drop the capture group names; increase indexes by 1
++    result = {}
++    index = 0
++    i = 0
++    depth = 0 # character class nesting
++    src = source
++    len = src.length
++
++    while i < len
++      c = src[i]
++
++      if c == '\\'
++        i += 2
++        next
++      end
++
++      if depth > 0
++        depth += 1 if c == '['
++        depth -= 1 if c == ']'
++        i += 1
++        next
++      end
++
++      if c == '['
++        depth = 1
++        i += 1
++        i += 1 if src[i] == '^'
++        i += 1 if src[i] == ']' # a leading ] is a literal
++        next
++      end
++
++      if c == '('
++        if src[i + 1] == '?' && src[i + 2] == '<' && src[i + 3] != '=' && src[i + 3] != '!'
++          j = i + 3
++          j += 1 while j < len && NAME_CHARS.include?(src[j])
++          name = src[(i + 3)...j]
++          unless name.empty?
++            index += 1
++            (result[name] ||= []) << index
+           end
++          i = j
++        elsif src[i + 1] != '?'
++          index += 1
++        end
++        i += 1
++        next
++      end
++
++      i += 1
++    end
++
++    result
++  end
++
++  def names
++    named_captures.keys
+   end
+ 
+   def ~
+@@ -409,8 +529,15 @@ class MatchData
+ 
+   def named_captures
+     matches = captures
+-    regexp.named_captures.transform_values do |i|
+-      matches[i.last - 1]
++    regexp.named_captures.transform_values do |indices|
++      # Onigmo answers a repeated name by the group of that name that
++      # captured - when several did, the last one in the pattern.
++      value = nil
++      indices.each do |idx|
++        captured = matches[idx - 1]
++        value = captured unless captured.nil?
++      end
++      value
+     end
+   end
+ 
+diff --git a/opal/runtime/regexp.rb b/opal/runtime/regexp.rb
+index 0b59474f66289a1f79fc45165b68eb0476cabd19..c4f7c8198f12c5a568040fe35e2b810f16330369 100644
+--- a/opal/runtime/regexp.rb
++++ b/opal/runtime/regexp.rb
+@@ -49,6 +49,17 @@ module ::Opal
+     `Opal.esm['runtime/regexp_transpiler'].stripExtended(regexp)`
+   end
+ 
++  # Folds the i flag's ASCII case-insensitivity into the pattern itself
++  # (see the transpiler), so a part that needs i can sit inside a pattern
++  # that does not carry the flag. Answers nil when the fold can not keep
++  # the pattern's meaning.
++  def self.fold_case_ascii(regexp)
++    %x{
++      var folded = Opal.esm['runtime/regexp_transpiler'].foldCaseAscii(regexp);
++      return folded === null ? nil : folded;
++    }
++  end
++
+   # Combine multiple regexp parts together
+   def self.regexp(parts, flags)
+     %x{
+@@ -64,7 +75,9 @@ module ::Opal
+       // x mode, which JavaScript has no modifier for. The engine pattern
+       // here gets both - the parts are grouped, and an x part is spliced
+       // already stripped (the stripping keeps the language, so the answer
+-      // reads the same). The shown source stays bare source as it always was.
++      // reads the same). The shown source gets the group too: a source
++      // re-embedded into another pattern (Regexp.union re-embeds parts)
++      // keeps the scope it had here; string parts stay bare, as in CRuby.
+       var rawParts = [], engineParts = [];
+ 
+       for (var i = 0, ii = parts.length; i < ii; i++) {
+@@ -85,7 +98,10 @@ module ::Opal
+           } else {
+             engineParts.push('(?:' + part + ')');
+           }
+-          rawParts.push(part);
++          // Group the shown source too: a re-embedded source must keep the
++          // scope it had here (Regexp.union re-embeds parts), and CRuby's
++          // to_s wrapper carries the same group.
++          rawParts.push('(?:' + part + ')');
+         } else {
+           // Only an empty string stands for "no pattern here": a == would
+           // also take the number 0, turning /#{0}/ into an empty pattern.
+diff --git a/spec/filters/bugs/regexp.rb b/spec/filters/bugs/regexp.rb
+index b50074022b26ff0777addc11c6ae75a0c32bac2b..417505491438a308bea8d4090144e8d12ca437a8 100644
+--- a/spec/filters/bugs/regexp.rb
++++ b/spec/filters/bugs/regexp.rb
+@@ -52,8 +52,6 @@ opal_filter "regular_expressions" do
+   fails "Regexp#initialize raises a FrozenError on a Regexp literal" # Expected FrozenError but no exception was raised (nil was returned)
+   fails "Regexp#initialize raises a TypeError on an initialized non-literal Regexp" # Expected TypeError but no exception was raised (nil was returned)
+   fails "Regexp#inspect returns options in the order 'mixn'" # Expected "/(?:)/" == "//mixn" to be truthy but was false
+-  fails "Regexp#named_captures works with duplicate capture group names" # Exception: Invalid regular expression: /this (?<is>is) [aA] (?<pat>pate?(?<is>rn))/: Duplicate capture group name
+-  fails "Regexp#names returns each capture name only once" # Exception: Invalid regular expression: /n(?<cap>ee)d(?<cap>le)/: Duplicate capture group name
+   fails "Regexp#to_s deals properly with the two types of lookahead groups" # Expected "(?=5)" == "(?-mix:(?=5))" to be truthy but was false
+   fails "Regexp#to_s returns a string in (?xxx:yyy) notation" # Expected "(?:.)" == "(?-mix:.)" to be truthy but was false
+   fails "Regexp#to_s shows all options as excluded if none are selected" # Expected "abc" == "(?-mix:abc)" to be truthy but was false
+@@ -89,8 +87,4 @@ opal_filter "regular_expressions" do
+   fails "Regexp.new given a non-String/Regexp raises TypeError if there is no #to_str method for non-String/Regexp argument" # Expected TypeError (no implicit conversion of Integer into String) but got: TypeError (no implicit conversion of Number into String)
+   fails "Regexp.new works by default for subclasses with overridden #initialize" # Expected /hi/ (Regexp) to be kind of RegexpSpecsSubclass
+   fails "Regexp.quote sets the encoding of the result to BINARY if any non-US-ASCII characters are present in an input String with invalid encoding" # Expected true to be false
+-  fails "Regexp.try_convert raises a TypeError if the object does not return an Regexp from #to_regexp" # Expected TypeError (can't convert MockObject to Regexp (MockObject#to_regexp gives String)) but got: NoMethodError (undefined method `try_convert' for Regexp)
+-  fails "Regexp.try_convert returns nil if given an argument that can't be converted to a Regexp" # NoMethodError: undefined method `try_convert' for Regexp
+-  fails "Regexp.try_convert tries to coerce the argument by calling #to_regexp" # Mock 'regexp' expected to receive to_regexp("any_args") exactly 1 times but received it 0 times
+-  fails "Regexp.union uses to_regexp to convert argument" # Mock 'pattern' expected to receive to_regexp("any_args") exactly 1 times but received it 0 times
+ end
+diff --git a/spec/opal/core/regexp/interpolation_spec.rb b/spec/opal/core/regexp/interpolation_spec.rb
+index 64d6acc092461f81900942eeb138a70437557fbe..80c1192c343c91f67221096f516e483c85e2cef1 100644
+--- a/spec/opal/core/regexp/interpolation_spec.rb
++++ b/spec/opal/core/regexp/interpolation_spec.rb
+@@ -71,4 +71,16 @@ describe 'Regexp interpolation' do
+     /#{ab}{2}/.should =~ 'abab'
+     (/#{ab}{2}/ =~ 'abbb').should == nil
+   end
++
++  it 'keeps the scope in the source too, for a re-embedded pattern' do
++    # Regexp.union and make_regexp embed Regexp#source; an interpolated
++    # part without its group would let the host's quantifier bind only its
++    # last piece (CRuby carries the group in its (?flags:...) wrapper).
++    pair = /\.(ab)/
++    source = /#{pair}{2}/.source
++    re = Regexp.new(source)
++
++    re.should =~ '.ab.ab'
++    (re =~ '.ab').should == nil
++  end
+ end
+diff --git a/spec/opal/core/regexp/named_captures_spec.rb b/spec/opal/core/regexp/named_captures_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..084c8acc0502b54607eb9b10e9b8ffaa4fb7ab24
+--- /dev/null
++++ b/spec/opal/core/regexp/named_captures_spec.rb
+@@ -0,0 +1,56 @@
++describe 'Regexp named captures' do
++  it 'indexes a named group by its position among all captures' do
++    # the unnamed group in front shifts the named group's index
++    pattern = /(?<outer>(?<inner>x))/
++    pattern.named_captures.should == {'outer' => [1], 'inner' => [2]}
++
++    match = pattern.match('x')
++    match['outer'].should == 'x'
++    match['inner'].should == 'x'
++  end
++
++  it 'counts unnamed groups when numbering the named ones' do
++    pattern = /(a)(?<b>c)(d)(?<e>f)/
++    pattern.named_captures.should == {'b' => [2], 'e' => [4]}
++
++    match = pattern.match('acdf')
++    match['b'].should == 'c'
++    match['e'].should == 'f'
++    match.names.should == ['b', 'e']
++  end
++
++  it 'reads the name defined by a branch that took part in the match' do
++    # Onigmo allows one name twice; Ruby answers whichever group of that
++    # name captured, the last one in the pattern when several did
++    pattern = /(?<a>x)|(?<a>y)/
++    pattern.named_captures.should == {'a' => [1, 2]}
++
++    pattern.match('x')['a'].should == 'x'
++    pattern.match('y')['a'].should == 'y'
++
++    both = /(?<a>x)(?<a>y)?/
++    both.match('xy')['a'].should == 'y'
++    both.match('x')['a'].should == 'x'
++    both.match('y').should == nil
++  end
++
++  it 'does not number the unnamed group of a name-capturing wrapper away' do
++    # the shape rack 3.2's AUTHORITY constant builds around its port group
++    pattern = /(?:(:(?<port>\d+)))/
++    pattern.named_captures.should == {'port' => [2]}
++    pattern.match(':8080')['port'].should == '8080'
++  end
++
++  it 'takes hyphenated names as definitions' do
++    pattern = /(?<IP-literal>\d)/
++    pattern.names.should == ['IP-literal']
++    pattern.match('5')['IP-literal'].should == '5'
++  end
++
++  it 'is not fooled by angle brackets outside a group definition' do
++    # a \g<name> call and literal <word> text name no groups
++    pattern = /(?<d>\d)\g<d> <x>/
++    pattern.names.should == ['d']
++    pattern.named_captures.should == {'d' => [1]}
++  end
++end
+diff --git a/spec/opal/core/regexp/union_spec.rb b/spec/opal/core/regexp/union_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..aefcd17ea231c160c09411c1c90d2f360bc46f2f
+--- /dev/null
++++ b/spec/opal/core/regexp/union_spec.rb
+@@ -0,0 +1,78 @@
++describe 'Regexp.union' do
++  # CRuby keeps each part's flags in its own (?flags:...) group; the
++  # JavaScript engine has no per-part flags, so the parts that disagree on
++  # i have their ASCII letters case-folded into the pattern text instead.
++
++  it 'merges parts that disagree on the i flag, folding the i parts' do
++    u = Regexp.union(/b/i, /c/)
++
++    u.should =~ 'b'
++    u.should =~ 'B'
++    u.should =~ 'c'
++    (u =~ 'C').should == nil
++    (u.options & Regexp::IGNORECASE).should == 0
++  end
++
++  it 'keeps quoted strings case sensitive among the i parts' do
++    u = Regexp.union(/b/i, 'x')
++
++    u.should =~ 'B'
++    u.should =~ 'x'
++    (u =~ 'X').should == nil
++  end
++
++  it 'keeps a shared i flag on the result itself' do
++    u = Regexp.union(/a/i, /b/i)
++
++    (u.options & Regexp::IGNORECASE).should == Regexp::IGNORECASE
++    u.should =~ 'A'
++    u.should =~ 'B'
++  end
++
++  it 'folds classes and ranges inside an i part' do
++    u = Regexp.union(/[a-f]{2}/i, /g/)
++
++    u.should =~ 'AB'
++    u.should =~ 'ab'
++    u.should =~ 'g'
++    (u =~ 'G').should == nil
++  end
++
++  it 'extends an extended part with its whitespace dropped' do
++    u = Regexp.union(/a b/x, /c/)
++
++    u.should =~ 'ab'
++    u.should =~ 'c'
++    (u =~ 'a b').should == nil
++  end
++
++  it 'converts a part through to_regexp' do
++    part = Object.new
++    def part.to_regexp
++      /q/i
++    end
++    u = Regexp.union(/a/, part)
++
++    u.should =~ 'a'
++    u.should =~ 'Q'
++    (u =~ 'A').should == nil
++  end
++
++  it 'keeps the quantified scope of an interpolated part' do
++    # the same scope a host literal gives it: the pattern text re-enters a
++    # regexp, so an interpolated group must still be one group
++    ipv4_octet = /\.(25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])/
++    u = Regexp.union(/\A127#{ipv4_octet}{3}\z/, /\Alocalhost\z/i)
++
++    u.should =~ '127.0.0.1'
++    u.should =~ 'LOCALHOST'
++    (u =~ '127.0.0').should == nil
++  end
++
++  it 'refuses an i part it can not fold instead of answering a wrong pattern' do
++    # non-ASCII case pairs and backreferences follow folds the ASCII
++    # synthesis can not keep
++    -> { Regexp.union(/é/i, /b/) }.should raise_error(TypeError)
++    -> { Regexp.union(/(a)\1/i, /b/) }.should raise_error(TypeError)
++  end
++end

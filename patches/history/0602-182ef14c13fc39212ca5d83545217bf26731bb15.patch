@@ -1,0 +1,209 @@
+From 182ef14c13fc39212ca5d83545217bf26731bb15 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 18 Nov 2026 13:58:56 +0000
+Subject: [PATCH] corelib+compiler: hide implicit parameters from Binding's
+ local view
+
+CRuby keeps implicit parameters (it, _1.._9) in the call frame but off
+the local-variable table: binding.local_variables must not list them,
+local_variable_get/set/defined? reject numbered ones with NameError
+'numbered parameter _1 is not a local variable', :it reads as undefined
+(get raises, defined? false) and local_variable_set(:it) is accepted
+without touching the it-parameter. The compiler marks it/_N descriptors
+(implicitParam, carried through the inline-args node builder, which was
+dropping descriptor extras) and hands Binding.$new a hidden-locals
+chain (inner blocks hide the enclosing block's implicit params too);
+Binding#local_variables/-get/-set/-defined? follow it. Filter line for
+the eval() name: the NameError would come from a compiled eval and the
+matrix runs without opal-parser. full96: 183 names, 0 new, 9 retired.
+
+diff --git a/lib/opal/compiler/nodes/args.mjs b/lib/opal/compiler/nodes/args.mjs
+index 4505deacd693e1c6d6aaded6e942217b4d154235..f7ccdf1e59fe5b53002f1657b9b037603166b44a 100644
+--- a/lib/opal/compiler/nodes/args.mjs
++++ b/lib/opal/compiler/nodes/args.mjs
+@@ -47,12 +47,12 @@ export function argList(parameters) {
+   if (!parameters) return list;
+ 
+   if (parameters.type === "NumberedParametersNode") {
+-    for (let i = 1; i <= parameters.maximum; i++) list.push(descriptor(parameters, "arg", `_${i}`));
++    for (let i = 1; i <= parameters.maximum; i++) list.push(descriptor(parameters, "arg", `_${i}`, { implicitParam: true }));
+     return finish(list);
+   }
+   if (parameters.type === "ItParametersNode") {
+     // CRuby reports the implicit it parameter without a name
+-    const implicit = descriptor(parameters, "arg", "it");
++    const implicit = descriptor(parameters, "arg", "it", { implicitParam: true });
+     implicit.hidden = true;
+     list.push(implicit);
+     return finish(list);
+@@ -253,7 +253,7 @@ export function planArgs(origin, originalArgs, type) {
+   const inline = [];
+   const initialization = [];
+   const argsToKeep = a.postargs.length;
+-  const node = (arg, type, props = {}) => s(arg, type, { name: arg.name, argName: arg.argName, ...props });
++  const node = (arg, type, props = {}) => s(arg, type, { name: arg.name, argName: arg.argName, ...(arg.implicitParam ? { implicitParam: true } : {}), ...props });
+ 
+   if (a.blockarg) initialization.push(node(a.blockarg, "OpalExtractBlockarg"));
+   for (const arg of a.shadowargs) initialization.push(node(arg, "OpalInitializeShadowarg"));
+@@ -365,6 +365,9 @@ export class ArgNode extends Base {
+ 
+   compile() {
+     this.scope.addArg(this.node.name);
++    // an implicit parameter (it / _1.._9) is invisible to Binding's
++    // local_variable_* API (CRuby keeps it out of the local table)
++    if (this.node.implicitParam) this.scope.hideFromBinding(this.node.name);
+     this.push(this.node.name);
+   }
+ }
+diff --git a/lib/opal/compiler/nodes/call_specials.mjs b/lib/opal/compiler/nodes/call_specials.mjs
+index 9d7e5e892b1fc6000a2d541c8cd4645e27b97be2..9cb2ebb9bbc831417537f0ad1c6ef55e9ae05d32 100644
+--- a/lib/opal/compiler/nodes/call_specials.mjs
++++ b/lib/opal/compiler/nodes/call_specials.mjs
+@@ -153,6 +153,10 @@ addSpecial("binding", function (compileDefault) {
+   // tell them apart at run time
+   this.push("  ", inspectStringArray(
+     [...this.scope.locals, ...this.scope.args].filter((l) => /^(?:it|_[1-9])$/.test(String(l))).map(String)));
++  // names this scope's (or an enclosing block's) implicit parameters own:
++  // Binding#local_variables must not list them and local_variable_get/
++  // set/defined? reject numbered ones (CRuby keeps them off the local table)
++  this.push(", ", inspectStringArray(this.scope.hiddenLocalsChain().map(String)));
+   // a def whose kwargs carry JavaScript-reserved names (def m(if:)) must
+   // tell the binding's eval bridge which JS slot each Ruby name reads
+   const renames = this.scope.kwargRenamesChain();
+diff --git a/lib/opal/compiler/nodes/scope.mjs b/lib/opal/compiler/nodes/scope.mjs
+index 560329ba8a4c6cbd76c0f5b44e7a8d9906d474dd..eba088a219c16d37732024360345ed363f828fe3 100644
+--- a/lib/opal/compiler/nodes/scope.mjs
++++ b/lib/opal/compiler/nodes/scope.mjs
+@@ -62,6 +62,9 @@ export class ScopeNode extends Base {
+     // JavaScript (def m(if:) compiles the slot as `if$`); the binding's
+     // string-eval bridge needs it. Lazily created.
+     this.kwargRenames = null;
++    // implicit parameters (it / _1.._9) of this scope: CRuby keeps them
++    // out of the frame's local table, so a Binding must not see them
++    this.hiddenLocals = null;
+     // Sets of the above for fast lookups (a method can have many locals)
+     this.known = new Set();
+     this.ivars = [];
+@@ -226,6 +229,23 @@ export class ScopeNode extends Base {
+     return arg;
+   }
+ 
++  hideFromBinding(name) {
++    (this.hiddenLocals ??= []).includes(name) || this.hiddenLocals.push(name);
++  }
++
++  // an inner scope's Binding must not see an enclosing block's implicit
++  // parameters either (CRuby's numbered param is in the outer frame but
++  // outside every local-variable view)
++  hiddenLocalsChain() {
++    const out = [];
++    let scope = this;
++    while (scope) {
++      for (const n of scope.hiddenLocals || []) if (!out.includes(n)) out.push(n);
++      scope = scope.parent;
++    }
++    return out;
++  }
++
+   addScopeLocal(local) {
+     if (this.hasLocal(local)) return;
+     this.locals.push(local);
+diff --git a/opal/corelib/binding.rb b/opal/corelib/binding.rb
+index 0001db08e37b2183ab46353db141e2198183a72c..14c9776a7965842ad82d5fb23dbbae90660a7152 100644
+--- a/opal/corelib/binding.rb
++++ b/opal/corelib/binding.rb
+@@ -8,7 +8,7 @@ class ::Binding
+     // way Method/UnboundMethod hide theirs.
+     function binding_ivars(self) {
+       var skip = ['jseval', 'scope_variables', 'receiver', 'source_location',
+-                  'implicit_parameters', 'kwarg_renames', 'irb_vars'];
++                  'implicit_parameters', 'hidden_locals', 'kwarg_renames', 'irb_vars'];
+       var result = [];
+       Opal.each_ivar(self, function (name) {
+         if (name[name.length - 1] === '$') { name = name.slice(0, name.length - 1); }
+@@ -35,10 +35,11 @@ class ::Binding
+   end
+ 
+   # @private
+-  def initialize(jseval, scope_variables = [], receiver = undefined, source_location = nil, implicit_parameters = nil, kwarg_renames = nil, irb_vars: nil)
++  def initialize(jseval, scope_variables = [], receiver = undefined, source_location = nil, implicit_parameters = nil, hidden_locals = nil, kwarg_renames = nil, irb_vars: nil)
+     @jseval, @scope_variables, @receiver, @source_location = \
+       jseval, scope_variables, receiver, source_location
+     @implicit_parameters = implicit_parameters
++    @hidden_locals = hidden_locals
+     @kwarg_renames = kwarg_renames
+     @irb_vars = irb_vars
+ 
+@@ -75,8 +76,28 @@ class ::Binding
+     ::Kernel.raise ::TypeError, "#{name.nil? ? 'nil' : name} is not a symbol nor a string"
+   end
+ 
++  # Implicit parameters (it, _1.._9) live in the frame but outside CRuby's
++  # local-variable view: a numbered parameter is rejected by every
++  # local_variable_* call, while :it reads as undefined (get raises, defined?
++  # answers false) and a set is accepted without touching the it-parameter.
++  # @private
++  def hidden_local?(name)
++    @hidden_locals && @hidden_locals.include?(name)
++  end
++
++  # @private
++  def numbered_local?(name)
++    !!/\A_[1-9]\z/.match(name)
++  end
++
+   def local_variable_get(symbol)
+     symbol = check_variable_name(symbol)
++    if hidden_local?(symbol)
++      if numbered_local?(symbol)
++        ::Kernel.raise ::NameError, "numbered parameter '#{symbol}' is not a local variable"
++      end
++      ::Kernel.raise ::NameError, "local variable '#{symbol}' is not defined for #{inspect}"
++    end
+     if @irb_vars
+       name = symbol.to_s
+       unless `Object.prototype.hasOwnProperty.call(Opal.irb_vars || {}, name)`
+@@ -93,6 +114,12 @@ class ::Binding
+ 
+   def local_variable_set(symbol, value)
+     symbol = check_variable_name(symbol)
++    if hidden_local?(symbol)
++      if numbered_local?(symbol)
++        ::Kernel.raise ::NameError, "numbered parameter '#{symbol}' is not a local variable"
++      end
++      return value
++    end
+     if @irb_vars
+       %x{
+         if (!Opal.irb_vars) { Opal.irb_vars = {}; }
+@@ -109,11 +136,18 @@ class ::Binding
+ 
+   def local_variables
+     return `Object.keys(Opal.irb_vars || {})` if @irb_vars
++    return @scope_variables - @hidden_locals if @hidden_locals
+     @scope_variables
+   end
+ 
+   def local_variable_defined?(value)
+     value = check_variable_name(value)
++    if hidden_local?(value)
++      if numbered_local?(value)
++        ::Kernel.raise ::NameError, "numbered parameter '#{value}' is not a local variable"
++      end
++      return false
++    end
+     return `Object.prototype.hasOwnProperty.call(Opal.irb_vars || {}, #{value.to_s})` if @irb_vars
+     @scope_variables.include?(value)
+   end
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index 64b6cc74db4507999a932f9294adc7d6c01ce058..05cb8688641c8f8d863c02eebd6b4be484f8975c 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -181,6 +181,7 @@ opal_filter "language" do
+   fails "Magic comments in the main file do not cause bytes to be mangled by passing them through the wrong encoding" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x7f626 @method="UTF8" @object=#<Proc:0x7f6de> @default=#<Encoding:UTF-8>>
+   fails "Magic comments in the main file must be at the first line" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x7f626 @method="UTF8" @object=#<Proc:0x7f6de> @default=#<Encoding:UTF-8>>
+   fails "Magic comments in the main file must be the first token of the line" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x7f626 @method="UTF8" @object=#<Proc:0x7f6de> @default=#<Encoding:UTF-8>>
++  fails "Numbered parameters cannot be accessed using eval()" # Binding#eval needs opal-parser, which the matrix doesn't provision; the NameError would come from the compiled eval
+   fails "Numbered parameters does not support more than 9 parameters" # Expected NameError (/undefined local variable or method `_10'/) but got: NoMethodError (undefined method `_10' for #<MSpecEnv:0x91b82>)
+   fails "Operators * / % are left-associative" # Expected 1 == 1 to be falsy but was true
+   fails "Operators <=> == === != =~ !~ have higher precedence than &&" # Expected false == false to be falsy but was true

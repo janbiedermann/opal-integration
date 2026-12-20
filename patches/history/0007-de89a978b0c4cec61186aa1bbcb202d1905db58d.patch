@@ -1,0 +1,1156 @@
+From de89a978b0c4cec61186aa1bbcb202d1905db58d Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Sun, 4 Oct 2026 20:04:23 +0000
+Subject: [PATCH] compiler: Ruby 4.0 keyword semantics, ported specs, more
+ parity fixes
+
+- `**nil` passes no keywords and `def m(a = a)` defaults to nil (Ruby 3.4
+  semantics), with a ruby40/syntax fixture
+- spec/lib/compiler/compiler.test.mjs ports spec/lib/compiler_spec.rb;
+  rewrites.test.mjs checks the source-to-source examples of the rewriter
+  specs (spec/lib/fixtures/compiler_rewrites.json) compile identically
+- parity fixes from the full comparison: multi-line literals and empty
+  heredocs count as interpolated strings (method shortcuts, hash keys,
+  ranges, switch), "#$&" interpolates a global, ASCII-only symbols print
+  as US-ASCII, for-loop declarations, regexp flags from the source, raw
+  control escapes and binary parts in regexps, bracket delimiters, emoji
+  method names, the @x = new shortcut
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+index 345d9bbc7230c7fba586dea196f57fcd2db68fcc..9190bd1eee0dafe75e3728979a77a9ed93cf6eba 100644
+--- a/lib/opal/compiler/compiler.mjs
++++ b/lib/opal/compiler/compiler.mjs
+@@ -380,7 +380,7 @@ export class Compiler {
+         .replaceAll("-", "$minus")
+         .replaceAll("<", "$lt")
+         .replaceAll(">", "$gt")
+-        .replace(/[^\w$]/g, "$");
++        .replace(/[^\w$]/gu, "$");
+     }
+     const unique = (this.uniqueCounter += 1);
+     return `${name.startsWith("$") ? "" : "$"}${name}$${unique}`;
+diff --git a/lib/opal/compiler/helpers.mjs b/lib/opal/compiler/helpers.mjs
+index 8196e89f7bc9e634c059bb8244e870b9e5866b3a..a5ae547e3b86bb847c4d8fa71959963f0ac62eb9 100644
+--- a/lib/opal/compiler/helpers.mjs
++++ b/lib/opal/compiler/helpers.mjs
+@@ -61,7 +61,7 @@ export function jsStringLiteral(str) {
+ // The same for an already inspected string.
+ export function jsifyInspected(inspected) {
+   return inspected
+-    .replace(/\\u\{([0-9A-F]+)\}/g, (match, digits) => {
++    .replace(/\\u\{([0-9a-f]+)\}/g, (match, digits) => {
+       const cp = parseInt(digits, 16);
+       return cp <= 0xffff ? "\\u" + cp.toString(16).toUpperCase() : match;
+     })
+diff --git a/lib/opal/compiler/nodes/args.mjs b/lib/opal/compiler/nodes/args.mjs
+index c4c401f2f5f3ac039af5c41792acd82778783271..8c38fb2e99eb50c24719d664764147efea5f205f 100644
+--- a/lib/opal/compiler/nodes/args.mjs
++++ b/lib/opal/compiler/nodes/args.mjs
+@@ -304,6 +304,16 @@ function stmtsOf(node) {
+   return [node];
+ }
+ 
++// The default value of an optional argument: `def m(a = a)` refers to the
++// argument itself, which is nil (Ruby 3.4).
++function defaultValue(node) {
++  const value = node.defaultValue;
++  if (value && value.type === "LocalVariableReadNode" && value.name === node.argName) {
++    return { type: "NilNode", location: value.location };
++  }
++  return value;
++}
++
+ // Is the optional argument's default value the magic `undefined`?
+ function isUndefinedDefault(value) {
+   return value && value.type === "CallNode" && value.name === "undefined" && !value.receiver && !value.arguments && !value.block;
+@@ -398,9 +408,9 @@ export class ExtractOptargNode extends Base {
+   }
+ 
+   compile() {
+-    const { name, defaultValue } = this.node;
+-    if (isUndefinedDefault(defaultValue)) return;
+-    this.push(`if (${name} == null) ${name} = `, this.expr(defaultValue));
++    const { name } = this.node;
++    if (isUndefinedDefault(this.node.defaultValue)) return;
++    this.push(`if (${name} == null) ${name} = `, this.expr(defaultValue(this.node)));
+   }
+ }
+ 
+@@ -462,16 +472,16 @@ export class ExtractKwoptarg extends Base {
+   }
+ 
+   compile() {
+-    const { name, argName, defaultValue } = this.node;
++    const { name, argName } = this.node;
+     this.helper("hash_get");
+     this.scope.usedKwargs.push(argName);
+     this.addTemp(name);
+ 
+     this.line(`${name} = $hash_get($kwargs, ${rubyInspect(argName)});`);
+ 
+-    if (isUndefinedDefault(defaultValue)) return;
++    if (isUndefinedDefault(this.node.defaultValue)) return;
+ 
+-    this.push(`if (${name} == null) ${name} = `, this.expr(defaultValue));
++    this.push(`if (${name} == null) ${name} = `, this.expr(defaultValue(this.node)));
+   }
+ }
+ 
+@@ -508,11 +518,11 @@ export class ExtractPostOptarg extends Base {
+   }
+ 
+   compile() {
+-    const { name, defaultValue, argsToKeep } = this.node;
++    const { name, argsToKeep } = this.node;
+     this.addTemp(name);
+     this.line(`if ($post_args.length > ${argsToKeep}) ${name} = $post_args.shift();`);
+-    if (isUndefinedDefault(defaultValue)) return;
+-    this.push(`if (${name} == null) ${name} = `, this.expr(defaultValue));
++    if (isUndefinedDefault(this.node.defaultValue)) return;
++    this.push(`if (${name} == null) ${name} = `, this.expr(defaultValue(this.node)));
+   }
+ }
+ 
+diff --git a/lib/opal/compiler/nodes/call.mjs b/lib/opal/compiler/nodes/call.mjs
+index 0bcacd33b65c3cdd28581372fff33c80d7d8f725..afbdaee5bcefb019dc1c5d93649d85819f10d7dc 100644
+--- a/lib/opal/compiler/nodes/call.mjs
++++ b/lib/opal/compiler/nodes/call.mjs
+@@ -24,7 +24,12 @@ export function addSpecial(name, handler) {
+ // splats and `...` expand to the forwarding temps.
+ export function expandArguments(node) {
+   const out = [];
+-  for (const arg of callArguments(node)) {
++  for (let arg of callArguments(node)) {
++    // `**nil` passes no keywords (Ruby 3.4)
++    if (arg.type === "KeywordHashNode") {
++      arg = withoutNilKwsplat(arg);
++      if (arg.elements.length === 0) continue;
++    }
+     switch (arg.type) {
+       case "SplatNode":
+         out.push(arg.expression ? arg : { ...arg, expression: { type: "OpalLvar", name: "$fwd_rest", location: arg.location } });
+@@ -39,6 +44,14 @@ export function expandArguments(node) {
+   return out;
+ }
+ 
++const isNilKwsplat = (e) => e.type === "AssocSplatNode" && e.value && e.value.type === "NilNode";
++
++// A hash without its `**nil` elements.
++export function withoutNilKwsplat(hash) {
++  if (!hash.elements.some(isNilKwsplat)) return hash;
++  return { ...hash, elements: hash.elements.filter((e) => !isNilKwsplat(e)) };
++}
++
+ // The block of a call: a BlockNode, a BlockArgumentNode, or the implied
+ // `&$fwd_block` of `...`.
+ export function callBlock(node) {
+diff --git a/lib/opal/compiler/nodes/collections.mjs b/lib/opal/compiler/nodes/collections.mjs
+index 37b47cd7da626b447cc529d0b8f6ed0c3acb46cd..65b94f33e7b18be877d29b977eab54a863a40d13 100644
+--- a/lib/opal/compiler/nodes/collections.mjs
++++ b/lib/opal/compiler/nodes/collections.mjs
+@@ -2,6 +2,8 @@
+ // lib/opal/nodes/hash.rb.
+ import { Base } from "./base.mjs";
+ import { rubyInspect } from "../helpers.mjs";
++import { withoutNilKwsplat } from "./call.mjs";
++import { isPlainStringLiteral } from "./literal.mjs";
+ 
+ export class ArrayNode extends Base {
+   static {
+@@ -54,7 +56,7 @@ export class ArrayNode extends Base {
+   }
+ }
+ 
+-const SIMPLE_KEY_TYPES = new Set(["SymbolNode", "StringNode", "IntegerNode"]);
++const SIMPLE_KEY_TYPES = new Set(["SymbolNode", "IntegerNode"]);
+ 
+ // Hash literals and keyword arguments (KeywordHashNode). Elements are
+ // AssocNode (key => value) and AssocSplatNode (**hash).
+@@ -64,7 +66,7 @@ export class HashNode extends Base {
+   }
+ 
+   get elements() {
+-    return this.node.elements;
++    return withoutNilKwsplat(this.node).elements;
+   }
+ 
+   compile() {
+@@ -109,7 +111,7 @@ export class HashNode extends Base {
+     elements.forEach((pair, idx) => {
+       const { key, value } = pair;
+       if (idx !== 0) this.push(", ");
+-      if (key.type === "SymbolNode" || key.type === "StringNode") {
++      if (key.type === "SymbolNode" || isPlainStringLiteral(this.compiler, key)) {
+         this.push(rubyInspect(key.unescaped), ", ", this.expr(value));
+       } else {
+         this.push(this.expr(key), ", ", this.expr(value));
+@@ -118,7 +120,7 @@ export class HashNode extends Base {
+ 
+     if (elements.length === 0) {
+       this.push("(new Map())");
+-    } else if (elements.every((pair) => SIMPLE_KEY_TYPES.has(pair.key.type))) {
++    } else if (elements.every((pair) => SIMPLE_KEY_TYPES.has(pair.key.type) || isPlainStringLiteral(this.compiler, pair.key))) {
+       this.helper("hash_new");
+       this.wrap("$hash_new(", ")");
+     } else {
+diff --git a/lib/opal/compiler/nodes/def.mjs b/lib/opal/compiler/nodes/def.mjs
+index 14da36b27d29a9d19effec00eb85d5688e3c3bfb..e9d68b5d166a08c49ec7c6cd3c7b630f2339c6f1 100644
+--- a/lib/opal/compiler/nodes/def.mjs
++++ b/lib/opal/compiler/nodes/def.mjs
+@@ -6,12 +6,13 @@ import { Base } from "./base.mjs";
+ import { DEF, ITER, JS_FUNCTION, LAMBDA } from "../closure.mjs";
+ import { argList, planArgs, prependToBody, parametersCode, Arguments } from "./args.mjs";
+ import { bodyOf } from "../transforms/walk.mjs";
+-import { rubyInspect, fixIvarName } from "../helpers.mjs";
++import { rubyInspect, fixIvarName, fixVarName } from "../helpers.mjs";
++import { isPlainStringLiteral } from "./literal.mjs";
+ 
+-const SIMPLE_VALUE_TYPES = new Set(["TrueNode", "FalseNode", "NilNode", "IntegerNode", "FloatNode", "StringNode", "SymbolNode", "SourceFileNode", "SourceLineNode"]);
++const SIMPLE_VALUE_TYPES = new Set(["TrueNode", "FalseNode", "NilNode", "IntegerNode", "FloatNode", "SymbolNode"]);
+ 
+-function isSimpleValue(node) {
+-  return !!node && SIMPLE_VALUE_TYPES.has(node.type);
++function isSimpleValue(node, compiler) {
++  return !!node && (SIMPLE_VALUE_TYPES.has(node.type) || isPlainStringLiteral(compiler, node));
+ }
+ 
+ // Name of an ivar without the @, as fixed for JS.
+@@ -24,7 +25,7 @@ const SHORTCUTS = [
+   // def a; self; end
+   ["return_self", "def", (n) => n.stmts.type === "SelfNode", (n) => n.push("$return_self")],
+   // def a; 123; end
+-  ["return_val", "*", (n) => isSimpleValue(n.stmts), (n) => n.push("$return_val(", n.expr(n.stmts), ")")],
++  ["return_val", "*", (n) => isSimpleValue(n.stmts, n.compiler), (n) => n.push("$return_val(", n.expr(n.stmts), ")")],
+   // def a; @x; end
+   ["return_ivar", "def", (n) => n.stmts.type === "InstanceVariableReadNode", (n) => {
+     n.push("$return_ivar(", n.expr(n.s("OpalSym", { value: ivarName(n.stmts.name) })), ")");
+@@ -38,12 +39,12 @@ const SHORTCUTS = [
+       inline.length === 1 &&
+       last.type === "OpalArgNode" &&
+       stmts.value.type === "LocalVariableReadNode" &&
+-      stmts.value.name === last.name;
++      fixVarName(stmts.value.name) === last.name;
+   }, (n) => {
+     n.push("$assign_ivar(", n.expr(n.s("OpalSym", { value: ivarName(n.stmts.name) })), ")");
+   }],
+   // def a; @x = 5; end
+-  ["assign_ivar_val", "def", (n) => n.stmts.type === "InstanceVariableWriteNode" && isSimpleValue(n.stmts.value), (n) => {
++  ["assign_ivar_val", "def", (n) => n.stmts.type === "InstanceVariableWriteNode" && isSimpleValue(n.stmts.value, n.compiler), (n) => {
+     const name = n.expr(n.s("OpalSym", { value: ivarName(n.stmts.name) }));
+     n.push("$assign_ivar_val(", name, ", ", n.expr(n.stmts.value), ")");
+   }],
+diff --git a/lib/opal/compiler/nodes/if.mjs b/lib/opal/compiler/nodes/if.mjs
+index 565379353b16043e69aeeb5c6dc4e283bcea22bd..17ad8123992c4b0004dc018d68786b139cacae57 100644
+--- a/lib/opal/compiler/nodes/if.mjs
++++ b/lib/opal/compiler/nodes/if.mjs
+@@ -6,15 +6,20 @@
+ import { Base, callArguments } from "./base.mjs";
+ import { eachChild, isNode } from "../transforms/walk.mjs";
+ import { xstringIsSingleLine } from "./x_string.mjs";
++import { isPlainStringLiteral } from "./literal.mjs";
+ 
+ // Literal types a `case` branch must test for to become a JS switch case.
+-const SWITCH_LITERALS = new Set(["FloatNode", "IntegerNode", "SymbolNode", "StringNode", "SourceFileNode", "SourceLineNode"]);
++const SWITCH_LITERALS = new Set(["FloatNode", "IntegerNode", "SymbolNode"]);
++
++// set by IfNode while it matches (the plain-string check needs the compiler)
++let currentCompiler = null;
++const isSwitchLiteral = (node) => SWITCH_LITERALS.has(node.type) || isPlainStringLiteral(currentCompiler, node);
+ const BEGIN_TYPES = new Set(["StatementsNode", "OpalBegin", "ParenthesesNode"]);
+ 
+ // `<literal> === <rhs>` with exactly one argument: returns [literal, rhs].
+ function tripleEqualOnLiteral(test) {
+   if (!test || test.type !== "CallNode" || test.name !== "===" || test.block) return null;
+-  if (!test.receiver || !SWITCH_LITERALS.has(test.receiver.type)) return null;
++  if (!test.receiver || !isSwitchLiteral(test.receiver)) return null;
+   const args = callArguments(test);
+   if (args.length !== 1) return null;
+   return [test.receiver, args[0]];
+@@ -188,6 +193,7 @@ export class IfNode extends Base {
+ 
+   couldBecomeSwitch() {
+     if (this.expectsExpression()) return false;
++    currentCompiler = this.compiler;
+ 
+     if (this.node.switchChild) return true;
+ 
+diff --git a/lib/opal/compiler/nodes/literal.mjs b/lib/opal/compiler/nodes/literal.mjs
+index 623c2e15a856f26a4ec73cf41462b1011ee73065..9a4b675cd7ae46ed149e9022b4453f82dbc9c82e 100644
+--- a/lib/opal/compiler/nodes/literal.mjs
++++ b/lib/opal/compiler/nodes/literal.mjs
+@@ -66,6 +66,22 @@ function pieceCode(node, piece) {
+   return code;
+ }
+ 
++// Is the node a string literal the parser gem gave as s(:str)? (A
++// multi-line literal was a s(:dstr) of its lines.)
++export function isPlainStringLiteral(compiler, node) {
++  if (node.type !== "StringNode") return false;
++  if (isEmptyHeredoc(compiler, node)) return false;
++  if (node.pieceCount === undefined) node.pieceCount = stringPieces(compiler, node, openingOf(compiler, node)).length;
++  return node.pieceCount === 1;
++}
++
++// An empty heredoc was an empty s(:dstr).
++function isEmptyHeredoc(compiler, node) {
++  if (node.unescaped !== "") return false;
++  const opening = openingOf(compiler, node);
++  return !!opening && opening.startsWith("<<");
++}
++
+ // The literal delimiter that opens a node, e.g. '"', "%Q{", "<<~EOS".
+ export function openingOf(compiler, node) {
+   return node.opening_loc ? compiler.source.slice(node.opening_loc.start, node.opening_loc.end) : null;
+@@ -125,8 +141,14 @@ export class StringNode extends Base {
+ 
+   compile() {
+     if (this.type === "OpalStrPiece") return this.push(pieceCode(this, this.node.piece));
++    // (a regexp part in a binary source)
++    if (this.type === "OpalStr" && this.node.binary) {
++      return this.push(pieceCode(this, { bytes: [...new TextEncoder().encode(this.value)], encoding: "ASCII-8BIT" }));
++    }
+     if (this.type !== "StringNode") return this.push(jsStringLiteral(this.value));
+ 
++    if (isEmptyHeredoc(this.compiler, this.node)) return this.push(this.process(this.s("OpalDstr", { parts: [] }), this.level));
++
+     const pieces = stringPieces(this.compiler, this.node, openingOf(this.compiler, this.node));
+     if (pieces.length === 1) return this.push(pieceCode(this, pieces[0]));
+ 
+@@ -136,6 +158,11 @@ export class StringNode extends Base {
+   }
+ }
+ 
++function isAscii(str) {
++  for (let i = 0; i < str.length; i++) if (str.charCodeAt(i) > 0x7f) return false;
++  return true;
++}
++
+ export class SymbolNode extends Base {
+   static {
+     this.handle("SymbolNode", "OpalSym");
+@@ -143,11 +170,11 @@ export class SymbolNode extends Base {
+ 
+   compile() {
+     const value = this.type === "OpalSym" ? this.node.value : this.node.unescaped;
+-    // a symbol in a binary source is a binary string
++    // an ASCII-only symbol is a US-ASCII string, a symbol in a binary
++    // source a binary string (as Symbol#to_s in the Ruby compiler)
+     const flags = this.node.flags || [];
+-    if (this.type === "SymbolNode" && this.compiler.envelope.encoding === "ASCII-8BIT" && !flags.includes("forced_utf8_encoding")) {
+-      return this.push(inspectBinary([...new TextEncoder().encode(value)]));
+-    }
++    const binary = this.type === "SymbolNode" && this.compiler.envelope.encoding === "ASCII-8BIT" && !flags.includes("forced_utf8_encoding");
++    if (binary || isAscii(value)) return this.push(inspectBinary([...new TextEncoder().encode(value)]));
+     this.push(rubyInspect(value));
+   }
+ }
+@@ -188,7 +215,7 @@ export class DynamicStringNode extends Base {
+     parts.forEach((part, index) => {
+       const plain = isPlainString(part);
+       if (!plain) this.push("$to_s(");
+-      this.push(this.expr(part.type === "EmbeddedVariableNode" ? part.variable : part));
++      this.push(this.expr(part.type === "EmbeddedVariableNode" ? embeddedVariable(part.variable) : part));
+       if (!plain) this.push(")");
+       if (index !== lastIndex) this.push(",");
+     });
+@@ -197,6 +224,12 @@ export class DynamicStringNode extends Base {
+   }
+ }
+ 
++// In "#$&" a back reference was a plain global variable (s(:gvar)).
++export function embeddedVariable(node) {
++  if (node.type === "BackReferenceReadNode") return { ...node, type: "GlobalVariableReadNode" };
++  return node;
++}
++
+ export function isPlainString(node) {
+   return node.type === "StringNode" || node.type === "OpalStr" || node.type === "OpalStrPiece";
+ }
+@@ -212,7 +245,7 @@ export class SourceEncodingNode extends Base {
+   }
+ }
+ 
+-const SIMPLE_RANGE_TYPES = new Set(["IntegerNode", "FloatNode", "StringNode", "SymbolNode"]);
++const SIMPLE_RANGE_TYPES = new Set(["IntegerNode", "FloatNode", "SymbolNode"]);
+ 
+ export class RangeNode extends Base {
+   static {
+@@ -222,7 +255,7 @@ export class RangeNode extends Base {
+   compile() {
+     const { left, right } = this.node;
+     const exclusive = this.node.flags && this.node.flags.includes("exclude_end");
+-    const simple = (n) => !n || SIMPLE_RANGE_TYPES.has(n.type);
++    const simple = (n) => !n || SIMPLE_RANGE_TYPES.has(n.type) || isPlainStringLiteral(this.compiler, n);
+ 
+     if (simple(left) && simple(right)) {
+       this.helper("range");
+diff --git a/lib/opal/compiler/nodes/regexp.mjs b/lib/opal/compiler/nodes/regexp.mjs
+index 5480c8be2c18480d8dcdf3d23b02ebfd27933abb..bbcfb3da399a95e63d3b01c0310c9ac6a7d1035b 100644
+--- a/lib/opal/compiler/nodes/regexp.mjs
++++ b/lib/opal/compiler/nodes/regexp.mjs
+@@ -16,19 +16,25 @@ const FLAG_LETTERS = {
+   ascii_8bit: "n", euc_jp: "e", windows_31j: "s", utf_8: "u",
+ };
+ 
+-export function regexpFlags(node) {
++// The flag letters, unique and sorted as the parser gem gave them (from
++// the source: Prism keeps only one encoding flag of /x/ens).
++export function regexpFlags(node, source = null) {
++  if (source && node.closing_loc) {
++    const letters = source.slice(node.closing_loc.start + 1, node.closing_loc.end);
++    return [...new Set(letters)].sort();
++  }
+   return (node.flags || []).map((f) => FLAG_LETTERS[f]).filter(Boolean).sort();
+ }
+ 
+ const CLOSING = { "(": ")", "[": "]", "{": "}", "<": ">" };
+ 
+-// Removes the backslash of escaped delimiters, as the parser gem did,
+-// unless the delimiter is a regexp metacharacter (%r+\++ stays \+).
++// Removes the backslash of an escaped delimiter, as the parser gem did,
++// unless the delimiters are brackets or a regexp metacharacter
++// (%r<\<> and %r+\++ keep it).
+ const METACHARACTERS = ".*+?^$|()[]{}\\";
+ function unescapeDelimiters(text, opening) {
+-  const close = CLOSING[opening] || opening;
+-  const delimiters = (CLOSING[opening] ? [opening, close] : [close]).filter((c) => !METACHARACTERS.includes(c));
+-  if (delimiters.length === 0) return text;
++  if (CLOSING[opening] || METACHARACTERS.includes(opening) || opening === ">") return text;
++  const delimiters = [opening];
+   let out = "";
+   for (let i = 0; i < text.length; i++) {
+     if (text[i] === "\\" && i + 1 < text.length) {
+@@ -41,16 +47,28 @@ function unescapeDelimiters(text, opening) {
+   return out;
+ }
+ 
++// Control escapes (\cX, \C-X) become the control character itself, as the
++// parser gem did (regexp engines don't know them).
++function rawControlEscapes(text) {
++  return text.replace(/\\(\\*)(c|C-)(\\?.)/gs, (match, slashes, prefix, char) => {
++    if (slashes.length % 2 === 1) return match; // an escaped backslash
++    const c = char.length === 2 ? char[1] : char;
++    return slashes + String.fromCharCode(c === "?" ? 0x7f : c.charCodeAt(0) & 0x9f);
++  });
++}
++
+ // The literal parts (OpalStr with the raw source of each line) and
+-// interpolated parts of a regexp.
+-export function regexpParts(node, source) {
++// interpolated parts of a regexp. In a binary source the parts are binary
++// strings.
++export function regexpParts(node, source, binary = false) {
+   const parts = [];
+   const openingText = node.opening_loc ? source.slice(node.opening_loc.start, node.opening_loc.end) : "/";
+   const opening = openingText[openingText.length - 1];
+   const pushRaw = (loc) => {
++    // one part per source line (control escapes can make more newlines)
+     const text = unescapeDelimiters(source.slice(loc.start, loc.end), opening);
+     for (const line of text.split(/(?<=\n)/)) {
+-      if (line !== "") parts.push({ type: "OpalStr", location: loc, value: line });
++      if (line !== "") parts.push({ type: "OpalStr", location: loc, value: rawControlEscapes(line), binary });
+     }
+   };
+ 
+@@ -155,8 +173,9 @@ export class RegexpNode extends Base {
+ 
+   extractFlagsAndValue() {
+     const node = this.node;
+-    const values = node.type === "OpalRegexp" ? node.parts : regexpParts(node, this.compiler.source);
+-    this.flags = node.type === "OpalRegexp" ? [...node.regexpFlags] : regexpFlags(node);
++    const binary = this.compiler.envelope.encoding === "ASCII-8BIT";
++    const values = node.type === "OpalRegexp" ? node.parts : regexpParts(node, this.compiler.source, binary);
++    this.flags = node.type === "OpalRegexp" ? [...node.regexpFlags] : regexpFlags(node, this.compiler.source);
+ 
+     if (values.length === 0) {
+       // empty regexp, we can process it inline
+diff --git a/lib/opal/compiler/nodes/x_string.mjs b/lib/opal/compiler/nodes/x_string.mjs
+index 17eac33385dcd01665a04b7f64fb59412de6f36c..2734bd7da614f990d96aec19de2ea539eb931d62 100644
+--- a/lib/opal/compiler/nodes/x_string.mjs
++++ b/lib/opal/compiler/nodes/x_string.mjs
+@@ -31,7 +31,9 @@ export function xstrChildren(node, source) {
+       const loc = part.content_loc || part.location;
+       children.push(...splitLines(source.slice(loc.start, loc.end), loc.start));
+     } else if (part.type === "EmbeddedVariableNode") {
+-      children.push(part.variable);
++      // ("#$&" was a s(:gvar))
++      const v = part.variable;
++      children.push(v.type === "BackReferenceReadNode" ? { ...v, type: "GlobalVariableReadNode" } : v);
+     } else {
+       children.push(part);
+     }
+diff --git a/lib/opal/compiler/regexp_transpiler.mjs b/lib/opal/compiler/regexp_transpiler.mjs
+index 45cf66e27b40aeed826cde8e4238ec06dac4c5ea..d99cb2424d1ddc982bab4255c75cab8753fc4198 100644
+--- a/lib/opal/compiler/regexp_transpiler.mjs
++++ b/lib/opal/compiler/regexp_transpiler.mjs
+@@ -198,7 +198,7 @@ export function transformRegexp(originalRegexp, flags, warn = () => {}) {
+ // Control characters other than whitespace.
+ function isControl(c) {
+   const code = c.charCodeAt(0);
+-  return code <= 0x08 || code === 0x0b || (code >= 0x0e && code <= 0x1f) || code === 0x7f;
++  return code <= 0x08 || (code >= 0x0e && code <= 0x1f) || code === 0x7f;
+ }
+ 
+ // The regexp source as Ruby's Regexp#inspect prints it (without the
+diff --git a/lib/opal/compiler/transforms/for_rewriter.mjs b/lib/opal/compiler/transforms/for_rewriter.mjs
+index f7f0a91372828903b3f5b1a2bc6f8794061c75f1..016960084a885ffa00fdb885854bc1643050c5a0 100644
+--- a/lib/opal/compiler/transforms/for_rewriter.mjs
++++ b/lib/opal/compiler/transforms/for_rewriter.mjs
+@@ -39,9 +39,9 @@ export function forRewriter(compiler, root) {
+     const loopBody = bodyOf(node.statements);
+ 
+     // Declare local variables used in the loop and the loop body at the outer scope
+-    const names = localVariableAssigns(loopVariable);
+-    localVariableAssigns(loopBody, names);
+-    const outerAssignments = [...names].map((name) => s("OpalLvdeclare", { name }));
++    // (two lists, so a name in both is declared twice, as in the Ruby compiler)
++    const names = [...localVariableAssigns(loopVariable), ...localVariableAssigns(loopBody)];
++    const outerAssignments = names.map((name) => s("OpalLvdeclare", { name }));
+ 
+     // Generate temporary loop variable
+     const tmp = `$for_tmp${++counter}`;
+diff --git a/lib/opal/compiler/transforms/targeted_patches.mjs b/lib/opal/compiler/transforms/targeted_patches.mjs
+index 56b52631c746f3031bc8fe91889ce80e4c672a8b..b43038d357dd08c21ade38d427417233a7e26ae3 100644
+--- a/lib/opal/compiler/transforms/targeted_patches.mjs
++++ b/lib/opal/compiler/transforms/targeted_patches.mjs
+@@ -1,6 +1,7 @@
+ // Optimizations for code patterns of some libraries used with Opal. Port of
+ // lib/opal/rewriters/targeted_patches.rb.
+ import { mapChildren } from "./walk.mjs";
++import { isPlainStringLiteral } from "../nodes/literal.mjs";
+ 
+ const SIMPLE_TYPES = new Set(["StringNode", "SymbolNode", "IntegerNode", "NilNode"]);
+ 
+@@ -47,6 +48,7 @@ export function targetedPatches(compiler, node) {
+     const simple = node.elements.every((child) => {
+       // Break for wrong types
+       if (!SIMPLE_TYPES.has(child.type)) return false;
++      if (child.type === "StringNode" && !isPlainStringLiteral(compiler, child)) return false;
+       // Break for strings that may conflict with our numbers, nils and separator
+       if ((child.type === "StringNode" || child.type === "SymbolNode") && /^[0-9-]|^$|,/.test(child.unescaped)) return false;
+       // Break for too numbers out of range, as there may be decoding issues
+diff --git a/spec/lib/compiler/compiler.test.mjs b/spec/lib/compiler/compiler.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdc29f7d3c9fb9d50bd74fd2821e9e6b7108c29d
+--- /dev/null
++++ b/spec/lib/compiler/compiler.test.mjs
+@@ -0,0 +1,360 @@
++// Port of spec/lib/compiler_spec.rb to the JS compiler.
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { fileURLToPath } from "node:url";
++import { readFileSync } from "node:fs";
++import { basename, join, dirname } from "node:path";
++import { Compiler, OpalSyntaxError } from "../../../lib/opal/compiler/index.mjs";
++
++const HERE = fileURLToPath(import.meta.url);
++
++function compiled(code, options = {}) {
++  const warnings = [];
++  const out = new Compiler(code, { warning: (w) => warnings.push(w), ...options }).compile();
++  compiled.warnings = warnings;
++  return out;
++}
++
++function compilerFor(code, options = {}) {
++  const compiler = new Compiler(code, { warning() {}, ...options });
++  compiler.compile();
++  return compiler;
++}
++
++function includes(code, ...parts) {
++  const out = compiled(code, includes.options);
++  for (const part of parts) assert.ok(out.includes(part), `expected ${JSON.stringify(part)} in:\n${out}`);
++}
++
++function excludes(code, part) {
++  const out = compiled(code, includes.options);
++  assert.ok(!out.includes(part), `expected no ${JSON.stringify(part)} in:\n${out}`);
++}
++
++describe("regexp", () => {
++  test("should escape regexp", () => {
++    includes("%r{^/{4,}$}", "/^\\/{4,}$/");
++    includes('/\\\\"/', '/\\\\"/');
++  });
++});
++
++test("requiring calls #require", () => includes("require 'pippo'", 'self.$require("pippo")'));
++
++describe("requirable", () => {
++  test("executes the file", () => {
++    includes("true", "(function(Opal) {");
++    assert.ok(compiled("true").startsWith("Opal.queue(function(Opal) {"));
++    assert.ok(compiled("true").endsWith("});\n"));
++  });
++
++  test('puts the compiled into "Opal.modules"', () => {
++    const options = { requirable: true, file: "pippo" };
++    assert.ok(compiled("true", options).includes('Opal.modules["pippo"] = function(Opal) {'));
++    assert.ok(compiled("true", options).endsWith("};\n"));
++  });
++});
++
++test("should compile simple ruby values", () => {
++  includes("3.142", "return 3.142");
++  includes("123e1", "return 1230");
++  includes("123E+10", "return 1230000000000");
++  includes("false", "return false");
++  includes("true", "return true");
++  includes("0;nil", "return nil"); // NB: Empty nil return is compiled-out
++});
++
++test("should compile ruby strings", () => {
++  includes('"hello world"', 'return "hello world"');
++  includes('"hello #{100}"', '"hello "', "100");
++});
++
++test("should compile ruby strings with escapes", () => {
++  includes('"hello \\e"', "\\u001b");
++  includes('"hello \\e#{nil}"', "\\u001b");
++});
++
++test("should compile ruby ranges", () => {
++  includes("1..1", "$range(1, 1, false)");
++  includes("1...1", "$range(1, 1, true)");
++  includes("..1", "$range(nil, 1, false)");
++  includes("...1", "$range(nil, 1, true)");
++  includes("1..", "$range(1, nil, false)");
++  includes("1...", "$range(1, nil, true)");
++  // Following return Opal.range.$new instead of $range. Some also miss a space.
++  includes("nil..1", "(nil, 1, false)");
++  includes("nil...1", "(nil,1, true)");
++  includes('"a"..nil', '("a", nil, false)');
++  includes('"a"...nil', '("a",nil, true)');
++  includes("..nil", "(nil, nil, false)");
++  includes("...nil", "(nil,nil, true)");
++});
++
++test("should compile method calls", () => {
++  includes("self.inspect", "$inspect()");
++  includes("self.map { |a| a + 10 }", "'map'");
++});
++
++test("adds method missing stubs", () => includes("self.puts 'hello'", "Opal.add_stubs('puts')"));
++test("adds method missing stubs with operators", () => includes("class Foo; end; Foo.new > 5", "Opal.add_stubs('>,new')"));
++
++test("should compile constant lookups", () => {
++  includes("Object", "Object");
++  includes("Array", "Array");
++});
++
++test("should compile undef calls", () => {
++  includes("undef a", "$udef(self, '$' + \"a\")");
++  assert.match(compiled("undef a,b"), /\$udef\(self, '\$' \+ "a"\);.*\$udef\(self, '\$' \+ "b"\);/s);
++});
++
++describe("method names", () => {
++  test("generates a named function for method", () => includes("def test_method; []; end", "function $$test_method()"));
++  test("when function name is reserved generates a valid named function", () => includes("def Array; []; end", "function $$Array()"));
++  test("when function name is not valid generates a name in a safe way", () => includes("def test_method?; []; end", "function $test_method$ques$1()"));
++});
++
++test("debugger special method generates debugger keyword in javascript", () => {
++  includes("debugger", "debugger");
++  excludes("debugger", "$debugger");
++});
++
++describe("extracting __END__ content", () => {
++  const cases = [
++    ["code", null],
++    ["code\n__END_", null],
++    ["code\n__END__", ""],
++    ["code\n\n\n__END__", ""],
++    ["code\n__END__data", null],
++    ["code\n__END__\ndata", "data"],
++    ["code\n__END__\nline1\nline2", "line1\nline2"],
++    ["code\n__END__\nline1\nline2\n", "line1\nline2\n"],
++    ["code\n __END__\ndata", null],
++    ['"multiline string\n__END__\nwith data separator"\n__END__\ndata', "data"],
++  ];
++  for (const [source, expected] of cases) {
++    test(`extracts ${JSON.stringify(expected)} from ${JSON.stringify(source)}`, () => {
++      const compiler = new Compiler(source);
++      compiler.parse();
++      assert.equal(compiler.eofContent, expected);
++    });
++  }
++});
++
++describe("DATA special variable", () => {
++  test("is not a special case unless __END__ part present in source", () => {
++    includes("DATA", "DATA");
++    includes("DATA\nMALFORMED__END__", "DATA");
++    excludes("DATA\n__END__", "DATA");
++  });
++  test("DATA gets compiled as a reference to special $__END__ variable", () => includes("a = DATA\n__END__", "a = $__END__"));
++  test("causes the compiler to create a reference to special __END__ variable", () => includes("DATA\n__END__\nFord Perfect", "$__END__ = "));
++  test("does not create a reference to __END__ variable unless __END__ content present", () => excludes("DATA", "$__END__ = "));
++});
++
++describe("pre-processing require-ish methods", () => {
++  test("#require parses and resolves its argument", () => {
++    assert.deepEqual(compilerFor(`require "${HERE}"`).requires, [HERE]);
++  });
++  test("#autoload parses and resolves the second argument in top scope", () => {
++    assert.deepEqual(compilerFor(`autoload :Whatever, "${HERE}"`).requires, [HERE]);
++  });
++  test("#autoload parses and resolves the second argument", () => {
++    assert.deepEqual(compilerFor(`class Foo; autoload :Whatever, "${HERE}"; end`).requires, [HERE]);
++  });
++  test("#require_relative parses and resolves its argument", () => {
++    assert.deepEqual(compilerFor(`require_relative "./${basename(HERE)}"`, { file: HERE }).requires, [HERE]);
++  });
++  test("#require_tree parses and resolves its argument", () => {
++    const file = join(dirname(HERE), "..", "fixtures", "require_tree_test.rb");
++    assert.deepEqual(compilerFor(readFileSync(file, "utf8")).requiredTrees, ["../fixtures/required_tree_test"]);
++  });
++});
++
++describe("truthy check", () => {
++  test("excludes nil check for primitives with operators", () => {
++    includes("foo = 42 if 2 > 3", "if ($rb_gt(2, 3))");
++    includes("foo = 42 if 2.5 > 3.5", "if ($rb_gt(2.5, 3.5))");
++    includes("foo = 42 if true > false", "if ($rb_gt(true, false))");
++  });
++  test("adds nil check for strings, lvars, constants and self with operators", () => {
++    includes('foo = 42 if "test" > "bar"', 'if ($truthy($rb_gt("test", "bar")))');
++    includes("bar = 4\nfoo = 42 if bar > 5", "if ($truthy($rb_gt(bar, 5)))");
++    includes("foo = 42 if Test > 4", "if ($truthy($rb_gt($$('Test'), 4))) ");
++    includes("foo = 42 if self > 4", "if ($truthy($rb_gt(self, 4))) ");
++  });
++  test("converts each == call inside if to an $eqeq wrapper", () => {
++    includes("foo = 42 if 2 == 3", "if ($eqeq(2, 3))");
++    includes("foo = 42 if 2.5 == 3.5", "if ($eqeq(2.5, 3.5))");
++    includes("foo = 42 if true == false", "if ($eqeq(true, false))");
++    includes('foo = 42 if "test" == "bar"', 'if ($eqeq("test", "bar"))');
++    includes("bar = 4\nfoo = 42 if bar == 5", "if ($eqeq(bar, 5))");
++    includes("foo = 42 if Test == 4", "if ($eqeq($$('Test'), 4))");
++  });
++  test("doesn't convert == calls to $eqeq wrappers outside of an if", () => excludes("bar == 5", "$eqeq(bar, 5)"));
++  test("converts each === call inside if to an $eqeqeq wrapper", () => {
++    includes("foo = 42 if 2 === 3", "if ($eqeqeq(2, 3))");
++    includes('foo = 42 if "test" === "bar"', 'if ($eqeqeq("test", "bar"))');
++    includes("bar = 4\nfoo = 42 if bar === 5", "if ($eqeqeq(bar, 5))");
++    includes("foo = 42 if Test === 4", "if ($eqeqeq($$('Test'), 4))");
++  });
++  test("adds nil check without operators", () => {
++    includes("foo = 42 if 2", "if ($truthy(2))");
++    includes("foo = 42 if 2.5", "if ($truthy(2.5))");
++    includes("foo = 42 if true", "if ($truthy(true))");
++    includes("foo = 42 if true.something", "if ($truthy(true.$something()))");
++    includes('foo = 42 if "test"', 'if ($truthy("test"))');
++    includes("bar = 4\nfoo = 42 if bar", "if ($truthy(bar))");
++    includes("foo = 42 if Test", "if ($truthy($$('Test')))");
++  });
++  test("parentheses with operators", () => {
++    includes('foo = 42 if ("test" > "bar")', 'if ($truthy($rb_gt("test", "bar"))');
++    includes("bar = 4\nfoo = 42 if (bar > 5)", "if ($truthy($rb_gt(bar, 5))");
++    includes("foo = 42 if (2 == 3)", "if ($eqeq(2, 3))");
++    includes('foo = 42 if ("test" == "bar")', 'if ($eqeq("test", "bar")');
++    includes("foo = 42 if (Test == 4)", "if ($eqeq($$('Test'), 4))");
++  });
++  test("parentheses without operators", () => {
++    includes("foo = 42 if (2)", "if ($truthy(2)");
++    includes("foo = 42 if (true.something)", "if ($truthy(true.$something())");
++    includes('foo = 42 if ("test")', 'if ($truthy("test")');
++    includes("bar = 4\nfoo = 42 if (bar)", "if ($truthy(bar)");
++    includes("foo = 42 if (Test)", "if ($truthy($$('Test'))");
++  });
++});
++
++test("Regexp flags skips the unsupported ones", () => includes("/foobar/nix", "/foobar/i"));
++
++describe("x-strings", () => {
++  const js = { backtick_javascript: true };
++  const inc = (code, part) => {
++    const out = compiled(code, js);
++    assert.ok(out.includes(part), `expected ${JSON.stringify(part)} in:\n${out}`);
++  };
++
++  test("compiles the escapes directly as appearing in x-strings", () => {
++    inc('`"hello\\nworld"`', '"hello\\nworld"');
++    inc('%x{"hello\\nworld"}', '"hello\\nworld"');
++  });
++
++  test("respects JS returns not doubling the trailing semicolon", () => {
++    inc("def foo\n  `return bar(baz)`\nend", "  return bar(baz);\n");
++    inc("def foo\n  %x{return bar(baz)}\nend", "  return bar(baz);\n");
++    inc("def foo\n  %x{return bar(baz);}\nend", "  return bar(baz);\n");
++    inc("def foo\n  %x{\n    return bar(baz)\n  }\nend", "  return bar(baz);\n");
++    inc("def foo\n  %x{\n    return bar(baz);\n  }\nend", "  return bar(baz);\n");
++    inc("def foo\n  789\n  `#{123 + bar} * 456;`\nend", "  return $rb_plus(123, self.$bar()) * 456;\n");
++    inc("def foo\n  789\n  `#$bar * 456`\nend", "  return $gvars.bar * 456;\n");
++    inc("def foo\n  789\n  `#@bar * 456`\nend", "  return self.bar * 456;\n");
++    inc("def foo\n  789\n  `456 * #@bar`\nend", "  return 456 * self.bar;\n");
++    inc('if `compare === nil`\n  raise ArgumentError, "comparison of #{a.class} with #{b.class} failed"\nend', "  if ($truthy(compare === nil)) {\n");
++    inc("def <<(count)\n  count = Opal.coerce_to! count, Integer, :to_int\n  `#{count} > 0 ? self << #{count} : self >> -#{count}`\nend",
++      "  return count > 0 ? self << count : self >> -count;\n");
++    for (const body of [
++      "`return executeIOAction(function(){return __fs__.existsSync(#{path})})`",
++      "`executeIOAction(function(){return __fs__.existsSync(#{path})})`",
++      "`return executeIOAction(function(){return __fs__.existsSync(#{path})});`",
++      "`executeIOAction(function(){return __fs__.existsSync(#{path})});`",
++    ]) {
++      inc(`def self.exist? path\n  path = path.path if path.respond_to? :path\n  ${body}\nend`,
++        "  return executeIOAction(function(){return __fs__.existsSync(path)});\n");
++    }
++  });
++
++  const warningsFor = (code) => {
++    compiled(code, { ...js, eval: true });
++    return compiled.warnings.length;
++  };
++
++  test("warns if a semicolon is used in a single line", () => {
++    for (const code of ["a = `1;`", "a = `1;`; return", "a = ` 1; `", "a = %x{\n 1; \n}", "def foo; ` 1;  `; end"]) {
++      assert.equal(warningsFor(code), 1, code);
++    }
++  });
++
++  test("does not warn for statements", () => {
++    assert.equal(warningsFor("`foo;`; return"), 0);
++    assert.equal(warningsFor("`foo;`; 123"), 0);
++  });
++
++  test("does not warn for multiline x-strings", () => {
++    assert.equal(warningsFor("a = `1;\n2;`"), 0);
++    assert.equal(warningsFor("a = `1;\n2;3; `"), 0);
++    assert.equal(warningsFor("def foo;` 1;\n  `;end"), 1);
++  });
++
++  test("when empty", () => {
++    inc("%x{\n}", "return nil\n");
++    inc("%x{}", "return nil\n");
++    inc("`\n\n`", "return nil\n");
++    inc("``", "return nil\n");
++  });
++});
++
++describe("magic comments", () => {
++  const magic = (...lines) => compilerFor(lines.join("\n")).magicComments;
++
++  test("extracts them in a hash", () => {
++    assert.deepEqual(magic(""), {});
++    assert.deepEqual(magic("", "#     foo:true", "", "", "", "#bar : false", "#baz  :qux", "#biz  :boz", "baz"),
++      { foo: true, bar: false, baz: "qux", biz: "boz" });
++    assert.deepEqual(magic("#baz  :qux", "#biz  :boz", "", "baz"), { baz: "qux", biz: "boz" });
++    assert.deepEqual(magic("#-*- baz  :qux-*-", "#   -*-biz  :boz   -*-   "), { baz: "qux", biz: "boz" });
++  });
++
++  test("accepts complex values", () => {
++    assert.deepEqual(magic("#baz:  qux,naz!", "#biz : boz?  ,bux,   []=", "#buz  :<<,+,!@"),
++      { baz: "qux,naz!", biz: "boz?  ,bux,   []=", buz: "<<,+,!@" });
++  });
++});
++
++describe("magic encoding comment", () => {
++  const file = (encoding, string) => `# encoding: ${encoding}\n"${string}"\n`;
++
++  test("utf-8 comment with a valid sequence", () => {
++    const out = compiled(file("utf-8", "λ"));
++    assert.ok(out.includes('"λ"'));
++    assert.ok(!out.includes("$force_encoding"));
++  });
++
++  // (A raw invalid byte in a UTF-8 source can't occur in a JS string, so the
++  // Ruby spec's EncodingError case has no equivalent; the escaped form is
++  // compiled as a binary string.)
++  test("utf-8 comment with an escaped invalid byte", () => includes(file("utf-8", "\\xFF"), '$str("\\xFF","BINARY")'));
++
++  test("ascii-8bit comment with a valid sequence", () => includes(file("ascii-8bit", "\\xFF"), '$str("\\xFF","ASCII-8BIT")'));
++  test("ascii-8bit comment with a unicode sequence", () => includes(file("ascii-8bit", "λ"), '$str("\\xCE\\xBB","ASCII-8BIT")'));
++});
++
++describe("a compilation error", () => {
++  test("at compile time carries the file, line and source line", () => {
++    let error = null;
++    try {
++      compiled("BEGIN {}", { file: "compiler_spec.rb/foobar.js.rb" });
++    } catch (e) {
++      error = e;
++    }
++    assert.ok(error instanceof OpalSyntaxError);
++    assert.equal(error.file, "compiler_spec.rb/foobar.js.rb");
++    assert.equal(error.location, "compiler_spec.rb/foobar.js.rb:1:in `BEGIN {}'");
++  });
++
++  test("at parse time carries the file, line and source line", () => {
++    let error = null;
++    try {
++      compiled("def foo", { file: "compiler_spec.rb/foobar.js.rb" });
++    } catch (e) {
++      error = e;
++    }
++    assert.ok(error instanceof OpalSyntaxError);
++    assert.equal(error.location, "compiler_spec.rb/foobar.js.rb:1:in `def foo'");
++  });
++});
++
++describe("[regressions]", () => {
++  test("accepts empty rescue within while loop", () => {
++    compiled("while foo\n  begin\n  rescue\n  end\nend");
++  });
++  test("accepts a comment as the sole body of a for loop", () => {
++    compiled("for foo in bar\n  #\nend");
++  });
++});
+diff --git a/spec/lib/compiler/rewrites.test.mjs b/spec/lib/compiler/rewrites.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c3f36b71f3185dcf6af2d3361238a9aed764f1e
+--- /dev/null
++++ b/spec/lib/compiler/rewrites.test.mjs
+@@ -0,0 +1,17 @@
++// The source-to-source examples of the Ruby compiler's rewriter specs
++// (spec/lib/rewriters/*_spec.rb, extracted to
++// spec/lib/fixtures/compiler_rewrites.json): a construct and its rewritten
++// form must compile to the same JS.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import { Compiler } from "../../../lib/opal/compiler/index.mjs";
++
++const pairs = JSON.parse(readFileSync(new URL("../fixtures/compiler_rewrites.json", import.meta.url), "utf8"));
++const compile = (code) => new Compiler(code, { file: "rewrite.rb", warning() {} }).compile();
++
++for (const { file, from, to } of pairs) {
++  test(`${file}: ${from}  =>  ${to}`, () => {
++    assert.equal(compile(from), compile(to));
++  });
++}
+diff --git a/spec/lib/fixtures/compiler/ruby40/syntax.js b/spec/lib/fixtures/compiler/ruby40/syntax.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..78ac346d1f3f8390fd059fae338de6c00ea27863
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/ruby40/syntax.js
+@@ -0,0 +1 @@
++// error: Opal::SyntaxError: unexpected token tAMPER
+diff --git a/spec/lib/fixtures/compiler/ruby40/syntax.potch.js b/spec/lib/fixtures/compiler/ruby40/syntax.potch.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..b40261b8fed0b0fc3e3840be3d135cd5ccac1d2c
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/ruby40/syntax.potch.js
+@@ -0,0 +1,31 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $truthy = Opal.truthy, $def = Opal.def, $hash_new = Opal.hash_new, $ensure_kwargs = Opal.ensure_kwargs, $hash_get = Opal.hash_get, self = Opal.top, nil = Opal.nil, x = nil, $ret_or_1 = nil, $ret_or_2 = nil, h = nil;
++
++  Opal.add_stubs('a,b,c,private,puts,foo');
++  
++  x = ($truthy(($ret_or_1 = ($truthy(($ret_or_2 = self.$a())) ? (self.$b()) : ($ret_or_2)))) ? ($ret_or_1) : (self.$c()));
++  self.$private($def(self, '$foo', function $$foo() {
++    var self = this;
++
++    return self.$puts("Hello")
++  }));
++  self.$foo();
++  self.$foo($hash_new("a", 1));
++  h = $hash_new("b", 2);
++  
++  $def(self, '$m', function $$m(bar) {
++    
++    
++    if (bar == null) bar = nil;
++    return bar;
++  }, -1);
++  return $def(self, '$n', function $$n($kwargs) {
++    var baz;
++
++    
++    $kwargs = $ensure_kwargs($kwargs);
++    
++    baz = $hash_get($kwargs, "baz");if (baz == null) baz = nil;
++    return baz;
++  }, -1);
++});
+diff --git a/spec/lib/fixtures/compiler/ruby40/syntax.rb b/spec/lib/fixtures/compiler/ruby40/syntax.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..049224093ff6f8a9924b8c99b82ee47d16e46477
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/ruby40/syntax.rb
+@@ -0,0 +1,9 @@
++x = a
++  && b
++  || c
++private def foo = puts "Hello"
++foo(**nil)
++foo(a: 1, **nil)
++h = {**nil, b: 2}
++def m(bar = bar) = bar
++def n(baz: baz) = baz
+diff --git a/spec/lib/fixtures/compiler/rubyspec/filters.js b/spec/lib/fixtures/compiler/rubyspec/filters.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae58ecb359e2ba5f84f930d1790988753222154f
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/rubyspec/filters.js
+@@ -0,0 +1,24 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $send = Opal.send, $return_val = Opal.return_val, self = Opal.top, nil = Opal.nil;
++
++  Opal.add_stubs('describe,it,not_supported_on,x,y,platform_is,z,platform_is_not,fixture,requirable_spec_file');
++  
++  $send(self, 'describe', ["A"], function $$1(){var self = $$1.$$s == null ? this : $$1.$$s;
++
++    
++    $send(self, 'it', ["b"], $return_val(1));
++    return $send(self, 'it', ["c"], $return_val(2));}, {$$s: self});
++  $send(self, 'not_supported_on', ["opal"], function $$2(){var self = $$2.$$s == null ? this : $$2.$$s;
++
++    return self.$x()}, {$$s: self});
++  $send(self, 'not_supported_on', ["other"], function $$3(){var self = $$3.$$s == null ? this : $$3.$$s;
++
++    return self.$y()}, {$$s: self});
++  $send(self, 'platform_is', ["opal"], function $$4(){var self = $$4.$$s == null ? this : $$4.$$s;
++
++    return self.$z()}, {$$s: self});
++  $send(self, 'platform_is_not', ["windows"], function $$5(){
++    return w;});
++  self.$fixture("core/a/b_spec.rb", "f.txt");
++  return self.$requirable_spec_file("a/b");
++});
+diff --git a/spec/lib/fixtures/compiler_rewrites.json b/spec/lib/fixtures/compiler_rewrites.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..82034c0c1d2da17b7d3654b7d79a9f41416a5515
+--- /dev/null
++++ b/spec/lib/fixtures/compiler_rewrites.json
+@@ -0,0 +1,137 @@
++[
++  {
++    "file": "binary_operator_assignment_spec.rb",
++    "from": "a = 1; a += 2",
++    "to": "a = 1; a = a + 2"
++  },
++  {
++    "file": "binary_operator_assignment_spec.rb",
++    "from": "@a += 1",
++    "to": "@a = @a + 1"
++  },
++  {
++    "file": "binary_operator_assignment_spec.rb",
++    "from": "CONST += 1",
++    "to": "CONST = CONST + 1"
++  },
++  {
++    "file": "binary_operator_assignment_spec.rb",
++    "from": "$g += 1",
++    "to": "$g = $g + 1"
++  },
++  {
++    "file": "binary_operator_assignment_spec.rb",
++    "from": "@@a += 1",
++    "to": "@@a = @@a + 1"
++  },
++  {
++    "file": "binary_operator_assignment_spec.rb",
++    "from": "recvr = 1; recvr.meth += rhs",
++    "to": "recvr = 1; recvr.meth = recvr.meth + rhs"
++  },
++  {
++    "file": "binary_operator_assignment_spec.rb",
++    "from": "recvr = 1; recvr[idx] += rhs",
++    "to": "recvr = 1; recvr[idx] = recvr[idx] + rhs"
++  },
++  {
++    "file": "binary_operator_assignment_spec.rb",
++    "from": "recvr = 1; recvr[idx1, idx2] += rhs",
++    "to": "recvr = 1; recvr[idx1, idx2] = recvr[idx1, idx2] + rhs"
++  },
++  {
++    "file": "binary_operator_assignment_spec.rb",
++    "from": "a = nil; defined?(a += 1)",
++    "to": "a = nil; \"assignment\""
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "a = local; a ||= 1",
++    "to": "a = local; a = a || 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "a = local; a &&= 1",
++    "to": "a = local; a = a && 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "@a ||= 1",
++    "to": "@a = @a || 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "@a &&= 1",
++    "to": "@a = @a && 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "CONST ||= 1",
++    "to": "CONST = defined?(CONST) ? (CONST || 1) : 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "CONST &&= 1",
++    "to": "CONST = CONST && 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "$g ||= 1",
++    "to": "$g = $g || 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "$g &&= 1",
++    "to": "$g = $g && 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "@@a ||= 1",
++    "to": "@@a = defined?(@@a) ? (@@a || 1) : 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "@@a &&= 1",
++    "to": "@@a = @@a && 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "recvr = 1; recvr.meth ||= rhs",
++    "to": "recvr = 1; recvr.meth || recvr.meth = rhs"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "recvr = 1; recvr.meth &&= rhs",
++    "to": "recvr = 1; recvr.meth && recvr.meth = rhs"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "recvr = 1; recvr[idx] ||= rhs",
++    "to": "recvr = 1; recvr[idx] || recvr[idx] = rhs"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "recvr = 1; recvr[idx] &&= rhs",
++    "to": "recvr = 1; recvr[idx] && recvr[idx] = rhs"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "recvr = 1; recvr[idx1, idx2] ||= rhs",
++    "to": "recvr = 1; recvr[idx1, idx2] || recvr[idx1, idx2] = rhs"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "recvr = 1; recvr[idx1, idx2] &&= rhs",
++    "to": "recvr = 1; recvr[idx1, idx2] && recvr[idx1, idx2] = rhs"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "a = nil; defined?(a ||= 1)",
++    "to": "a = nil; \"assignment\""
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "a = nil; defined?(a &&= 1)",
++    "to": "a = nil; \"assignment\""
++  }
++]
+\ No newline at end of file

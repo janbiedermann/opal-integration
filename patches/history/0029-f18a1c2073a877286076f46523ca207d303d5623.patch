@@ -1,0 +1,484 @@
+From f18a1c2073a877286076f46523ca207d303d5623 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 09:28:33 +0000
+Subject: [PATCH] compiler: source maps in one pass
+
+The builder makes a source map of every compiled file, which took another
+50-65 % of the compile time. SourceMapFile split the code of every
+fragment into lines and built arrays of absolute, then relative segments
+before encoding them. Now:
+
+- The VLQ mappings are made in one pass over the fragments: newlines
+  found with indexOf, each segment encoded relative to the previous one
+  as it is made, and the position and name of a fragment's node computed
+  once for a run of fragments of the same node and scope. One-number VLQ
+  and line lookup without allocations.
+- The compiler keeps the fragment tree (fragmentTree): compile
+  concatenates its code and sourceMap walks it (fragmentSequence), so it
+  is no longer flattened for them; the flat `fragments` list (DCE) is made
+  on demand. SourceMapFile takes a list or anything with forEach.
+
+Code and source maps are unchanged on all 13,071 files of the comparison
+corpus. Source maps are 1.5-2.6x faster, compile plus map 19-29 % faster
+on the larger files (s6 939 -> 692 ms). BASELINE.md has the numbers and
+the representation change that was tried without a gain.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/BASELINE.md b/BASELINE.md
+index ae30db335ccf91d548b785bc90834d996de28a28..a5b10abcfa7ed7842f5cfc2da72c2a0457e53d01 100644
+--- a/BASELINE.md
++++ b/BASELINE.md
+@@ -246,6 +246,53 @@ less GC work for the code generation):
+ The whole compile is 9–19 % faster on the files above 30 KB (s6 17 %).
+ `convert.mjs` adds 84 KB (5 KB gzipped) to potch.
+ 
++### Faster source maps (2026-10-05)
++
++The builder makes a source map of every file it compiles
++(`compiler.sourceMap.map()`), which took another 50–65 % of the compile
++time: the map split the code of each fragment into lines and built arrays
++of absolute and then relative segments before encoding them. It now makes
++the VLQ mappings in one pass over the fragments (newlines found with
++`indexOf`, segments relative to the previous one as they are made, the
++position and name of a fragment's node computed once for a run of fragments
++of the same node). The compiler no longer flattens the fragment tree for
++`compile` and `sourceMap`, which walk it (the flat `fragments` list, which
++DCE uses, is made on demand). Code and source maps are unchanged on all
++13,071 files of the comparison corpus.
++
++`compile()` plus `sourceMap.map()` as the builder calls them, best of two
++medians each:
++
++| file | bytes | map_ms before | map_ms after | compile+map before | compile+map after |
++|---|---:|---:|---:|---:|---:|
++| s0_201b.rb | 201 | 0.07 | 0.03 | 0.22 | 0.17 |
++| synth_deep_nest.rb | 206 | 0.03 | 0.02 | 0.50 | 0.49 |
++| s1_324b.rb | 324 | 0.13 | 0.05 | 0.61 | 0.54 |
++| synth_method_chain.rb | 4006 | 0.70 | 0.26 | 2.47 | 1.70 |
++| synth_binop_chain.rb | 5892 | 1.02 | 0.56 | 4.19 | 3.11 |
++| s2_pack.rb | 6019 | 0.33 | 0.18 | 3.00 | 2.76 |
++| s3_34kb.rb | 34065 | 2.35 | 1.63 | 16.21 | 15.72 |
++| s4_114kb.rb | 114391 | 19.46 | 10.70 | 52.68 | 42.74 |
++| synth_big_array.rb | 338895 | 0.59 | 0.57 | 41.05 | 40.64 |
++| synth_many_locals.rb | 317790 | 72.40 | 29.41 | 171.98 | 121.57 |
++| synth_many_methods.rb | 408902 | 196.24 | 97.01 | 494.75 | 351.23 |
++| s5_639kb.rb | 638935 | 83.78 | 45.49 | 217.75 | 179.12 |
++| synth_many_strings.rb | 648890 | 202.93 | 106.25 | 559.15 | 439.72 |
++| s6_mega_2.5mb.rb | 2555740 | 370.92 | 168.49 | 938.68 | 691.68 |
++
++Source maps are 1.5–2.6× faster; compile plus map is 19–29 % faster on the
++larger real files (s4 19 %, s5 18 %, s6 26 %) and up to 31 % on the
++synthetic ones.
++
++Tried without a gain, and left out: keeping a node's code strings as plain
++strings in its fragment array (the array recording its node and scope),
++so that only the flat list needs Fragment objects. Two thirds of the
++fragments became plain strings, but the named properties on the arrays
++cost V8 a property store per array, about as much memory as the Fragment
++objects saved. Generating code into one buffer instead of fragment trees
++would need every node class to generate its code in order; they compute
++the code of their children first and then wrap it.
++
+ ## How to reproduce
+ 
+ The scripts live in `benchmark/potch/`:
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+index 612a8fb492b8541426ad84a9c4592e90516826c9..44b915c7302d4d1dfd2e010d3fc2f26d42238916 100644
+--- a/lib/opal/compiler/compiler.mjs
++++ b/lib/opal/compiler/compiler.mjs
+@@ -2,7 +2,7 @@
+ // lib/opal/compiler.rb, using potch (lib/opal/potch) as the parser.
+ import { parseWithMetadata } from "../potch/index.mjs";
+ import { pm_options_filepath_set, pm_options_version_set } from "../potch/options.mjs";
+-import { Fragment, flatten } from "./fragment.mjs";
++import { Fragment, flatten, eachFragment, codeOf, lastFragment } from "./fragment.mjs";
+ import { cleanpath } from "./helpers.mjs";
+ import { SourceMapFile } from "./source_map/file.mjs";
+ import { handlers } from "./nodes/base.mjs";
+@@ -192,12 +192,21 @@ export class Compiler {
+     return value;
+   }
+ 
++  // The compiled fragment tree (nested arrays of fragments/directives).
++  get fragmentTree() {
++    if (this.fragmentTreeValue === undefined) {
++      this.parse();
++      this.fragmentTreeValue = this.reRaiseWithLocation(() => this.process(this.ast));
++    }
++    return this.fragmentTreeValue;
++  }
++
++  // The fragments of the compiled code as a flat list (made from the tree
++  // on demand; compile and sourceMap work on the tree).
+   get fragments() {
+     if (this.fragmentsValue) return this.fragmentsValue;
+ 
+-    this.parse();
+-
+-    const fragments = this.reRaiseWithLocation(() => flatten(this.process(this.ast)));
++    const fragments = flatten(this.fragmentTree);
+     if (!fragments[fragments.length - 1].code.endsWith("\n")) {
+       fragments.push(new Fragment("\n", null, null));
+     }
+@@ -211,12 +220,39 @@ export class Compiler {
+     this.fragmentsValue = fragments;
+   }
+ 
++  // The fragments of the compiled code for a single pass (the flat list,
++  // or the tree, which adds a final newline as the list does): an object
++  // with forEach(fn), see eachFragment.
++  get fragmentSequence() {
++    if (this.fragmentsValue) return this.fragmentsValue;
++    const tree = this.fragmentTree;
++    const finalNewline = this.needsFinalNewline();
++    return {
++      forEach(fn) {
++        eachFragment(tree, fn);
++        if (finalNewline) fn(new Fragment("\n", null, null));
++      },
++    };
++  }
++
++  // Does the fragment tree need a final newline (its last fragment's code
++  // doesn't end with one)?
++  needsFinalNewline() {
++    const last = lastFragment(this.fragmentTree);
++    return last === null || !last.code.endsWith("\n");
++  }
++
+   // Compile some ruby code to a string.
+   compile() {
+     if (this.result == null) {
+-      let result = "";
+-      for (const fragment of this.fragments) result += fragment.code;
+-      this.result = result;
++      if (this.fragmentsValue) {
++        let result = "";
++        for (const fragment of this.fragmentsValue) result += fragment.code;
++        this.result = result;
++      } else {
++        const tree = this.fragmentTree;
++        this.result = codeOf(tree) + (this.needsFinalNewline() ? "\n" : "");
++      }
+     }
+     return this.result;
+   }
+@@ -224,7 +260,7 @@ export class Compiler {
+   // Returns a source map that can be used in the browser to map back to
+   // original ruby code.
+   get sourceMap() {
+-    return new SourceMapFile(this.fragments, this.file, this.source, this.compile());
++    return new SourceMapFile(this.fragmentSequence, this.file, this.source, this.compile());
+   }
+ 
+   parse() {
+diff --git a/lib/opal/compiler/fragment.mjs b/lib/opal/compiler/fragment.mjs
+index fc2254bf0f99920a27a01500c328e50fe3028d72..dd24ce1e6259baa0b98484d0925ebad53327b249 100644
+--- a/lib/opal/compiler/fragment.mjs
++++ b/lib/opal/compiler/fragment.mjs
+@@ -50,6 +50,37 @@ export class Directive {
+   }
+ }
+ 
++// Calls fn with each fragment/directive of nested fragment arrays, in
++// order.
++export function eachFragment(list, fn) {
++  for (let i = 0; i < list.length; i++) {
++    const item = list[i];
++    if (Array.isArray(item)) eachFragment(item, fn);
++    else if (item != null) fn(item);
++  }
++}
++
++// The code of nested fragment arrays.
++export function codeOf(list) {
++  let code = "";
++  for (let i = 0; i < list.length; i++) {
++    const item = list[i];
++    if (Array.isArray(item)) code += codeOf(item);
++    else if (item != null) code += item.code;
++  }
++  return code;
++}
++
++// The last fragment/directive of nested fragment arrays, or null.
++export function lastFragment(list) {
++  for (let i = list.length - 1; i >= 0; i--) {
++    const item = list[i];
++    const last = Array.isArray(item) ? lastFragment(item) : item;
++    if (last != null) return last;
++  }
++  return null;
++}
++
+ // Flattens nested arrays of fragments/directives.
+ export function flatten(list, out = []) {
+   for (const item of list) {
+diff --git a/lib/opal/compiler/source_map/file.mjs b/lib/opal/compiler/source_map/file.mjs
+index b9bf9a87321b26310725aa47f829536dba3f98c5..ccc603d72947ec46c355252922f274b35151b969 100644
+--- a/lib/opal/compiler/source_map/file.mjs
++++ b/lib/opal/compiler/source_map/file.mjs
+@@ -4,7 +4,7 @@
+ // Lines and columns of the original source come from the fragments' node
+ // locations (UTF-16 offsets) via the source's line table; generated
+ // columns are counted in UTF-16 code units, as source map consumers expect.
+-import { encodeMappings, base64Utf8 } from "./vlq.mjs";
++import { base64Utf8 } from "./vlq.mjs";
+ 
+ function lineStarts(source) {
+   const starts = [0];
+@@ -13,6 +13,7 @@ function lineStarts(source) {
+ }
+ 
+ export class SourceMapFile {
++  // fragments: a list of fragments, or anything with a forEach over them.
+   constructor(fragments, file, source, generatedCode = null) {
+     this.fragments = fragments;
+     this.file = file;
+@@ -23,7 +24,13 @@ export class SourceMapFile {
+   }
+ 
+   get generatedCode() {
+-    if (this.generatedCodeValue == null) this.generatedCodeValue = this.fragments.map((f) => f.code).join("");
++    if (this.generatedCodeValue == null) {
++      let code = "";
++      this.fragments.forEach((fragment) => {
++        code += fragment.code;
++      });
++      this.generatedCodeValue = code;
++    }
+     return this.generatedCodeValue;
+   }
+ 
+@@ -34,7 +41,7 @@ export class SourceMapFile {
+       sources: [this.file],
+       sourcesContent: [this.source],
+       names: this.names(),
+-      mappings: encodeMappings(this.relativeMappings()),
++      mappings: this.mappings,
+     };
+   }
+ 
+@@ -48,12 +55,18 @@ export class SourceMapFile {
+   }
+ 
+   names() {
+-    this.absoluteMappings(); // let the processing happen
++    this.build();
+     return [...this.namesMap.keys()];
+   }
+ 
+   // [line (1-based), column (0-based)] of a source offset
+   position(offset) {
++    const line = this.lineIndex(offset);
++    return [line + 1, offset - this.starts[line]];
++  }
++
++  // The 0-based line of a source offset.
++  lineIndex(offset) {
+     const starts = this.starts;
+     let low = 0;
+     let high = starts.length - 1;
+@@ -62,100 +75,122 @@ export class SourceMapFile {
+       if (starts[mid] <= offset) low = mid;
+       else high = mid - 1;
+     }
+-    return [low + 1, offset - starts[low]];
++    return low;
+   }
+ 
+-  segmentFromFragment(fragment, generatedColumn) {
+-    const sourceIndex = 0; // always 0, we're dealing with a single file
+-    const location = fragment.location;
++  // The mappings and names, in one pass over the fragments: each line of
++  // generated code (split at "\n", and "\r\n" when the fragment's code
++  // has a "\r") gets a segment for each fragment piece with code on it,
++  // except for fragments skipped in source maps; their code still counts
++  // for the generated columns. Segments are relative to the previous one
++  // (the generated column to the previous one on the line), as VLQ.
++  build() {
++    if (this.mappingsValue !== undefined) return;
++
++    const lines = [];
++    let line = "";
++    let column = 0; // generated column on the line
++    let previousColumn = 0;
++    let previousLine = 0;
++    let previousOriginalColumn = 0;
++    let previousName = 0;
++    // the position and name of the last fragment's node and scope
++    let lastNode;
++    let lastScope;
++    let lastLocation;
+     let originalLine = 0;
+     let originalColumn = 0;
+-    if (fragment.line !== undefined) {
+-      // a fragment with an explicit position (JS files)
+-      originalLine = Math.max(0, fragment.line - 1);
+-      originalColumn = fragment.column || 0;
+-    } else if (location) {
+-      const [line, column] = this.position(location.start);
+-      originalLine = line - 1; // fragments have 1-based lines
+-      originalColumn = column;
+-    }
+-
+-    const name = sourceMapName(fragment);
+-    if (name != null) {
+-      const key = String(name);
+-      if (!this.namesMap.has(key)) this.namesMap.set(key, this.namesMap.size);
+-      return [generatedColumn, sourceIndex, originalLine, originalColumn, this.namesMap.get(key)];
+-    }
+-    return [generatedColumn, sourceIndex, originalLine, originalColumn];
+-  }
++    let nameIndex = null;
+ 
+-  relativeMappings() {
+-    if (this.relativeMappingsValue) return this.relativeMappingsValue;
+-
+-    let reference = [0, 0, 0, 0, 0];
+-    let referenceNameIndex = 0;
+-    this.relativeMappingsValue = this.absoluteMappings().map((absoluteMapping) => {
+-      reference[0] = 0; // reset the generated_column at each new line
+-
+-      return absoluteMapping.map((absolute) => {
+-        const segment = [
+-          absolute[0] - reference[0],
+-          absolute[1] - (reference[1] || 0),
+-          absolute[2] - (reference[2] || 0),
+-          absolute[3] - (reference[3] || 0),
+-        ];
+-
+-        if (absolute[4] != null) {
+-          segment[4] = absolute[4] - (reference[4] != null ? reference[4] : referenceNameIndex);
+-          referenceNameIndex = absolute[4];
++    const segment = (fragment) => {
++      if (fragment.line !== undefined || fragment.sourceMapName !== undefined || fragment.node !== lastNode || fragment.scope !== lastScope || fragment.location !== lastLocation) {
++        lastNode = fragment.node;
++        lastScope = fragment.scope;
++        lastLocation = fragment.location;
++        if (fragment.line !== undefined) {
++          // a fragment with an explicit position (JS files)
++          originalLine = Math.max(0, fragment.line - 1);
++          originalColumn = fragment.column || 0;
++          lastNode = undefined; // (not cached)
++        } else if (lastLocation) {
++          const offset = lastLocation.start;
++          originalLine = this.lineIndex(offset);
++          originalColumn = offset - this.starts[originalLine];
++        } else {
++          originalLine = 0;
++          originalColumn = 0;
+         }
++        const name = sourceMapName(fragment);
++        if (name != null) {
++          const key = String(name);
++          nameIndex = this.namesMap.get(key);
++          if (nameIndex === undefined) {
++            nameIndex = this.namesMap.size;
++            this.namesMap.set(key, nameIndex);
++          }
++        } else {
++          nameIndex = null;
++        }
++        if (fragment.sourceMapName !== undefined) lastNode = undefined;
++      }
+ 
+-        reference = absolute;
+-        return segment;
+-      });
+-    });
+-    return this.relativeMappingsValue;
+-  }
+-
+-  absoluteMappings() {
+-    if (this.absoluteMappingsValue) return this.absoluteMappingsValue;
++      let code = encode1(column - previousColumn) + "A" + encode1(originalLine - previousLine) + encode1(originalColumn - previousOriginalColumn);
++      if (nameIndex !== null) {
++        code += encode1(nameIndex - previousName);
++        previousName = nameIndex;
++      }
++      line = line === "" ? code : line + "," + code;
++      previousColumn = column;
++      previousLine = originalLine;
++      previousOriginalColumn = originalColumn;
++    };
+ 
+-    this.absoluteMappingsValue = this.fragmentsByLine().map((rawSegments) => {
+-      let generatedColumn = 0;
+-      const segments = [];
+-      for (const [generatedCode, fragment] of rawSegments) {
+-        if (!(fragment.skipSourceMap && fragment.skipSourceMap())) {
+-          segments.push(this.segmentFromFragment(fragment, generatedColumn));
++    this.fragments.forEach((fragment) => {
++      const code = fragment.code;
++      if (code === "") return;
++      const skip = fragment.skipSourceMap && fragment.skipSourceMap();
++      let start = 0;
++      for (;;) {
++        const newline = code.indexOf("\n", start);
++        let end = newline === -1 ? code.length : newline;
++        if (newline !== -1 && end > start && code.charCodeAt(end - 1) === 13) end -= 1;
++        if (end > start) {
++          if (!skip) segment(fragment);
++          column += end - start;
+         }
+-        generatedColumn += generatedCode.length;
++        if (newline === -1) break;
++        lines.push(line);
++        line = "";
++        column = 0;
++        previousColumn = 0;
++        start = newline + 1;
+       }
+-      return segments;
+     });
+-    return this.absoluteMappingsValue;
++    lines.push(line);
++    this.mappingsValue = lines.join(";");
+   }
+ 
+-  fragmentsByLine() {
+-    const rawMappings = [[]];
+-    for (const fragment of this.fragments) {
+-      const code = fragment.code;
+-      const lines = code.split(/\r/.test(code) ? /\r?\n/ : "\n");
+-      lines.forEach((line, index) => {
+-        const rawSegment = [line, fragment];
+-        if (index === 0 && line.length > 0) {
+-          rawMappings[rawMappings.length - 1].push(rawSegment);
+-        } else if (index === 0) {
+-          // nothing
+-        } else if (line.length === 0) {
+-          rawMappings.push([]);
+-        } else {
+-          rawMappings.push([rawSegment]);
+-        }
+-      });
+-    }
+-    return rawMappings;
++  get mappings() {
++    this.build();
++    return this.mappingsValue;
+   }
+ }
+ 
++// The VLQ of one number (vlq.mjs's encode of [n]).
++const BASE64_DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++function encode1(n) {
++  let vlq = n < 0 ? (-n << 1) + 1 : n << 1;
++  if (vlq < 32 && vlq >= 0) return BASE64_DIGITS[vlq];
++  let result = "";
++  do {
++    let digit = vlq & 31;
++    vlq >>>= 5;
++    if (vlq > 0) digit |= 32;
++    result += BASE64_DIGITS[digit];
++  } while (vlq > 0);
++  return result;
++}
++
+ // The name of the Ruby construct a fragment maps to
+ // (Fragment#source_map_name).
+ export function sourceMapName(fragment) {

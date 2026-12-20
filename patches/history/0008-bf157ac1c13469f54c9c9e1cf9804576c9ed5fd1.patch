@@ -1,0 +1,146 @@
+From bf157ac1c13469f54c9c9e1cf9804576c9ed5fd1 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Sun, 4 Oct 2026 20:11:07 +0000
+Subject: [PATCH] compiler: finish phase 2 parity work
+
+- a subtree that a rewrite duplicates (`CONST ||= value`, the receiver and
+  arguments of `a.b ||= c`, the value of `value => pattern`) gets its own
+  copy, so each occurrence gets its own temps as in the Ruby compiler
+- `case ... in` processes each branch body before the following branches
+  (numbering of nested cases)
+
+99.4 % of the 12,753-file comparison corpus compiles to output identical
+to the Ruby compiler's, and all Node.js test suites pass with the JS
+compiler. POTCH.md marks phase 2 as done.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/POTCH.md b/POTCH.md
+index d9aceab223e6374b5f6e061728e0649e186a6af2..42ae45347ca13c4f8e6fbdc51a4d1b41309de43e 100644
+--- a/POTCH.md
++++ b/POTCH.md
+@@ -6,9 +6,10 @@ compiler built on **potch**, a pure-JS port of Prism 1.9.0. The result is an
+ Opal that parses and compiles in Node.js or the browser only, builds itself,
+ and accepts Ruby 4.0 syntax.
+ 
+-Status: **phase 1 done**; **phase 2 in progress**: the JS compiler covers
+-everything the Ruby compiler does and passes Opal's test suites through
+-the temporary bridge (see "Phase 2 progress" below). The performance
++Status: **phases 1 and 2 done**: the JS compiler covers everything the
++Ruby compiler does, compiles 99.4 % of a 12,753-file corpus to identical
++output and passes all Node.js test suites through the temporary bridge
++(see "Phase 2 results" below). Phase 3 (JS builder and CLI) is next. The performance
+ baseline has been collected in [`BASELINE.md`](BASELINE.md); section 8
+ summarises it.
+ 
+@@ -324,7 +325,7 @@ other syntax change gets a spec.
+ * The compiler specs and the Ruby 4.0 specs pass.
+ * Compiler throughput meets the targets in section 8.
+ 
+-#### Phase 2 progress
++#### Phase 2 results
+ 
+ **How it was built.** The code generators are ports of `lib/opal/nodes/*`
+ working on Prism nodes. Where the Ruby compiler depends on the parser gem's
+@@ -343,10 +344,15 @@ multi-line literals.
+ * `tasks/compiler/compare.mjs` compiles files with both compilers and
+   compares the output; `spec/lib/fixtures/compiler` (59 fixtures) keeps
+   the Ruby compiler's output as expected results for `bin/rake compiler`.
+-* Output comparison over 12,752 files (`lib`, `spec/opal`, `test/opal`,
+-  `spec/ruby`, `test/cruby`, `benchmark`, `examples`): 97.5 % identical
+-  before the last round of fixes; opal/ and stdlib/ (201 files) are 100 %
+-  identical.
++* Output comparison over 12,753 files (`lib`, `spec/opal`, `test/opal`,
++  `spec/ruby`, `test/cruby`, `benchmark`, `examples`): 99.4 % identical
++  (12,665+), the JS compiler fails on none; opal/ and stdlib/ (201 files)
++  are 100 % identical. The rest are the intended differences below, Ruby
++  compiler bugs (e.g. broken JS for `redo` in a `for` loop), sources in
++  non-UTF-8 encodings, and a few exotic tool files.
++* `spec/lib/compiler`: 153 specs, including the port of
++  `spec/lib/compiler_spec.rb` and the source-to-source examples of the
++  rewriter specs.
+ * The temporary bridge (`OPAL_JS_COMPILER=1`, `lib/opal/js_compiler_bridge.rb`
+   + `tasks/compiler/bridge_server.mjs`) lets the Ruby builder compile with
+   the JS compiler. All Node.js suites pass with the same results as with
+@@ -365,7 +371,8 @@ multi-line literals.
+ 
+ **Intended differences from the Ruby compiler**
+ * `it` (Ruby 3.4) is the implicit block parameter; the Ruby compiler made
+-  it a method call.
++  it a method call. `**nil` passes no keywords and `def m(a = a)`
++  defaults `a` to nil (Ruby 3.4).
+ * `_1` outside a block is a method call (NameError at runtime), not a
+   bare JS variable.
+ * Code the parser gem accepted but Ruby rejects (e.g. a variable capture
+diff --git a/lib/opal/compiler/transforms/operator_assignment.mjs b/lib/opal/compiler/transforms/operator_assignment.mjs
+index 1b6276aa0e00ffcc283445d5705742df91ef9acb..cf6d12d870859f039bc3b0c5bff53d3a16ade45f 100644
+--- a/lib/opal/compiler/transforms/operator_assignment.mjs
++++ b/lib/opal/compiler/transforms/operator_assignment.mjs
+@@ -10,6 +10,10 @@ import { mapChildren } from "./walk.mjs";
+ 
+ const s = (origin, type, props) => ({ type, location: origin.location, ...props });
+ 
++// A separate copy of a subtree that appears twice in a rewrite (the Ruby
++// rewriters process each occurrence, so each gets its own temps).
++const copy = (node) => (node ? structuredClone(node) : node);
++
+ const call = (origin, receiver, name, args) => s(origin, "CallNode", {
+   receiver,
+   name,
+@@ -93,7 +97,7 @@ export function operatorAssignment(compiler, root) {
+       const { reader, writer, args } = sendParts(node, kind);
+       const [cache, recvr] = cacheReceiver(node, node.receiver, newTemp);
+       const callReader = call(node, recvr, reader, args);
+-      const callWriter = call(node, recvr, writer, [...args, rhs]);
++      const callWriter = call(node, copy(recvr), writer, [...args.map(copy), rhs]);
+       const getOrSet = s(node, rootType, { left: callReader, right: callWriter });
+       return cache ? s(node, "OpalBegin", { body: [cache, getOrSet] }) : getOrSet;
+     }
+@@ -104,7 +108,7 @@ export function operatorAssignment(compiler, root) {
+     if ((kind === "const" || kind === "const_path" || kind === "cvar") && op === "or") {
+       // LHS = defined?(LHS) ? (LHS || rhs) : rhs
+       const defined = s(node, "DefinedNode", { value: getNode });
+-      condition = s(node, "OpalIf", { test: defined, trueBody: s(node, "OpalBegin", { body: [condition] }), falseBody: rhs });
++      condition = s(node, "OpalIf", { test: defined, trueBody: s(node, "OpalBegin", { body: [condition] }), falseBody: copy(rhs) });
+     }
+     return setNode(condition);
+   }
+@@ -129,7 +133,7 @@ export function operatorAssignment(compiler, root) {
+       const [cache, recvr] = cacheReceiver(node, node.receiver, newTemp);
+       const callReader = call(node, recvr, reader, args);
+       const callOp = call(node, callReader, operation, [rhs]);
+-      const callWriter = call(node, recvr, writer, [...args, callOp]);
++      const callWriter = call(node, copy(recvr), writer, [...args.map(copy), callOp]);
+       return cache ? s(node, "OpalBegin", { body: [cache, callWriter] }) : callWriter;
+     }
+ 
+diff --git a/lib/opal/compiler/transforms/pattern_matching.mjs b/lib/opal/compiler/transforms/pattern_matching.mjs
+index 6f3841462e10c62454521f0788287f770bae9a0f..7597315c870aa34abd882e7cfaa4d6c6bb2f77d2 100644
+--- a/lib/opal/compiler/transforms/pattern_matching.mjs
++++ b/lib/opal/compiler/transforms/pattern_matching.mjs
+@@ -26,7 +26,7 @@ export function patternMatching(compiler, root) {
+         return s("OpalBegin", {
+           body: [
+             s("OpalLvasgn", { name: "$pmvar", value: from }),
+-            s("OpalIf", { test: convertFullPattern(node, from, node.pattern), trueBody: null, falseBody: raiseNoMatchingPatternError(node, "$pmvar") }),
++            s("OpalIf", { test: convertFullPattern(node, structuredClone(from), node.pattern), trueBody: null, falseBody: raiseNoMatchingPatternError(node, "$pmvar") }),
+           ],
+         });
+       }
+@@ -88,12 +88,14 @@ export function patternMatching(compiler, root) {
+         : s("AndNode", { left: pat, right: s("CallNode", { receiver: test, name: "!", arguments: null, block: null, flags: [] }) });
+     }
+ 
++    // the body before the following branches (numbering of nested cases)
+     const body = bodyOf(cas.statements);
++    const trueBody = body && process(body);
+     let falseBody = null;
+     if (rest.length > 0) falseBody = singleCaseMatch(from, rest, els);
+     else if (els !== "empty_else") falseBody = els;
+ 
+-    return s("OpalIf", { test: pat, trueBody: body && process(body), falseBody });
++    return s("OpalIf", { test: pat, trueBody, falseBody });
+   }
+ 
+   // a, b, c = ::PatternMatching.(from, [...])

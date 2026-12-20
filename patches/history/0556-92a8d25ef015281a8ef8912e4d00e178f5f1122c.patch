@@ -1,0 +1,155 @@
+From 92a8d25ef015281a8ef8912e4d00e178f5f1122c Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 12 Nov 2026 23:49:11 +0000
+Subject: [PATCH] corelib: Kernel#sleep coerces divmod objects and Rationals
+ like rb_time_interval
+
+The body now follows CRuby's rb_time_interval: Numbers and Rationals
+convert directly (to_f), any other object goes through divmod(1) and
+sleeps quotient+remainder, and the negative-duration message reads
+'time interval must not be negative'. sleep_atomics no longer
+Math.rounds its millisecond argument - fractional ms resolve to
+microseconds, so sleep(0.0001) actually sleeps (the nanosecond-
+precision spec; rounding made it a 0 ms wait). nil/bare sleep keeps
+the TypeError: CRuby sleeps forever, but Opal's Process.fork runs the
+fork blocks in spec/ruby/core/process/{wait,status/wait}_spec (which
+contain a bare sleep) in-process, and an endless Atomics.wait hangs
+the whole mspec_ruby leg. The three Fiber-scheduler names go to
+unsupported/kernel.rb (no Fiber class at all); the Rational filter
+line and a dead typo'd ('reponds') bugs/kernel.rb line are dropped.
+6 names close, 0 new.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 30ebd177dfe4d94338832204303194fedb21f50d..7c275591f825c8036abca89ae1505749c0a7f32a 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -1399,6 +1399,17 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   read with `typeof usec === 'number'`: the C-style call
+   `Time.utc(1,15,20,1,1,2000,:ignored,:ignored,:ignored,:ignored)` puts junk
+   there, and `Number(:ignored)` turns the whole Date into NaN.
++- `Kernel#sleep` (corelib/kernel.rb) follows CRuby's rb_time_interval: Numbers
++  and Rationals convert directly, any other object goes through `divmod(1)` and
++  sleeps quotient+remainder (a bad divmod answer is the TypeError "can't convert
++  X into time interval"), and the negative message is 'time interval must not be
++  negative'. NEVER make `sleep(nil)`/bare `sleep` block forever: Opal's
++  `Process.fork` runs the block *in-process*, and fork blocks in
++  spec/ruby/core/process/{wait,status/wait}_spec contain a bare `sleep` - an
++  endless `Atomics.wait` hangs the whole mspec_ruby leg. `sleep_atomics`
++  (opal/runtime/platform_support.js) must not `Math.round` its ms argument:
++  fractional ms resolve to microseconds, so `sleep(0.0001)` actually sleeps
++  (the nanosecond-precision spec pins that; rounding made it a 0-ms wait).
+ - A compact-index fixture's *versions* line is `name v1,v2 <md5-of-info-file>`
+   - one checksum per gem name covering the whole info file. The source's
+   listing walks the versions line, not the info lines: a versions line naming
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index 15500342fc257ed985f4bcec38d609e35ea1c416..65acce43cb10f48ef06270cebf4d43e9b0c9d33b 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -881,17 +881,33 @@ module ::Kernel
+     # Suspends execution of the current thread for the number of seconds specified by numeric argument secs,
+     # or forever if secs is nil; returns the integer number of seconds suspended (rounded)
+     %x{
++      // CRuby's rb_time_interval: Floats/Integers/Rationals convert directly and
++      // any other object goes through divmod(1) (sum of quotient and remainder).
++      // Negative intervals are an ArgumentError.
++      var num;
+       if (seconds === nil) {
+-        #{::Kernel.raise ::TypeError, "can't convert NilClass into time interval"}
++        // CRuby sleeps forever, but Opal has no Thread#wakeup to end a
++        // forever-sleep and the fork blocks that reach it run in-process -
++        // an endless Atomics.wait would hang the harness, so error instead
++        // (every spec pinning the forever behavior gates on Thread).
++        #{::Kernel.raise ::TypeError, "can't convert NilClass into time interval"};
+       }
+-      if (!seconds.$$is_number) {
+-        #{::Kernel.raise ::TypeError, "can't convert #{seconds.class} into time interval"}
++      if (seconds.$$is_number) {
++        num = seconds;
++      } else if (Opal.is_a(seconds, #{::Rational})) {
++        num = seconds.$to_f();
++      } else if (seconds['$respond_to?']('divmod')) {
++        var dm = seconds.$divmod(1);
++        if (dm instanceof Array) num = dm[0] + dm[1];
+       }
+-      if (seconds < 0) {
+-        #{::Kernel.raise ::ArgumentError, 'time interval must be positive'}
++      if (typeof num !== 'number' || num !== num) {
++        #{::Kernel.raise ::TypeError, "can't convert #{seconds.class} into time interval"};
+       }
+-      $platform.sleep(seconds);
+-      return Math.round(seconds);
++      if (num < 0) {
++        #{::Kernel.raise ::ArgumentError, 'time interval must not be negative'};
++      }
++      $platform.sleep(num);
++      return Math.round(num);
+     }
+   end
+ 
+diff --git a/opal/runtime/platform_support.js b/opal/runtime/platform_support.js
+index 866d386aae01c3fff72ab917254208754545d30a..c8d9d88f0a539c793b3093e9f2a1f6d73ff68e5e 100644
+--- a/opal/runtime/platform_support.js
++++ b/opal/runtime/platform_support.js
+@@ -114,7 +114,9 @@
+   //
+   // For modern platforms:
+   $platform.sleep_atomics = (seconds)=>{
+-    return Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.round(seconds * 1000));
++    // fractional ms are fine (V8 resolves to microseconds), so no rounding:
++    // a 0.0001 s sleep must actually sleep, not round down to 0
++    return Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, seconds * 1000);
+   }
+   // For older platforms, or when SharedArrayBuffer has been disabled:
+   $platform.sleep_while = (seconds)=>{
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index 5a4cf51597943bf7529778d587c5d3199eccdea7..87f96c7d3c1c0ef2652bffc160a0fa57ca674996 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -148,7 +148,6 @@ opal_filter "Kernel" do
+   fails "Kernel#singleton_class raises TypeError for a frozen deduplicated String" # Expected TypeError (can't define singleton) but no exception was raised (#<Class:#<String:0x6c200>> was returned)
+   fails "Kernel#singleton_methods when not passed an argument does not return private singleton methods for an object extended with a module including a module" # Expected ["n_pub", "n_pro", "n_pri", "m_pub", "m_pro", "m_pri", "pub", "pro", "pri"] not to include "m_pri"
+   fails "Kernel#singleton_methods when passed true does not return private singleton methods for an object extended with a module including a module" # Expected ["n_pub", "n_pro", "n_pri", "m_pub", "m_pro", "m_pri", "pub", "pro", "pri"] not to include "m_pri"
+-  fails "Kernel#sleep accepts any Object that reponds to divmod" # TypeError: can't convert Object into time interval
+   fails "Kernel#spawn executes the given command" # NotImplementedError: NotImplementedError
+   fails "Kernel#spawn is a private method" # Expected Kernel to have private instance method 'spawn' but it does not
+   fails "Kernel#sprintf %c raises error when a codepoint isn't representable in an encoding of a format string" # Expected RangeError (out of char range) but no exception was raised ("Ԇ" was returned)
+diff --git a/spec/filters/bugs/matrix.rb b/spec/filters/bugs/matrix.rb
+index 6a862635237487360311618e5c005dfff8889cc4..83de119773bc337da1ce68fc4499831495f70122 100644
+--- a/spec/filters/bugs/matrix.rb
++++ b/spec/filters/bugs/matrix.rb
+@@ -1,3 +1,4 @@
++# NOTE: run npm run format-filters after changing this file
+ opal_filter "Matrix" do
+   fails "Matrix#/ returns the result of dividing self by a Bignum" # Opal Integer#/ answers Float (JS division); the floor-Integer family stays filtered in corelib numeric specs too
+   fails "Matrix#/ returns the result of dividing self by a Fixnum" # same corelib gap: 1 / 2 answers 0.5, so elementwise e / other cannot answer CRuby's floor 0
+diff --git a/spec/filters/bugs/string.rb b/spec/filters/bugs/string.rb
+index 0d684ff7862fe3b987ab4d4f9f7aa03a635f6a47..6e073e8ee9af8389d7f7869d8467a0e244de2aef 100644
+--- a/spec/filters/bugs/string.rb
++++ b/spec/filters/bugs/string.rb
+@@ -190,9 +190,9 @@ opal_filter "String" do
+   fails "String#to_sym returns a US-ASCII Symbol for a binary String containing only US-ASCII characters" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+   fails "String#to_sym returns a UTF-16LE Symbol for a UTF-16LE String containing non US-ASCII characters" # Expected #<Encoding:UTF-8> == #<Encoding:UTF-16LE> to be truthy but was false
+   fails "String#to_sym returns a binary Symbol for a binary String containing non US-ASCII characters" # Expected #<Encoding:UTF-8> == #<Encoding:ASCII-8BIT> to be truthy but was false
++  fails "String#tr raises an ArgumentError when the receiver has broken encoding" # Opal's \xNN literals compile decoded (this "\xFF" is valid BINARY), while CRuby 4.0 tags it invalid UTF-8; the invalid-encoding ArgumentError is unreachable from a literal, and a real BINARY string against a UTF-8 pattern answers CompatibilityError in both (probed)
+   fails "String#tr! raises a FrozenError if self is frozen" # Expected FrozenError but got: NotImplementedError (String#tr! not supported. Mutable String methods are not supported in Opal.)
+   fails "String#tr_s! raises a FrozenError if self is frozen" # Expected FrozenError but got: NotImplementedError (String#tr_s! not supported. Mutable String methods are not supported in Opal.)
+-  fails "String#tr raises an ArgumentError when the receiver has broken encoding" # Opal's \xNN literals compile decoded (this "\xFF" is valid BINARY), while CRuby 4.0 tags it invalid UTF-8; the invalid-encoding ArgumentError is unreachable from a literal, and a real BINARY string against a UTF-8 pattern answers CompatibilityError in both (probed)
+   fails "String#unicode_normalize raises an Encoding::CompatibilityError if string is not in an unicode encoding" # Expected CompatibilityError but no exception was raised ("à" was returned)
+   fails "String#unicode_normalized? raises an Encoding::CompatibilityError if the string is not in an unicode encoding" # Expected CompatibilityError but no exception was raised (true was returned)
+   fails "String#unicode_normalized? returns true if str is in Unicode normalization form (nfc)" # NotImplementedError: String#unicode_normalize! not supported. Mutable String methods are not supported in Opal.
+diff --git a/spec/filters/unsupported/kernel.rb b/spec/filters/unsupported/kernel.rb
+index 71927483d398047fb04fb96e5ce8d2337a54e3be..b6ef4e5a90e1dc0d991861eacc4b901236f207ca 100644
+--- a/spec/filters/unsupported/kernel.rb
++++ b/spec/filters/unsupported/kernel.rb
+@@ -12,7 +12,10 @@ opal_unsupported_filter "Kernel" do
+   fails "Kernel#format is a private method" # Expected Kernel to have private instance method 'format' but it does not
+   fails "Kernel#initialize_dup returns the receiver" # Expected nil == #<Object:0x6a424> to be truthy but was false
+   fails "Kernel#raise is a private method" # Expected Kernel to have private instance method 'raise' but it does not
+-  fails "Kernel#sleep accepts a Rational" # TypeError: can't convert Rational into time interval
++  fails "Kernel#sleep Kernel#sleep with Fiber scheduler calls the scheduler with the given duration" # no Fiber class, let alone Fiber.set_scheduler/kernel_sleep hooks
++  fails "Kernel#sleep Kernel#sleep with Fiber scheduler calls the scheduler without arguments when no duration is given" # no Fiber class, let alone Fiber.set_scheduler/kernel_sleep hooks
++  fails "Kernel#sleep Kernel#sleep with Fiber scheduler does not call the scheduler if the fiber is blocking" # no Fiber class, let alone Fiber.new(blocking:)
++  fails "Kernel#sleep accepts a nil duration" # NotImplementedError: Thread creation not available (sleep(nil) sleeps forever and no Thread#wakeup exists to end it)
+   fails "Kernel#sleep is a private method" # Expected Kernel to have private instance method 'sleep' but it does not
+   fails "Kernel#sleep pauses execution indefinitely if not given a duration" # NotImplementedError: Thread creation not available
+   fails "Kernel#warn calls Warning.warn with category: nil if Warning.warn accepts keyword arguments" # NameError: uninitialized constant Warning

@@ -1,0 +1,152 @@
+From 737dc2adf62abd0c05ab356ccf2feb5644c5db65 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 18 Nov 2026 21:59:33 +0000
+Subject: [PATCH] compiler: stamp definition sites into the constant-location
+ registry
+
+class/module/constant write nodes pass a file-level temp ($lf$, one
+string literal per file via fileLocVar) plus the literal line to
+$klass_def/$module_def/$const_set, so the wrong-kind redefinition
+TypeErrors carry the "previous definition of X was here" line. The
+call shapes always keep the body + parent_nesting slots (null, null for
+empty bodies) so the stamp keeps its position. Cost: +0.74% on the
+corelib corpus, inside the codesize gate (per-site ['file', line]
+literals were +1.35%). Three language.rb filter lines retire: the two
+cref-base TypeErrors and the metaclass-inheritance guard now raise with
+CRuby's message.
+
+diff --git a/lib/opal/compiler/nodes/base.mjs b/lib/opal/compiler/nodes/base.mjs
+index 36b7e35c0ee74c58a63547be179470e71b96ccec..c9855b36d9fd4191e5b1bb0b13979d01961fb9d1 100644
+--- a/lib/opal/compiler/nodes/base.mjs
++++ b/lib/opal/compiler/nodes/base.mjs
+@@ -137,6 +137,19 @@ export class Base {
+     this.scope.addScopeTemp(temp);
+   }
+ 
++  // The compiled file's name, in a file-level temp (one string literal per
++  // file, not one per site): the class/module keyword nodes and the constant
++  // assignments pass it with the line for the runtime's constant-location
++  // registry (CRuby's "previous definition of X was here" TypeError line).
++  fileLocVar() {
++    const top = this.topScope;
++    if (top._fileLocVar == null) {
++      top.addScopeTemp(`$lf$ = ${JSON.stringify(this.compiler.file || "(file)")}`);
++      top._fileLocVar = "$lf$";
++    }
++    return top._fileLocVar;
++  }
++
+   helper(name) {
+     // A fast path, not the mechanism: push drops the null dceUse returns when
+     // DCE is off. It pays because this runs on every helper use, and without
+diff --git a/lib/opal/compiler/nodes/constants.mjs b/lib/opal/compiler/nodes/constants.mjs
+index 63c0e4f2b9611232d944c6c2dc1ccfb647bddebc..53796911c133feffc7b051205d0170209e15a289 100644
+--- a/lib/opal/compiler/nodes/constants.mjs
++++ b/lib/opal/compiler/nodes/constants.mjs
+@@ -78,10 +78,13 @@ export class ConstAssignNode extends Base {
+     // Constant definitions like: Separator = SEPARATOR = "/"
+     // can be unwittingly removed.
+     if (!chained && this.compiler.isDce) this.push(this.dceDefBegin(name, { type: "const" }));
++    // The file temp and line the runtime registry keeps for CRuby's
++    // "previous definition of X was here" TypeError line
++    const loc = `, ${this.fileLocVar()}, ${this.compiler.lineOf(node)}`;
+     if (base) {
+-      this.push("$const_set(", base.type ? this.expr(base) : base, `, '${name}', `, this.expr(value), ")");
++      this.push("$const_set(", base.type ? this.expr(base) : base, `, '${name}', `, this.expr(value), loc, ")");
+     } else {
+-      this.push(`$const_set(${this.scope.getNesting()}[0], '${name}', `, this.expr(value), ")");
++      this.push(`$const_set(${this.scope.getNesting()}[0], '${name}', `, this.expr(value), loc, ")");
+     }
+     if (!chained && this.compiler.isDce) this.push(this.dceDefEnd(name, { type: "const" }));
+   }
+diff --git a/lib/opal/compiler/nodes/module.mjs b/lib/opal/compiler/nodes/module.mjs
+index 2fffa08b31826c879ad3d2183d036741ef083f60..e6db18e841ac9e62e959467cb75b7313de17a57c 100644
+--- a/lib/opal/compiler/nodes/module.mjs
++++ b/lib/opal/compiler/nodes/module.mjs
+@@ -17,6 +17,12 @@ export class ModuleNode extends ScopeNode {
+     return bodyOf(this.node.body);
+   }
+ 
++  // The file-name temp and line for the runtime's constant-location
++  // registry (CRuby's "previous definition of X was here" TypeError line)
++  locArg() {
++    return `, ${this.fileLocVar()}, ${this.compiler.lineOf(this.node)}`;
++  }
++
+   compile() {
+     if (this.compiler.isRuntimeMode) {
+       // Skip class/module generation
+@@ -29,7 +35,8 @@ export class ModuleNode extends ScopeNode {
+ 
+     if (!this.body) {
+       // Empty body: runtime $module_def without a callback returns nil
+-      this.unshift("$module_def(", base, `, '${name}')`);
++      // (body/parent_nesting slots passed so loc keeps its position)
++      this.unshift("$module_def(", base, `, '${name}', null, null${this.locArg()})`);
+     } else {
+       this.inScope(() => {
+         this.name = name;
+@@ -38,9 +45,11 @@ export class ModuleNode extends ScopeNode {
+ 
+       const [awaitBegin, awaitEnd, async] = this.awaitParts();
+ 
+-      // Emit a direct runtime call with an inline body function.
++      // Emit a direct runtime call with an inline body function. The
++      // nesting slot is always passed (null when the body never reads
++      // $nesting) so the loc argument keeps its position.
+       this.unshift(`${awaitBegin}$module_def(`, base, `, '${name}', ${async}function(self${this.defineNesting ? ", $nesting" : ""}) {`);
+-      this.line(`}${this.defineNesting ? `, ${this.scope.getNesting()}` : ""})${awaitEnd}`);
++      this.line(`}${this.defineNesting ? `, ${this.scope.getNesting()}` : ", null"}${this.locArg()})${awaitEnd}`);
+     }
+ 
+     if (this.compiler.isDce) this.markDce(name);
+@@ -101,7 +110,7 @@ export class ClassNode extends ModuleNode {
+ 
+     if (!this.body) {
+       // Empty body: rely on runtime $klass_def (no callback) to return nil
+-      this.unshift("$klass_def(", base, ", ", this.superCode(), `, '${name}')`);
++      this.unshift("$klass_def(", base, ", ", this.superCode(), `, '${name}', null, null${this.locArg()})`);
+     } else {
+       this.inScope(() => {
+         this.name = name;
+@@ -110,9 +119,11 @@ export class ClassNode extends ModuleNode {
+ 
+       const [awaitBegin, awaitEnd, async] = this.awaitParts();
+ 
+-      // Emit a direct runtime call with an inline body function.
++      // Emit a direct runtime call with an inline body function; the
++      // body/parent_nesting slots are always passed so loc keeps its
++      // position (see the ModuleNode compile comment).
+       this.unshift(`${awaitBegin}$klass_def(`, base, ", ", this.superCode(), `, '${name}', ${async}function(self${this.defineNesting ? ", $nesting" : ""}) {`);
+-      this.line(`}${this.defineNesting ? `, ${this.scope.getNesting()}` : ""})${awaitEnd}`);
++      this.line(`}${this.defineNesting ? `, ${this.scope.getNesting()}` : ", null"}${this.locArg()})${awaitEnd}`);
+     }
+ 
+     // a bridged class can't be removed
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index 05cb8688641c8f8d863c02eebd6b4be484f8975c..ad59b71a6ebb585c194dcf272a3dd4f094e05526 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -19,9 +19,6 @@ opal_filter "language" do
+   fails "A block yielded a single Array when non-symbol keys are in a keyword arguments Hash does not separate non-symbol keys and symbol keys and does not autosplat" # Expected [nil, {"a"=>10, "b"=>2}] == [[{"a"=>10, "b"=>2}], {}] to be truthy but was false
+   fails "A block yielded a single Object receives the object if it does not respond to #respond_to?" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x551e>
+   fails "A class definition extending an object (sclass) can use return to cause the enclosing method to return" # Expected "outer" == "inner" to be truthy but was false
+-  fails "A class definition raises TypeError if any constant qualifying the class is not a Module" # Expected TypeError but no exception was raised (nil was returned)
+-  fails "A class definition raises TypeError if the constant qualifying the class is nil" # Expected TypeError but no exception was raised (nil was returned)
+-  fails "A class definition raises a TypeError if inheriting from a metaclass" # Expected TypeError but no exception was raised (nil was returned)
+   fails "A lambda expression 'lambda { ... }' assigns variables from parameters for definition '@a = lambda { |*, **k| k }'" # ArgumentError: expected kwargs
+   fails "A lambda expression 'lambda { ... }' assigns variables from parameters for definition \n    def m(a) yield a end\n    def m2() yield end\n    @a = lambda { |a, | a }" # ArgumentError: `block in <main>': wrong number of arguments (given 2, expected 1)
+   fails "A lambda expression 'lambda { ... }' requires a block" # Expected ArgumentError but got: Exception (Cannot add property $$is_lambda, object is not extensible)
+diff --git a/spec/lib/compiler/compiler.test.mjs b/spec/lib/compiler/compiler.test.mjs
+index 3ce6da6ac05a2dadd49ceecd611fd94466ee9b80..e1b5815d5fb60757ae0005a5c42eced068b5cf74 100644
+--- a/spec/lib/compiler/compiler.test.mjs
++++ b/spec/lib/compiler/compiler.test.mjs
+@@ -442,7 +442,7 @@ describe("logical operator assignment", () => {
+   });
+ 
+   test("keeps the defined? guard of a constant or class variable read", () => {
+-    includes("A ||= 1", "? 'constant' : nil", "$const_set($nesting[0], 'A', 1)");
++    includes("A ||= 1", "? 'constant' : nil", "$const_set($nesting[0], 'A', 1, $lf$, ");
+     includes("@@a ||= 1", "? 'class variable' : nil", "$class_variable_set($nesting[0], '@@a', 1)");
+     excludes("A ||= 1", "$const_set($nesting[0], 'A', ($truthy");
+   });

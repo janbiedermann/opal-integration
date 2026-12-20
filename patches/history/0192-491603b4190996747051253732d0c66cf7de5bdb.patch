@@ -1,0 +1,102 @@
+From 491603b4190996747051253732d0c66cf7de5bdb Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sun, 18 Oct 2026 04:05:39 +0000
+Subject: [PATCH] cli: build Node.js executables with --build-sea when the
+ runtime has it
+
+Node.js 26 added --build-sea, which reads the sea config, copies the
+running binary and injects the blob itself: one step instead of
+--experimental-sea-config, copy, chmod, codesign/signtool --remove-signature,
+npx postject and a re-sign. The config's "output" names the executable
+rather than a blob, so seaConfig takes it.
+
+Below Node.js 26 the old path runs unchanged.
+
+diff --git a/lib/opal/compiler/cli/exe_compiler.mjs b/lib/opal/compiler/cli/exe_compiler.mjs
+index 16c523f7102ef7e2c50114b71f12c71e48491c34..099751b59836571e5d09a6006e7cff5789e7f175 100644
+--- a/lib/opal/compiler/cli/exe_compiler.mjs
++++ b/lib/opal/compiler/cli/exe_compiler.mjs
+@@ -49,14 +49,23 @@ export function seaUnsupported(path = process.execPath, version = process.versio
+ 
+ // The configuration of a Node.js single executable application: with a
+ // startup snapshot (see snapshotEntry), else with the V8 code cache of
+-// the program; no "experimental feature" warning on every start.
+-export function seaConfig(main, { snapshot = false } = {}) {
+-  const config = { main, output: "sea-prep.blob", disableExperimentalSEAWarning: true };
++// the program; no "experimental feature" warning on every start. With
++// --build-sea (Node.js 26+) `output` names the executable, not a blob.
++export function seaConfig(main, { snapshot = false, output = "sea-prep.blob" } = {}) {
++  const config = { main, output, disableExperimentalSEAWarning: true };
+   if (snapshot) config.useSnapshot = true;
+   else config.useCodeCache = true;
+   return config;
+ }
+ 
++// Whether this Node.js builds the whole executable in one step. Node.js 26
++// added --build-sea, which reads the config, copies the running binary and
++// injects the blob itself: no separate --experimental-sea-config run, no
++// postject (so no npx and its download), and no codesign/signtool around it.
++export function seaBuildSupported(version = process.versions.node) {
++  return parseInt(version, 10) >= 26;
++}
++
+ // The cut of a compiled program for a startup snapshot: after Node.js's
+ // platform (nodejs) is loaded. Its modules and the corelib's are booted
+ // when the executable is built; the libraries required after it and the
+@@ -140,6 +149,15 @@ export function compileExe(type, srcPath, out = (s) => process.stdout.write(s))
+         const npm = bundleNpmPackages(program);
+         for (const name of npm.missing) out(`opal: warning: the npm package ${name}, which the program requires, wasn't found; the executable can't load it\n`);
+         writeFileSync(src, npm.prelude + npm.wrap(entry || program));
++        if (seaBuildSupported()) {
++          // one step, and the config's output is the executable itself
++          winExe();
++          const exe = basename(outPath);
++          writeFileSync(join(dir, "sea-config.json"), JSON.stringify(seaConfig(src, { snapshot: !!entry, output: exe })));
++          res = run(process.execPath, ["--build-sea=sea-config.json"]);
++          if (res) copyFileSync(join(dir, exe), outPath);
++          break;
++        }
+         writeFileSync(join(dir, "sea-config.json"), JSON.stringify(seaConfig(src, { snapshot: !!entry })));
+         res = run(process.execPath, ["--experimental-sea-config", "sea-config.json"]);
+         if (res) {
+diff --git a/spec/lib/compiler/cli.test.mjs b/spec/lib/compiler/cli.test.mjs
+index 7f945da7602f2ee7aa5c90b5b3746932dc16b849..5f5cf8db69303a4f30a4cd1064261165545be1ed 100644
+--- a/spec/lib/compiler/cli.test.mjs
++++ b/spec/lib/compiler/cli.test.mjs
+@@ -16,7 +16,7 @@ import { isIncomplete } from "../../../lib/opal/compiler/cli/repl.mjs";
+ import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
+ import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+ import { VERSION } from "../../../lib/opal/compiler/version.mjs";
+-import { seaConfig, seaUnsupported } from "../../../lib/opal/compiler/cli/exe_compiler.mjs";
++import { seaConfig, seaUnsupported, seaBuildSupported } from "../../../lib/opal/compiler/cli/exe_compiler.mjs";
+ import { npmRequires, bundleNpmPackages } from "../../../lib/opal/compiler/cli/npm_bundler.mjs";
+ 
+ const FIXTURES = resolve(OPAL_ROOT, "spec", "lib", "fixtures");
+@@ -100,6 +100,27 @@ describe("CLI", () => {
+     }
+   });
+ 
++  test("--build-sea builds the whole executable in one step (Node.js 26+)", () => {
++    assert.equal(seaBuildSupported("26.0.0"), true);
++    assert.equal(seaBuildSupported("25.9.9"), false);
++    assert.equal(seaBuildSupported("22.23.2"), false);
++    // with --build-sea the config's output is the executable, not a blob
++    assert.deepEqual(seaConfig("main.js", { snapshot: true, output: "app" }), { main: "main.js", output: "app", disableExperimentalSEAWarning: true, useSnapshot: true });
++
++    if (!seaBuildSupported()) return; // below 26 the multi-step path runs
++    const dir = mkdtempSync(join(tmpdir(), "opal-build-sea-"));
++    try {
++      const app = join(dir, "app");
++      const build = spawnSync(process.execPath, [EXE, "--compile-to-exe", "node", "-o", app, "-e", 'puts "sea ok"'], { encoding: "utf8", timeout: 180000 });
++      assert.equal(build.status, 0, build.stderr);
++      assert.match(build.stdout, /Creating .*:\nGenerated single executable|Done\.\n/);
++      const run = spawnSync(app, [], { encoding: "utf8", timeout: 60000 });
++      assert.match(run.stdout, /sea ok\n/, run.stderr);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
+   test("a Node.js executable has the npm packages the program requires", () => {
+     assert.deepEqual(npmRequires('require("picomatch"); Opal.require("corelib/x"); self.$require("y"); require("fs"); require("node:path"); require("./z")'), ["picomatch"]);
+     const dir = mkdtempSync(join(tmpdir(), "opal-npm-"));

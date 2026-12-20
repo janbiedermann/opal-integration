@@ -1,0 +1,227 @@
+From cde8ad70bd1d9486c2ddec99f74aeb2ba4628a76 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sun, 18 Oct 2026 06:16:36 +0000
+Subject: [PATCH] stdlib: English, and the globals it needs
+
+require 'English' makes each English name an accessor on Opal.gvars that
+reads and writes the punctuation global, so the two stay in sync in both
+directions (CRuby builds them with `alias $ERROR_INFO $!`). The back
+references aren't stored globals, so $MATCH/$PREMATCH/$POSTMATCH/
+$LAST_PAREN_MATCH derive from $~ the way the compiler reads $&, $`, $'
+and $+.
+
+Along the way, the globals and methods they exposed as missing:
+$> (the default output, set with $stdout) and $< (ARGF) were never
+defined; $+ compiled to a global nothing ever set, so it now reads the
+rightmost group that matched, which isn't the last group when that one
+didn't participate; and Process::Status#to_i, which Status#== already
+called, did not exist.
+
+diff --git a/lib/opal/compiler/nodes/variables.mjs b/lib/opal/compiler/nodes/variables.mjs
+index fd3b9195f94158609120f14f7bd474a51fb26d99..2dbba405d007a24abe180f30dc9ce593a8ad9f5e 100644
+--- a/lib/opal/compiler/nodes/variables.mjs
++++ b/lib/opal/compiler/nodes/variables.mjs
+@@ -120,7 +120,7 @@ export class GlobalVariableNode extends Base {
+ // $`
+ // $'
+ // $&
+-// $+ (currently unsupported)
++// $+
+ export class BackRefNode extends GlobalVariableNode {
+   static {
+     this.handle("BackReferenceReadNode");
+@@ -140,7 +140,8 @@ export class BackRefNode extends GlobalVariableNode {
+         this.withTemp((tmp) => this.push(`((${tmp} = $gvars['~']) === nil ? nil : ${tmp}.$pre_match())`));
+         break;
+       case "+":
+-        super.compile();
++        this.helper("last_match_ref");
++        this.withTemp((tmp) => this.push(`((${tmp} = $gvars['~']) === nil ? nil : $last_match_ref(${tmp}))`));
+         break;
+       default:
+         throw new Error(`unsupported back reference ${this.node.name}`);
+diff --git a/opal/corelib/argf.rb b/opal/corelib/argf.rb
+index 3a9cb30a4b1689779a9f7fed7a5dc6a363818211..0a41c25e16bac743f596fb7e487f7c85c67649c9 100644
+--- a/opal/corelib/argf.rb
++++ b/opal/corelib/argf.rb
+@@ -411,3 +411,6 @@
+ 
+   alias_method :write, :__not_implemented__
+ end.new(ARGV)
++
++# The default input of gets/ARGV reading.
++$< = ::ARGF
+diff --git a/opal/corelib/io.rb b/opal/corelib/io.rb
+index d7419106729e418c84b8941df3b127da79bd9831..9840fb7e3505eaa6b8794432cdedae1e630f09b6 100644
+--- a/opal/corelib/io.rb
++++ b/opal/corelib/io.rb
+@@ -1769,3 +1769,6 @@ require 'corelib/file/constants'
+ ::STDIN = $stdin = ::IO.new(0, 'r').set_encoding(nil, nil)
+ ::STDOUT = $stdout = ::IO.new(1, 'w').set_encoding(nil, nil)
+ ::STDERR = $stderr = ::IO.new(2, 'w').set_encoding(nil, nil)
++
++# The default output of print/puts without an explicit IO, and of IO.copy_stream.
++$> = $stdout
+diff --git a/opal/corelib/process/status.rb b/opal/corelib/process/status.rb
+index 3821062d3ae02efeb271fe2e5ca291141c94d576..7f12f1b94778a8cbe9ed335ec905cf6931e22265 100644
+--- a/opal/corelib/process/status.rb
++++ b/opal/corelib/process/status.rb
+@@ -80,6 +80,18 @@ module ::Process
+       @status.JS[:signal] if signaled?
+     end
+ 
++    def to_i
++      # The wait status word, as waitpid() reports it: the exit status in the
++      # high byte and the signal that ended the process in the low one.
++      ((@status.JS[:status] || 0) << 8) | (termsig || 0)
++    end
++
++    def >>(digits)
++      # Shifts the status word right by digits bits, to pull out the signal
++      # number (status >> 8) or the exit status (status >> 16).
++      to_i >> digits.to_i
++    end
++
+     def to_s
+       "pid #{@pid} exit #{exitstatus}"
+     end
+diff --git a/opal/runtime/regexp.rb b/opal/runtime/regexp.rb
+index bae3e171e089378ad8c67465d615c0da3fc9b6e3..234436719a414799539bb655b91a59e90264ebb2 100644
+--- a/opal/runtime/regexp.rb
++++ b/opal/runtime/regexp.rb
+@@ -90,6 +90,19 @@ module ::Opal
+   def self.empty_regexp(flags)
+     `Opal.annotate_regexp(new RegExp(/(?:)/, flags), '')`
+   end
++
++  # $+: the text matched by the rightmost group that matched. It isn't the
++  # last group when that one didn't participate: /a(b)?(c)/ =~ 'ac' gives 'c'
++  # and /(a)(b)?/ =~ 'a' gives 'a', not nil.
++  def self.last_match_ref(match_data)
++    %x{
++      var captures = match_data.$captures();
++      for (var i = captures.length - 1; i >= 0; i--) {
++        if (captures[i] !== nil) return captures[i];
++      }
++      return nil;
++    }
++  end
+ end
+ 
+ ::Opal
+diff --git a/spec/filters/bugs/english.rb b/spec/filters/bugs/english.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a47d955af9c262971547a54a868d737a9752b3a
+--- /dev/null
++++ b/spec/filters/bugs/english.rb
+@@ -0,0 +1,6 @@
++# NOTE: run bin/format-filters after changing this file
++opal_filter "English" do
++  fails "English aliases $! to $ERROR_INFO and $ERROR_INFO still returns an Exception with a backtrace" # Integer#/ returns a Float, so 1/0 gives Infinity instead of raising
++  fails "English aliases $@ to $ERROR_POSITION and $ERROR_POSITION still returns a backtrace" # Integer#/ returns a Float, so 1/0 gives Infinity instead of raising
++  fails "English aliases $IGNORECASE to $=" # $= is not implemented: Ruby dropped $IGNORECASE in 1.9 and keeps $= only as a deprecated read
++end
+diff --git a/spec/selection/common b/spec/selection/common
+index 177283c1b3656302cd59159895beda6ee34df04b..1ea9df745eb4d2c4abf64c2c2471c4cda2d3cfb1 100644
+--- a/spec/selection/common
++++ b/spec/selection/common
+@@ -163,6 +163,7 @@ ruby/language
+ !ruby/language/execution_spec
+ !ruby/language/safe_spec
+ 
++ruby/library/English
+ ruby/library/base64
+ ruby/library/bigdecimal
+ !ruby/library/bigdecimal/util_spec
+diff --git a/stdlib/English.rb b/stdlib/English.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff5e7127fb158f6ed3b8e70c181fe1a0da1389c9
+--- /dev/null
++++ b/stdlib/English.rb
+@@ -0,0 +1,86 @@
++# backtick_javascript: true
++# frozen_string_literal: true
++
++# The English names of the global variables that are usually written as
++# punctuation. CRuby builds them with `alias $ERROR_INFO $!`; Opal keeps its
++# global variables in Opal.gvars, so the English name becomes an accessor on
++# that object and stays in sync with the punctuation one, in both directions.
++#
++#   $ERROR_INFO::              $!     $LAST_MATCH_INFO::      $~
++#   $ERROR_POSITION::          $@     $IGNORECASE::           $=
++#   $FS::                      $;     $ARGV::                 $*
++#   $FIELD_SEPARATOR::         $;     $MATCH::                $&
++#   $OFS::                     $,     $PREMATCH::             $`
++#   $OUTPUT_FIELD_SEPARATOR::  $,     $POSTMATCH::            $'
++#   $RS::                      $/     $LAST_PAREN_MATCH::     $+
++#   $INPUT_RECORD_SEPARATOR::  $/     $INPUT_LINE_NUMBER::    $.
++#   $ORS::                     $\     $NR::                   $.
++#   $OUTPUT_RECORD_SEPARATOR:: $\     $LAST_READ_LINE::       $_
++#   $DEFAULT_OUTPUT::          $>     $DEFAULT_INPUT::        $<
++#   $PID::                     $$     $PROCESS_ID::           $$
++#   $CHILD_STATUS::            $?
++#
++module English
++end
++
++%x{
++  // The back references aren't stored: the compiler reads $&, $`, $' and $+
++  // off $~, so the English names have to do the same.
++  function $back_ref(name) {
++    var m = Opal.gvars['~'];
++    if (m === undefined || m === Opal.nil) return Opal.nil;
++    switch (name) {
++      case '&': return m['$[]'](0);
++      case '`': return m.$pre_match();
++      case "'": return m.$post_match();
++      case '+': return Opal.last_match_ref(m);
++    }
++  }
++
++  var ENGLISH = {
++    ERROR_INFO: '!',
++    ERROR_POSITION: '@',
++    FS: ';',
++    FIELD_SEPARATOR: ';',
++    OFS: ',',
++    OUTPUT_FIELD_SEPARATOR: ',',
++    RS: '/',
++    INPUT_RECORD_SEPARATOR: '/',
++    ORS: '\\',
++    OUTPUT_RECORD_SEPARATOR: '\\',
++    INPUT_LINE_NUMBER: '.',
++    NR: '.',
++    LAST_READ_LINE: '_',
++    DEFAULT_OUTPUT: '>',
++    DEFAULT_INPUT: '<',
++    PID: '$',
++    PROCESS_ID: '$',
++    CHILD_STATUS: '?',
++    LAST_MATCH_INFO: '~',
++    IGNORECASE: '=',
++    ARGV: '*',
++    MATCH: function () { return $back_ref('&'); },
++    PREMATCH: function () { return $back_ref('`'); },
++    POSTMATCH: function () { return $back_ref("'"); },
++    LAST_PAREN_MATCH: function () { return $back_ref('+'); },
++  };
++
++  for (var english in ENGLISH) {
++    (function (english, global) {
++      Object.defineProperty(Opal.gvars, english, {
++        configurable: true,
++        enumerable: false,
++        get: typeof global === 'function' ? global : function () {
++          var value = Opal.gvars[global];
++          return value === undefined ? Opal.nil : value;
++        },
++        set: function (value) {
++          if (typeof global === 'function') {
++            #{::Kernel.raise ::ArgumentError, 'the English name of a read-only global variable'};
++          }
++          Opal.gvars[global] = value;
++        },
++      });
++    })(english, ENGLISH[english]);
++  }
++}

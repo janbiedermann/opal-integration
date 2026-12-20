@@ -1,0 +1,421 @@
+From 18a1b7bdcaffddd425546345e77e4224570e0662 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 9 Nov 2026 22:16:34 +0000
+Subject: [PATCH] corelib: implement String#encode options over the encoding
+ tag model
+
+The stub only retagged the string, so every option and error path of
+String#encode answered NoMethodError or wrong values. Implement what
+the tag model can express: newline normalization (:universal/:crlf/:cr),
+the xml :text/:attr escapes, and the undefined-character handling when
+the destination codec has a ceiling (US-ASCII 0x7F; ASCII-8BIT,
+ISO-8859-1 and the Windows-1252 dummy model 0xFF) with CRuby's
+precedence: a bare replace: option enables replacement for both the
+invalid and the undefined category but naming invalid:/undef: restricts
+it to that one (the windows-1252 invalid: :replace example keeps
+raising), then the xml escape, then the fallback handler (Hash or
+Proc, too big a fallback string is an ArgumentError), else
+UndefinedConversionError with CRuby's U+%04X message. Encoding.find
+failures on the to/from arguments answer the new
+Encoding::ConverterNotFoundError (an EncodingError subclass) with
+CRuby's code-converter-not-found message. All 99 stale String#encode
+filter lines re-filed by current fate (82): the encode! names go to
+unsupported/string.rb as the mutation-stub class, the codec transcodes
+(EUC-JP, ISO-2022-JP, UTF-16, Emacs-Mule), the equal?-on-copy ones
+(primitive immutable strings) and the invalid-byte-sequence ones stay
+in bugs/encoding.rb; the xml and newline examples now pass unfiltered.
+The lsp parity pin for def gsub shifts with the file's lines.
+
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index a4d7b8738af1777363a2d59539927db9342cd069..ea41ed81659399a7f94418956fb6f5aa62ed571b 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -1621,8 +1621,147 @@ class ::String < `String`
+     `self.length === 0`
+   end
+ 
+-  def encode(encoding)
+-    `$str(self, encoding)`
++  def encode(encoding = nil, from = nil, **options)
++    # Opal models encodings as tags over JavaScript's UTF-16 strings, so a
++    # real transcode table between the multibyte codecs is out of scope;
++    # what is implementable over the tag model is done here: same-encoding
++    # copies, newline normalization, the xml escapes, and the undefined
++    # character handling (replace / fallback) when the destination cannot
++    # represent source characters (US-ASCII and ASCII-8BIT targets).
++    src = self.encoding
++    begin
++      to = encoding.nil? ? ::Encoding.default_internal : ::Encoding.find(encoding)
++    rescue ::StandardError
++      raise(::Encoding::ConverterNotFoundError,
++            "code converter not found (#{src.name} to #{encoding})")
++    end
++    unless from.nil?
++      begin
++        src = ::Encoding.find(from)
++      rescue ::StandardError
++        raise(::Encoding::ConverterNotFoundError,
++              "code converter not found (#{from} to #{encoding})")
++      end
++    end
++
++    nl = nil
++    nl = :universal if options[:universal_newline]
++    nl = :crlf if options[:crlf_newline]
++    nl = :cr if options[:cr_newline]
++
++    xml = options[:xml]
++    unless xml.nil? || xml == :text || xml == :attr
++      raise(::ArgumentError, 'expected xml: :predicate, :text or :attr')
++    end
++
++    body = self
++    if nl
++      body = case nl
++             when :universal then gsub(/\r\n?/, "\n")
++             when :crlf      then gsub("\n", "\r\n")
++             else                 gsub("\n", "\r")
++             end
++    end
++
++    # an ASCII-incompatible destination keeps the current tag-copy behavior:
++    # only the codec tables CRuby has would say more, and those specs stay
++    # filtered
++    if to.nil? || !to.ascii_compatible? || (to == src && xml.nil? && nl.nil?)
++      return `Opal.str(#{body}, (#{to} || src).name)`
++    end
++
++    # the code point ceiling of the destination codec: what the ASCII
++    # compatible single byte destinations can represent (windows-1252 is
++    # the registered dummy model, see opal/corelib/string/encoding/dummy.rb)
++    tname = to.name
++    undef_target =
++      if to == ::Encoding::US_ASCII
++        0x7f
++      elsif `['ASCII-8BIT','ISO-8859-1','Windows-1252'].indexOf(tname) >= 0`
++        0xff
++      end
++    has_work = !undef_target.nil? || !xml.nil? || !nl.nil?
++    return `Opal.str(#{body}, #{to}.name)` unless has_work
++
++    # CRuby's precedence for a character the destination cannot represent:
++    # the replacement chain (replace: option or undef: :replace answers the
++    # replacement string, ignoring the fallback), then the xml escape, then
++    # the fallback handler, else UndefinedConversionError
++    fallback = options[:fallback]
++    replace  = options[:replace]
++    # CRuby's rule for a character the destination cannot represent: a
++    # bare replace: option turns on the replacement for both the invalid
++    # and the undefined category, but naming one of the two flags
++    # (invalid: :replace / undef: :replace) restricts it to that one;
++    # undef: :replace alone answers the default "?". The chain after the
++    # replacement is off: the xml escape, then the fallback handler,
++    # else UndefinedConversionError.
++    replace_mode = options[:undef] == :replace ||
++      (!replace.nil? && options[:invalid].nil? && options[:undef].nil?)
++
++    out = ''
++    i   = 0
++    while `i < #{body}.length`
++      ch = `#{body}[i]`
++      cp = `ch.codePointAt(0)`
++      `i += ch.length`
++      if !undef_target.nil? && cp > undef_target
++        if replace_mode
++          out += replace.nil? ? '?' : replace.to_s
++        elsif xml
++          out += xml_escape(ch, xml)
++        elsif !fallback.nil?
++          value = fallback_value(fallback, ch)
++          raise(::Encoding::UndefinedConversionError,
++                ("U+%04X" % cp) + " from #{src.name} to #{to.name}") if value.nil?
++          value = `$coerce_to(value, Opal.String, "to_str")`
++          unless representable?(value, undef_target)
++            raise(::ArgumentError, 'too big fallback string')
++          end
++          out += value
++        else
++          raise(::Encoding::UndefinedConversionError,
++                ("U+%04X" % cp) + " from #{src.name} to #{to.name}")
++        end
++      else
++        out += xml.nil? ? ch : xml_escape(ch, xml)
++      end
++    end
++
++    out = "\"#{out}\"" if xml == :attr
++    `Opal.str(out, #{to}.name)`
++  end
++
++  def fallback_value(fallback, char)
++    if fallback.respond_to?(:call)
++      fallback.call(char)
++    elsif fallback.respond_to?(:[])
++      fallback[char]
++    end
++  end
++
++  def representable?(str, limit)
++    %x{
++      for (var i = 0; i < str.length; i++) {
++        var cp = str.codePointAt(i);
++        if (cp > limit) return false;
++        if (cp > 0xffff) i++;
++      }
++      return true;
++    }
++  end
++
++  def xml_escape(ch, mode)
++    case ch
++    when '&' then '&amp;'
++    when '<' then '&lt;'
++    when '>' then '&gt;'
++    when '"' then mode == :attr ? '&quot;' : '"'
++    else
++      cp = `#{ch}.codePointAt(0)`
++      return ch unless cp > 0x7f
++      '&#x' + `cp.toString(16).toUpperCase()` + ';'
++    end
+   end
+ 
+   # encode! - not supported, mutates string
+diff --git a/opal/corelib/string/encoding.rb b/opal/corelib/string/encoding.rb
+index 06e6fd7cdb88c3c862c24ded08662d9d52107751..40f98687fa3257e38dab2ff32564379cc0a6aaf6 100644
+--- a/opal/corelib/string/encoding.rb
++++ b/opal/corelib/string/encoding.rb
+@@ -270,6 +270,7 @@ class ::Encoding
+   class ::CompatibilityError < ::EncodingError; end
+   class InvalidByteSequenceError < ::EncodingError; end
+   class UndefinedConversionError < ::EncodingError; end
++  class ConverterNotFoundError < ::EncodingError; end
+ end
+ 
+ %x{
+diff --git a/spec/filters/bugs/encoding.rb b/spec/filters/bugs/encoding.rb
+index 3763fa7c2c83b12e2a1c11d5bb888876c4a12fc4..e47d693d208e26785db63b7065e8776129519504 100644
+--- a/spec/filters/bugs/encoding.rb
++++ b/spec/filters/bugs/encoding.rb
+@@ -79,59 +79,42 @@ opal_filter "Encoding" do
+   fails "String#each_char returns a different character if the String is transcoded" # ArgumentError: unknown encoding name - iso-8859-15
+   fails "String#each_char uses the String's encoding to determine what characters it contains" # Expected ["�"] == ["𤭢"] to be truthy but was false
+   fails "String#each_codepoint round-trips to the original String using Integer#chr" # NotImplementedError: String#<< not supported. Mutable String methods are not supported in Opal.
+-  fails "String#encode given the xml: :attr option replaces all instances of '&' with '&amp;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :attr option replaces all instances of '<' with '&lt;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :attr option replaces all instances of '>' with '&gt;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :attr option replaces all instances of '\"' with '&quot;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :attr option replaces undefined characters with their upper-case hexadecimal numeric character references" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :attr option surrounds the encoded text with double-quotes" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :text option does not replace '\"'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :text option replaces all instances of '&' with '&amp;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :text option replaces all instances of '<' with '&lt;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :text option replaces all instances of '>' with '&gt;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode given the xml: :text option replaces undefined characters with their upper-case hexadecimal numeric character references" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed no options raises an Encoding::ConverterNotFoundError when no conversion is possible" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed no options returns a copy for a ASCII-only String when Encoding.default_internal is nil" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed no options returns a copy when Encoding.default_internal is nil" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed no options transcodes a 7-bit String despite no generic converting being available" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed no options transcodes to Encoding.default_internal when set" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options calls #to_hash to convert the object" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options does not process transcoding options if not transcoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options normalizes newlines" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options raises an Encoding::ConverterNotFoundError when no conversion is possible despite 'invalid: :replace, undef: :replace'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options replaces invalid characters when replacing Emacs-Mule encoded strings" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options replaces invalid encoding in source using a specified replacement even when a fallback is given" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options replaces invalid encoding in source using replace even when fallback is given as proc" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options replaces invalid encoding in source with a specified replacement" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options replaces invalid encoding in source with default replacement" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options replaces undefined encoding in destination using a fallback proc" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options replaces undefined encoding in destination with a specified replacement even if a fallback is given" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options replaces undefined encoding in destination with a specified replacement" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options replaces undefined encoding in destination with default replacement" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options returns a copy when Encoding.default_internal is nil" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed options transcodes to Encoding.default_internal when set" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to encoding accepts a String argument" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to encoding calls #to_str to convert the object to an Encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to encoding raises an Encoding::ConverterNotFoundError for an invalid encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to encoding raises an Encoding::ConverterNotFoundError when no conversion is possible" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to encoding returns a copy when passed the same encoding as the String" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to encoding transcodes Japanese multibyte characters" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to encoding transcodes a 7-bit String despite no generic converting being available" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to encoding transcodes to the passed encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from calls #to_str to convert the from object to an Encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from returns a copy in the destination encoding when both encodings are the same" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from returns the transcoded string" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from transcodes between the encodings ignoring the String encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from, options calls #to_hash to convert the options object" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from, options calls #to_str to convert the from object to an encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from, options calls #to_str to convert the to object to an encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from, options replaces invalid characters in the destination encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from, options replaces undefined characters in the destination encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from, options returns a copy when both encodings are the same" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, options calls #to_hash to convert the options object" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, options replaces invalid characters in the destination encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, options replaces undefined characters in the destination encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, options returns a copy when the destination encoding is the same as the String encoding" # NoMethodError: undefined method `default_internal' for Encoding
++  fails "String#encode when passed no options raises an Encoding::ConverterNotFoundError when no conversion is possible" # NameError: uninitialized constant Encoding::Emacs_Mule
++  fails "String#encode when passed no options returns a copy for a ASCII-only String when Encoding.default_internal is nil" # Expected "abc".equal? "abc" to be falsy but was true
++  fails "String#encode when passed no options returns a copy when Encoding.default_internal is nil" # Expected "あ".equal? "あ" to be falsy but was true
++  fails "String#encode when passed no options transcodes a 7-bit String despite no generic converting being available" # Expected Encoding::ConverterNotFoundError but got: NameError
++  fails "String#encode when passed no options transcodes to Encoding.default_internal when set" # Expected "¤¢" == "あ" to be truthy but was false
++  fails "String#encode when passed options raises an Encoding::ConverterNotFoundError when no conversion is possible despite 'invalid: :replace, undef: :replace'" # NameError: uninitialized constant Encoding::Emacs_Mule
++  fails "String#encode when passed options replace multiple invalid bytes at the end with a single replacement character" # Expected "こã\u0081" == "こ\uFFFD" to be truthy but was false
++  fails "String#encode when passed options replaces invalid characters when replacing Emacs-Mule encoded strings" # ArgumentError: unknown encoding name - Emacs-Mule
++  fails "String#encode when passed options replaces invalid encoding in source using a specified replacement even when a fallback is given" # Expected "\u3061\u00E3\u0081\u00FF" == "\u3061foofoo" to be truthy but was false
++  fails "String#encode when passed options replaces invalid encoding in source using replace even when fallback is given as proc" # Expected "\u3061\u00E3\u0081\u00FF" == "\u3061foofoo" to be truthy but was false
++  fails "String#encode when passed options replaces invalid encoding in source with a specified replacement" # Expected "\u3061\u00E3\u0081\u00FF" == "\u3061foofoo" to be truthy but was false
++  fails "String#encode when passed options replaces invalid encoding in source with default replacement" # Expected "\u3061\u00E3\u0081\u00FF" == "\u3061\uFFFD\uFFFD" to be truthy but was false
++  fails "String#encode when passed options returns a copy when Encoding.default_internal is nil" # Expected "あ".equal? "あ" to be falsy but was true
++  fails "String#encode when passed options transcodes to Encoding.default_internal when set" # Expected "¤¢" == "あ" to be truthy but was false
++  fails "String#encode when passed to encoding accepts a String argument" # Expected "¤¢" == "あ" to be truthy but was false
++  fails "String#encode when passed to encoding calls #to_str to convert the object to an Encoding" # Expected "¤¢" == "あ" to be truthy but was false
++  fails "String#encode when passed to encoding raises an Encoding::ConverterNotFoundError when no conversion is possible" # Expected Encoding::ConverterNotFoundError but got: NameError
++  fails "String#encode when passed to encoding returns a copy when passed the same encoding as the String" # Expected "あ".equal? "あ" to be falsy but was true
++  fails "String#encode when passed to encoding transcodes Japanese multibyte characters" # Expected "あいうえお" == "\e$B$\"$$$&$($*\e(B" to be truthy but was false
++  fails "String#encode when passed to encoding transcodes a 7-bit String despite no generic converting being available" # Expected Encoding::ConverterNotFoundError but got: NameError
++  fails "String#encode when passed to encoding transcodes to the passed encoding" # Expected "¤¢" == "あ" to be truthy but was false
++  fails "String#encode when passed to, from calls #to_str to convert the from object to an Encoding" # Expected "\x{A4A2}" == "\xA6\xD0\x8F\xAB\xE4\x8F\xAB\xB1" to be truthy but was false
++  fails "String#encode when passed to, from returns a copy in the destination encoding when both encodings are the same" # Expected "あ".equal? "あ" to be falsy but was true
++  fails "String#encode when passed to, from returns the transcoded string" # Expected "\u0000\u0000\u0000\u001F" == "\u0000\u001F" to be truthy but was false
++  fails "String#encode when passed to, from transcodes between the encodings ignoring the String encoding" # Expected "\x{A4A2}" == "\xA6\xD0\x8F\xAB\xE4\x8F\xAB\xB1" to be truthy but was false
++  fails "String#encode when passed to, from, options calls #to_hash to convert the options object" # Expected "ab\xFFc" == "ab?c" to be truthy but was false
++  fails "String#encode when passed to, from, options calls #to_str to convert the from object to an encoding" # Expected "ab\xFFc" == "ab?c" to be truthy but was false
++  fails "String#encode when passed to, from, options calls #to_str to convert the to object to an encoding" # Expected "ab\xFFc" == "ab?c" to be truthy but was false
++  fails "String#encode when passed to, from, options replaces invalid characters in the destination encoding" # Expected "ab\xFFc" == "ab?c" to be truthy but was false
++  fails "String#encode when passed to, from, options replaces undefined characters in the destination encoding" # Expected "\x{A4A2}?\x{A4A2}" == "\xA4\xA2?\xA4\xA2" to be truthy but was false
++  fails "String#encode when passed to, from, options returns a copy in the destination encoding when both encodings are the same" # Expected "あ".equal? "あ" to be falsy but was true
++  fails "String#encode when passed to, from, options returns a copy when both encodings are the same" # Expected "あ".equal? "あ" to be falsy but was true
++  fails "String#encode when passed to, options calls #to_hash to convert the options object" # Expected "\x{A4A2}?\x{A4A2}" == "\xA4\xA2?\xA4\xA2" to be truthy but was false
++  fails "String#encode when passed to, options replaces invalid characters in the destination encoding" # Expected "ab\xFFc" == "ab?c" to be truthy but was false
++  fails "String#encode when passed to, options replaces undefined characters in the destination encoding" # Expected "\x{A4A2}?\x{A4A2}" == "\xA4\xA2?\xA4\xA2" to be truthy but was false
++  fails "String#encode when passed to, options returns a copy when the destination encoding is the same as the String encoding" # Expected "あ".equal? "あ" to be falsy but was true
+   fails "String#encoding for Strings with \\u escapes returns the given encoding if #encode!has been called" # NameError: uninitialized constant Encoding::SHIFT_JIS
+   fails "String#encoding for Strings with \\x escapes returns the given encoding if #encode!has been called" # NameError: uninitialized constant Encoding::SHIFT_JIS
+   fails "String#encoding for Strings with \\x escapes returns the given encoding if #force_encoding has been called" # NameError: uninitialized constant Encoding::SHIFT_JIS
+diff --git a/spec/filters/bugs/string.rb b/spec/filters/bugs/string.rb
+index 61241aa28fb583e5d4cdc734de48b3ddc0ff0524..b847b96a01587c78d620ca7e4f09f666b39b5750 100644
+--- a/spec/filters/bugs/string.rb
++++ b/spec/filters/bugs/string.rb
+@@ -95,10 +95,6 @@ opal_filter "String" do
+   fails "String#each_grapheme_cluster returns a different character if the String is transcoded" # NoMethodError: undefined method `each_grapheme_cluster' for "€"
+   fails "String#each_grapheme_cluster uses the String's encoding to determine what characters it contains" # NoMethodError: undefined method `each_grapheme_cluster' for "𤭢"
+   fails "String#each_grapheme_cluster works if the String's contents is invalid for its encoding" # Expected true to be false
+-  fails "String#encode when passed options replace multiple invalid bytes at the end with a single replacement character" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode when passed to, from, options returns a copy in the destination encoding when both encodings are the same" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! raises a FrozenError when called on a frozen String when it's a no-op" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! raises a FrozenError when called on a frozen String" # NoMethodError: undefined method `default_internal' for Encoding
+   fails "String#encoding for Strings with \\x escapes returns BINARY when an escape creates a byte with the 8th bit set if the source encoding is US-ASCII" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+   fails "String#end_with? checks that we are starting to match at the head of a character" # Expected "ab".end_with? "b" to be falsy but was true
+   fails "String#end_with? raises an Encoding::CompatibilityError if the encodings are incompatible" # NameError: uninitialized constant Encoding::EUC_JP
+diff --git a/spec/filters/unsupported/string.rb b/spec/filters/unsupported/string.rb
+index f5fbf0ac28ad0e16c79b29d0e2aeeff810fe8d04..7045c28ebd8b0cf349c1a961fd42db15a686dd7f 100644
+--- a/spec/filters/unsupported/string.rb
++++ b/spec/filters/unsupported/string.rb
+@@ -214,48 +214,52 @@ opal_unsupported_filter "String" do
+   fails "String#dup does not modify the original string when changing dupped string" # NotImplementedError: String#[]= not supported. Mutable String methods are not supported in Opal.
+   fails "String#each_line does not care if the string is modified while substituting" # NotImplementedError: String#[]= not supported. Mutable String methods are not supported in Opal.
+   fails "String#each_line raises a TypeError when the separator is a symbol" # Expected TypeError but no exception was raised (["hello", " wo", "rld"] was returned)
+-  fails "String#encode! given the xml: :attr option replaces all instances of '&' with '&amp;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :attr option replaces all instances of '<' with '&lt;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :attr option replaces all instances of '>' with '&gt;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :attr option replaces all instances of '\"' with '&quot;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :attr option replaces undefined characters with their upper-case hexadecimal numeric character references" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :attr option surrounds the encoded text with double-quotes" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :text option does not replace '\"'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :text option replaces all instances of '&' with '&amp;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :text option replaces all instances of '<' with '&lt;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :text option replaces all instances of '>' with '&gt;'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! given the xml: :text option replaces undefined characters with their upper-case hexadecimal numeric character references" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! raises ArgumentError if the value of the :xml option is not :text or :attr" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed no options raises an Encoding::ConverterNotFoundError when no conversion is possible" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed no options returns self for a ASCII-only String when Encoding.default_internal is nil" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed no options returns self when Encoding.default_internal is nil" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed no options transcodes a 7-bit String despite no generic converting being available" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed no options transcodes to Encoding.default_internal when set" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed options calls #to_hash to convert the object" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed options does not process transcoding options if not transcoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed options raises an Encoding::ConverterNotFoundError when no conversion is possible despite 'invalid: :replace, undef: :replace'" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed options replaces invalid characters when replacing Emacs-Mule encoded strings" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed options returns self for ASCII-only String when Encoding.default_internal is nil" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed options transcodes to Encoding.default_internal when set" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to encoding accepts a String argument" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to encoding calls #to_str to convert the object to an Encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to encoding raises an Encoding::ConverterNotFoundError for an invalid encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to encoding raises an Encoding::ConverterNotFoundError when no conversion is possible" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to encoding returns self" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to encoding transcodes Japanese multibyte characters" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to encoding transcodes a 7-bit String despite no generic converting being available" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to encoding transcodes to the passed encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, from calls #to_str to convert the from object to an Encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, from returns self" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, from transcodes between the encodings ignoring the String encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, from, options calls #to_hash to convert the options object" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, from, options calls #to_str to convert the from object to an encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, from, options calls #to_str to convert the to object to an encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, from, options replaces invalid characters in the destination encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, from, options replaces undefined characters in the destination encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, options calls #to_hash to convert the options object" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, options replaces invalid characters in the destination encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "String#encode! when passed to, options replaces undefined characters in the destination encoding" # NoMethodError: undefined method `default_internal' for Encoding
++  fails "String#encode! given the xml: :attr option replaces all instances of '&' with '&amp;'" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :attr option replaces all instances of '<' with '&lt;'" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :attr option replaces all instances of '>' with '&gt;'" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :attr option replaces all instances of '\"' with '&quot;'" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :attr option replaces undefined characters with their upper-case hexadecimal numeric character references" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :attr option surrounds the encoded text with double-quotes" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :text option does not replace '\"'" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :text option replaces all instances of '&' with '&amp;'" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :text option replaces all instances of '<' with '&lt;'" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :text option replaces all instances of '>' with '&gt;'" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! given the xml: :text option replaces undefined characters with their upper-case hexadecimal numeric character references" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! raises ArgumentError if the value of the :xml option is not :text or :attr" # Expected ArgumentError but got: NotImplementedError
++  fails "String#encode! raises a FrozenError when called on a frozen String when it's a no-op" # Expected FrozenError but got: NotImplementedError
++  fails "String#encode! raises a FrozenError when called on a frozen String" # Expected FrozenError but got: NotImplementedError
++  fails "String#encode! when passed no options raises an Encoding::ConverterNotFoundError when no conversion is possible" # NameError: uninitialized constant Encoding::Emacs_Mule
++  fails "String#encode! when passed no options returns self for a ASCII-only String when Encoding.default_internal is nil" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed no options returns self when Encoding.default_internal is nil" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed no options transcodes a 7-bit String despite no generic converting being available" # Expected Encoding::ConverterNotFoundError but got: NameError
++  fails "String#encode! when passed no options transcodes to Encoding.default_internal when set" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed options calls #to_hash to convert the object" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed options does not process transcoding options if not transcoding" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed options raises an Encoding::ConverterNotFoundError when no conversion is possible despite 'invalid: :replace, undef: :replace'" # NameError: uninitialized constant Encoding::Emacs_Mule
++  fails "String#encode! when passed options replaces invalid characters when replacing Emacs-Mule encoded strings" # ArgumentError: unknown encoding name - Emacs-Mule
++  fails "String#encode! when passed options returns self for ASCII-only String when Encoding.default_internal is nil" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed options transcodes to Encoding.default_internal when set" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to encoding accepts a String argument" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to encoding calls #to_str to convert the object to an Encoding" # Mock 'string encode encoding' expected to receive to_str("any_args") exactly 1 times but received it 0 times
++  fails "String#encode! when passed to encoding raises an Encoding::ConverterNotFoundError for an invalid encoding" # Expected Encoding::ConverterNotFoundError but got: NotImplementedError
++  fails "String#encode! when passed to encoding raises an Encoding::ConverterNotFoundError when no conversion is possible" # Expected Encoding::ConverterNotFoundError but got: NameError
++  fails "String#encode! when passed to encoding raises an Encoding::UndefinedConversionError when a character cannot be represented in the destination encoding" # Expected Encoding::UndefinedConversionError but got: NotImplementedError
++  fails "String#encode! when passed to encoding returns self" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to encoding transcodes Japanese multibyte characters" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to encoding transcodes a 7-bit String despite no generic converting being available" # Expected Encoding::ConverterNotFoundError but got: NameError
++  fails "String#encode! when passed to encoding transcodes to the passed encoding" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to, from calls #to_str to convert the from object to an Encoding" # Mock 'string encode encoding' expected to receive to_str("any_args") exactly 1 times but received it 0 times
++  fails "String#encode! when passed to, from returns self" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to, from transcodes between the encodings ignoring the String encoding" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to, from, options calls #to_hash to convert the options object" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to, from, options calls #to_str to convert the from object to an encoding" # Mock 'string encode to encoding' expected to receive to_str("any_args") exactly 1 times but received it 0 times
++  fails "String#encode! when passed to, from, options calls #to_str to convert the to object to an encoding" # Mock 'string encode to encoding' expected to receive to_str("any_args") exactly 1 times but received it 0 times
++  fails "String#encode! when passed to, from, options replaces invalid characters in the destination encoding" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to, from, options replaces undefined characters in the destination encoding" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to, options calls #to_hash to convert the options object" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to, options raises UndefinedConversionError for characters not representable in destination encoding with only invalid: :replace" # Expected Encoding::UndefinedConversionError but got: NotImplementedError
++  fails "String#encode! when passed to, options replaces invalid characters in the destination encoding" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
++  fails "String#encode! when passed to, options replaces undefined characters in the destination encoding" # NotImplementedError: String#encode! not supported. Mutable String methods are currently not supported in Opal.
+   fails "String#gsub with pattern and Hash ignores non-String keys" # Expected "tazoo" == "taboo" to be truthy but was false
+   fails "String#gsub! with pattern and Hash coerces the hash values with #to_s" # Mock '!' expected to receive to_s("any_args") exactly 1 times but received it 0 times
+   fails "String#gsub! with pattern and Hash doesn't interpolate special sequences like \\1 for the block's return value" # NotImplementedError: String#gsub! not supported. Mutable String methods are not supported in Opal.
+diff --git a/spec/lib/lsp/lsp_cli.test.mjs b/spec/lib/lsp/lsp_cli.test.mjs
+index bbfbf8de3d7b345964b5970bca065e8c0d86034f..d17e71cd680ec3093ad397f3186db153eb3d2a83 100644
+--- a/spec/lib/lsp/lsp_cli.test.mjs
++++ b/spec/lib/lsp/lsp_cli.test.mjs
+@@ -559,7 +559,7 @@ describe("the opal-language-server command", () => {
+     // String and its ancestors, no type inference - the P3 exit criterion
+     assert.equal(answer.result.length, 1);
+     assert.ok(answer.result[0].uri.endsWith("/opal/corelib/string.rb"));
+-    assert.equal(answer.result[0].range.start.line, 1691); // def gsub
++    assert.equal(answer.result[0].range.start.line, 1830); // def gsub (after the encode rewrite)
+     client.send({ jsonrpc: "2.0", method: "exit" });
+   });
+ 

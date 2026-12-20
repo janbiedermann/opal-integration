@@ -1,0 +1,486 @@
+From c7f2cf399f30cb8fd446a6556115483f5ef45384 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 6 Nov 2026 18:21:06 +0000
+Subject: [PATCH] stdlib: the Ruby Coverage module and the seams its specs need
+
+stdlib/coverage.rb is the library/coverage front-end of the compiler's
+counters: start/result/peek_result/running?/supported?, with the
+session set in opal/runtime/coverage.js deciding which files appear in
+the result. Coverage.start bumps a session_id, so a file whose body
+runs again in a new session (a re-require after
+$LOADED_FEATURES.delete, a Kernel#load) registers fresh counters and
+the second start/require/result cycle answers the same arrays as the
+first. Only :lines is supported; asking start for :branches, :methods,
+:eval, :one_line or :diary raises, and supported? answers false for
+them. The four ruby/spec examples that need eval-mode or Symbol
+typing sit in spec/filters/unsupported/coverage.rb.
+
+Three toolchain seams make the remaining 17 examples pass:
+
+- the compile-time fixture() expansion roots __FILE__ with the real
+  path of the spec (a new absolute_path compiler option, set by the
+  Builder's Processor#compilerOptions and by node's load_file), as
+  mspec's File.realpath-based helper answers; its relative answer used
+  to key the specs' expectations away from the registry's real paths,
+- the Builder's PathReader hikes extensions in place for an absolute
+  require path (require fixture(...) then resolves like CRuby's
+  require of an absolute path, instead of MissingRequire),
+- $LOADED_FEATURES.delete also drops the require-table entry and the
+  recorded normalized name, so CRuby's delete/re-require cycle
+  re-arms Opal's require cache too (the node platform's load_file
+  answers LoadError for a missing file on the way).
+
+Tasks: tasks/testing/mspec.mjs turns COVERAGE=true into --coverage,
+and the suite runs as
+COVERAGE=true PATTERN='spec/ruby/library/coverage/*_spec.rb'
+node tasks/test.mjs mspec_ruby: 17 examples, 0 failures. The require
+bookkeeping is pinned by spec/opal/core/kernel/
+loaded_features_delete_spec.rb, green on node, chrome and firefox.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 4d7ee364f831de9e069873f7222ee05b58fe513e..19533ac6208ed567197069e40f0d1c617b5c4f34 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -161,6 +161,24 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   x-string tail skips the `returns` wrap in returnedChildren (a prepended
+   `return` over a splice is a syntax error); before the coverage work that
+   shape was a latent miscompile.
++- `library/coverage` (P2): `stdlib/coverage.rb` fronts the `opal/runtime/coverage.js`
++  registry; its session semantics (a `session_id` bumped by `Opal.coverage_start`)
++  give a file re-executing in a new session fresh counters, so
++  start/require/result twice answers the same arrays. It runs as a dedicated
++  job - `COVERAGE=true PATTERN='spec/ruby/library/coverage/*_spec.rb' node
++  tasks/test.mjs mspec_ruby` (tasks/testing/mspec.mjs adds `--coverage`) - not
++  from `spec/selection/common`, since counters only exist when the run is
++  instrumented. Three toolchain seams make those specs pass: the compile-time
++  `fixture()` expansion (transforms/rubyspec_filters.mjs) roots `__FILE__`
++  with the new `absolute_path` compiler option (set by the Builder's
++  `Processor#compilerOptions` and node's `load_file`), matching mspec's
++  realpath-based keys to the registry's; the Builder's PathReader resolves an
++  absolute require path by hiking the extensions in place (it was a
++  build-time MissingRequire before); and `$LOADED_FEATURES.delete`
++  (corelib/variables.rb) also drops the `Opal.require_table` entry and the
++  recorded normalized name - the CRuby delete/re-require cycle only lines up
++  for the path form the require used, since Opal records requires by their
++  normalized name.
+ - Code coverage (P1+P2): the `coverage` compiler option injects a per-line
+   hit before every statement (lib/opal/compiler/transforms/coverage.mjs) and
+   registers the file's Int32Array through a `$cov$` scope temp (nodes/top.mjs
+diff --git a/lib/opal/compiler/builder/path_reader.mjs b/lib/opal/compiler/builder/path_reader.mjs
+index f46381044c491e173298d8683dcfbe7d4a6a28a4..7902db3be1e85220b02e02faeb1536c26a1e4fbb 100644
+--- a/lib/opal/compiler/builder/path_reader.mjs
++++ b/lib/opal/compiler/builder/path_reader.mjs
+@@ -1,7 +1,7 @@
+ // Reads files from Opal's load paths. Port of the former Ruby
+ // lib/opal/path_reader.rb.
+ import { readFileSync, existsSync } from "node:fs";
+-import { isAbsolute } from "node:path";
++import { isAbsolute, dirname, basename } from "node:path";
+ import { FileFinder } from "./file_finder.mjs";
+ 
+ export const DEFAULT_EXTENSIONS = [".js", ".js.rb", ".rb", ".opalerb"];
+@@ -22,7 +22,13 @@ export class PathReader {
+   }
+ 
+   expand(path) {
+-    if (isAbsolute(path) || RELATIVE_PATH.test(path)) return path;
++    if (isAbsolute(path)) {
++      // CRuby's require loads an absolute path directly; hike the
++      // extensions in place for it (the absolute_path-rooted fixture
++      // names of a ruby/spec build reach require() this way).
++      return this.fileFinder.match(dirname(path), basename(path));
++    }
++    if (RELATIVE_PATH.test(path)) return path;
+     return this.fileFinder.find(path);
+   }
+ 
+diff --git a/lib/opal/compiler/builder/processors.mjs b/lib/opal/compiler/builder/processors.mjs
+index fcc7c364d661f075db9418f9897ca85fe2ce947d..5634d2e4c1bb7fc4c6658ceacc55e9811fe08998 100644
+--- a/lib/opal/compiler/builder/processors.mjs
++++ b/lib/opal/compiler/builder/processors.mjs
+@@ -64,6 +64,7 @@ export class Processor {
+   // so Coverage.result) keys the file by.
+   get compilerOptions() {
+     const options = { ...this.options, file: this.filename };
++    if (this.absPath) options.absolute_path = this.absPath;
+     if (options.coverage) options.coverage_path = this.absPath ?? this.filename;
+     return options;
+   }
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+index 8f8983c42b3d1ae2659ea295ef9f52a489c82bf8..8f6e5c959e897a059f0123925ce2db6776130279 100644
+--- a/lib/opal/compiler/compiler.mjs
++++ b/lib/opal/compiler/compiler.mjs
+@@ -98,6 +98,10 @@ const OPTIONS = {
+   // ruby/spec support: filtered spec names and the mspec special calls
+   rubyspec_filters: { default: null },
+   rubyspec_specials: { default: false },
++  // The real path the source was read from (builder/processors.mjs): the
++  // compile-time fixture() expansion (transforms/rubyspec_filters.mjs)
++  // roots __FILE__ with it, as mspec's File.realpath does.
++  absolute_path: { default: null },
+ };
+ 
+ 
+diff --git a/lib/opal/compiler/transforms/rubyspec_filters.mjs b/lib/opal/compiler/transforms/rubyspec_filters.mjs
+index 2c85d1fc3dbf41b97ce66c455e0a20ae7a02b119..12b84a23c850f1fd4f2fbc7b9a662ee0aa11abae 100644
+--- a/lib/opal/compiler/transforms/rubyspec_filters.mjs
++++ b/lib/opal/compiler/transforms/rubyspec_filters.mjs
+@@ -8,7 +8,11 @@ import { mapChildren } from "./walk.mjs";
+ 
+ const RUBYSPEC_DSL = new Set(["describe", "it", "context"]);
+ 
+-// Adapted from: spec/mspec/lib/mspec/helpers/fixture.rb
++// Adapted from: spec/mspec/lib/mspec/helpers/fixture.rb. The helper runs
++// File.realpath, so its answer is absolute; the call-site expansion below
++// feeds it the Builder's absolute_path for __FILE__, which is what keeps
++// specs that compare a fixture path against Coverage.result keys
++// (library/coverage) in agreement with the registry.
+ function fixture(file, ...args) {
+   let path = file.lastIndexOf("/") === -1 ? "." : file.slice(0, file.lastIndexOf("/")) || "/";
+   if (path.endsWith("/shared")) path = path.slice(0, -7);
+@@ -53,7 +57,12 @@ export function rubyspecFilters(compiler, root) {
+         return null;
+       });
+       if (args.length > 0 && !strings.includes(null)) {
+-        return { type: "OpalStr", location: node.location, value: fixture(...strings) };
++        // __FILE__ is the requirable name; the Builder adds the real path
++        // of the file (absolute_path) for ruby/spec builds, which is what
++        // mspec's realpath-based helper answers.
++        const [file, ...rest] = strings;
++        const rooted = compiler.option("absolute_path") ?? file;
++        return { type: "OpalStr", location: node.location, value: fixture(rooted, ...rest) };
+       }
+     }
+ 
+diff --git a/opal/corelib/variables.rb b/opal/corelib/variables.rb
+index 0ae429632803390993697659255c9c6672c96e42..5ee675a0b3ee2396dcde7613aa05874e9e47d7cd 100644
+--- a/opal/corelib/variables.rb
++++ b/opal/corelib/variables.rb
+@@ -6,6 +6,25 @@
+ 
+ # requires
+ $LOADED_FEATURES = $" = `Opal.loaded_features`
++# In CRuby that array *is* the require bookkeeping: dropping a feature from
++# $LOADED_FEATURES also drops the cache entry, so the next require loads the
++# file again (the library/coverage specs lean on that re-require). Opal keys
++# the cache by the normalized name, which is what the deleted path stands
++# for once the leading "/" and the extension are dropped; the list holds
++# that same normalized name, so an absolute path deletes both.
++def $LOADED_FEATURES.delete(item)
++  out = super
++  %x{
++    var name = Opal.normalize(String(item));
++    delete Opal.require_table[name];
++    if (name !== String(item)) {
++      for (var i = self.length - 1; i >= 0; i--) {
++        if (self[i] === name) self.splice(i, 1);
++      }
++    }
++  }
++  out
++end
+ $LOAD_PATH       = $: = []
+ 
+ # split lines
+diff --git a/opal/runtime/coverage.js b/opal/runtime/coverage.js
+index 807f0fc3a0d6f5a59b62a89b019ab815d85e32fe..34b1a6918f3b63a773acb8ee3f430727b00b6dfd 100644
+--- a/opal/runtime/coverage.js
++++ b/opal/runtime/coverage.js
+@@ -2,25 +2,50 @@
+ // instrumented file's function registers itself with
+ // Opal.coverage_register when it runs (the $cov$ scope temp, injected by
+ // lib/opal/compiler/nodes/top.mjs from the lines transforms/coverage.mjs
+-// collected) and counts its statement lines with $cov$[<line>]++. The Ruby
+-// front-end is stdlib/coverage.rb; the session set (`Opal.coverage.session`)
+-// is what makes only files that *run* while coverage is started show up in
+-// the result.
++// collected) and counts its statement lines with the hits of
++// nodes/coverage.mjs. The Ruby front-end is stdlib/coverage.rb.
++//
++// The session set (`Opal.coverage.session`) is what makes only the files
++// that *run* while coverage is started show up in the result. session_id
++// tells an entry of the current session from one a re-executed file leaves
++// behind: Coverage.start bumps it, so a file whose body runs again in a new
++// session (a re-require after $LOADED_FEATURES.delete, a Kernel#load)
++// registers fresh counters instead of accumulating onto the old ones.
+ Opal.coverage = {
+-  counters: Object.create(null), // file -> { file, total, lines, hits }
++  counters: Object.create(null), // file -> { file, total, lines, hits, session_id }
+   session: null, // { files: [], seen: Object.create(null) } while running
++  session_id: 0,
++};
++
++// Called by Coverage.start: from here, the platform loaders also compile
++// with coverage (they read compile_enabled), and registers join the session.
++Opal.coverage_start = function () {
++  var coverage = Opal.coverage;
++  coverage.session_id++;
++  coverage.session = { files: [], seen: Object.create(null) };
++  coverage.compile_enabled = true;
++};
++
++Opal.coverage_stop = function () {
++  Opal.coverage.session = null;
+ };
+ 
+ Opal.coverage_register = function (file, total, lines) {
+   var coverage = Opal.coverage;
+   var counters = coverage.counters;
+-  if (!Object.hasOwn(counters, file)) {
+-    counters[file] = { file: file, total: total, lines: lines, hits: new Int32Array(total + 1) };
++  var entry = Object.hasOwn(counters, file) ? counters[file] : null;
++  if (entry === null || entry.session_id !== coverage.session_id ||
++    entry.total !== total || entry.lines.length !== lines.length || entry.lines[0] !== lines[0]) {
++    // a first run, a run in a new session, or a recompiled file
++    entry = counters[file] = {
++      file: file, total: total, lines: lines,
++      hits: new Int32Array(total + 1), session_id: coverage.session_id,
++    };
+   }
+   var session = coverage.session;
+   if (session !== null && !Object.hasOwn(session.seen, file)) {
+     session.seen[file] = true;
+     session.files.push(file);
+   }
+-  return counters[file].hits;
++  return entry.hits;
+ };
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index 0a3786e536de32acac26a9eb867991c59e10e277..ad6635aa8a006745adb7836863ebf375cefccd96 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -917,8 +917,14 @@ if (Opal.platform.name == "node") {
+         if (fs.existsSync(rooted)) read_path = rooted;
+         else if (fs.existsSync(rooted + ".rb")) read_path = rooted + ".rb";
+       }
++      // CRuby's require/load answer LoadError for a file that is not there
++      // (the action() wrapper would raise the raw ENOENT otherwise).
++      if (!fs.existsSync(read_path)) {
++        Opal.raise(Opal.LoadError, "cannot load such file -- " + normalized_path);
++      }
+       let ruby = action(fs.readFileSync, read_path).toString(),
+         compiler = Opal.Opal.Compiler.$new(ruby, new Map().set("requirable", true).set("file", normalized_path)
++          .set("absolute_path", path.resolve(read_path))
+           .set("coverage", !!(Opal.coverage && Opal.coverage.compile_enabled))
+           .set("coverage_path", path.resolve(read_path))),
+         js = compiler.$compile(),
+diff --git a/spec/filters/unsupported/coverage.rb b/spec/filters/unsupported/coverage.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..526f67d0b5f5ef403cd490e9931250e022159955
+--- /dev/null
++++ b/spec/filters/unsupported/coverage.rb
+@@ -0,0 +1,6 @@
++# NOTE: run npm run format-filters after changing this file
++opal_unsupported_filter "Coverage" do
++  fails "Coverage.result returns the correct results when eval coverage is enabled" # Expected false == true to be truthy but was false
++  fails "Coverage.start can measure coverage within eval" # ArgumentError: coverage measurement for eval is not supported
++  fails "Coverage.supported? raise TypeError if argument is not Symbol" # Expected TypeError (wrong argument type String (expected Symbol)) but no exception was raised (true was returned)
++end
+diff --git a/spec/opal/core/kernel/fixtures/loaded_features_reload.rb b/spec/opal/core/kernel/fixtures/loaded_features_reload.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed497f54d3b4d461660b79e718c832c963446ea2
+--- /dev/null
++++ b/spec/opal/core/kernel/fixtures/loaded_features_reload.rb
+@@ -0,0 +1 @@
++$LOADED_FEATURES_RELOADS = ($LOADED_FEATURES_RELOADS || 0) + 1
+diff --git a/spec/opal/core/kernel/loaded_features_delete_spec.rb b/spec/opal/core/kernel/loaded_features_delete_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..cbc277fe4acbbcfc66ce8746fce539f1c80547fb
+--- /dev/null
++++ b/spec/opal/core/kernel/loaded_features_delete_spec.rb
+@@ -0,0 +1,59 @@
++# the fixture, required statically so the builder embeds it into every
++# runner's payload (a dynamic-only require would carry no file into the
++# browser runs); the examples below delete it and re-require by the same
++# requirable name, which every platform's loader can re-run
++require "opal/core/kernel/fixtures/loaded_features_reload"
++
++describe 'Kernel#load' do
++  it 'answers LoadError for a file that is not there' do
++    -> { load './no_such_file_for_opal.rb' }.should raise_error(LoadError)
++  end
++end
++
++describe '$LOADED_FEATURES.delete' do
++  before :all do
++    @fixture = "opal/core/kernel/fixtures/loaded_features_reload"
++    $LOADED_FEATURES.delete(@fixture)
++    $LOADED_FEATURES_RELOADS = 0
++  end
++
++  after :each do
++    $LOADED_FEATURES.delete(@fixture)
++    $LOADED_FEATURES_RELOADS = 0
++  end
++
++  it 're-arms the require cache so the next require runs the file again' do
++    require(@fixture).should == true
++    $LOADED_FEATURES_RELOADS.should == 1
++
++    $LOADED_FEATURES.delete(@fixture)
++    require(@fixture).should == true
++    $LOADED_FEATURES_RELOADS.should == 2
++  end
++
++  it 'keeps a required file cached while it is not deleted' do
++    require(@fixture).should == true
++    require(@fixture).should == false
++    $LOADED_FEATURES_RELOADS.should == 1
++  end
++
++  it 'drops the feature from the loaded list' do
++    require @fixture
++    $LOADED_FEATURES.include?(@fixture).should == true
++    $LOADED_FEATURES.delete(@fixture)
++    $LOADED_FEATURES.include?(@fixture).should == false
++  end
++
++  it 'reaches the entry of an absolute require when given that path' do
++    # Opal's require bookkeeping is name-normalized: deleting works for the
++    # form the require used, and normalize drops the leading "/" and the
++    # extension, so an absolute require and an absolute delete agree (the
++    # library/coverage specs' after :each deletes absolute fixture paths
++    # it also required absolutely)
++    abs = File.join(Dir.pwd, "opal/core/kernel/fixtures/loaded_features_reload.rb")
++    require(abs).should == true
++    $LOADED_FEATURES.delete(abs)
++    require(abs).should == true
++    $LOADED_FEATURES_RELOADS.should >= 2
++  end
++end
+diff --git a/stdlib/coverage.rb b/stdlib/coverage.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2c8f5c7dbc9ab9c97ec0e80db5c32623ee62a40
+--- /dev/null
++++ b/stdlib/coverage.rb
+@@ -0,0 +1,111 @@
++# backtick_javascript: true
++# The Coverage module: which lines of the files that run while coverage is
++# started get executed, and how often. It is the Ruby front-end of the
++# compiler's `coverage` option - lib/opal/compiler/transforms/coverage.mjs
++# counts the lines, opal/runtime/coverage.js keeps the registry this module
++# reads.
++#
++# Counting is decided at compile time: Coverage.start switches it on for
++# everything the platform loaders compile from there on
++# (Opal.coverage.compile_enabled), so a file required *before* the start is
++# not tracked (as in CRuby, the file that starts coverage is not tracked
++# either; files loaded before the start and executed later are not tracked
++# here, where CRuby would track them).
++#
++# Only line coverage exists: Coverage.supported? answers false for
++# :branches, :methods and :eval, and asking start for one of them raises.
++module ::Coverage
++  # The modes CRuby knows but this build does not measure.
++  UNSUPPORTED_MODES = [:branches, :methods, :one_line, :diary, :eval].freeze
++
++  class << self
++    # Starts measuring lines. The arguments (symbols, or arrays of them)
++    # and the keyword arguments name what to measure; only lines are
++    # supported, and starting twice raises.
++    def start(*args, **kwargs)
++      raise 'coverage measurement is already setup' if running?
++
++      modes = []
++      for arg in args
++        arg.is_a?(Array) ? modes.concat(arg) : modes.push(arg)
++      end
++      kwargs.each { |mode, on| modes.push(mode) if on }
++
++      for mode in modes
++        next if mode == :lines
++        if UNSUPPORTED_MODES.include?(mode)
++          raise ArgumentError, "coverage measurement for #{mode} is not supported"
++        end
++        raise ArgumentError, "unexpected mode #{mode.inspect}"
++      end
++
++      `Opal.coverage_start()`
++      nil
++    end
++
++    # Stops measuring and answers the counts: file path -> an array with
++    # one entry per line of the file, nil for a line that holds no
++    # statement and the number of executions for one that does.
++    # merge: true adds the counts to the previous result instead.
++    def result(merge: nil)
++      out = peek_result(merge: merge)
++      `Opal.coverage_stop()`
++      @last_result = out
++      out
++    end
++
++    # The same counts without stopping the measurement.
++    def peek_result(merge: nil)
++      raise 'coverage measurement is not enabled' unless running?
++
++      out = {}
++      `Opal.coverage.session.files`.each do |path|
++        entry = `Opal.coverage.counters[#{path}]`
++        counts = Array.new(`entry.total`)
++        `entry.lines`.each do |line|
++          counts[line - 1] = `entry.hits[#{line}]`
++        end
++        out[path] = counts
++      end
++      merge && @last_result ? merge_results(@last_result, out) : out
++    end
++
++    # True while a measurement is running.
++    def running?
++      `Opal.coverage.session !== null`
++    end
++
++    # Line coverage is the only mode this Opal build measures. (Unlike
++    # CRuby, Opal makes no difference between a Symbol and a String, so a
++    # String argument is answered too.)
++    def supported?(feature)
++      feature == :lines
++    end
++
++    private
++
++    # CRuby's merge: elementwise sums of two results, nil where only one
++    # side tracks the line.
++    def merge_results(previous, current)
++      out = {}
++      for path in (previous.keys | current.keys)
++        a = previous[path]
++        b = current[path]
++        if a.nil?
++          out[path] = b
++        elsif b.nil?
++          out[path] = a
++        else
++          merged = Array.new(b.length)
++          b.each_index do |i|
++            x = a[i]
++            y = b[i]
++            merged[i] = x.nil? ? y : (y.nil? ? x : x + y)
++          end
++          out[path] = merged
++        end
++      end
++      out
++    end
++  end
++end
+diff --git a/tasks/testing/mspec.mjs b/tasks/testing/mspec.mjs
+index 3aa8ee537013e3733193c2be48e993a09f4161a2..2695e77fd97993c0544f577179cb8bd2d949826c 100644
+--- a/tasks/testing/mspec.mjs
++++ b/tasks/testing/mspec.mjs
+@@ -127,10 +127,13 @@ export async function mspec(suite, platform = "nodejs", baseEnv = process.env) {
+   writeRunner(filename, filterFiles(suite, platform, env), specFiles(env, platform), env);
+ 
+   const stubs = STUBS.map((s) => `-s${s}`);
++  // COVERAGE=true compiles everything with the coverage counters (the
++  // library/coverage specs, and tasks/coverage.mjs measuring a suite).
++  const coverage = env.COVERAGE ? ["--coverage"] : [];
+   // Specs run with cwd = spec/ so that relative paths in ruby/spec (like
+   // "../tmp" or paths relative to __FILE__) resolve as they do upstream.
+   const status = await runOpal(["-q", join(ROOT, "tasks/testing/mspec_special_calls.mjs"), `-I${join(ROOT, "spec/mspec/lib")}`, `-I${join(ROOT, "spec")}`, `-I${join(ROOT, "lib")}`, ...stubs,
+-    `-R${platform}`, "-Dwarning", "-A", "--enable-source-location", join(ROOT, filename)],
++    `-R${platform}`, "-Dwarning", "-A", "--enable-source-location", ...coverage, join(ROOT, filename)],
+   { env, cwd: join(ROOT, "spec") });
+   if (env.BM_FILEPATH) {
+     console.log(`Benchmark results have been written to ${env.BM_FILEPATH}`);

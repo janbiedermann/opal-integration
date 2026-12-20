@@ -1,0 +1,343 @@
+From 6a9868a5774e5e1bdb0fd8c5a60268247be3f5a5 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 26 Oct 2026 08:41:13 +0000
+Subject: [PATCH] exe/irb: the irb command built like exe/ruby
+
+lib/opal/exe/irb.rb is the program: require irb, install the shared
+RuntimeLoader, IRB.start - IRB's own parse_opts takes the irb options
+from ARGV, loads the rc files and runs Main#run on this stdin.
+tasks/irb/bundle.mjs gives it the exe/ruby bundle shape: opal,
+opal/full, thread, rubygems and opal-parser at boot, the whole stdlib
+swept as requirable modules (irb, prism and reline join it like every
+other library - no exclusions), the OPAL_COMPILED_BUNDLE/OPAL_PROGRAM/
+OPAL_HTTP_TRANSPORT/OPAL_COMPILER_KEY constants, terser mangle-only.
+tasks/irb.mjs writes exe/irb, tasks/irb_exe.mjs the SEA exe (npm run
+build-irb / build-irb-exe, chained into build).
+
+spec/lib/compiler/irb_cli.test.mjs drives the exe over a pipe: eval and
+echo, locals persisting across statements (the P1 bridge), a method
+defined at the prompt, exit/exit! ending the session with status 0,
+bundle requires plus a real LoadError for a miss, -r and -I, the IRBRC
+file and its conf changes, --version, and error recovery. AGENTS.md gets
+the port's trap list.
+
+diff --git a/.gitignore b/.gitignore
+index 8e1fbd1a9648de3f8d2258dd5611655678543e60..6edc40397fa9cad13b5a407fdb2ebb8d34bf728a 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -28,6 +28,7 @@ spec/rubyspec
+ /exe/gem
+ /exe/bundler
+ /exe/lsp
++/exe/irb
+ /lib/opal/parser/parser.mjs
+ /lib/opal/parser/convert.mjs
+ /lib/opal/parser/field_order.mjs
+diff --git a/AGENTS.md b/AGENTS.md
+index 030426dbedf40a53e60dda7a35a37d30e480f65f..b116340b9861639cc08555dca6b32b46513424c3 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -428,15 +428,35 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   `exe/gem` through `tasks/gem.mjs`'s default OUT, the lsp specs rebuild
+   `exe/lsp`), and CI runs `npm run build` before the matrix. Changes to `lib/`
+   only reach an exe after rebuilding the exes that carry the changed source
+-  (`node tasks/{ruby,gem,bundler,lsp}.mjs`); corelib/stdlib changes additionally
++  (`node tasks/{ruby,gem,bundler,lsp,irb}.mjs`); corelib/stdlib changes additionally
+   need the baked-index re-run above.
+-- The four exe-bundle tasks minify with terser `{ mangle: true }` only (no
++- The exe-bundle tasks minify with terser `{ mangle: true }` only (no
+   compress): the bundle builds roughly halve (ruby and bundler 10s -> 5s,
+   gem 7.5 -> 3.7s, lsp 4.7 -> 2.7s) for +1-5% bytes on the bundles (+0.1%
+   on the 150MB SEA `.exe`). terser's `console.*` removal is a compress
+   side-effect, so bundled `console.*` calls (e.g. stdlib/console.rb)
+   survive and print in the task-built exes; the CLI's own `--minify` and
+   `--compile-to-exe` still compress.
++- IRB port: `stdlib/irb.rb` + `stdlib/irb/**` are vendored from ruby/irb
++  (v1.18.0 series); `exe/irb` is built like `exe/ruby` (`tasks/irb{,_exe}.mjs`,
++  same bundle shape and shared `RuntimeLoader`, `OPAL_PROGRAM = "irb"`).
++  The layers: `stdlib/prism.rb` is the Ruby Prism API over the vendored JS
++  parser (fixture gate `spec/opal/stdlib/prism`), the eval bridge is the
++  `Binding#irb_vars` flag plus the `irb: true` compile inside opal-parser's
++  `Kernel#eval` (irb mode pins `self` to `Opal.top`), and `stdlib/reline.rb`
++  is the tier-1 stub - line reading for IRB, no editing (tier 2 builds on the
++  `platform.tty_*` primitives in the node driver, which also set the
++  `platform.ioctl` marker io/console's termios branches gate on). Traps that
++  cost a cycle there: vendored optional libraries (rdoc, debug,
++  repl_type_completor, stackprof, ext/readline) need
++  `raise LoadError unless defined?(X)` guards where upstream wrote
++  `begin require 'x'; rescue LoadError` - the builder resolves literal
++  requires at build time and a dynamic require that misses at run time is
++  silently skipped; Opal models `throw` as an Exception, so a generic
++  `rescue Exception` catches the `throw :IRB_EXIT` of `exit` before the outer
++  `catch(:IRB_EXIT)` can (eval_input re-raises UncaughtThrowError instead);
++  `Proc#parameters` answers `[]` for blocks; and Prism `alias` + `super`
++  demands the Visitor's base methods be eager under the *defining* name.
+ - `exe/gem` is `tasks/gem.mjs` (bundle in `tasks/gem/bundle.mjs`, single-file
+   executable in `tasks/gem_exe.mjs` and `tasks/sea_exe.mjs`, which both `*_exe`
+   tasks share): opal, opal/full, thread and rubygems at boot, opal-parser
+diff --git a/lib/opal/exe/irb.rb b/lib/opal/exe/irb.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d56288c8f3efb3c21b737ccbb468544a5807b38
+--- /dev/null
++++ b/lib/opal/exe/irb.rb
+@@ -0,0 +1,18 @@
++# The `irb` command: an IRB session from the vendored ruby/irb port
++# (stdlib/irb.rb and stdlib/irb/), running inside this bundle.
++#
++# tasks/irb/bundle.mjs builds it into exe/irb with the same shape as
++# exe/ruby: opal, opal/full, thread, the RubyGems port and opal-parser at
++# boot, the whole stdlib as requirable modules - the irb, prism and reline
++# ports included, every exe carries all of stdlib - and this script.
++# IRB.start parses the irb options from ARGV itself (stdlib/irb/init.rb),
++# loads the .irbrc files and runs Main#run in this process, so stdin is
++# the session's input; requires that miss the bundle answer through the
++# shared RuntimeLoader (installed below), the same as exe/ruby's.
++
++require 'irb'
++require 'opal/exe/runtime_loader'
++
++RuntimeLoader.install_loader
++
++IRB.start
+diff --git a/package.json b/package.json
+index 7172e673df05ffe92a79530ff9eecf4c7c7d2492..f0f35ba02677d0870725a0c4abfa4b497a021ebc 100644
+--- a/package.json
++++ b/package.json
+@@ -3,11 +3,13 @@
+   "private": true,
+   "scripts": {
+     "bench": "node tasks/bench.mjs",
+-    "build": "npm run build-parser && npm run compiler-gen-fixtures && npm run lsp-gen-index-sources && npm run build-ruby && npm run build-gem && npm run build-bundler && npm run build-lsp && npm run build-ruby-exe && npm run build-gem-exe && npm run build-bundler-exe && npm run build-lsp-exe",
++    "build": "npm run build-parser && npm run compiler-gen-fixtures && npm run lsp-gen-index-sources && npm run build-ruby && npm run build-gem && npm run build-bundler && npm run build-lsp && npm run build-irb && npm run build-ruby-exe && npm run build-gem-exe && npm run build-bundler-exe && npm run build-lsp-exe && npm run build-irb-exe",
+     "build-bundler": "node tasks/bundler.mjs",
+     "build-bundler-exe": "node tasks/bundler_exe.mjs",
+     "build-gem": "node tasks/gem.mjs",
+     "build-gem-exe": "node tasks/gem_exe.mjs",
++    "build-irb": "node tasks/irb.mjs",
++    "build-irb-exe": "node tasks/irb_exe.mjs",
+     "build-lsp": "node tasks/lsp.mjs",
+     "build-lsp-exe": "node tasks/lsp_exe.mjs",
+     "build-parser": "node tasks/build-parser.mjs",
+diff --git a/spec/lib/compiler/irb_cli.test.mjs b/spec/lib/compiler/irb_cli.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8b9ba29fc8d4fa5af08f8d2dd1cbb17a16a0890
+--- /dev/null
++++ b/spec/lib/compiler/irb_cli.test.mjs
+@@ -0,0 +1,110 @@
++// The `irb` command (lib/opal/exe/irb.rb, built by tasks/irb.mjs): an IRB
++// session from the vendored ruby/irb port, driven over a pipe the way
++// CRuby's irb is driven on non-interactive input.
++import { test, describe, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const IRB = join(OPAL_ROOT, "exe", "irb");
++const DIR = mkdtempSync(join(tmpdir(), "opal-irb-cli-"));
++
++// Runs INPUT through exe/irb. HOME points at the empty temporary directory,
++// so no developer ~/.irbrc joins the session, and the GEM_* trio keeps
++// resolution off the system gems and the network (the same isolation the
++// gems suite uses; see spec/lib/gems/cli.test.mjs).
++function irb(input, { args = [], env = {} } = {}) {
++  const run = spawnSync(process.execPath, [IRB, ...args], {
++    encoding: "utf8", cwd: DIR, input,
++    env: {
++      ...process.env, HOME: DIR,
++      GEM_HOME: join(DIR, "gems"), GEM_PATH: join(DIR, "gems"), GEM_SOURCES: "",
++      OPAL_CACHE_DIR: join(DIR, "cache"),
++      ...env,
++    },
++  });
++  return { out: run.stdout, err: run.stderr, all: run.stdout + run.stderr, status: run.status };
++}
++
++describe("the irb command", () => {
++  before(() => {
++    const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "irb.mjs")], { encoding: "utf8" });
++    assert.equal(build.status, 0, build.stderr);
++  });
++  after(() => rmSync(DIR, { recursive: true, force: true }));
++
++  test("evaluates input and echoes results, exiting 0 at EOF", () => {
++    const r = irb("puts 1 + 1\n2 + 2\n");
++    assert.match(r.out, /^2$/m);
++    assert.match(r.out, /^4$/m);
++    assert.equal(r.status, 0);
++    assert.doesNotMatch(r.all, /Error/);
++  });
++
++  test("local variables persist across statements (the TOPLEVEL_BINDING eval bridge)", () => {
++    const r = irb("x = 40\nx + 1\nx += 2\nx\n");
++    assert.match(r.out, /^41$/m);
++    assert.match(r.out, /^42$/m);
++  });
++
++  test("a method defined at the prompt is callable in a later statement", () => {
++    const r = irb("def twice(n)\n  n * 2\nend\ntwice(21)\n");
++    assert.match(r.out, /^42$/m);
++  });
++
++  test("exit ends the session with status 0 and skips the rest of the input", () => {
++    const r = irb("puts 'one'\nexit\nputs 'never'\n");
++    assert.match(r.out, /^one$/m);
++    assert.doesNotMatch(r.all, /never/);
++    assert.equal(r.status, 0);
++  });
++
++  test("exit! force-exits the same way", () => {
++    const r = irb("puts 'one'\nexit!\nputs 'never'\n");
++    assert.match(r.out, /^one$/m);
++    assert.doesNotMatch(r.all, /never/);
++  });
++
++  test("requires answer from the bundle, and a missing library stays a LoadError the session survives", () => {
++    const r = irb("require 'json'\nJSON.parse('{\"a\":1}')\nrequire 'no_such_lib_xyz'\nputs 'after'\n");
++    assert.match(r.out, /"a"=>1/);
++    assert.match(r.all, /cannot load such file -- no_such_lib_xyz/);
++    assert.match(r.out, /^after$/m);
++  });
++
++  test("-r requires a library before the session starts", () => {
++    const r = irb("JSON.parse('[1]')\n", { args: ["-r", "json"] });
++    assert.match(r.out, /^\[1\]$/m);
++  });
++
++  test("-I puts a directory on the load path for runtime requires", () => {
++    mkdirSync(join(DIR, "lib"), { recursive: true });
++    writeFileSync(join(DIR, "lib", "irb_cli_helper.rb"), 'IRB_CLI_HELPER = "on the path"\n');
++    const r = irb("require 'irb_cli_helper'\nIRB_CLI_HELPER\n", { args: ["-I", join(DIR, "lib")] });
++    assert.match(r.out, /"on the path"/);
++  });
++
++  test("IRBRC loads an rc file before the session, and its conf changes apply", () => {
++    const rc = join(DIR, "irbrc");
++    writeFileSync(rc, '$stdout.puts "from the rc"\nIRB.conf[:PROMPT_MODE] = :SIMPLE\n');
++    const r = irb("1 + 1\n", { env: { IRBRC: rc } });
++    assert.match(r.out, /from the rc/);
++    assert.match(r.out, />> /); // the SIMPLE prompt the rc asked for
++    assert.match(r.out, /^=> 2$/m); // and its return format
++  });
++
++  test("--version prints the IRB version and exits 0", () => {
++    const r = irb("", { args: ["--version"] });
++    assert.match(r.out, /irb 1\.18/);
++    assert.equal(r.status, 0);
++  });
++
++  test("a runtime error is reported and the session continues", () => {
++    const r = irb("nil.no_such_method\nputs 'still here'\n");
++    assert.match(r.all, /no_such_method/);
++    assert.match(r.out, /^still here$/m);
++  });
++});
+diff --git a/tasks/irb.mjs b/tasks/irb.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..784cc2975a594de414e35b774076fdbc6b0cfa3e
+--- /dev/null
++++ b/tasks/irb.mjs
+@@ -0,0 +1,15 @@
++#!/usr/bin/env node
++// Builds the `irb` command (lib/opal/exe/irb.rb) into exe/irb (or OUT):
++// a standalone Node.js program that runs an IRB session (the vendored
++// ruby/irb port) with the whole stdlib compiled in. See
++// tasks/irb/bundle.mjs for the bundle's contents.
++import { writeFileSync, chmodSync, mkdirSync } from "node:fs";
++import { dirname, join } from "node:path";
++import { ROOT } from "./testing/common.mjs";
++import { buildIrbBundle } from "./irb/bundle.mjs";
++
++const out = join(ROOT, process.env.OUT || "exe/irb");
++mkdirSync(dirname(out), { recursive: true });
++writeFileSync(out, `#!/usr/bin/env node\n${await buildIrbBundle()}`);
++chmodSync(out, 0o755);
++console.log(`built ${out}`);
+diff --git a/tasks/irb/bundle.mjs b/tasks/irb/bundle.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce62e4c04efea050f6152fbd57aab56cd827da22
+--- /dev/null
++++ b/tasks/irb/bundle.mjs
+@@ -0,0 +1,60 @@
++// The JS bundle of the `irb` command, shared by tasks/irb.mjs (exe/irb)
++// and tasks/irb_exe.mjs (exe/irb.exe): the same shape as
++// tasks/ruby/bundle.mjs - the full corelib (opal), opal/full, the thread
++// shim, the RubyGems port and the parser/compiler (opal-parser) at boot,
++// the whole stdlib as requirable modules - but with lib/opal/exe/irb.rb
++// as the program: IRB.start, the vendored IRB's own session driver,
++// replaces the script runner. Every exe carries all of stdlib, so the
++// irb, prism and reline ports need no special case in the sweep.
++import { readFileSync } from "node:fs";
++import { join } from "node:path";
++import { Builder } from "../../lib/opal/compiler/builder/builder.mjs";
++import { minifyJs } from "../../lib/opal/compiler/cli/minify.mjs";
++import { ROOT } from "../testing/common.mjs";
++import { compilerKey, treeRequireNames } from "../ruby/bundle.mjs";
++
++export async function buildIrbBundle() {
++  // dynamic_require_severity: IRB's load_modules loop (`require m` over
++  // conf[:LOAD_MODULES]) and the -r option are meant to be dynamic, the
++  // warning would only be noise.
++  const builder = new Builder({ compilerOptions: { dynamic_require_severity: "ignore" }, warn: (msg) => process.stderr.write(msg + "\n") });
++  // load: true puts them in the bundle's boot index, as the CLI does for
++  // its requires, so they run before the program. IRB itself runs them
++  // too (its top-level requires), but the boot index is what keeps the
++  // Gem try_activate seam and Kernel#caller_locations alive with no
++  // require in sight.
++  builder.build("opal", { requirable: true, load: true });
++  builder.build("opal/full", { requirable: true, load: true });
++  builder.build("thread", { requirable: true, load: true });
++  // stdlib/rubygems.rb, loaded at boot: the loader installed by the
++  // program calls Gem.try_activate when a path is not on $LOAD_PATH, and
++  // an activated gem's lib directories then answer that require.
++  builder.build("rubygems", { requirable: true, load: true });
++  // IRB is one eval loop: Kernel#eval (and the TOPLEVEL_BINDING locals
++  // bridge, see Binding#irb_vars in opal/corelib/binding.rb) ships in
++  // opal-parser, which irb.rb requires eagerly.
++  builder.build("opal-parser", { requirable: true, load: true });
++  // The whole stdlib, compiled and requirable but not loaded, exactly as
++  // in tasks/ruby/bundle.mjs (see the reasoning there): the sweep dedups
++  // on the raw require name, so the boot entries above stay as expanded.
++  const bootNames = new Set(["thread", "opal-parser", "opal-builder", "rubygems", "opal", "opal/full"]);
++  for (const name of treeRequireNames("stdlib")) {
++    if (!bootNames.has(name)) builder.buildRequire(name);
++  }
++  builder.buildRequire("opal/base");
++  builder.buildRequire("opal/mini");
++  // What the program is, with no path in it (same constants as the other
++  // exe bundles: SharedHelpers#program_path and friends answer paths
++  // from these).
++  builder.buildStr("OPAL_COMPILED_BUNDLE = true\n", "(opal-compiled-bundle)", { no_export: true });
++  builder.buildStr("OPAL_PROGRAM = \"irb\"\n", "(opal-program)", { no_export: true });
++  // The HTTP transport (Gem::HTTPTransport): embedded as source text, so
++  // the gem port's network half works with no tree beside the program.
++  builder.buildStr(`OPAL_HTTP_TRANSPORT = ${JSON.stringify(readFileSync(join(ROOT, "lib", "opal", "gems", "http.cjs"), "utf8"))}\n`, "(http-transport)", { no_export: true });
++  builder.buildStr(`OPAL_COMPILER_KEY = ${JSON.stringify(compilerKey())}\n`, "(opal-compiler-key)", { no_export: true });
++  builder.buildStr(readFileSync(join(ROOT, "lib", "opal", "exe", "irb.rb"), "utf8"), "lib/opal/exe/irb.rb");
++  builder.buildStr("::Kernel.exit", "(exit)", { no_export: true });
++
++  // terser mangle-only: the compress pass doubles the build for ~5% of size
++  return minifyJs(`${builder}`, { mangle: true });
++}
+diff --git a/tasks/irb_exe.mjs b/tasks/irb_exe.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b83eebaad5206ad38ea25981c7b1c2924bb2eec
+--- /dev/null
++++ b/tasks/irb_exe.mjs
+@@ -0,0 +1,14 @@
++#!/usr/bin/env node
++// Builds exe/irb.exe (or OUT): the `irb` command as a Node.js single
++// executable application, the way `opal --compile-to-exe node` does. The
++// executable embeds a copy of the Node.js that made it, and the re-run under
++// the SEA-capable Node.js is the shared half of tasks/sea_exe.mjs.
++import { buildSeaExecutable } from "./sea_exe.mjs";
++import { buildIrbBundle } from "./irb/bundle.mjs";
++
++process.exitCode = await buildSeaExecutable({
++  bundle: buildIrbBundle,
++  task: new URL(import.meta.url).pathname,
++  envFlag: "OPAL_IRB_EXE_NODE",
++  out: "exe/irb.exe",
++});

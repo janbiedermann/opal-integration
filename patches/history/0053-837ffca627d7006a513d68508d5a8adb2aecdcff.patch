@@ -1,0 +1,167 @@
+From 837ffca627d7006a513d68508d5a8adb2aecdcff Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Tue, 6 Oct 2026 10:04:49 +0000
+Subject: [PATCH] stdlib: uncaught exceptions end Node.js programs as in CRuby
+
+An exception nothing rescued crashed a program with Node.js's platform
+(and so a Node.js executable) with Node's report of a JavaScript error,
+and skipped the at_exit blocks. nodejs/base handles it (a listener
+before the others, such as the opal runner's): the at_exit blocks run,
+then Exception#full_message goes to stderr and the process exits with 1;
+a SystemExit exits with its status, without a report. The listener is
+added again at start (a startup snapshot's process doesn't keep it).
+
+- SystemExit takes a status, as in CRuby (SystemExit.new(status = true,
+  message = nil); true is 0, false 1) and has #status and #success?.
+  Removes 4 filters.
+- STDIN/STDOUT/STDERR#tty? are whether they are terminals (they were
+  always true, so a report piped to a file had highlighting), set at
+  start; asked with tty.isatty, as reading process.stdin puts a piped
+  stdin into non-blocking mode, where the synchronous reads of gets end
+  at the first moment without data (the REPL's runner stopped after one
+  line).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/opal/corelib/error.rb b/opal/corelib/error.rb
+index 37a19a769d6bfda8ef0029ab7f65100179104a54..6b86579890ccf165064152cdc47d65791753d68f 100644
+--- a/opal/corelib/error.rb
++++ b/opal/corelib/error.rb
+@@ -305,6 +305,27 @@ class ::NoMethodError
+   end
+ end
+ 
++class ::SystemExit
++  attr_reader :status
++
++  # SystemExit.new(status = true, message = nil): a status of true is 0,
++  # false 1 (as Kernel#exit takes them).
++  def initialize(*args)
++    status = 0
++    if `args[0] === true || args[0] === false`
++      status = args.shift ? 0 : 1
++    elsif ::Integer === args[0]
++      status = args.shift
++    end
++    super(*args)
++    @status = status
++  end
++
++  def success?
++    @status == 0
++  end
++end
++
+ class ::StopIteration
+   attr_reader :result
+ end
+diff --git a/spec/filters/bugs/exception.rb b/spec/filters/bugs/exception.rb
+index 56cc9841398dd996640562344a92d892a4d7416c..ae01bdc1ca9e0135dfd83ba4e5f3316c41926840 100644
+--- a/spec/filters/bugs/exception.rb
++++ b/spec/filters/bugs/exception.rb
+@@ -94,10 +94,6 @@ opal_filter "Exception" do
+   fails "SystemCallError.new raises TypeError if errno is not an Integer" # Expected TypeError (/no implicit conversion of String into Integer/) but no exception was raised (#<SystemCallError: foo> was returned)
+   fails "SystemCallError.new raises TypeError if message is not a String" # Expected TypeError (/no implicit conversion of Symbol into String/) but no exception was raised (#<SystemCallError: foo> was returned)
+   fails "SystemCallError.new requires at least one argument" # Expected ArgumentError but no exception was raised (#<SystemCallError: SystemCallError> was returned)
+-  fails "SystemExit #initialize accepts a message only" # NoMethodError: undefined method `status' for #<SystemExit: message>
+-  fails "SystemExit #initialize accepts a status and message" # NoMethodError: undefined method `status' for #<SystemExit: 42>
+-  fails "SystemExit #initialize accepts a status only" # NoMethodError: undefined method `status' for #<SystemExit: 42>
+-  fails "SystemExit #initialize accepts no arguments" # NoMethodError: undefined method `status' for #<SystemExit: SystemExit>
+   fails "SystemExit sets the exit status and exits silently when raised when subclassed" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x9fe6a>
+   fails "SystemExit sets the exit status and exits silently when raised" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x9fe6a>
+   fails_badly "SystemExit#status returns the exit status"
+diff --git a/spec/lib/compiler/cli.test.mjs b/spec/lib/compiler/cli.test.mjs
+index c82c9bb36f45d81c6c9c655cbc7fcb9553ff9a40..ec1fd7d0eb8377a1ce749e1cb3f09a716fe841eb 100644
+--- a/spec/lib/compiler/cli.test.mjs
++++ b/spec/lib/compiler/cli.test.mjs
+@@ -149,6 +149,30 @@ describe("CLI", () => {
+     }
+   });
+ 
++  test("an uncaught exception ends a program with Node.js's platform as in CRuby", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-uncaught-"));
++    try {
++      const run = (source) => {
++        const program = join(dir, "program.js");
++        const build = spawnSync(process.execPath, [EXE, "-rnodejs", "--no-source-map", "-c", "-o", program, "-e", source], { encoding: "utf8" });
++        assert.equal(build.status, 0, build.stderr);
++        return spawnSync(process.execPath, [program], { encoding: "utf8" });
++      };
++      // at_exit blocks first, then the report on stderr (no highlighting:
++      // not a terminal), status 1
++      const raised = run('at_exit { puts "at_exit ran" }; puts "before"; raise ArgumentError, "boom"');
++      assert.equal(raised.stdout, "before\nat_exit ran\n");
++      assert.match(raised.stderr, /^[^\n]*: boom \(ArgumentError\)\n\tfrom /);
++      assert.ok(!raised.stderr.includes("throw exception") && !raised.stderr.includes("\x1b["), raised.stderr);
++      assert.equal(raised.status, 1);
++      // a SystemExit: its status, no report
++      const exited = run('at_exit { puts "bye" }; raise SystemExit.new(5)');
++      assert.deepEqual([exited.stdout, exited.stderr, exited.status], ["bye\n", "", 5]);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
+   test("a program with Node.js's platform needs npm packages only when it uses them", () => {
+     // (as in a single executable application, where only Node's own
+     // modules can be required)
+diff --git a/stdlib/nodejs/base.rb b/stdlib/nodejs/base.rb
+index 963a2cd6ca82855e6aeee1fe20a806322cb98baf..1d09f14fce0c947da82895817859c111006e1a35 100644
+--- a/stdlib/nodejs/base.rb
++++ b/stdlib/nodejs/base.rb
+@@ -39,6 +39,51 @@ STDIN.read_proc = %x{function(_count) {
+   return buf.toString('utf8', 0, count);
+ }}
+ 
+-STDIN.tty = true
+-STDOUT.tty = true
+-STDERR.tty = true
++# (whether they are terminals: set at start, see ARGV; asked with tty.isatty,
++# as process.stdin would put a piped stdin into non-blocking mode, where the
++# synchronous reads above find no data and end)
++%x{
++  function set_ttys() {
++    var tty = require('tty');
++    #{STDIN.tty = `tty.isatty(0)`};
++    #{STDOUT.tty = `tty.isatty(1)`};
++    #{STDERR.tty = `tty.isatty(2)`};
++  }
++  Opal.process_start_hooks.push(set_ttys);
++  set_ttys();
++}
++
++module NodeJS
++  # An exception nothing rescued ends the program as in CRuby: the at_exit
++  # blocks run, then it is reported on stderr (Exception#full_message) and
++  # the process exits with 1; a SystemExit exits with its status. (Before
++  # other handlers, such as the opal runner's.)
++  def self.uncaught_exception(error)
++    if ::SystemExit === error
++      ::Kernel.exit(error.status)
++    elsif ::Exception === error
++      begin
++        until ($__at_exit__ ||= []).empty?
++          $__at_exit__.pop.call
++        end
++      rescue ::Exception => at_exit_error
++        $stderr.write(at_exit_error.full_message)
++      end
++      $stderr.write(error.full_message)
++    else
++      `console.error(#{error})`
++    end
++    `Opal.exit(1)`
++  end
++end
++
++# (again at start: listeners of a startup snapshot's process aren't kept)
++%x{
++  function listen_uncaught() {
++    if (Opal.uncaught_exception_listener) process.removeListener('uncaughtException', Opal.uncaught_exception_listener);
++    Opal.uncaught_exception_listener = function(error) { #{NodeJS.uncaught_exception(`error`)} };
++    process.prependListener('uncaughtException', Opal.uncaught_exception_listener);
++  }
++  Opal.process_start_hooks.push(listen_uncaught);
++  listen_uncaught();
++}

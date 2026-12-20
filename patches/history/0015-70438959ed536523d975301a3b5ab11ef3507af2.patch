@@ -1,0 +1,383 @@
+From 70438959ed536523d975301a3b5ab11ef3507af2 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 01:30:57 +0000
+Subject: [PATCH] regexp: support extended (x) regexps
+
+JS has no extended mode. The Ruby compiler dropped the x flag and removed
+all whitespace from the parts of multi-part regexps only (a single-line
+/a b/x kept its spaces), including whitespace in character classes and
+escapes; Regexp.new ignored Regexp::EXTENDED and failed with "x".
+
+The regexp transpiler (lib/opal/compiler/regexp_transpiler.mjs at compile
+time, opal/opal/regexp_transpiler.rb at runtime) now strips whitespace and
+comments of an x regexp outside character classes and escapes, so it
+works for literals, interpolated regexps and Regexp.new with EXTENDED or
+"x"; source and options stay as in Ruby.
+
+Also removes 16 filters of ruby/spec examples that pass now (2 from this
+fix; the others passed since the switch to potch and the JS compiler).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/lib/opal/compiler/nodes/regexp.mjs b/lib/opal/compiler/nodes/regexp.mjs
+index bbcfb3da399a95e63d3b01c0310c9ac6a7d1035b..ac81c5d84cc50b1258416c94fae4d84ea0ac7eee 100644
+--- a/lib/opal/compiler/nodes/regexp.mjs
++++ b/lib/opal/compiler/nodes/regexp.mjs
+@@ -9,7 +9,7 @@ import { transformRegexp, regexpInspectSource } from "../regexp_transpiler.mjs";
+ import { rubyInspect } from "../helpers.mjs";
+ 
+ // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/RegExp
+-const SUPPORTED_FLAGS = /[gimuy]/;
++const SUPPORTED_FLAGS = /[gimuyx]/; // x: stripped by transformRegexp
+ 
+ const FLAG_LETTERS = {
+   ignore_case: "i", multi_line: "m", extended: "x", once: "o",
+@@ -187,20 +187,7 @@ export class RegexpNode extends Base {
+       this.value = this.s("OpalDstr", { parts: values });
+     }
+ 
+-    // trimming when //x provided
+-    // required by parser gem, but JS doesn't support 'x' flag
+-    if (this.flags.includes("x")) {
+-      // (the Ruby compiler only trims the parts of a regexp with several parts)
+-      if (this.value.type === "OpalDstr") {
+-        const parts = this.value.parts.map((part) => {
+-          if (part.type !== "OpalStr") return part;
+-          const trimmed = part.value.replace(/^\s*#.*/, "").replace(/\s/g, "");
+-          return { ...part, value: trimmed };
+-        });
+-        this.value = { ...this.value, parts };
+-      }
+-      this.flags = this.flags.filter((f) => f !== "x");
+-    }
++    // (an x flag is handled by transformRegexp, at runtime too)
+   }
+ }
+ 
+diff --git a/lib/opal/compiler/regexp_transpiler.mjs b/lib/opal/compiler/regexp_transpiler.mjs
+index 7b6f57af14e702df70d099da576dfb0f8cbf0252..2f40318803da7a66635c071ebc90620946ed5410 100644
+--- a/lib/opal/compiler/regexp_transpiler.mjs
++++ b/lib/opal/compiler/regexp_transpiler.mjs
+@@ -61,10 +61,60 @@ function addFlag(flags, flag) {
+   return flags.includes(flag) ? flags : flags + flag;
+ }
+ 
++// Removes the whitespace and comments of an extended (x) regexp, except in
++// character classes and escapes (keep in sync with stripExtended in
++// opal/opal/regexp_transpiler.rb).
++export function stripExtended(regexp) {
++  const length = regexp.length;
++  let out = "", i = 0, depth = 0, c;
++  while (i < length) {
++    c = regexp[i];
++    if (c === "\\") {
++      out += regexp.slice(i, i + 2);
++      i += 2;
++      continue;
++    }
++    if (depth > 0) {
++      if (c === "[") depth++;
++      else if (c === "]") depth--;
++      out += c;
++      i++;
++      continue;
++    }
++    if (c === "[") {
++      depth = 1;
++      out += c;
++      i++;
++      // a "]" right after "[" or "[^" is a literal
++      if (regexp[i] === "^") out += regexp[i++];
++      if (regexp[i] === "]") out += regexp[i++];
++      continue;
++    }
++    if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f" || c === "\v") {
++      i++;
++      continue;
++    }
++    if (c === "#") {
++      // a comment, to the end of the line
++      while (i < length && regexp[i] !== "\n") i++;
++      continue;
++    }
++    out += c;
++    i++;
++  }
++  return out;
++}
++
+ // Returns [jsRegexpSource, jsFlags]. `warn` receives a warning message.
+ export function transformRegexp(originalRegexp, flags, warn = () => {}) {
+   flags = flags || "";
+ 
++  // JS has no extended mode
++  if (flags.includes("x")) {
++    originalRegexp = stripExtended(originalRegexp);
++    flags = flags.replace("x", "");
++  }
++
+   let rubyMultiline = false;
+   if (flags.includes("m")) {
+     rubyMultiline = true;
+diff --git a/opal/corelib/regexp.rb b/opal/corelib/regexp.rb
+index ec2586f0e3e2a25998714fa29e631c28eb3e6e71..3c5c0fc681a4d837c5da55e277fe806367f1b7c6 100644
+--- a/opal/corelib/regexp.rb
++++ b/opal/corelib/regexp.rb
+@@ -108,6 +108,7 @@ class ::Regexp < `RegExp`
+           var temp = 'u';
+           if (#{IGNORECASE} & options) { temp += 'i'; }
+           if (#{MULTILINE}  & options) { temp += 'm'; }
++          if (#{EXTENDED}   & options) { temp += 'x'; }
+           options = temp;
+         }
+         else if (!options.$$is_string) {
+diff --git a/opal/opal/regexp_transpiler.rb b/opal/opal/regexp_transpiler.rb
+index 70e4bc3c215bbbb7e08b7ac12dc5bd7d13c2e2ec..9feedfb9c9df01617cfb5e008f4c86e94802dab3 100644
+--- a/opal/opal/regexp_transpiler.rb
++++ b/opal/opal/regexp_transpiler.rb
+@@ -12,6 +12,12 @@ module Opal
+     def transform_regexp(original_regexp, flags)
+       flags ||= ''
+ 
++      # JS has no extended mode
++      if include?(flags, 'x')
++        original_regexp = strip_extended(original_regexp)
++        flags = remove_flag(flags, 'x')
++      end
++
+       if include?(flags, 'm')
+         ruby_multiline = true
+         flags = remove_flag(flags, 'm')
+@@ -149,6 +155,51 @@ module Opal
+       [new_regexp, flags]
+     end
+ 
++    # Removes the whitespace and comments of an extended (x) regexp, except in
++    # character classes and escapes (keep in sync with stripExtended in
++    # lib/opal/compiler/regexp_transpiler.mjs).
++    def strip_extended(regexp)
++      %x{
++      var out = "", i = 0, length = regexp.length, depth = 0, c;
++      while (i < length) {
++        c = regexp[i];
++        if (c === "\\") {
++          out += regexp.slice(i, i + 2);
++          i += 2;
++          continue;
++        }
++        if (depth > 0) {
++          if (c === "[") depth++;
++          else if (c === "]") depth--;
++          out += c;
++          i++;
++          continue;
++        }
++        if (c === "[") {
++          depth = 1;
++          out += c;
++          i++;
++          // a "]" right after "[" or "[^" is a literal
++          if (regexp[i] === "^") out += regexp[i++];
++          if (regexp[i] === "]") out += regexp[i++];
++          continue;
++        }
++        if (c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f" || c === "\v") {
++          i++;
++          continue;
++        }
++        if (c === "#") {
++          // a comment, to the end of the line
++          while (i < length && regexp[i] !== "\n") i++;
++          continue;
++        }
++        out += c;
++        i++;
++      }
++      return out;
++      }
++    end
++
+     if RUBY_ENGINE == 'opal'
+       # rubocop: disable Lint/UnusedMethodArgument
+ 
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index 12586739afb343eae85ffb729db29661ee9a6a30..b8342304b1af34d6cedde29c3eda59e7658cbb52 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -46,7 +46,6 @@ opal_filter "language" do
+   fails "A nested method definition creates a method in the surrounding context when evaluated in a def expr.method" # Expected DefSpecNested to have instance method 'inherited_method' but it does not
+   fails "A nested method definition creates an instance method inside Class.new" # NoMethodError: undefined method `new_def' for #<#<Class:0x10642>:0x10640>
+   fails "A nested method definition creates an instance method when evaluated in an instance method" # NoMethodError: undefined method `an_instance_method' for #<DefSpecNested:0x1064c>
+-  fails "A number literal can be a decimal literal with trailing 'r' to represent a Rational" # Expected (5404319552844595/18014398509481984) == (3/10) to be truthy but was false
+   fails "A number literal can be a float literal with trailing 'r' to represent a Rational" # Expected (5030569068109113/288230376151711740) == (136353847812057/7812500000000000) to be truthy but was false
+   fails "A singleton class raises a TypeError for symbols" # Expected TypeError but no exception was raised (#<Class:#<String:0x9093e>> was returned)
+   fails "A singleton method definition can be declared for a global variable" # TypeError: can't define singleton
+@@ -55,7 +54,6 @@ opal_filter "language" do
+   fails "Accessing a class variable raises a RuntimeError when accessed from the toplevel scope (not in some module or class)" # Expected RuntimeError (class variable access from toplevel) but got: NameError (uninitialized class variable @@cvar_toplevel1 in MSpecEnv)
+   fails "Allowed characters allows non-ASCII lowercased characters at the beginning" # Expected nil == 1 to be truthy but was false
+   fails "Allowed characters allows not ASCII upcased characters at the beginning" # NameError: wrong constant name ἍBB
+-  fails "Allowed characters parses a non-ASCII upcased character as a constant identifier" # Expected SyntaxError (/dynamic constant assignment/) but no exception was raised ("test" was returned)
+   fails "An Exception reaching the top level kills all threads and fibers, ensure clauses are only run for threads current fibers, not for suspended fibers with ensure on non-root fiber" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x29a62>
+   fails "An Exception reaching the top level kills all threads and fibers, ensure clauses are only run for threads current fibers, not for suspended fibers with ensure on the root fiber" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x29a62>
+   fails "An ensure block inside 'do end' block is executed even when a symbol is thrown in it's corresponding begin block" # Expected ["begin", "rescue", "ensure"] == ["begin", "ensure"] to be truthy but was false
+@@ -91,8 +89,6 @@ opal_filter "language" do
+   fails "Global variable $VERBOSE converts truthy values to true" # Expected 1 to be true
+   fails "Global variable $\" is an alias for $LOADED_FEATURES" # Expected [] to be identical to ["corelib/runtime",  "opal",  "opal/base",  "corelib/helpers",  "corelib/module",  ...]
+   fails "Global variable $\" is read-only" # Expected NameError but no exception was raised ([] was returned)
+-  fails "Hash literal checks duplicated float keys on initialization" # Expected warning to match: /key 1.0 is duplicated|duplicated key/ but got: ""
+-  fails "Hash literal checks duplicated keys on initialization" # Expected warning to match: /key 1000 is duplicated|duplicated key/ but got: ""
+   fails "Hash literal expands a BasicObject using ** into the containing Hash literal initialization" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0xab798>
+   fails "Hash literal raises an EncodingError at parse time when Symbol key with invalid bytes and 'key: value' syntax used" # Expected EncodingError (invalid symbol in encoding UTF-8 :"\xC3") but no exception was raised ({"Ã"=>1} was returned)
+   fails "Hash literal raises an EncodingError at parse time when Symbol key with invalid bytes" # Expected EncodingError (invalid symbol in encoding UTF-8 :"\xC3") but no exception was raised ({"Ã"=>1} was returned)
+@@ -126,7 +122,6 @@ opal_filter "language" do
+   fails "Keyword arguments raises ArgumentError exception when required keyword argument is not passed" # Expected ArgumentError (/missing keyword: :c/) but got: ArgumentError (missing keyword: c)
+   fails "Keyword arguments raises ArgumentError for missing keyword arguments even if there are extra ones" # Expected ArgumentError (/missing keyword: :a/) but got: ArgumentError (missing keyword: a)
+   fails "Literal (A::X) constant resolution uses the module or class #inspect to craft the error message if they are anonymous" # Expected NameError (/uninitialized constant <unusable info>::DOES_NOT_EXIST/) but got: NameError (uninitialized constant #<Module:0x913b2>::DOES_NOT_EXIST)
+-  fails "Literal (A::X) constant resolution uses the module or class #name to craft the error message" # Expected NameError (/uninitialized constant ModuleName::DOES_NOT_EXIST/) but got: NameError (uninitialized constant #<Module:0x913aa>::DOES_NOT_EXIST)
+   fails "Literal Ranges creates a simple range as an object literal" # Expected 1..3.equal? 1..3 to be truthy but was false
+   fails "Literal Regexps caches the Regexp object" # Expected /foo/ to be identical to /foo/
+   fails "Literal Regexps supports (?# )" # Exception: Invalid regular expression: /foo(?#comment)bar/: Invalid group
+@@ -136,7 +131,6 @@ opal_filter "language" do
+   fails "Literal Regexps supports conditional regular expressions with named capture groups" # Exception: Invalid regular expression: /^(?<word>foo)?(?(<word>)(T)|(F))$/: Invalid group
+   fails "Literal Regexps supports conditional regular expressions with positional capture groups" # Exception: Invalid regular expression: /^(foo)?(?(1)(T)|(F))$/: Invalid group
+   fails "Literal Regexps supports possessive quantifiers" # Exception: Invalid regular expression: /fooA++bar/: Nothing to repeat
+-  fails "Literal Regexps throws SyntaxError for malformed literals" # Expected SyntaxError but got: Exception (Invalid regular expression: /(/: Unterminated group)
+   fails "Local variable shadowing does not warn in verbose mode" # Expected nil == [3, 3, 3] to be truthy but was false
+   fails "Magic comments in a loaded file are case-insensitive" # LoadError: cannot load such file -- ruby/language/fixtures/case_magic_comment
+   fails "Magic comments in a loaded file are optional" # LoadError: cannot load such file -- ruby/language/fixtures/no_magic_comment
+@@ -206,7 +200,6 @@ opal_filter "language" do
+   fails "Pattern matching Array pattern raises TypeError if #deconstruct method does not return array" # Expected TypeError (/deconstruct must return Array/) but no exception was raised (nil was returned)
+   fails "Pattern matching Hash pattern does not match object if #deconstruct_keys method does not return Hash" # Expected TypeError (/deconstruct_keys must return Hash/) but got: NoMethodError (undefined method `key?' for "")
+   fails "Pattern matching Hash pattern does not match object if #deconstruct_keys method returns Hash with non-symbol keys" # Expected true == false to be truthy but was false
+-  fails "Pattern matching Hash pattern raise SyntaxError when keys duplicate in pattern" # Expected SyntaxError (/duplicated key name/) but got: SyntaxError (duplicate hash pattern key a)
+   fails "Pattern matching alternative pattern does not support variable binding" # Expected SyntaxError (/illegal variable in alternative pattern/) but no exception was raised (nil was returned)
+   fails "Pattern matching can be standalone assoc operator that deconstructs value and properly scopes variables" # Expected [nil, nil] == [0, nil] to be truthy but was false
+   fails "Pattern matching cannot mix in and when operators" # Expected SyntaxError (/syntax error, unexpected `in'/) but got: SyntaxError (unexpected token kIN)
+@@ -215,8 +208,6 @@ opal_filter "language" do
+   fails "Pattern matching refinements are used for #deconstruct" # NoMatchingPatternError: []
+   fails "Pattern matching refinements are used for #deconstruct_keys" # NoMatchingPatternError: {}
+   fails "Pattern matching variable pattern allows applying ^ operator to bound variables" # NoMatchingPatternError: [1, 1]
+-  fails "Pattern matching variable pattern does not support using variable name (except _) several times" # Expected SyntaxError (/duplicated variable name/) but got: SyntaxError (duplicate variable name a)
+-  fails "Pattern matching variable pattern requires bound variable to be specified in a pattern before ^ operator when it relies on a bound variable" # Expected SyntaxError (/n: no such local variable/) but got: SyntaxError (no such local variable: `n')
+   fails "Pattern matching variable pattern supports existing variables in a pattern specified with ^ operator" # SyntaxError: no such local variable: `a'
+   fails "Pattern matching warning when regular form does not warn about pattern matching is experimental feature" # NameError: uninitialized constant Warning
+   fails "Predefined global $+ captures the last non nil capture" # Expected nil == "a" to be truthy but was false
+@@ -307,10 +298,8 @@ opal_filter "language" do
+   fails "The defined? keyword when called with a method name in a void context does not execute the receiver" # Expected "defined_specs_side_effects" == "not_executed" to be truthy but was false
+   fails "The defined? keyword when called with a method name in a void context warns about the void context when parsing it" # Expected warning to match: /warning: possibly useless use of defined\? in void context/ but got: ""
+   fails "The defined? keyword when called with a method name without a receiver returns 'method' if the method is defined" # Expected false == true to be truthy but was false
+-  fails "The if expression when a branch syntactically does not return a value raises SyntaxError if both do not return a value" # Expected SyntaxError (/void value expression/) but no exception was raised ("m" was returned)
+   fails "The if expression with a boolean range ('flip-flop' operator) evaluates the first conditions lazily with exclusive-end range" # NoMethodError: undefined method `collector' for #<MSpecEnv:0x7bd18>
+   fails "The if expression with a boolean range ('flip-flop' operator) evaluates the first conditions lazily with inclusive-end range" # NoMethodError: undefined method `collector' for #<MSpecEnv:0x7bd18>
+-  fails "The redo statement in a method is invalid and raises a SyntaxError" # Expected SyntaxError but no exception was raised ("m" was returned)
+   fails "The redo statement triggers ensure block when re-executing a block" # TypeError: NilClass can't be coerced into Numeric
+   fails "The rescue keyword allows rescue in 'do end' block" # NoMethodError: undefined method `call' for nil
+   fails "The rescue keyword inline form can be inlined" # Expected Infinity == 1 to be truthy but was false
+@@ -327,8 +316,6 @@ opal_filter "language" do
+   fails "The unpacking splat operator (*) when applied to a BasicObject coerces it to Array if it respond_to?(:to_a)" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x4128>
+   fails "The yield call taking a single argument yielding to a lambda should not destructure an Array into multiple arguments" # Expected ArgumentError but no exception was raised ([1, 2] was returned)
+   fails "The yield call taking no arguments ignores assignment to the explicit block argument and calls the passed block" # Expected #<Proc:0x2b4c> == 42 to be truthy but was false
+-  fails "Using yield in a singleton class literal raises a SyntaxError" # Expected SyntaxError (/Invalid yield/) but got: SyntaxError (undefined method `uses_block!' for nil)
+-  fails "Using yield in non-lambda block raises a SyntaxError" # Expected SyntaxError (/Invalid yield/) but got: SyntaxError (undefined method `uses_block!' for nil)
+   fails "a method definition that sets more than one default parameter all to the same value only allows overriding the default value of the first such parameter in each set" # Expected ArgumentError (wrong number of arguments (given 2, expected 0..1)) but got: ArgumentError ([MSpecEnv#foo] wrong number of arguments (given 2, expected -1))
+   fails "a method definition that sets more than one default parameter all to the same value treats the argument after the multi-parameter normally" # Expected ArgumentError (wrong number of arguments (given 3, expected 0..2)) but got: ArgumentError ([MSpecEnv#bar] wrong number of arguments (given 3, expected -1))
+   fails "self in a metaclass body (class << obj) raises a TypeError for symbols" # Expected TypeError but got: Exception (Cannot create property '$$meta' on string 'symbol')
+diff --git a/spec/filters/bugs/regexp.rb b/spec/filters/bugs/regexp.rb
+index 621827bc75ed3f60f9e53f0c4168593f00e80c4d..dee24b08907dad00c1a6ce4007777931678b51eb 100644
+--- a/spec/filters/bugs/regexp.rb
++++ b/spec/filters/bugs/regexp.rb
+@@ -58,7 +58,6 @@ opal_filter "regular_expressions" do
+   fails "Regexp#to_s shows non-included options after a - sign" # Expected "abc" == "(?i-mx:abc)" to be truthy but was false
+   fails "Regexp#to_s shows the pattern after the options" # Expected "xyz" == "(?-mix:xyz)" to be truthy but was false
+   fails "Regexp.compile given a Regexp does not honour options given as additional arguments" # Expected warning to match: /flags ignored/ but got: ""
+-  fails "Regexp.compile given a String accepts an Integer of two or more options ORed together as the second argument" # Expected 0 == 0 to be falsy but was true
+   fails "Regexp.compile given a String raises a RegexpError when passed an incorrect regexp" # Expected RegexpError but got: Exception (Invalid regular expression: /^[$/: Unterminated character class)
+   fails "Regexp.compile given a String with escaped characters accepts a backspace followed by a character" # Exception: Invalid regular expression: /\N/u: Invalid escape
+   fails "Regexp.compile given a String with escaped characters accepts multiple consecutive '\\' characters" # Exception: Invalid regular expression: /\\\N/u: Invalid escape
+@@ -79,7 +78,6 @@ opal_filter "regular_expressions" do
+   fails "Regexp.linear_time? return false if matching can't be done in linear time" # NoMethodError: undefined method `linear_time?' for Regexp
+   fails "Regexp.linear_time? returns true if matching can be done in linear time" # NoMethodError: undefined method `linear_time?' for Regexp
+   fails "Regexp.linear_time? warns about flags being ignored for regexp arguments" # NoMethodError: undefined method `linear_time?' for Regexp
+-  fails "Regexp.new given a String accepts an Integer of two or more options ORed together as the second argument" # Expected 0 == 0 to be falsy but was true
+   fails "Regexp.new given a String raises a RegexpError when passed an incorrect regexp" # Expected RegexpError but got: Exception (Invalid regular expression: /^[$/: Unterminated character class)
+   fails "Regexp.new given a String with escaped characters accepts a backspace followed by a character" # Exception: Invalid regular expression: /\N/u: Invalid escape
+   fails "Regexp.new given a String with escaped characters accepts multiple consecutive '\\' characters" # Exception: Invalid regular expression: /\\\N/u: Invalid escape
+diff --git a/spec/filters/bugs/warnings.rb b/spec/filters/bugs/warnings.rb
+index e56fe0b626bd6f1203247ad3676775197d9a48ca..64481cd9929027b43624e3629ba40757f610b23c 100644
+--- a/spec/filters/bugs/warnings.rb
++++ b/spec/filters/bugs/warnings.rb
+@@ -4,7 +4,6 @@ opal_filter "warnings" do
+   fails "Constant resolution within methods with dynamically assigned constants returns the updated value when a constant is reassigned" # Expected warning to match: /already initialized constant/ but got: ""
+   fails "Hash#fetch gives precedence to the default block over the default argument when passed both" # Expected warning to match: /block supersedes default value argument/ but got: ""
+   fails "Literal (A::X) constant resolution with dynamically assigned constants returns the updated value when a constant is reassigned" # Expected warning to match: /already initialized constant/ but got: ""
+-  fails "Literal Regexps matches against $_ (last input) in a conditional if no explicit matchee provided" # Expected warning to match: /regex literal in condition/ but got: ""
+   fails "Module#const_get with dynamically assigned constants returns the updated value of a constant" # Expected warning to match: /already initialized constant/ but got: ""
+   fails "Pattern matching warning when one-line form does not warn about pattern matching is experimental feature" # NameError: uninitialized constant Warning
+   fails "Predefined global $, warns if assigned non-nil" # Expected warning to match: /warning: `\$,' is deprecated/ but got: ""
+diff --git a/spec/lib/fixtures/compiler/regexp/extended.js b/spec/lib/fixtures/compiler/regexp/extended.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ff6073b5c772953b69dc9e1305a7eaaa3d20cd7
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/regexp/extended.js
+@@ -0,0 +1,10 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $annotate_regexp = Opal.annotate_regexp, $regexp = Opal.regexp, self = Opal.top, nil = Opal.nil;
++
++  Opal.add_stubs('x');
++  
++  $annotate_regexp(/ab/u, "a b", "x");
++  $regexp(["a b # c\n", "d"], 'x');
++  $annotate_regexp(/[a b]+ #c/u, "[a b]+ \\ \\# c", "x");
++  return $regexp(["a ", self.$x()], 'x');
++});
+diff --git a/spec/lib/fixtures/compiler/regexp/extended.rb b/spec/lib/fixtures/compiler/regexp/extended.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..1901c79d89a8d2fcfd18857dc82b04808bcb91dd
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/regexp/extended.rb
+@@ -0,0 +1,5 @@
++/a b/x
++/a b # c
++d/x
++/[a b]+ \ \# c/x
++/a #{x}/x
+diff --git a/spec/opal/core/regexp/extended_spec.rb b/spec/opal/core/regexp/extended_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..c23b09ba3fd52565a23bc865447aa310bde77848
+--- /dev/null
++++ b/spec/opal/core/regexp/extended_spec.rb
+@@ -0,0 +1,33 @@
++describe "An extended (x) Regexp" do
++  it "ignores whitespace and comments" do
++    (/a b/x =~ "ab").should == 0
++    (/a b # c
++     d/x =~ "abd").should == 0
++    (/(?<n> \d+ )  /x.match("12")[:n]).should == "12"
++    "a b c".gsub(/ b \s/x, "-").should == "a -c"
++  end
++
++  it "keeps whitespace in character classes and escapes" do
++    (/[a b]+/x =~ " ").should == 0
++    (/a\ b/x =~ "a b").should == 0
++    (/a\#b/x =~ "a#b").should == 0
++    (/a [#] b/x =~ "a#b").should == 0
++  end
++
++  it "applies to interpolated parts" do
++    x = "b c"
++    (/a #{x}/x =~ "abc").should == 0
++  end
++
++  it "is created by Regexp.new with EXTENDED or 'x'" do
++    (Regexp.new("a b # c\nd", Regexp::EXTENDED) =~ "abd").should == 0
++    (Regexp.new("a b", "x") =~ "ab").should == 0
++    (Regexp.new("a b", Regexp::EXTENDED | Regexp::IGNORECASE) =~ "AB").should == 0
++  end
++
++  it "keeps its source and options" do
++    /a b/x.source.should == "a b"
++    /a b/x.options.should == Regexp::EXTENDED
++    /a b/x.should == Regexp.new("a b", Regexp::EXTENDED)
++  end
++end

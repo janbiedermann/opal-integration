@@ -1,0 +1,79 @@
+From 88838061e2055145bbaafd87728257e6d949ba54 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 20 Nov 2026 02:00:56 +0000
+Subject: [PATCH] compiler: carry visibility scoping into the inline
+ eval/module_eval forms
+
+The static module_eval/class_eval/instance_eval(string) and eval(string)
+calls compile through $compile + JS eval and never reach the corelib
+methods, so the body-scope visibility state must be handled here too.
+module_eval/class_eval start the eval'd body with the toggles reset and
+restore them after (CRuby's fresh scope); instance_eval needs none of it
+(its defs are singleton methods); eval inherits the caller's toggles - a
+module_function set before it reaches the eval'd def - but restores them,
+so one set inside never escapes to the caller.
+
+diff --git a/lib/opal/compiler/nodes/call_specials.mjs b/lib/opal/compiler/nodes/call_specials.mjs
+index 9cb2ebb9bbc831417537f0ad1c6ef55e9ae05d32..a445f13ff9c27827c151e2cead2877b9b7376d77 100644
+--- a/lib/opal/compiler/nodes/call_specials.mjs
++++ b/lib/opal/compiler/nodes/call_specials.mjs
+@@ -86,11 +86,21 @@ addSpecial("eval", function (compileDefault) {
+   this.push(`(${temp} = `, this.expr(this.arglistNode()));
+   this.push(`, ${cov} = Opal.coverage_eval_opts(${temp}, null, null, ` +
+     `${rubyInspect(this.compiler.file)}, ${covLine})`);
+-  this.push(`, typeof Opal.compile === 'function' ? eval($compile(${cov} ? ${cov}.source : ${temp}`);
++  // CRuby keeps the visibility toggles per frame: eval inherits the caller's
++  // state (a module_function set before it reaches the eval'd def) but a
++  // toggle set inside the eval never escapes to the caller (the module_function
++  // toggle specs pin both directions). Save before, restore after the eval.
++  const self = this.scope.getSelf();
++  const [visP, visM, visR, visRes] = [0, 1, 2, 3].map(() => this.scope.newTemp());
++  this.push(`, ${visP} = ${self}.$$private_toggle, ${visM} = ${self}.$$module_function, ` +
++    `${visR} = ${self}.$$protected_toggle`);
++  this.push(`, typeof Opal.compile === 'function' ? (${visRes} = eval($compile(${cov} ? ${cov}.source : ${temp}`);
+   this.push(", {scope_variables: ", scopeVariables);
+   // CRuby names a file-less eval "(eval at FILE:LINE)" after the call site;
+   // nesting an eval inside one nests the name.
+-  this.push(`, arity_check: ${this.compiler.isArityCheck}, file: "(eval at " + `, rubyInspect(this.compiler.file), ` + ":" + ${covLine} + ")", eval: true})) : `);
++  this.push(`, arity_check: ${this.compiler.isArityCheck}, file: "(eval at " + `, rubyInspect(this.compiler.file), ` + ":" + ${covLine} + ")", eval: true})) `);
++  this.push(`, (${self}.$$private_toggle = ${visP}, ${self}.$$module_function = ${visM}, ` +
++    `${self}.$$protected_toggle = ${visR}, ${visRes})) : `);
+   this.push(`${this.scope.getSelf()}.$eval(${temp}))`);
+ });
+ 
+@@ -125,13 +135,32 @@ for (const name of ["instance_eval", "module_eval", "class_eval"]) {
+       `${temps[2] || "null"}, ${rubyInspect(this.compiler.file)}, ${covLine})`);
+     this.push(`, (typeof Opal.compile === 'function' && ${temps[0]}.$$is_string${moduleCheck}`);
+     if (temps[1]) this.push(` && ${temps[1]}.$$is_string`);
+-    this.push(`) ? (function(self) { return eval($compile(${cov} ? ${cov}.source : ${temps[0]}, ` +
+-      `{scope_variables: ${scopeVariables}`);
++    // module_eval/class_eval bodies are fresh scopes in CRuby: the enclosing
++    // body's visibility toggles never reach in, and one set inside never
++    // reaches out. instance_eval needs none of this: its defs are singleton
++    // methods, which no toggle marks.
++    const vis = name !== "instance_eval";
++    this.push(`) ? (function(self) { `);
++    if (vis) {
++      this.push(`var $visP = self.$$private_toggle, $visM = self.$$module_function, ` +
++        `$visR = self.$$protected_toggle; ` +
++        `self.$$private_toggle = self.$$module_function = self.$$protected_toggle = false; ` +
++        `try { return eval($compile(${cov} ? ${cov}.source : ${temps[0]}, `);
++    } else {
++      this.push(`return eval($compile(${cov} ? ${cov}.source : ${temps[0]}, `);
++    }
++    this.push(`{scope_variables: ${scopeVariables}`);
+     // like eval, a file-less eval names its code "(eval at FILE:LINE)" after
+     // this call site (CRuby's default location for these forms)
+     const anonFile = `"(eval at " + ${rubyInspect(this.compiler.file)} + ":" + ${covLine} + ")"`;
+     this.push(`, arity_check: ${this.compiler.isArityCheck}, file: ${temps[1] || anonFile}, eval: true, ` +
+-      `...(${cov} || {})})) })(${recv}) : `);
++      `...(${cov} || {})}))`);
++    if (vis) {
++      this.push(` } finally { ` +
++        `self.$$private_toggle = $visP, self.$$module_function = $visM, ` +
++        `self.$$protected_toggle = $visR; }`);
++    }
++    this.push(` })(${recv}) : `);
+     this.helper("send");
+     this.push(`$send(${recv}, '${name}', [${temps.join(", ")}]))`);
+   });

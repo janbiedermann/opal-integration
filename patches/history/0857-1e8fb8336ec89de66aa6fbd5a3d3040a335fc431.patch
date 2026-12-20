@@ -1,0 +1,229 @@
+From 1e8fb8336ec89de66aa6fbd5a3d3040a335fc431 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 11 Dec 2026 08:38:13 +0000
+Subject: [PATCH] stdlib: revalidate dev assets, answer conditional requests
+ (P3)
+
+The dev mode promised "recompile on change" and had nothing behind it:
+the cache entry kept the graph's file list but changed? answered false.
+It now stamps each source with its mtime (fs.statSync's mtimeMs, float,
+so two writes in the same millisecond still differ) at compile time,
+and a dev request re-stats the map and rebuilds when any entry moved or
+went away - a failed rebuild leaves the last good build in the cache, so
+fixing the source needs no restart. Production keeps its answer: the
+bytes it cached are the bytes it serves.
+
+If-None-Match is read in both modes: the current etag, a candidate list,
+the weak W/ form or `*` answer 304 with no body and no body headers -
+no content-length, content-type or content-encoding, which the node
+server seam also refuses to send for a 304. The shared fs and
+conditional-match helpers ride the file's class-body x-string, the shape
+that splices JS helpers for every method body below.
+
+The stats: 7 specs in the middleware suite, up + full node matrix green.
+
+diff --git a/spec/lib/up/assets.test.mjs b/spec/lib/up/assets.test.mjs
+index 5f9a907610dc1cddfa424b62fcbdf7c077a47ff1..68373736cf30be7fc09cb1141366b7c6ef9c70f0 100644
+--- a/spec/lib/up/assets.test.mjs
++++ b/spec/lib/up/assets.test.mjs
+@@ -210,6 +210,16 @@ describe("the Opal::Assets middleware over up", () => {
+     assert.equal(/content-length: (\d+)/i.exec(head.head)[1], String(plain.body.length));
+     assert.equal(head.body.length, 0);
+ 
++    // If-None-Match: the current etag, `*` and a weak form answer 304
++    // with no body and no body headers; a stale candidate takes the body
++    const conditional = splitRaw(await rawGet(port, "/app.js", { "If-None-Match": etag }));
++    assert.match(conditional.head, /^HTTP\/1\.1 304/);
++    assert.ok(!/content-(length|type|encoding)/i.test(conditional.head), "a 304 describes no body");
++    assert.equal(conditional.body.length, 0);
++    assert.match(splitRaw(await rawGet(port, "/app.js", { "If-None-Match": "*" })).head, /^HTTP\/1\.1 304/);
++    assert.match(splitRaw(await rawGet(port, "/app.js", { "If-None-Match": `W/${etag}` })).head, /^HTTP\/1\.1 304/);
++    assert.match(splitRaw(await rawGet(port, "/app.js", { "If-None-Match": '"other", "stale"' })).head, /^HTTP\/1\.1 200/);
++
+     // a missing entry answers 500 as JavaScript that throws
+     const missing = await fetch(`${base}/nothere.js`);
+     assert.equal(missing.status, 500);
+@@ -219,6 +229,55 @@ describe("the Opal::Assets middleware over up", () => {
+     const html = await fetch(`${base}/index.html`);
+     assert.equal(html.status, 200);
+     assert.equal(await html.text(), "pong");
++
++    // production never revalidates: an edited source changes nothing
++    writeFile(server.dir, "greeter.rb", `class Greeter\n  def greet\n    'changed now'\n  end\nend\n`);
++    const afterEdit = splitRaw(await rawGet(port, "/app.js"));
++    assert.ok(!afterEdit.body.toString().includes("changed now"), "the cached bytes stay");
++    assert.equal(/etag: (.+)\r/i.exec(afterEdit.head)[1], etag);
++  });
++
++  test("development recompiles when a source changes", async (t) => {
++    const server = startServer("dev-reload", {
++      configRu: ASSETS_APP,
++      files: PROJECT_FILES,
++      env: { RACK_ENV: "development" },
++    });
++    t.after(() => server.stop());
++    const port = await server.ready();
++
++    const first = splitRaw(await rawGet(port, "/app.js"));
++    const firstBody = first.body.toString();
++    assert.match(firstBody, /hello/);
++    const etag = /etag: (.+)\r/i.exec(first.head)[1];
++
++    // the edit lands in the graph: the next request recompiles it
++    writeFile(server.dir, "greeter.rb", `class Greeter\n  def greet\n    'changed now'\n  end\nend\n`);
++    const second = splitRaw(await rawGet(port, "/app.js"));
++    assert.match(second.body.toString(), /changed now/, "the changed source recompiled");
++    const etag2 = /etag: (.+)\r/i.exec(second.head)[1];
++    assert.notEqual(etag2, etag, "the new bytes carry a new etag");
++
++    // and the conditional answer follows the new bytes
++    assert.match(splitRaw(await rawGet(port, "/app.js", { "If-None-Match": etag })).head, /^HTTP\/1\.1 200/);
++    assert.match(splitRaw(await rawGet(port, "/app.js", { "If-None-Match": etag2 })).head, /^HTTP\/1\.1 304/);
++
++    // a file outside the graph is not stamped: touching it changes nothing
++    writeFile(server.dir, "other.rb", "puts 1\n");
++    const afterTouch = splitRaw(await rawGet(port, "/app.js"));
++    assert.equal(/etag: (.+)\r/i.exec(afterTouch.head)[1], etag2);
++    assert.equal(afterTouch.body.toString(), second.body.toString());
++
++    // a source that stops compiling answers the error and keeps the last
++    // good build in the cache, so the fix needs no restart
++    writeFile(server.dir, "greeter.rb", "class Greeter\n  def greet\n    'oops\n  end\nend\n");
++    const broken = splitRaw(await rawGet(port, "/app.js"));
++    assert.match(broken.head, /^HTTP\/1\.1 500/);
++    assert.match(broken.body.toString(), /^throw new Error\("/);
++    writeFile(server.dir, "greeter.rb", `class Greeter\n  def greet\n    'back again'\n  end\nend\n`);
++    const fixed = splitRaw(await rawGet(port, "/app.js"));
++    assert.match(fixed.head, /^HTTP\/1\.1 200/);
++    assert.match(fixed.body.toString(), /back again/);
+   });
+ 
+   test("refuses traversal in the request target", async (t) => {
+diff --git a/stdlib/opal/assets.rb b/stdlib/opal/assets.rb
+index b1d625c827a749bcb623c41ad0cbac26e11ef18b..54cec44a2e8576f9a5ea1d167729e9647a56e3ad 100644
+--- a/stdlib/opal/assets.rb
++++ b/stdlib/opal/assets.rb
+@@ -22,7 +22,7 @@
+ #
+ # RACK_ENV picks the mode:
+ #   development  compile WITH source maps (inline data URI) and cache
+-#                the bundle in memory; every request re-checks the
++#                the bundle in memory; every request re-stats the
+ #                graph's sources and recompiles on change.
+ #   otherwise    the production mode: compile for delivery (terser
+ #                compression through cli/minify.mjs' minifyJsSync - no
+@@ -30,6 +30,9 @@
+ #                plus a gzip variant served to clients that accept it;
+ #                cache the bytes - no revalidation.
+ #
++# Both modes answer a conditional request: an If-None-Match naming the
++# asset's etag (or `*`) returns 304 with no body.
++#
+ # The compile runs through Opal::Builder (stdlib/opal-builder.rb): the
+ # entry file and its whole require graph are bundled; a bare `.js` URL
+ # names the requirable entry (`/app.js` -> "app" -> app.rb).
+@@ -44,6 +47,36 @@ module Opal
+   class Assets
+     MINIFY = `Opal.esm["opal/compiler/cli/minify"]`
+ 
++    # The file's shared JavaScript helpers: a statement x-string in the
++    # class body splices them into the class-body scope, where every
++    # method x-string below closes over them. node's fs for the dev
++    # revalidation (the Ruby File API would be handed node's paths as
++    # boxed Strings), and the conditional-request match.
++    %x{
++      function opal_assets_mtime(fs, file) {
++        try { return fs.statSync(file).mtimeMs; } catch (err) { return -1; }
++      }
++      function opal_assets_mtimes(paths) {
++        var fs = require("fs");
++        var stamps = {};
++        for (var path of paths) { stamps[String(path)] = opal_assets_mtime(fs, String(path)); }
++        return stamps;
++      }
++      function opal_assets_changed(stamps) {
++        var fs = require("fs");
++        for (var file in stamps) {
++          if (opal_assets_mtime(fs, file) !== stamps[file]) { return true; }
++        }
++        return false;
++      }
++      function opal_assets_inm(header, etag) {
++        if (header === "*") { return true; }
++        var want = etag.replace(/^W\//, '');
++        // our etags are quoted hex, so a comma split cannot cut one
++        return header.split(/\s*,\s*/).some(function (cand) { return cand.replace(/^W\//, '') === want; });
++      }
++    }
++
+     def initialize(app, project_root: nil, map_request_prefix: nil, project_load_path: nil)
+       @app = app
+       @root = (project_root || Dir.pwd).to_s
+@@ -116,6 +149,9 @@ module Opal
+     def serve(env, entry)
+       asset = @cache[entry]
+       @cache[entry] = asset = compile(entry) if asset.nil? || changed?(asset)
++      # If-None-Match: the current bytes answer 304 with no body and no
++      # length headers (Rack's rule for a conditional answer).
++      return [304, not_modified_headers(env, asset), []] if matches_etag?(env, asset)
+       # The gzip variant exists exactly in production mode (asset[:gz] is
+       # a raw Buffer, a JS object with no Ruby methods: the mode decides,
+       # never a .nil? send to it). Its part reaches the server as a
+@@ -174,9 +210,9 @@ module Opal
+         # String (node's APIs and terser want the primitive) and terser's
+         # answer is a JS primitive the length/etag reads below rely on
+         source = `String(#{MINIFY}.minifyJsSync(String(#{source}), { minify: true }))`
+-        return { source: source, gz: gzip(source), etag: etag_for(source), files: builder.source_files }
++        return { source: source, gz: gzip(source), etag: etag_for(source), stamps: source_stamps(builder.source_files) }
+       end
+-      { source: source, gz: nil, etag: etag_for(source), files: builder.source_files }
++      { source: source, gz: nil, etag: etag_for(source), stamps: source_stamps(builder.source_files) }
+     end
+ 
+     # Does this client take gzip? The Accept-Encoding tokens are read,
+@@ -213,10 +249,41 @@ module Opal
+       `gzbytes`
+     end
+ 
+-    # P3: stat the recorded graph sources and rebuild on change. The dev
+-    # mode re-checks on every request; production never revalidates.
+-    def changed?(_asset)
+-      false
++    # Revalidation stamps: the graph's source files with their mtime,
++    # taken at compile time. A missing or unreadable file stamps -1, which
++    # no later stat matches either: the rebuild then answers the build's
++    # own failure.
++    def source_stamps(paths)
++      `opal_assets_mtimes(#{paths})`
++    end
++
++    # Dev revalidation: stat the recorded graph and rebuild when any
++    # source moved (or went away). Production never revalidates - the
++    # bytes it cached are the bytes it serves.
++    def changed?(asset)
++      return false unless @development
++      `opal_assets_changed(#{asset[:stamps]})`
++    end
++
++    # If-None-Match vs the asset's etag: `*` matches any current
++    # representation, a candidate list matches when one entry equals the
++    # etag, and a weak W/ prefix compares equal to the strong form.
++    def matches_etag?(env, asset)
++      header = env['HTTP_IF_NONE_MATCH']
++      return false if header.nil?
++      `opal_assets_inm(String(#{header}), String(#{asset[:etag]}))`
++    end
++
++    # A 304 answers the headers that let the client reuse its copy, and
++    # nothing about a body: no content-type, no content-length, no
++    # content-encoding.
++    def not_modified_headers(asset)
++      headers = {
++        'cache-control' => @development ? 'no-cache' : 'public, max-age=3600',
++        'etag' => asset[:etag],
++      }
++      headers['vary'] = 'accept-encoding' unless @development
++      headers
+     end
+ 
+     # FNV-1a over the bytes: stable across processes, cheap.

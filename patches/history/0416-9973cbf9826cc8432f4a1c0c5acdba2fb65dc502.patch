@@ -1,0 +1,935 @@
+From 9973cbf9826cc8432f4a1c0c5acdba2fb65dc502 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sun, 1 Nov 2026 21:58:16 +0000
+Subject: [PATCH] stdlib: async Net::HTTP::Client over the platform seam
+
+require "net/http" now carries the generic Opal HTTP client:
+Net::HTTP::Client.get/head/post/request/fetch_all answer a PromiseV2
+of a Net::HTTPXxx response (the response family and the Net::HTTP::Get/
+Head verbs live in net/http/response.rb, with the shape the gem port
+reads: code, headers, body, body_permitted?, value).
+
+The transport is one seam, Opal.platform.http_request, implemented in
+opal/runtime/platform_support.js wherever fetch and AbortController
+exist (node's undici and every browser alike) - not per-driver, and
+not defaulted in unknown.js; Net::HTTP::Client.available? asks for the
+function. Timeout is an AbortController on the fetch; the errors are
+Net::HTTP::Error/ConnectionError/TimeoutError.
+
+Bodies travel as bytes both ways: uploads go through IO::Buffer.for
+(the string goes over un-unwrapped - String() would drop the BINARY
+label that decides the bytes), downloads come back as an ArrayBuffer
+put into an EXTERNAL IO::Buffer and read with get_raw_string, one
+character per byte (get_string strips a leading NUL).
+
+The test fixture (tasks/testing/http_server.mjs) grew the routes the
+specs need (CORS headers with Expose-Headers, OPTIONS preflight,
+/echo_raw, /echo_headers, /bytes, /slow, /multi, /redirect, /204) and
+test/opal/test_net_http_client.rb runs 19 async cases on nodejs,
+chrome and firefox; the redirect-:manual case is node-gated because
+browsers answer an opaque redirect.
+
+diff --git a/opal/runtime/platform_support.js b/opal/runtime/platform_support.js
+index 2a9feb4ad8adeb0b2fd80834afe04e356af79a2e..866d386aae01c3fff72ab917254208754545d30a 100644
+--- a/opal/runtime/platform_support.js
++++ b/opal/runtime/platform_support.js
+@@ -123,6 +123,54 @@
+     while (get_time() - t <= seconds * 1000);
+   }
+ 
++  //
++  // HTTP client
++  //
++  // One seam for the HTTP client (stdlib/net/http.rb), provided wherever
++  // fetch and AbortController exist - Node.js (undici) and every browser -
++  // rather than written per driver. Like crypto_get_random_values it is not
++  // defaulted in unknown.js: a platform without it has no seam, and the
++  // Ruby side asks function presence (Net::HTTP::Client.available?).
++  //
++  // request: {url, method, headers: {}, body: string|ArrayBufferView|undefined,
++  //           timeout: ms, redirect: "manual"|"follow"}
++  // resolves {status, statusText, headers: [[name, value], ...], body: ArrayBuffer}
++  // rejects  the fetch error (undici keeps the real failure in .cause), or,
++  //          for a timed-out fetch, an error marked httpTimedOut. The body
++  //          stays an ArrayBuffer: the Ruby side labels the bytes BINARY
++  //          through IO::Buffer, one character per byte.
++
++  if (typeof(Opal.global.fetch) === "function" && typeof(Opal.global.AbortController) === "function") {
++    $platform.http_request = async (request) => {
++      const {url, method = "GET", headers, body, redirect = "manual"} = request;
++      const timeout = typeof(request.timeout) === "number" ? request.timeout : 30_000;
++      const controller = new AbortController();
++      let timedOut = false;
++      const timer = setTimeout(()=>{
++        timedOut = true;
++        controller.abort(new Error("timed out"));
++      }, timeout);
++      // node: the timer must not hold the event loop open past the fetch
++      if (typeof(timer.unref) === "function") timer.unref();
++      try {
++        const response = await fetch(String(url), {method, headers, body, redirect, signal: controller.signal});
++        return {
++          status: response.status,
++          statusText: response.statusText,
++          headers: [...response.headers.entries()],
++          body: await response.arrayBuffer(),
++        };
++      } catch (error) {
++        // engines that reject with their own AbortError instead of the
++        // reason handed to abort() still get the timeout marked
++        if (timedOut && error) error.httpTimedOut = true;
++        throw error;
++      } finally {
++        clearTimeout(timer);
++      }
++    }
++  }
++
+   //
+   // Console
+   //
+diff --git a/opal/runtime/platforms/unknown.js b/opal/runtime/platforms/unknown.js
+index ff70b8a99a3f9bf7735bb0e44195d72ef43e0c95..a86b8b93cd304fb38a2be5adce32a66c8c379d08 100644
+--- a/opal/runtime/platforms/unknown.js
++++ b/opal/runtime/platforms/unknown.js
+@@ -72,6 +72,12 @@ if (!platform.env_keys) {
+ // Crypto
+ // platform.crypto_get_random_values = not_implemented;
+ 
++// HTTP client
++// platform_support.js provides platform.http_request wherever fetch and
++// AbortController exist; a platform without them has no seam and
++// Net::HTTP::Client.available? answers false.
++// platform.http_request = not_implemented;
++
+ // Syscalls
+ // For new platforms implement accodingly.
+ // platform.chdir = not_implemented;
+diff --git a/stdlib/net/http.rb b/stdlib/net/http.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..f83619bd425cedbdd5a6bf0d87bee6765af1f229
+--- /dev/null
++++ b/stdlib/net/http.rb
+@@ -0,0 +1,17 @@
++# Entry point for the generic Opal HTTP client library.
++#
++#   require 'net/http'
++#
++# Provides Net::HTTP::Client, an async (Promise-based) HTTP client over the
++# platform seam (Opal.platform.http_request), and the Net::HTTPXxx response
++# classes a request answers. The client works the same on Node.js and in
++# browsers; the transport (fetch + AbortController) lives in the platform
++# drivers (opal/runtime), not here.
++#
++# The async server is a separate entry point: require 'net/http_server'.
++#
++# See ASYNC_HTTP.md for the design and docs/async.md for the Promise/await
++# patterns this API expects callers to use.
++
++require_relative 'http/response'
++require_relative 'http/client'
+diff --git a/stdlib/net/http/client.rb b/stdlib/net/http/client.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..3999d75097173c8d805264942e5e2d9a92ef4357
+--- /dev/null
++++ b/stdlib/net/http/client.rb
+@@ -0,0 +1,242 @@
++# backtick_javascript: true
++# frozen_string_literal: true
++# helpers: platform
++
++require "promise/v2"
++require_relative "response"
++
++# Net::HTTP::Client: the generic Opal HTTP client, async end to end.
++#
++# Every method answers a PromiseV2 (stdlib/promise/v2.rb, bridged to the
++# JavaScript Promise) that resolves to a Net::HTTPXxx response - see
++# net/http/response.rb - or rejects with a Net::HTTP::Error subclass. The
++# transport is one platform seam, Opal.platform.http_request (set in
++# opal/runtime/platform_support.js where fetch and AbortController exist),
++# so the client runs the same on Node.js and in a browser; a platform
++# without it answers available? false.
++#
++# In an await-capable file (see docs/async.md) the Promise reads as a
++# value: `client.get(url).await`. The Promise itself is the canonical
++# interface everywhere else:
++#
++#   Net::HTTP::Client.get(url).then {|response| ... }.fail {|error| ... }
++#
++# Redirects are not followed by default: rubygems and bundler follow them
++# themselves, checking the Location header, refusing a step down from https
++# and keeping the origin's credentials. Pass redirects: :follow to let
++# fetch follow them - on browsers :manual answers an opaque redirect (no
++# status, no headers) in CORS mode, so a browser-side consumer must use
++# :follow.
++
++module Net
++  module HTTP
++    ##
++    # Errors of the client: everything the transport rejects with, mapped to
++    # a Ruby exception - a request that never completed, or completed too
++    # late. Callers that want upstream's spelling keep turning these into
++    # their own FetchError-like class, as Gem::RemoteFetcher does.
++
++    class Error < StandardError; end
++
++    # The request could not reach the server, or the connection failed.
++    class ConnectionError < Error; end
++
++    # The request outlived its timeout and was aborted.
++    class TimeoutError < Error; end
++
++    class Client
++      # ms a fetch may take before the client aborts it.
++      DEFAULT_TIMEOUT = 30_000
++
++      # fetch (the seam on every platform) answers an error for a header it
++      # keeps hold of itself, and the pair upstream's Request#fetch adds -
++      # Connection and Keep-Alive - is exactly that: the connection cache is
++      # what stays connected, so the pair is dropped on the way out rather
++      # than sent.
++      FORBIDDEN_HEADERS = %w[
++        connection keep-alive content-length transfer-encoding upgrade te trailer
++        via proxy-connection date host referer sec-websocket-key sec-websocket-version
++      ].freeze
++
++      class << self
++        ##
++        # A platform can fetch when its driver offers the seam; the specs use
++        # this to say "no network here" rather than fail.
++
++        def available?
++          `typeof($platform.http_request) === "function"`
++        end
++
++        # The class-level convenience methods below run through a fresh
++        # client; the connection cache lives in the platform, not here, so
++        # there is nothing to tear down. Gem::RemoteFetcher#close_all calls
++        # this and can keep doing so.
++        def close
++          nil
++        end
++
++        # Node's fetch obeys the proxy variables only when it is told to, and
++        # upstream RubyGems obeys them by default, so the client turns the
++        # switch on when one of them is set. It has to happen before the
++        # first fetch reads the environment. On a browser the variable means
++        # nothing, and setting it is harmless.
++        def enable_env_proxy
++          return if ENV["NODE_USE_ENV_PROXY"]
++          return unless ENV.keys.any? {|name| /\A(?:http|https|no)_proxy\z/i.match?(name) }
++          ENV["NODE_USE_ENV_PROXY"] = "1"
++        end
++
++        def get(url, headers: nil, timeout: nil, redirects: nil)
++          new.get(url, headers: headers, timeout: timeout, redirects: redirects)
++        end
++
++        def head(url, headers: nil, timeout: nil, redirects: nil)
++          new.head(url, headers: headers, timeout: timeout, redirects: redirects)
++        end
++
++        def post(url, body, headers: nil, timeout: nil, redirects: nil)
++          new.post(url, body, headers: headers, timeout: timeout, redirects: redirects)
++        end
++
++        def request(method:, url:, headers: nil, body: nil, timeout: nil, redirects: nil)
++          new.request(method: method, url: url, headers: headers, body: body,
++            timeout: timeout, redirects: redirects)
++        end
++
++        ##
++        # A whole batch in one Promise: the compact index update asks for
++        # names, info and versions one after another. Each request is a Hash
++        # of the same keywords #request takes; the Promise resolves to the
++        # responses in the same order. Sequential, as the requests ask for
++        # one another's answers on the server side anyway - there are no
++        # Ruby threads to fetch in parallel.
++
++        def fetch_all(requests)
++          client = new
++          responses = []
++          chain = PromiseV2.resolve(nil)
++          requests.each do |request|
++            chain = chain.then do
++              client.request(method: request.fetch(:method, "GET"), url: request[:url],
++                headers: request[:headers], body: request[:body],
++                timeout: request[:timeout], redirects: request[:redirects])
++            end.then {|response| responses << response }
++          end
++          chain.then { responses }
++        end
++      end
++
++      def initialize(timeout: nil, headers: {})
++        @timeout = timeout
++        @headers = headers
++      end
++
++      def available?
++        self.class.available?
++      end
++
++      def close
++        nil
++      end
++
++      def get(url, headers: nil, timeout: nil, redirects: nil)
++        request(method: "GET", url: url, headers: headers, timeout: timeout, redirects: redirects)
++      end
++
++      def head(url, headers: nil, timeout: nil, redirects: nil)
++        request(method: "HEAD", url: url, headers: headers, timeout: timeout, redirects: redirects)
++      end
++
++      def post(url, body, headers: nil, timeout: nil, redirects: nil)
++        request(method: "POST", url: url, body: body, headers: headers, timeout: timeout,
++          redirects: redirects)
++      end
++
++      ##
++      # Runs one request and answers a PromiseV2 of the response. The
++      # Promise rejects with Net::HTTP::ConnectionError (or
++      # Net::HTTP::TimeoutError once the timeout aborts the fetch).
++
++      def request(method:, url:, headers: nil, body: nil, timeout: nil, redirects: nil)
++        raise ArgumentError, "url is required" if url.nil?
++        timeout = @timeout.nil? ? DEFAULT_TIMEOUT : @timeout if timeout.nil?
++        redirects = :manual if redirects.nil?
++        merged = @headers.empty? ? (headers || {}) : (headers ? @headers.merge(headers) : @headers)
++        self.class.enable_env_proxy
++        request_js = build_request(method, url, merged, body, timeout, redirects)
++        # The seam answers a native Promise - PromiseV2 *is* the JavaScript
++        # Promise class, so $then/$fail reach it - and rejects with a
++        # JavaScript error. #fail comes first: it turns the seam's error into
++        # a Ruby one (the errors raised after it - a bad response class, say
++        # - then travel untouched), and #then wraps the answer.
++        `$platform.http_request(#{request_js})`
++          .fail {|err| raise wrap_error(err, timeout) }
++          .then {|result| HTTP.response_from(result) }
++      end
++
++      private
++
++      def build_request(method, url, headers, body, timeout, redirects)
++        pairs = headers_to_pairs(headers)
++        bytes = body_bytes(body)
++        redirect = redirects == :follow ? "follow" : "manual"
++        %x{
++          var request = {
++            // an Opal string can be a boxed String object, which node's fs
++            // and fetch both misread; String() unwraps it.
++            url: String(#{url}),
++            method: String(#{method}),
++            headers: {},
++            body: #{bytes} === nil ? undefined : #{bytes},
++            timeout: #{timeout},
++            redirect: redirect,
++          };
++          for (var i = 0; i < pairs.length; i++) {
++            request.headers[pairs[i][0]] = String(pairs[i][1]);
++          }
++          return request;
++        }
++      end
++
++      # The fetch forbidden-header list, applied before the request leaves
++      # Ruby; the names travel lower-cased, as fetch lower-cases them too.
++      def headers_to_pairs(headers)
++        pairs = []
++        headers.each do |name, value|
++          name = name.to_s.downcase
++          next if FORBIDDEN_HEADERS.include?(name)
++          pairs << [name, value.to_s]
++        end
++        pairs
++      end
++
++      # The body travels as bytes, not as a fetch string body: a String the
++      # transport handed over as text would be UTF-8-encoded whatever its
++      # encoding label said. IO::Buffer.for copies the string's own bytes -
++      # UTF-8 bytes for a UTF-8 String, one byte per character for a binary
++      # one - and its DataView is what fetch sends. The string goes over as
++      # it is (boxed or not): String() would unwrap it, and unwrapping drops
++      # the BINARY label that tells IO::Buffer.for which bytes to take.
++      def body_bytes(body)
++        return nil if body.nil?
++        return body unless body.is_a?(String)
++        `#{::IO::Buffer}.$for(#{body}).data_view`
++      end
++
++      # The seam rejects with the fetch error; undici wraps the socket
++      # failure - a refused port and a name that did not resolve both say
++      # only "fetch failed" until the cause is read - and the seam marks the
++      # error it aborts a timed-out fetch with.
++      def wrap_error(err, timeout)
++        if `err && err.httpTimedOut`
++          TimeoutError.new("timed out after #{timeout} ms")
++        else
++          name = `err && err.name || "Error"`
++          problem = `err && err.message || String(err)`
++          detail = `err && err.cause ? (err.cause.code || err.cause.message || "") : ""`
++          ConnectionError.new("#{name}: #{problem}#{detail.empty? ? "" : " (#{detail})"}")
++        end
++      end
++    end
++  end
++end
+diff --git a/stdlib/net/http/response.rb b/stdlib/net/http/response.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..517eb09e3dc8a2b17cd186dadec41e64e7b07792
+--- /dev/null
++++ b/stdlib/net/http/response.rb
+@@ -0,0 +1,275 @@
++# backtick_javascript: true
++# frozen_string_literal: true
++
++require "base64"
++
++# The request verbs and the response classes of the Opal HTTP client: the
++# verbs a program hands to Net::HTTP::Client#request and the Net::HTTPXxx
++# family every request answers, with the shape the gem port reads a response
++# through - `case response when Net::HTTPNotModified`, response["Location"],
++# response.body, response.class.body_permitted?. The status classes are
++# siblings of Net::HTTP and the verbs are nested in it, as upstream net-http
++# has them.
++#
++# Part of require "net/http" (see net/http.rb); the async client itself is
++# net/http/client.rb.
++
++module Net
++  ##
++  # The response: code, message, headers, body. The hierarchy and the
++  # per-class body_permitted? are Net::HTTP's, and so are the names.
++
++  class HTTPResponse
++    class << self
++      def body_permitted?
++        true
++      end
++    end
++
++    attr_accessor :uri
++    attr_reader :code, :message, :headers
++
++    def initialize(code, message, headers, body)
++      @code = code.to_s
++      @message = message.to_s
++      # Net::HTTP keeps its response header names lower case and reads them
++      # that way whatever case they were given in; the transport hands this
++      # class the names fetch had already lower-cased, but a response built
++      # by hand - a spec's fixture, mostly - arrives with the spelling HTTP
++      # writes on the wire, and has to read the same way.
++      @headers = {}
++      headers&.each {|name, value| @headers[name.to_s.downcase] = value }
++      @body = body
++    end
++
++    def [](name)
++      @headers[name.to_s.downcase]
++    end
++
++    # A response whose class forbids a body answers nil rather than the
++    # empty string: upstream reads that nil as "the server said 304, keep
++    # the cached copy" (Gem::RemoteFetcher#cache_update_path).
++    def body
++      self.class.body_permitted? ? @body : nil
++    end
++
++    def read_body
++      body
++    end
++
++    # Net::HTTP's spelling: the body when the response is a success, the
++    # status line as the error when it is not.
++    def value
++      raise "#{@code} #{@message}" unless @code.start_with?("2")
++      body
++    end
++
++    def http_version
++      "1.1"
++    end
++
++    def inspect
++      "#<#{self.class.name} code=#{@code} message=#{@message.inspect}>"
++    end
++  end
++
++  class HTTPInformation < HTTPResponse
++    def self.body_permitted?
++      false
++    end
++  end
++
++  class HTTPSuccess < HTTPResponse; end
++
++  class HTTPRedirection < HTTPResponse; end
++
++  class HTTPClientError < HTTPResponse; end
++
++  class HTTPServerError < HTTPResponse; end
++
++  class HTTPContinue < HTTPInformation; end                 # 100
++  class HTTPLocalSwitchingProtocol < HTTPInformation; end   # 101 - Net::HTTP's odd name
++
++  class HTTPOK < HTTPSuccess; end                           # 200
++  class HTTPCreated < HTTPSuccess; end                      # 201
++  class HTTPAccepted < HTTPSuccess; end                     # 202
++  class HTTPNonAuthoritativeInformation < HTTPSuccess; end  # 203
++  class HTTPNoContent < HTTPSuccess                         # 204
++    def self.body_permitted?
++      false
++    end
++  end
++  class HTTPResetContent < HTTPSuccess                      # 205
++    def self.body_permitted?
++      false
++    end
++  end
++  class HTTPPartialContent < HTTPSuccess; end               # 206
++  class HTTPMultiStatus < HTTPSuccess; end                  # 207
++
++  class HTTPMovedPermanently < HTTPRedirection; end         # 301
++  class HTTPFound < HTTPRedirection; end                    # 302
++  class HTTPSeeOther < HTTPRedirection; end                 # 303
++  class HTTPNotModified < HTTPRedirection                   # 304
++    def self.body_permitted?
++      false
++    end
++  end
++  class HTTPTemporaryRedirect < HTTPRedirection; end        # 307
++  class HTTPPermanentRedirect < HTTPRedirection; end        # 308
++
++  class HTTPBadRequest < HTTPClientError; end               # 400
++  class HTTPUnauthorized < HTTPClientError; end             # 401
++  class HTTPPaymentRequired < HTTPClientError; end          # 402
++  class HTTPForbidden < HTTPClientError; end                # 403
++  class HTTPNotFound < HTTPClientError; end                 # 404
++  class HTTPMethodNotAllowed < HTTPClientError; end         # 405
++  class HTTPRequestEntityTooLarge < HTTPClientError; end    # 413
++  class HTTPRangeNotSatisfiable < HTTPClientError; end      # 416
++  class HTTPUnprocessableEntity < HTTPClientError; end      # 422
++  class HTTPTooManyRequests < HTTPClientError; end          # 429
++
++  class HTTPInternalServerError < HTTPServerError; end      # 500
++  class HTTPNotImplemented < HTTPServerError; end           # 501
++  class HTTPBadGateway < HTTPServerError; end               # 502
++  class HTTPServiceUnavailable < HTTPServerError; end       # 503
++  class HTTPGatewayTimeout < HTTPServerError; end           # 504
++
++  module HTTP
++    ##
++    # The request the client carries and the code builds: Net::HTTP::Get and
++    # Net::HTTP::Head, with the headers a program adds.
++
++    class Request
++      attr_reader :path, :headers
++
++      def initialize(path, headers = nil)
++        @path = path
++        @headers = {}
++        headers&.each {|name, value| add_field(name, value) }
++      end
++
++      # Net::HTTP's spelling, which upstream's code calls. The names are
++      # stored lower case, as the response stores them, because HTTP reads a
++      # header the same way whatever case it was given.
++      def add_field(name, value)
++        @headers[name.to_s.downcase] = value.to_s
++      end
++
++      alias_method :[]=, :add_field
++
++      def [](name)
++        @headers[name.to_s.downcase]
++      end
++
++      # Net::HTTP's spelling, which Bundler's GemRemoteFetcher calls to drop
++      # the RubyGems User-Agent when its own is set.
++      def delete(name)
++        @headers.delete(name.to_s.downcase)
++      end
++
++      # Upstream fills this from the URI's userinfo.
++      def basic_auth(user, password)
++        add_field "Authorization", "Basic #{Base64.strict_encode64("#{user}:#{password}")}"
++      end
++    end
++
++    class Get < Request
++      def http_method_name
++        "GET"
++      end
++    end
++
++    class Head < Request
++      def http_method_name
++        "HEAD"
++      end
++    end
++
++    ##
++    # The platform seam's answer, turned into one of the response classes
++    # above. Its body arrives as an ArrayBuffer, so it becomes a String of
++    # one character per byte - the way Opal holds a binary String, the way
++    # File.binread answers one - labelled, not decoded.
++
++    def self.response_from(result)
++      folded = {}
++      # A header that appears more than once is joined, as Net::HTTP does it,
++      # because that is what the ported code reads back with response[name].
++      # fetch hands the entries out lower-cased already.
++      `result.headers`.each do |name, value|
++        name = name.downcase
++        folded[name] = folded.key?(name) ? "#{folded[name]}, #{value}" : value
++      end
++      status = `result.status`
++      message = `result.statusText || ""`
++      body = body_from(`result.body`)
++      response_for(status, message, folded, body)
++    end
++
++    # The ArrayBuffer goes through an IO::Buffer that only points at it
++    # (EXTERNAL), and get_raw_string - not get_string, which strips the
++    # leading NULs a binary body can start with - labels the bytes BINARY,
++    # one character per byte.
++    def self.body_from(arraybuffer)
++      %x{
++        if (arraybuffer === undefined || arraybuffer === null) return "";
++        var buffer = #{::IO::Buffer}.$new(nil, #{::IO::Buffer::EXTERNAL});
++        buffer.data_view = new DataView(arraybuffer);
++        return buffer.$get_raw_string(0, nil, #{::Encoding::BINARY});
++      }
++    end
++
++    CODE_TO_CLASS = {
++      100 => HTTPContinue,
++      101 => HTTPLocalSwitchingProtocol,
++      200 => HTTPOK,
++      201 => HTTPCreated,
++      202 => HTTPAccepted,
++      203 => HTTPNonAuthoritativeInformation,
++      204 => HTTPNoContent,
++      205 => HTTPResetContent,
++      206 => HTTPPartialContent,
++      207 => HTTPMultiStatus,
++      301 => HTTPMovedPermanently,
++      302 => HTTPFound,
++      303 => HTTPSeeOther,
++      304 => HTTPNotModified,
++      307 => HTTPTemporaryRedirect,
++      308 => HTTPPermanentRedirect,
++      400 => HTTPBadRequest,
++      401 => HTTPUnauthorized,
++      402 => HTTPPaymentRequired,
++      403 => HTTPForbidden,
++      404 => HTTPNotFound,
++      405 => HTTPMethodNotAllowed,
++      413 => HTTPRequestEntityTooLarge,
++      416 => HTTPRangeNotSatisfiable,
++      422 => HTTPUnprocessableEntity,
++      429 => HTTPTooManyRequests,
++      500 => HTTPInternalServerError,
++      501 => HTTPNotImplemented,
++      502 => HTTPBadGateway,
++      503 => HTTPServiceUnavailable,
++      504 => HTTPGatewayTimeout,
++    }.freeze
++    private_constant :CODE_TO_CLASS
++
++    # Net::HTTP answers the class for a code it knows and the class of its
++    # range for one it does not; this does the same, and calls anything
++    # outside the ranges a server error.
++    def self.response_for(code, message, headers, body)
++      code = code.to_i
++      klass = CODE_TO_CLASS[code] ||
++        case code
++        when 100..199 then HTTPInformation
++        when 200..299 then HTTPSuccess
++        when 300..399 then HTTPRedirection
++        when 400..499 then HTTPClientError
++        when 500..599 then HTTPServerError
++        else HTTPServerError
++        end
++      klass.new(code, message, headers, body)
++    end
++  end
++end
+diff --git a/tasks/testing/http_server.mjs b/tasks/testing/http_server.mjs
+index 39ad37ccaca5b2edb489e875152b099ce1773f63..c39f75ccaa9162d7fc5355267222d8a0bf27808d 100644
+--- a/tasks/testing/http_server.mjs
++++ b/tasks/testing/http_server.mjs
+@@ -1,10 +1,18 @@
+-// The HTTP server the open-uri tests talk to (port 4567).
++// The HTTP server the open-uri tests and the net/http client tests talk to
++// (port 4567). It is plain node:http tooling that feeds test processes on
++// other machines (the browser runners), so it stays outside the Ruby
++// Net::HTTP::Server; CORS makes it reachable from the browser runners too.
+ import { createServer } from "node:http";
+ import { readFileSync } from "node:fs";
+ import { join } from "node:path";
+ import { ROOT } from "./common.mjs";
+ 
+-const CORS = { "Access-Control-Allow-Origin": "*" };
++// Expose-Headers: browsers hide every non-safelisted response header from
++// fetch unless it is exposed; node's fetch does not care.
++const CORS = {
++  "Access-Control-Allow-Origin": "*",
++  "Access-Control-Expose-Headers": "*",
++};
+ 
+ function routes() {
+   const cat = readFileSync(join(ROOT, "test", "opal", "cat.png"));
+@@ -17,6 +25,15 @@ function routes() {
+     "/404": [404, {}, ""],
+     "/500": [500, {}, ""],
+     "/last_modified": [200, { "Content-Type": "text/plain", "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT" }, "Look Ma, I have a Last-Modified header"],
++    "/204": [204, {}, null],
++    // every byte value, starting with a NUL: a body decoded with a leading
++    // NUL stripper, or through TextDecoder("latin1") (windows-1252), trips
++    // on this
++    "/bytes": [200, { "Content-Type": "application/octet-stream" },
++      Buffer.from([...Array(256).keys()])],
++    // 302 for the redirect cases: Ruby follows it for redirects: "manual",
++    // the fetch redirect option follows it for :follow
++    "/redirect": [302, { "Location": "/plain_text" }, "moved"],
+   };
+ }
+ 
+@@ -25,6 +42,45 @@ export function startHttpServer(port = 4567) {
+   const table = routes();
+   const server = createServer((req, res) => {
+     const path = new URL(req.url, "http://localhost").pathname;
++    if (req.method === "OPTIONS") {
++      // the CORS preflight a browser sends before the POST and the
++      // custom-header requests
++      res.writeHead(204, {
++        ...CORS,
++        "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
++        "Access-Control-Allow-Headers": req.headers["access-control-request-headers"] || "*",
++        "Access-Control-Max-Age": "600",
++      });
++      res.end();
++      return;
++    }
++    if (path === "/slow") {
++      setTimeout(() => {
++        res.writeHead(200, { "Content-Type": "text/plain", ...CORS });
++        res.end("slow");
++      }, 500);
++      return;
++    }
++    if (path === "/multi") {
++      res.setHeader("x-multi", ["first", "second"]);
++      res.writeHead(200, { "Content-Type": "text/plain", ...CORS });
++      res.end("multi");
++      return;
++    }
++    if (path === "/echo_raw") {
++      const chunks = [];
++      req.on("data", (chunk) => chunks.push(chunk));
++      req.on("end", () => {
++        res.writeHead(200, { "Content-Type": "application/octet-stream", ...CORS });
++        res.end(Buffer.concat(chunks));
++      });
++      return;
++    }
++    if (path === "/echo_headers") {
++      res.writeHead(200, { "Content-Type": "application/json", ...CORS });
++      res.end(JSON.stringify(req.headers));
++      return;
++    }
+     const [status, headers, body] = (req.method === "GET" || req.method === "HEAD") && table[path] ? table[path] : [404, {}, ""];
+     const all = { ...headers, ...CORS };
+     if (all["Content-Type"] === "") delete all["Content-Type"];
+diff --git a/tasks/testing/minitest.mjs b/tasks/testing/minitest.mjs
+index d16d615c47f488eb90159f24ff473e2b5bc12a25..b77b65bf19332061ace8212cab46ac3b7184d6f1 100644
+--- a/tasks/testing/minitest.mjs
++++ b/tasks/testing/minitest.mjs
+@@ -17,6 +17,7 @@ const OPAL_FILES = [
+   "opal/test_keyword.rb",
+   "opal/test_base64.rb",
+   "opal/test_openuri.rb",
++  "opal/test_net_http_client.rb",
+   "opal/test_uri.rb",
+   "opal/unsupported_and_bugs.rb",
+   "opal/test_matrix.rb",
+diff --git a/test/opal/test_net_http_client.rb b/test/opal/test_net_http_client.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ebfaf84dabbc5f47f2c7070bf809de98ab6051c
+--- /dev/null
++++ b/test/opal/test_net_http_client.rb
+@@ -0,0 +1,171 @@
++# frozen_string_literal: true
++# await: *await*
++
++# The async Net::HTTP::Client over the platform seam, against the fixture
++# server of tasks/testing/http_server.mjs (port 4567, CORS-enabled), so the
++# file runs on nodejs, chrome and firefox alike. The redirect-:manual case
++# is node-only: fetch in a browser answers an opaque redirect (status 0, no
++# headers) for a cross-origin request it did not allow to be read.
++
++require "test/unit"
++require "await"
++require "json"
++require "corelib/array/pack"
++require "net/http"
++
++class TestNetHttpClient < Test::Unit::TestCase
++  BASE = "http://localhost:4567"
++
++  def test_available
++    assert Net::HTTP::Client.available?
++  end
++
++  def test_get_plain_text
++    response = Net::HTTP::Client.get("#{BASE}/plain_text").await
++    assert_equal Net::HTTPOK, response.class
++    assert_equal "200", response.code
++    assert_equal "plain text", response.body
++    assert_equal "plain text", response.value
++  end
++
++  def test_head
++    response = Net::HTTP::Client.head("#{BASE}/plain_text").await
++    assert_equal Net::HTTPOK, response.class
++    assert_equal "200", response.code
++    assert_equal "", response.body
++  end
++
++  def test_status_classes
++    assert_equal Net::HTTPNotFound, Net::HTTP::Client.get("#{BASE}/404").await.class
++    assert_equal Net::HTTPInternalServerError, Net::HTTP::Client.get("#{BASE}/500").await.class
++  end
++
++  def test_forbidden_body_status_answers_nil
++    response = Net::HTTP::Client.get("#{BASE}/204").await
++    assert_equal Net::HTTPNoContent, response.class
++    assert_equal false, response.class.body_permitted?
++    assert_nil response.body
++  end
++
++  def test_headers_are_lower_cased_and_folded
++    response = Net::HTTP::Client.get("#{BASE}/multi").await
++    assert_equal "first, second", response["x-multi"]
++    assert_equal "first, second", response["X-MULTI"]
++    assert_equal "text/plain", response["content-type"]
++    assert_equal 200, response.code.to_i
++  end
++
++  def test_binary_body_is_one_character_per_byte
++    response = Net::HTTP::Client.get("#{BASE}/bytes").await
++    # the fixture answers 0x00..0xFF, leading NUL included: get_string's
++    # leading-NUL strip and a TextDecoder("latin1") (windows-1252) both
++    # break on this
++    assert_equal (0..255).to_a, response.body.bytes
++    assert_equal ::Encoding::BINARY, response.body.encoding
++  end
++
++  def test_post_binary_body_round_trips
++    body = (0..255).to_a.pack("C*")
++    response = Net::HTTP::Client.post("#{BASE}/echo_raw", body).await
++    assert_equal (0..255).to_a, response.body.bytes
++  end
++
++  def test_post_text_body_round_trips
++    response = Net::HTTP::Client.post("#{BASE}/echo_raw", "hello").await
++    assert_equal "hello", response.body
++  end
++
++  def test_request_headers_travel
++    request = Net::HTTP::Get.new("#{BASE}/echo_headers")
++    request.basic_auth("user", "pass")
++    request["X-Test"] = "a test header"
++    response = Net::HTTP::Client
++      .request(method: request.http_method_name, url: request.path, headers: request.headers)
++      .await
++    echoed = JSON.parse(response.body)
++    assert_equal "Basic dXNlcjpwYXNz", echoed["authorization"]
++    assert_equal "a test header", echoed["x-test"]
++  end
++
++  def test_timeout_raises_timeout_error
++    error = nil
++    begin
++      Net::HTTP::Client.get("#{BASE}/slow", timeout: 100).await
++    rescue Net::HTTP::TimeoutError => e
++      error = e
++    end
++    assert_kind_of Net::HTTP::TimeoutError, error
++    assert_match(/timed out/, error.message)
++  end
++
++  def test_instance_default_timeout
++    client = Net::HTTP::Client.new(timeout: 100)
++    error = nil
++    begin
++      client.get("#{BASE}/slow").await
++    rescue Net::HTTP::TimeoutError => e
++      error = e
++    end
++    assert_kind_of Net::HTTP::TimeoutError, error
++  end
++
++  def test_connection_error_on_a_dead_port
++    error = nil
++    begin
++      # nothing can listen on port 1
++      Net::HTTP::Client.get("http://localhost:1/plain_text").await
++    rescue Net::HTTP::ConnectionError => e
++      error = e
++    end
++    assert_kind_of Net::HTTP::ConnectionError, error
++  end
++
++  def test_redirects_are_not_followed_by_default
++    skip "browsers answer an opaque redirect for redirects: manual" unless OPAL_PLATFORM == "node"
++    response = Net::HTTP::Client.get("#{BASE}/redirect").await
++    assert_equal Net::HTTPFound, response.class
++    assert_equal "/plain_text", response["location"]
++  end
++
++  def test_redirects_follow_when_asked
++    response = Net::HTTP::Client.get("#{BASE}/redirect", redirects: :follow).await
++    assert_equal Net::HTTPOK, response.class
++    assert_equal "plain text", response.body
++  end
++
++  def test_fetch_all_answers_the_responses_in_order
++    responses = Net::HTTP::Client.fetch_all([
++      { url: "#{BASE}/plain_text" },
++      { url: "#{BASE}/", method: "GET" },
++      { url: "#{BASE}/204" },
++    ]).await
++    assert_equal [Net::HTTPOK, Net::HTTPOK, Net::HTTPNoContent], responses.map(&:class)
++    assert_equal ["plain text", "Ready!", nil], responses.map(&:body)
++  end
++
++  def test_value_raises_for_a_failed_status
++    response = Net::HTTP::Client.get("#{BASE}/404").await
++    error = nil
++    begin
++      response.value
++    rescue RuntimeError => e
++      error = e
++    end
++    assert_kind_of RuntimeError, error
++    assert_match(/404/, error.message)
++  end
++
++  def test_close_is_a_no_op
++    client = Net::HTTP::Client.new
++    assert_nil client.close
++    assert_nil Net::HTTP::Client.close
++    # and the client still fetches afterwards
++    response = Net::HTTP::Client.get("#{BASE}/plain_text").await
++    assert_equal "plain text", response.body
++  end
++
++  def test_error_hierarchy
++    assert_operator Net::HTTP::ConnectionError, :<, Net::HTTP::Error
++    assert_operator Net::HTTP::TimeoutError, :<, Net::HTTP::Error
++  end
++end

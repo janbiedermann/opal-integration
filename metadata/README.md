@@ -1,9 +1,12 @@
 # Patch correspondence
 
+[Original history](original-history.md) describes the active recovered
+first-parent series and how to regenerate it.
+
 [Review findings](review-findings.md) records reproduced issues and coverage
 gaps found while evaluating individual patches.
 
-`correspondence_to_the_original_patchset.json` maps each staging patch ID to
+`correspondence_to_the_original_patchset.json` maps each archived topical patch ID to
 candidate commits in `janbiedermann/opal`'s `handle_rack` history. The history
 was examined from base `abf15821c36dbc0fbc04ad53226deeb156c669d8` through
 branch tip `952f69c29400186350dd3c50e158847833603982` on 2026-12-20.
@@ -45,6 +48,6 @@ Each entry records the full original commit ID, an extent and its evidence:
 
 The original branch has merges; path-level evidence uses first-parent changes.
 Intermediate split content and changed final files are not fully traced.
-The older candidate entries describe the series as indexed on 2026-12-20;
+The older candidate entries describe the topical series as indexed on 2026-12-20;
 subsequent extractions can move contributions out of those patches.
 Re-evaluate their evidence against the current series before using it.

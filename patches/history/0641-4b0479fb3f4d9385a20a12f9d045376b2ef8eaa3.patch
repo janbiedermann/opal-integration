@@ -1,0 +1,206 @@
+From 4b0479fb3f4d9385a20a12f9d045376b2ef8eaa3 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 20 Nov 2026 02:00:10 +0000
+Subject: [PATCH] runtime: module_function/private visibility tracking in defn
+
+Opal.defn reads the defining module's body-scope state: the bare
+module_function state makes the module copy AND marks the instance name
+private; bare private/protected mark the name; an alias (no_module_function)
+under the module_function state gets only the private instance copy (CRuby's
+alias-is-not-a-definition rule); a def of initialize is implicitly private.
+Opal.mark_private/unmark_private/mark_protected/unmark_protected maintain
+the per-module own $$private_names/$$protected_names lists. klass_def and
+module_def save/reset/restore the toggles around every class/module body:
+a body starts public and leaves the enclosing state untouched.
+
+diff --git a/opal/runtime/class.rb b/opal/runtime/class.rb
+index 1218148fe84aff61dc6bbc70b1948c3681f9caee..4cb191bae18faeb55a8e760f531edb61fb09142f 100644
+--- a/opal/runtime/class.rb
++++ b/opal/runtime/class.rb
+@@ -244,11 +244,26 @@ module ::Opal
+ 
+       if (body != null) {
+         var ret;
+-        if (body.length == 1) {
+-          ret = body(klass);
++        // CRuby starts every class body with public visibility and leaves the
++        // previous definition's visibility untouched when the body ends - the
++        // visibility toggles are body-scope state, not permanent marks.
++        var vis_p = klass.$$private_toggle, vis_r = klass.$$protected_toggle,
++            vis_m = klass.$$module_function;
++        klass.$$private_toggle = false;
++        klass.$$protected_toggle = false;
++        klass.$$module_function = false;
++        try {
++          if (body.length == 1) {
++            ret = body(klass);
++          }
++          else {
++            ret = body(klass, [klass, ...parent_nesting]);
++          }
+         }
+-        else {
+-          ret = body(klass, [klass, ...parent_nesting]);
++        finally {
++          klass.$$private_toggle = vis_p;
++          klass.$$protected_toggle = vis_r;
++          klass.$$module_function = vis_m;
+         }
+ 
+         if (Opal.trace_end) {
+diff --git a/opal/runtime/method.rb b/opal/runtime/method.rb
+index baf7c19876d0161f571d8cd24dcedeff100ce031..efc7bfc2a7c677fecfda3397e2157bfdbe28f331 100644
+--- a/opal/runtime/method.rb
++++ b/opal/runtime/method.rb
+@@ -63,7 +63,7 @@ module ::Opal
+   end
+ 
+   # Define method on a module or class (see Opal.def).
+-  def self.defn(mod, jsid, body)
++  def self.defn(mod, jsid, body, no_module_function)
+     %x{
+       $deny_frozen_access(mod);
+ 
+@@ -79,8 +79,21 @@ module ::Opal
+       $prop(proto, jsid, body);
+ 
+       if (mod.$$is_module) {
+-        if (mod.$$module_function) {
+-          Opal.defs(mod, jsid, body)
++        if (mod.$$module_function && !no_module_function) {
++          // the toggle form makes both: the module copy AND the private
++          // instance copy (CRuby's module_function def marks the instance
++          // side private)
++          Opal.defs(mod, jsid, body);
++          Opal.mark_private(mod, jsid);
++        }
++        else if (mod.$$private_toggle || (no_module_function && mod.$$module_function)) {
++          // an alias made under the module_function toggle gets the private
++          // instance side but NO module copy (CRuby's "alias is not a
++          // definition" rule the toggle specs pin)
++          Opal.mark_private(mod, jsid);
++        }
++        else if (mod.$$protected_toggle) {
++          Opal.mark_protected(mod, jsid);
+         }
+ 
+         let iclass;
+@@ -89,6 +102,19 @@ module ::Opal
+           $prop(iclass, jsid, body);
+         }
+       }
++      else if (mod.$$private_toggle) {
++        // a class body in the bare-private state: the def is private in CRuby
++        Opal.mark_private(mod, jsid);
++      }
++      else if (mod.$$protected_toggle) {
++        Opal.mark_protected(mod, jsid);
++      }
++
++      // initialize is private wherever a def defines it (CRuby's rule, and
++      // it holds for modules too)
++      if (jsid === '$initialize') {
++        Opal.mark_private(mod, jsid);
++      }
+ 
+       const name = jsid.substr(1), singleton_of = mod.$$singleton_of;
+       if (mod.$method_added && !mod.$method_added.$$stub && !singleton_of) {
+@@ -102,6 +128,53 @@ module ::Opal
+     }
+   end
+ 
++  # Private-list bookkeeping (the *_instance_methods reporting). This is a
++  # reporting-only model: Opal still has no visibility enforcement, so
++  # respond_to? and dispatch stay permissive (the visibility filter family).
++  # Class objects ride the JS prototype chain, so the list is always read
++  # and written as an own property (Object.hasOwn).
++  def self.mark_private(mod, jsid)
++    %x{
++      if (!Object.hasOwn(mod, '$$private_names')) mod.$$private_names = [];
++      if (mod.$$private_names.indexOf(jsid) === -1) mod.$$private_names.push(jsid);
++      if (Object.hasOwn(mod, '$$protected_names')) {
++        var p = mod.$$protected_names.indexOf(jsid);
++        if (p !== -1) mod.$$protected_names.splice(p, 1);
++      }
++      return null;
++    }
++  end
++
++  def self.unmark_private(mod, jsid)
++    %x{
++      if (!Object.hasOwn(mod, '$$private_names')) return null;
++      var i = mod.$$private_names.indexOf(jsid);
++      if (i !== -1) mod.$$private_names.splice(i, 1);
++      return null;
++    }
++  end
++
++  def self.mark_protected(mod, jsid)
++    %x{
++      if (!Object.hasOwn(mod, '$$protected_names')) mod.$$protected_names = [];
++      if (mod.$$protected_names.indexOf(jsid) === -1) mod.$$protected_names.push(jsid);
++      if (Object.hasOwn(mod, '$$private_names')) {
++        var p = mod.$$private_names.indexOf(jsid);
++        if (p !== -1) mod.$$private_names.splice(p, 1);
++      }
++      return null;
++    }
++  end
++
++  def self.unmark_protected(mod, jsid)
++    %x{
++      if (!Object.hasOwn(mod, '$$protected_names')) return null;
++      var i = mod.$$protected_names.indexOf(jsid);
++      if (i !== -1) mod.$$protected_names.splice(i, 1);
++      return null;
++    }
++  end
++
+   # Define a singleton method on the given object (see Opal.def).
+   def self.defs(obj, jsid, body, blockopts)
+     %x{
+@@ -262,7 +335,10 @@ module ::Opal
+         alias.$$reflective_stamp = typeof name === "string" ? name : String(name);
+       }
+ 
+-      Opal.defn(obj, id, alias);
++      // CRuby's alias is not a definition: under the module_function toggle
++      // it gets the private marking (defn does it) but NO module copy
++      // (the no_module_function flag).
++      Opal.defn(obj, id, alias, true);
+ 
+       return obj;
+     }
+diff --git a/opal/runtime/module.rb b/opal/runtime/module.rb
+index 3683f4b7848b47eeec012c782e69bc3496bb7b3f..d052944384835105984763214ac47b4a05c92002 100644
+--- a/opal/runtime/module.rb
++++ b/opal/runtime/module.rb
+@@ -50,11 +50,24 @@ module ::Opal
+ 
+       if (body != null) {
+         var ret;
+-        if (body.length == 1) {
+-          ret = body(module);
++        // body-scope visibility state, as in class bodies (klass_def)
++        var vis_p = module.$$private_toggle, vis_r = module.$$protected_toggle,
++            vis_m = module.$$module_function;
++        module.$$private_toggle = false;
++        module.$$protected_toggle = false;
++        module.$$module_function = false;
++        try {
++          if (body.length == 1) {
++            ret = body(module);
++          }
++          else {
++            ret = body(module, [module, ...parent_nesting]);
++          }
+         }
+-        else {
+-          ret = body(module, [module, ...parent_nesting]);
++        finally {
++          module.$$private_toggle = vis_p;
++          module.$$protected_toggle = vis_r;
++          module.$$module_function = vis_m;
+         }
+ 
+         if (Opal.trace_end) {

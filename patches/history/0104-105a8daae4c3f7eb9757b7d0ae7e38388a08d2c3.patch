@@ -1,0 +1,1221 @@
+From 105a8daae4c3f7eb9757b7d0ae7e38388a08d2c3 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 15 Oct 2026 07:17:49 +0000
+Subject: [PATCH] corelib/hash: live iteration, faster hot paths, ES2024
+
+Replace the Array.from snapshot in Opal.hash_each with live Map
+iteration and drop it from the corelib hot paths (each, merge!, bang
+methods, dup, inspect, ...); O(1) Hash#shift; inline the pair-hash
+chain in Hash#hash and hash_delete_stage2; cycle guard for recursive
+Hash#==/#eql?; Hash#except returns a plain Hash without a default;
+Hash#to_proc is a lambda of arity 1; remove the deprecated
+hash_init/hash2/hash_each; var->let/const and rest parameters.
+Fixes 7 filtered ruby/spec examples, adds spec/opal/core/hash specs.
+
+diff --git a/opal/corelib/hash.rb b/opal/corelib/hash.rb
+index 3edd26bdd800b629beaf50afb4364d466d7ec367..de78ec352c138b182dce6c909fd35f14bb566c7a 100644
+--- a/opal/corelib/hash.rb
++++ b/opal/corelib/hash.rb
+@@ -1,4 +1,4 @@
+-# helpers: yield1, hash_clone, hash_delete, hash_each, hash_get, hash_put, deny_frozen_access, freeze, opal32_init, opal32_add, coerce_to_or_nil, coerce_to_or_raise
++# helpers: yield1, hash_clone, hash_delete, hash_get, hash_put, deny_frozen_access, freeze, opal32_init, opal32_add, coerce_to_or_nil, coerce_to_or_raise
+ # backtick_javascript: true
+ # use_strict: true
+ 
+@@ -16,9 +16,11 @@ class ::Hash < `Map`
+   # Mark all hash instances as valid hashes (used to check keyword args, etc)
+   `self.$$prototype.$$is_hash = true`
+ 
++  `var $equal_pairs = []`
++
+   def self.[](*argv)
+     %x{
+-      var hash, argc = argv.length, arg, i;
++      let hash, argc = argv.length, arg, i;
+ 
+       if (argc === 1) {
+         hash = $coerce_to_or_nil(argv[0], Opal.Hash, "to_hash");
+@@ -66,7 +68,7 @@ class ::Hash < `Map`
+ 
+   def self.allocate
+     %x{
+-      var hash = new self.$$constructor();
++      let hash = new self.$$constructor();
+ 
+       hash.$$none = nil;
+       hash.$$proc = nil;
+@@ -119,14 +121,27 @@ class ::Hash < `Map`
+         return false;
+       }
+ 
+-      var entry, other_value;
+-      for (entry of self) {
+-        other_value = $hash_get(other, entry[0]);
+-        if (other_value === undefined || !entry[1]['$eql?'](other_value)) {
+-          return false;
++      // cycle guard: a pair already being compared is equal to itself
++      for (let i = 0; i < $equal_pairs.length; i += 2) {
++        if ($equal_pairs[i] === self && $equal_pairs[i + 1] === other) {
++          return true;
+         }
+       }
+-      return true;
++
++      $equal_pairs.push(self, other);
++      try {
++        let other_value;
++        for (let entry of self) {
++          other_value = $hash_get(other, entry[0]);
++          if (other_value === undefined || !entry[1]['$eql?'](other_value)) {
++            return false;
++          }
++        }
++        return true;
++      } finally {
++        $equal_pairs.pop();
++        $equal_pairs.pop();
++      }
+     }
+   end
+ 
+@@ -179,7 +194,7 @@ class ::Hash < `Map`
+ 
+   def [](key)
+     %x{
+-      var value = $hash_get(self, key);
++      let value = $hash_get(self, key);
+ 
+       if (value !== undefined) {
+         return value;
+@@ -200,8 +215,7 @@ class ::Hash < `Map`
+ 
+   def assoc(object)
+     %x{
+-      var entry;
+-      for (entry of self) {
++      for (let entry of self) {
+         if (#{`entry[0]` == object}) {
+           return [entry[0], entry[1]];
+         }
+@@ -224,7 +238,7 @@ class ::Hash < `Map`
+ 
+   def clone
+     %x{
+-      var hash = self.$class().$new();
++      let hash = self.$class().$new();
+       $hash_clone(self, hash);
+       return self["$frozen?"]() ? hash.$freeze() : hash;
+     }
+@@ -232,7 +246,7 @@ class ::Hash < `Map`
+ 
+   def compact
+     %x{
+-      var hash = new Map();
++      let hash = new Map();
+ 
+       self.forEach((value, key, s) => {
+         if (value !== nil && value != null)
+@@ -247,15 +261,16 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      var result = nil;
++      let result = nil;
+ 
+-      return $hash_each(self, result, function(key, value) {
+-        if (value === nil || value == null) {
+-          $hash_delete(self, key);
++      for (let entry of self) {
++        if (entry[1] === nil || entry[1] == null) {
++          $hash_delete(self, entry[0]);
+           result = self;
+         }
+-        return [false, result];
+-      });
++      }
++
++      return result;
+     }
+   end
+ 
+@@ -314,7 +329,7 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      var proc = default_proc;
++      let proc = default_proc;
+ 
+       if (proc !== nil) {
+         proc = $coerce_to_or_raise(proc, #{::Proc}, "to_proc");
+@@ -334,7 +349,7 @@ class ::Hash < `Map`
+   def delete(key, &block)
+     %x{
+       $deny_frozen_access(self);
+-      var value = $hash_delete(self, key);
++      let value = $hash_delete(self, key);
+ 
+       if (value !== undefined) {
+         return value;
+@@ -354,14 +369,15 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      return $hash_each(self, self, function(key, value) {
+-        var obj = block(key, value);
++      for (let entry of self) {
++        let obj = block(entry[0], entry[1]);
+ 
+         if (obj !== false && obj !== nil) {
+-          $hash_delete(self, key);
++          $hash_delete(self, entry[0]);
+         }
+-        return [false, self];
+-      });
++      }
++
++      return self;
+     }
+   end
+ 
+@@ -392,10 +408,10 @@ class ::Hash < `Map`
+       // A block with two parameters gets the key and the value directly, which
+       // is what Opal.yield1 would end up doing with the pair array anyway.
+       const pair = block.length === 2 && block.$$direct === true;
+-      return $hash_each(self, self, function(key, value) {
+-        pair ? block(key, value) : $yield1(block, [key, value]);
+-        return [false, self];
+-      });
++      for (let entry of self) {
++        pair ? block(entry[0], entry[1]) : $yield1(block, [entry[0], entry[1]]);
++      }
++      return self;
+     }
+   end
+ 
+@@ -403,10 +419,10 @@ class ::Hash < `Map`
+     return enum_for(:each_key) { size } unless block
+ 
+     %x{
+-      return $hash_each(self, self, function(key, value) {
+-        block(key);
+-        return [false, self];
+-      });
++      for (let entry of self) {
++        block(entry[0]);
++      }
++      return self;
+     }
+   end
+ 
+@@ -414,10 +430,10 @@ class ::Hash < `Map`
+     return enum_for(:each_value) { size } unless block
+ 
+     %x{
+-      return $hash_each(self, self, function(key, value) {
+-        block(value);
+-        return [false, self];
+-      });
++      for (let entry of self) {
++        block(entry[1]);
++      }
++      return self;
+     }
+   end
+ 
+@@ -426,7 +442,20 @@ class ::Hash < `Map`
+   end
+ 
+   def except(*keys)
+-    dup.except!(*keys)
++    %x{
++      // MRI always returns a plain Hash without a default or default proc
++      let hash = new Map(), i;
++
++      for (let entry of self) {
++        $hash_put(hash, entry[0], entry[1]);
++      }
++
++      for (i = 0; i < keys.length; i++) {
++        $hash_delete(hash, keys[i]);
++      }
++
++      return hash;
++    }
+   end
+ 
+   def except!(*keys)
+@@ -436,7 +465,7 @@ class ::Hash < `Map`
+ 
+   def fetch(key, defaults = undefined, &block)
+     %x{
+-      var value = $hash_get(self, key);
++      let value = $hash_get(self, key);
+ 
+       if (value !== undefined) {
+         return value;
+@@ -462,24 +491,26 @@ class ::Hash < `Map`
+     level = `$coerce_to_or_raise(level, Opal.Integer, "to_int")`
+ 
+     %x{
+-      var result = [];
++      let result = [];
+ 
+-      return $hash_each(self, result, function(key, value) {
++      for (let entry of self) {
++        let key = entry[0], value = entry[1];
+         result.push(key);
+ 
+         if (value.$$is_array) {
+           if (level === 1) {
+             result.push(value);
+-            return [false, result];
++            continue;
+           }
+ 
+           result = result.concat(#{`value`.flatten(`level - 2`)});
+-          return [false, result];
++          continue;
+         }
+ 
+         result.push(value);
+-        return [false, result];
+-      });
++      }
++
++      return result;
+     }
+   end
+ 
+@@ -495,7 +526,7 @@ class ::Hash < `Map`
+ 
+   def has_value?(value)
+     %x{
+-      var val, values = self.values();
++      let val, values = self.values();
+       for (val of values) {
+         if (#{`val` == value}) {
+           return true;
+@@ -509,7 +540,7 @@ class ::Hash < `Map`
+ 
+   def hash
+     %x{
+-      var top = ($hash_ids === undefined),
++      let top = ($hash_ids === undefined),
+           hash_id = self.$object_id(),
+           result = $opal32_init(),
+           key, item, i, values, entry,
+@@ -538,8 +569,15 @@ class ::Hash < `Map`
+         $hash_ids.set(hash_id, self);
+         i = 0;
+ 
+-        for (entry of self) {
+-          ary[i] = [0x70414952, entry[0], entry[1]].$hash();
++        for (let entry of self) {
++          // same chain as [0x70414952, key, value].$hash(), without the array
++          let pair = $opal32_init();
++          pair = $opal32_add(pair, 0xA);
++          pair = $opal32_add(pair, 3);
++          pair = $opal32_add(pair, 0x70414952);
++          pair = $opal32_add(pair, entry[0].$hash());
++          pair = $opal32_add(pair, entry[1].$hash());
++          ary[i] = pair;
+           i++;
+         }
+ 
+@@ -560,8 +598,7 @@ class ::Hash < `Map`
+ 
+   def index(object)
+     %x{
+-      var entry;
+-      for (entry of self) {
++      for (let entry of self) {
+         if (#{`entry[1]` == object}) {
+           return entry[0];
+         }
+@@ -572,9 +609,9 @@ class ::Hash < `Map`
+ 
+   def indexes(*args)
+     %x{
+-      var result = [];
++      let result = [];
+ 
+-      for (var i = 0, length = args.length, key, value; i < length; i++) {
++      for (let i = 0, length = args.length, key, value; i < length; i++) {
+         key = args[i];
+         value = $hash_get(self, key);
+ 
+@@ -595,29 +632,27 @@ class ::Hash < `Map`
+   def inspect
+     %x{
+       var top = (inspect_ids === undefined),
+-          hash_id = self.$object_id(),
+           result = [];
+     }
+ 
+     begin
+       %x{
+         if (top) {
+-          inspect_ids = {};
++          inspect_ids = new Set();
+         }
+ 
+-        if (inspect_ids.hasOwnProperty(hash_id)) {
++        if (inspect_ids.has(self)) {
+           return '{...}';
+         }
+ 
+-        inspect_ids[hash_id] = true;
++        inspect_ids.add(self);
+ 
+-        $hash_each(self, false, function(key, value) {
+-          value = #{Opal.inspect(`value`)}
+-          key = #{Opal.inspect(`key`)}
++        for (let entry of self) {
++          let value = #{Opal.inspect(`entry[1]`)},
++              key = #{Opal.inspect(`entry[0]`)};
+ 
+           result.push(key + '=>' + value);
+-          return [false, false];
+-        })
++        }
+ 
+         return '{' + result.join(', ') + '}';
+       }
+@@ -629,12 +664,13 @@ class ::Hash < `Map`
+ 
+   def invert
+     %x{
+-      var hash = new Map();
++      let hash = new Map();
+ 
+-      return $hash_each(self, hash, function(key, value) {
+-        $hash_put(hash, value, key);
+-        return [false, hash];
+-      });
++      for (let entry of self) {
++        $hash_put(hash, entry[1], entry[0]);
++      }
++
++      return hash;
+     }
+   end
+ 
+@@ -644,14 +680,15 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      return $hash_each(self, self, function(key, value) {
+-        var obj = block(key, value);
++      for (let entry of self) {
++        let obj = block(entry[0], entry[1]);
+ 
+         if (obj === false || obj === nil) {
+-          $hash_delete(self, key);
++          $hash_delete(self, entry[0]);
+         }
+-        return [false, self];
+-      });
++      }
++
++      return self;
+     }
+   end
+ 
+@@ -671,27 +708,24 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      var i, j, other;
++      let i, j, other, entry;
+       for (i = 0; i < others.length; ++i) {
+         other = $coerce_to_or_raise(others[i], Opal.Hash, "to_hash");
+ 
+         if (block === nil) {
+-          $hash_each(other, false, function(key, value) {
+-            $hash_put(self, key, value);
+-            return [false, false];
+-          });
++          for (entry of other) {
++            $hash_put(self, entry[0], entry[1]);
++          }
+         } else {
+-          $hash_each(other, false, function(key, value) {
+-            var val = $hash_get(self, key);
++          for (entry of other) {
++            let val = $hash_get(self, entry[0]);
+ 
+             if (val === undefined) {
+-              $hash_put(self, key, value);
+-              return [false, false];
++              $hash_put(self, entry[0], entry[1]);
++            } else {
++              $hash_put(self, entry[0], block(entry[0], val, entry[1]));
+             }
+-
+-            $hash_put(self, key, block(key, val, value));
+-            return [false, false];
+-          });
++          }
+         }
+       }
+ 
+@@ -701,8 +735,7 @@ class ::Hash < `Map`
+ 
+   def rassoc(object)
+     %x{
+-      var entry;
+-      for (entry of self) {
++      for (let entry of self) {
+         if (#{`entry[1]` == object}) {
+           return [entry[0], entry[1]];
+         }
+@@ -722,10 +755,10 @@ class ::Hash < `Map`
+     return enum_for(:reject) { size } unless block
+ 
+     %x{
+-      var hash = new Map();
++      let hash = new Map();
+ 
+       self.forEach((value, key, s) => {
+-        var obj = block(key, value);
++        let obj = block(key, value);
+ 
+         if (obj === false || obj === nil) {
+           $hash_put(hash, key, value);
+@@ -742,17 +775,18 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      var result = nil;
++      let result = nil;
+ 
+-      return $hash_each(self, result, function(key, value) {
+-        var obj = block(key, value);
++      for (let entry of self) {
++        let obj = block(entry[0], entry[1]);
+ 
+         if (obj !== false && obj !== nil) {
+-          $hash_delete(self, key);
++          $hash_delete(self, entry[0]);
+           result = self;
+         }
+-        return [false, result];
+-      });
++      }
++
++      return result;
+     }
+   end
+ 
+@@ -764,10 +798,9 @@ class ::Hash < `Map`
+     %x{
+       self.$clear();
+ 
+-      $hash_each(other, false, function(key, value) {
+-        $hash_put(self, key, value);
+-        return [false, false];
+-      });
++      for (let entry of other) {
++        $hash_put(self, entry[0], entry[1]);
++      }
+     }
+ 
+     if other.default_proc
+@@ -783,10 +816,10 @@ class ::Hash < `Map`
+     return enum_for(:select) { size } unless block
+ 
+     %x{
+-      var hash = new Map();
++      let hash = new Map();
+ 
+       self.forEach((value, key, s) => {
+-        var obj = block(key, value);
++        let obj = block(key, value);
+ 
+         if (obj !== false && obj !== nil) {
+           $hash_put(hash, key, value);
+@@ -803,17 +836,18 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      var result = nil;
++      let result = nil;
+ 
+-      return $hash_each(self, result, function(key, value) {
+-        var obj = block(key, value);
++      for (let entry of self) {
++        let obj = block(entry[0], entry[1]);
+ 
+         if (obj === false || obj === nil) {
+-          $hash_delete(self, key);
++          $hash_delete(self, entry[0]);
+           result = self;
+         }
+-        return [false, result];
+-      });
++      }
++
++      return result;
+     }
+   end
+ 
+@@ -821,18 +855,24 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      return $hash_each(self, nil, function(key, value) {
+-        return [true, [key, $hash_delete(self, key)]];
+-      });
++      let first = self.entries().next();
++
++      if (first.done) {
++        return nil;
++      }
++
++      let key = first.value[0];
++
++      return [key, $hash_delete(self, key)];
+     }
+   end
+ 
+   def slice(*keys)
+     %x{
+-      var result = new Map();
++      let result = new Map();
+ 
+-      for (var i = 0, length = keys.length; i < length; i++) {
+-        var key = keys[i], value = $hash_get(self, key);
++      for (let i = 0, length = keys.length; i < length; i++) {
++        let key = keys[i], value = $hash_get(self, key);
+ 
+         if (value !== undefined) {
+           $hash_put(result, key, value);
+@@ -855,7 +895,7 @@ class ::Hash < `Map`
+         return self;
+       }
+ 
+-      var hash = new Map();
++      let hash = new Map();
+ 
+       $hash_clone(self, hash);
+ 
+@@ -868,28 +908,20 @@ class ::Hash < `Map`
+   end
+ 
+   def to_proc
+-    proc do |key = undefined|
+-      %x{
+-        if (key == null) {
+-          #{::Kernel.raise ::ArgumentError, 'no key given'}
+-        }
+-      }
+-
+-      self[key]
+-    end
++    ->(key) { self[key] }
+   end
+ 
+   def transform_keys(keys_hash = nil, &block)
+     return enum_for(:transform_keys) { size } if !block && !keys_hash
+ 
+     %x{
+-      var result = new Map();
++      let result = new Map();
+ 
+       self.forEach((value, key, s) => {
+-        var new_key;
++        let new_key;
+         if (keys_hash !== nil)
+           new_key = $hash_get(keys_hash, key);
+-        if (new_key === undefined && block && block !== nil)
++        if (new_key === undefined && block !== nil && block !== undefined)
+           new_key = block(key);
+         if (new_key === undefined)
+           new_key = key // key not modified
+@@ -906,22 +938,26 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      var modified_keys = new Map();
++      let modified_keys = new Map();
+ 
+-      return $hash_each(self, self, function(key, value) {
+-        var new_key;
++      // transform_keys! inserts new keys, so iterate over a snapshot: live
++      // Map iteration would visit the re-added keys again.
++      for (let entry of Array.from(self)) {
++        let new_key;
++        let key = entry[0], value = entry[1];
+         if (keys_hash !== nil)
+           new_key = $hash_get(keys_hash, key);
+-        if (new_key === undefined && block && block !== nil)
++        if (new_key === undefined && block !== nil && block !== undefined)
+           new_key = block(key);
+         if (new_key === undefined)
+-          return [false, self]; // key not modified
++          continue; // key not modified
+         if (!$hash_get(modified_keys, key))
+           $hash_delete(self, key);
+         $hash_put(self, new_key, value);
+-        $hash_put(modified_keys, new_key, true)
+-        return [false, self];
+-      });
++        $hash_put(modified_keys, new_key, true);
++      }
++
++      return self;
+     }
+   end
+ 
+@@ -929,7 +965,7 @@ class ::Hash < `Map`
+     return enum_for(:transform_values) { size } unless block
+ 
+     %x{
+-      var result = new Map();
++      let result = new Map();
+ 
+       self.forEach((value, key, s) => $hash_put(result, key, block(value)));
+ 
+@@ -943,10 +979,11 @@ class ::Hash < `Map`
+     %x{
+       $deny_frozen_access(self);
+ 
+-      return $hash_each(self, self, function(key, value) {
+-        $hash_put(self, key, block(value));
+-        return [false, self];
+-      });
++      for (let entry of self) {
++        self.set(entry[0], block(entry[1]));
++      }
++
++      return self;
+     }
+   end
+ 
+diff --git a/opal/runtime/hash.rb b/opal/runtime/hash.rb
+index 98459770e355a0ac1f1d0eff1d83052f5d2d7d71..ffb20dcddd7e350e5cf1a926f27457322f02aea7 100644
+--- a/opal/runtime/hash.rb
++++ b/opal/runtime/hash.rb
+@@ -15,48 +15,43 @@ module ::Opal
+   # and at the same time provides the performance improvement of using .set
+   # with a overall smaller overhead than creating arrays for each pair.
+   # For primitive keys:
+-  def self.hash_new
++  def self.hash_new(*args)
+     %x{
+       let h = new Map();
+-      for (let i = 0; i < arguments.length; i += 2) {
+-        h.set(arguments[i], arguments[i + 1]);
++      for (let i = 0; i < args.length; i += 2) {
++        h.set(args[i], args[i + 1]);
+       }
+       return h;
+     }
+   end
+ 
+   # The same as above, except for complex keys:
+-  def self.hash_new2
++  def self.hash_new2(*args)
+     %x{
+       let h = new Map();
+-      for (let i = 0; i < arguments.length; i += 2) {
+-        Opal.hash_put(h, arguments[i], arguments[i + 1]);
++      for (let i = 0; i < args.length; i += 2) {
++        Opal.hash_put(h, args[i], args[i + 1]);
+       }
+       return h;
+     }
+   end
+ 
+-  def self.hash_init(_hash)
+-    %x{
+-      console.warn("DEPRECATION: Opal.hash_init is deprecated and is now a no-op.")
+-    }
+-  end
+-
+   def self.hash_clone(from_hash, to_hash)
+     %x{
+       to_hash.$$none = from_hash.$$none;
+       to_hash.$$proc = from_hash.$$proc;
+ 
+-      return Opal.hash_each(from_hash, to_hash, function(key, value) {
+-        Opal.hash_put(to_hash, key, value);
+-        return [false, to_hash];
+-      });
++      for (let entry of from_hash) {
++        Opal.hash_put(to_hash, entry[0], entry[1]);
++      }
++
++      return to_hash;
+     }
+   end
+ 
+   def self.hash_put(hash, key, value)
+     %x{
+-      var type = typeof key;
++      let type = typeof key;
+       if (type === "string" || type === "symbol" || type === "number" || type === "boolean" || type === "bigint") {
+         hash.set(key, value)
+       } else if (key.$$is_string) {
+@@ -65,7 +60,7 @@ module ::Opal
+         if (!hash.$$keys)
+           hash.$$keys = new Map();
+ 
+-        var key_hash = key.$$is_string ? key.valueOf() : (hash.$$by_identity ? Opal.id(key) : key.$hash()),
++        let key_hash = key.$$is_string ? key.valueOf() : (hash.$$by_identity ? Opal.id(key) : key.$hash()),
+             keys = hash.$$keys;
+ 
+         if (!keys.has(key_hash)) {
+@@ -74,11 +69,9 @@ module ::Opal
+           return;
+         }
+ 
+-        var objects = keys.get(key_hash),
+-            object;
++        let objects = keys.get(key_hash);
+ 
+-        for (var i=0; i<objects.length; i++) {
+-          object = objects[i];
++        for (let object of objects) {
+           if (key === object || key['$eql?'](object)) {
+             hash.set(object, value);
+             return;
+@@ -93,17 +86,15 @@ module ::Opal
+ 
+   def self.hash_get(hash, key)
+     %x{
+-      var type = typeof key;
++      let type = typeof key;
+       if (type === "string" || type === "symbol" || type === "number" || type === "boolean" || type === "bigint") {
+         return hash.get(key)
+       } else if (hash.$$keys) {
+-        var key_hash = key.$$is_string ? key.valueOf() : (hash.$$by_identity ? Opal.id(key) : key.$hash()),
+-            objects = hash.$$keys.get(key_hash),
+-            object;
++        let key_hash = key.$$is_string ? key.valueOf() : (hash.$$by_identity ? Opal.id(key) : key.$hash()),
++            objects = hash.$$keys.get(key_hash);
+ 
+         if (objects !== undefined) {
+-          for (var i=0; i<objects.length; i++) {
+-            object = objects[i];
++          for (let object of objects) {
+             if (key === object || key['$eql?'](object))
+               return hash.get(object);
+           }
+@@ -116,71 +107,70 @@ module ::Opal
+     }
+   end
+ 
+-  def self.hash_delete_stage2(hash, key)
+-    %x{
+-      var value = hash.get(key);
+-      hash.delete(key);
+-      return value;
+-    }
+-  end
+-
+   def self.hash_delete(hash, key)
+     %x{
+-      var type = typeof key
++      let type = typeof key, value;
+       if (type === "string" || type === "symbol" || type === "number" || type === "boolean" || type === "bigint") {
+-        return Opal.hash_delete_stage2(hash, key);
++        value = hash.get(key);
++        hash.delete(key);
++        return value;
+       } else if (hash.$$keys) {
+-        var key_hash = key.$$is_string ? key.valueOf() : (hash.$$by_identity ? Opal.id(key) : key.$hash()),
+-            objects = hash.$$keys.get(key_hash),
+-            object;
++        let key_hash = key.$$is_string ? key.valueOf() : (hash.$$by_identity ? Opal.id(key) : key.$hash()),
++            objects = hash.$$keys.get(key_hash);
+ 
+         if (objects !== undefined) {
+-          for (var i=0; i<objects.length; i++) {
+-            object = objects[i];
++          for (let i = 0; i < objects.length; i++) {
++            let object = objects[i];
+             if (key === object || key['$eql?'](object)) {
+               objects.splice(i, 1);
+               if (objects.length === 0)
+                 hash.$$keys.delete(key_hash);
+-              return Opal.hash_delete_stage2(hash, object);
++              value = hash.get(object);
++              hash.delete(object);
++              return value;
+             }
+           }
+         } else if (key.$$is_string) {
+-          return Opal.hash_delete_stage2(hash, key_hash);
++          value = hash.get(key_hash);
++          hash.delete(key_hash);
++          return value;
+         }
+       } else if (key.$$is_string) {
+-        return Opal.hash_delete_stage2(hash, key.valueOf());
++        value = hash.get(key.valueOf());
++        hash.delete(key.valueOf());
++        return value;
+       }
+     }
+   end
+ 
+   def self.hash_rehash(hash)
+     %x{
+-      var keys = hash.$$keys;
++      let keys = hash.$$keys;
+ 
+       if (keys)
+         keys.clear();
+ 
+-      Opal.hash_each(hash, false, function(key, value) {
+-        var type = typeof key;
++      for (let entry of hash) {
++        let key = entry[0],
++            type = typeof key;
++
+         if (type === "string" || type === "symbol" || type === "number" || type === "boolean" || type === "bigint")
+-          return [false, false]; // nothing to rehash
++          continue; // nothing to rehash
+ 
+-        var key_hash = key.$$is_string ? key.valueOf() : (hash.$$by_identity ? Opal.id(key) : key.$hash());
++        let key_hash = key.$$is_string ? key.valueOf() : (hash.$$by_identity ? Opal.id(key) : key.$hash());
+ 
+         if (!keys)
+           hash.$$keys = keys = new Map();
+ 
+         if (!keys.has(key_hash)) {
+           keys.set(key_hash, [key]);
+-          return [false, false];
++          continue;
+         }
+ 
+-        var objects = keys.get(key_hash),
+-            objects_copy = (objects.length === 1) ? objects : $slice(objects),
+-            object;
++        let objects = keys.get(key_hash),
++            objects_copy = (objects.length === 1) ? objects : $slice(objects);
+ 
+-        for (var i=0; i<objects_copy.length; i++) {
+-          object = objects_copy[i];
++        for (let object of objects_copy) {
+           if (key === object || key['$eql?'](object)) {
+             // got a duplicate, remove it
+             objects.splice(objects.indexOf(object), 1);
+@@ -189,53 +179,49 @@ module ::Opal
+         }
+ 
+         objects.push(key);
+-
+-        return [false, false]
+-      });
++      }
+ 
+       return hash;
+     }
+   end
+ 
+-  def self.hash
++  def self.hash(*args)
+     %x{
+-      var arguments_length = arguments.length,
+-        args,
++      let args_length = args.length,
+         hash,
+         i,
+         length,
+         key,
+         value;
+ 
+-      if (arguments_length === 1 && arguments[0].$$is_hash) {
+-        return arguments[0];
++      if (args_length === 1 && args[0].$$is_hash) {
++        return args[0];
+       }
+ 
+       hash = new Map();
+ 
+-      if (arguments_length === 1) {
+-        args = arguments[0];
++      if (args_length === 1) {
++        let arg = args[0];
+ 
+-        if (arguments[0].$$is_array) {
+-          length = args.length;
++        if (arg.$$is_array) {
++          length = arg.length;
+ 
+           for (i = 0; i < length; i++) {
+-            if (args[i].length !== 2) {
+-              $raise(Opal.ArgumentError, 'value not of length 2: ' + args[i].$inspect());
++            if (arg[i].length !== 2) {
++              $raise(Opal.ArgumentError, 'value not of length 2: ' + arg[i].$inspect());
+             }
+ 
+-            key = args[i][0];
+-            value = args[i][1];
++            key = arg[i][0];
++            value = arg[i][1];
+ 
+             Opal.hash_put(hash, key, value);
+           }
+ 
+           return hash;
+         } else {
+-          args = arguments[0];
+-          for (key in args) {
+-            if ($has_own(args, key)) {
+-              value = args[key];
++          for (key in arg) {
++            if ($has_own(arg, key)) {
++              value = arg[key];
+ 
+               Opal.hash_put(hash, key, value);
+             }
+@@ -245,13 +231,13 @@ module ::Opal
+         }
+       }
+ 
+-      if (arguments_length % 2 !== 0) {
++      if (args_length % 2 !== 0) {
+         $raise(Opal.ArgumentError, 'odd number of arguments for Hash');
+       }
+ 
+-      for (i = 0; i < arguments_length; i += 2) {
+-        key = arguments[i];
+-        value = arguments[i + 1];
++      for (i = 0; i < args_length; i += 2) {
++        key = args[i];
++        value = args[i + 1];
+ 
+         Opal.hash_put(hash, key, value);
+       }
+@@ -260,39 +246,6 @@ module ::Opal
+     }
+   end
+ 
+-  # A faster Hash creator for hashes that just use symbols and
+-  # strings as keys. The map and keys array can be constructed at
+-  # compile time, so they are just added here by the constructor
+-  # function.
+-
+-  def self.hash2(keys, smap)
+-    %x{
+-      console.warn("DEPRECATION: `Opal.hash2` is deprecated and will be removed in Opal 2.0. Use $hash_new for primitive keys or $hash_new2 for complex keys instead.");
+-
+-      var hash = new Map();
+-      for (var i = 0, max = keys.length; i < max; i++) {
+-        hash.set(keys[i], smap[keys[i]]);
+-      }
+-      return hash;
+-    }
+-  end
+-
+-  def self.hash_each(hash, dres, fun)
+-    %x{
+-      // dres = default result, returned if hash is empty
+-      // fun is called as fun(key, value) and must return a array with [break, result]
+-      // if break is true, iteration stops and result is returned
+-      // if break is false, iteration continues and eventually the last result is returned
+-      var res;
+-      for (var i = 0, entry, entries = Array.from(hash.entries()), l = entries.length; i < l; i++) {
+-        entry = entries[i];
+-        res = fun(entry[0], entry[1]);
+-        if (res[0]) return res[1];
+-      }
+-      return res ? res[1] : dres;
+-    }
+-  end
+-
+   # Primitives for handling parameters
+   def self.ensure_kwargs(kwargs)
+     %x{
+@@ -308,7 +261,7 @@ module ::Opal
+ 
+   def self.get_kwarg(kwargs, key)
+     %x{
+-      var kwarg = Opal.hash_get(kwargs, key);
++      let kwarg = Opal.hash_get(kwargs, key);
+       if (kwarg === undefined) {
+         $raise(Opal.ArgumentError, 'missing keyword: '+key);
+       }
+@@ -324,7 +277,7 @@ module ::Opal
+ 
+   def self.extract_kwargs(parameters)
+     %x{
+-      var kwargs = parameters[parameters.length - 1];
++      let kwargs = parameters.at(-1);
+       if (kwargs != null && Opal.respond_to(kwargs, '$to_hash', true)) {
+         $splice(parameters, parameters.length - 1);
+         return kwargs;
+@@ -345,14 +298,13 @@ module ::Opal
+ 
+   def self.kwrestargs(given_args, used_args)
+     %x{
+-      var map = new Map();
++      let map = new Map();
+ 
+-      Opal.hash_each(given_args, false, function(key, value) {
+-        if (!used_args[key]) {
+-          Opal.hash_put(map, key, value);
++      for (let entry of given_args) {
++        if (!used_args[entry[0]]) {
++          Opal.hash_put(map, entry[0], entry[1]);
+         }
+-        return [false, false];
+-      });
++      }
+ 
+       return map;
+     }
+@@ -366,7 +318,7 @@ module ::Opal
+         return value;
+       }
+       else if (value['$respond_to?']('to_hash', true)) {
+-        var hash = value.$to_hash();
++        let hash = value.$to_hash();
+         if (hash.$$is_hash) {
+           return hash;
+         }
+diff --git a/spec/filters/bugs/hash.rb b/spec/filters/bugs/hash.rb
+index 4a3818453c1f04e8c1f6fb63a5e59d54de0045dc..258fd54fe6323b84199765c8a82d74497c845649 100644
+--- a/spec/filters/bugs/hash.rb
++++ b/spec/filters/bugs/hash.rb
+@@ -1,8 +1,6 @@
+ # NOTE: run bin/format-filters after changing this file
+ opal_filter "Hash" do
+   fails "Hash#== compares keys with eql? semantics" # Expected true to be false
+-  fails "Hash#== computes equality for complex recursive hashes" # Exception: Maximum call stack size exceeded
+-  fails "Hash#== computes equality for recursive hashes & arrays" # Exception: Maximum call stack size exceeded
+   fails "Hash#[] compares keys with eql? semantics" # Expected "x" == nil to be truthy but was false
+   fails "Hash#[] does not create copies of the immediate default value" # NotImplementedError: String#<< not supported. Mutable String methods are not supported in Opal.
+   fails "Hash#[] does not dispatch to hash for Boolean, Integer, Float, String, or Symbol" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x6576>
+@@ -12,9 +10,6 @@ opal_filter "Hash" do
+   fails "Hash#each always yields an Array of 2 elements, even when given a callable of arity 2" # Expected ArgumentError but no exception was raised ({"a"=>1} was returned)
+   fails "Hash#each_pair always yields an Array of 2 elements, even when given a callable of arity 2" # Expected ArgumentError but no exception was raised ({"a"=>1} was returned)
+   fails "Hash#eql? compares keys with eql? semantics" # Expected true to be false
+-  fails "Hash#eql? computes equality for complex recursive hashes" # Exception: Maximum call stack size exceeded
+-  fails "Hash#eql? computes equality for recursive hashes & arrays" # Exception: Maximum call stack size exceeded
+-  fails "Hash#except always returns a Hash without a default" # Expected #<Class:0x8666> == Hash to be truthy but was false
+   fails "Hash#inspect calls #to_s on the object returned from #inspect if the Object isn't a String" # Expected "{\"a\"=>abc}" == "{:a=>abc}" to be truthy but was false
+   fails "Hash#inspect does not call #to_s on a String returned from #inspect" # Expected "{\"a\"=>\"abc\"}" == "{:a=>\"abc\"}" to be truthy but was false
+   fails "Hash#inspect does not call #to_str on the object returned from #inspect when it is not a String" # Expected "{\"a\"=>#<MockObject:0x40e02>}" =~ /^\{:a=>#<MockObject:0x[0-9a-f]+>\}$/ to be truthy but was nil
+@@ -22,8 +17,6 @@ opal_filter "Hash" do
+   fails "Hash#invert compares new keys with eql? semantics" # Expected "b" == "a" to be truthy but was false
+   fails "Hash#store does not dispatch to hash for Boolean, Integer, Float, String, or Symbol" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x627dc @method="store" @object=nil>
+   fails "Hash#store keeps the existing String key in the hash if there is a matching one" # Expected "foo" not to be identical to "foo"
+-  fails "Hash#to_proc the returned proc has an arity of 1" # Expected -1 == 1 to be truthy but was false
+-  fails "Hash#to_proc the returned proc is a lambda" # Expected #<Proc:0x42df6>.lambda? to be truthy but was false
+   fails "Hash#to_s calls #to_s on the object returned from #inspect if the Object isn't a String" # Expected "{\"a\"=>abc}" == "{:a=>abc}" to be truthy but was false
+   fails "Hash#to_s does not call #to_s on a String returned from #inspect" # Expected "{\"a\"=>\"abc\"}" == "{:a=>\"abc\"}" to be truthy but was false
+   fails "Hash#to_s does not call #to_str on the object returned from #inspect when it is not a String" # Expected "{\"a\"=>#<MockObject:0xb4f9a>}" =~ /^\{:a=>#<MockObject:0x[0-9a-f]+>\}$/ to be truthy but was nil
+diff --git a/spec/opal/core/hash_spec.rb b/spec/opal/core/hash_spec.rb
+index 85c73999cda6bab92660e941be76931a065a59dc..96ffbf3e40f62b5aac8064b2e6a02cb79f53efc6 100644
+--- a/spec/opal/core/hash_spec.rb
++++ b/spec/opal/core/hash_spec.rb
+@@ -15,4 +15,69 @@ describe 'Hash' do
+     h.compact!
+     expect(h.size).to eq 1
+   end
++
++  it 'compares recursive hashes without overflowing the stack' do
++    a = {}
++    b = {}
++    a[:self] = a
++    b[:self] = b
++    (a == b).should == true
++    (a.eql?(b)).should == true
++    a[:x] = 1
++    (a == b).should == false
++  end
++
++  it 'compares hashes sharing a recursive value without overflowing the stack' do
++    inner = {}
++    inner[:self] = inner
++    (h1 = { a: inner })
++    (h2 = { a: inner })
++    (h1 == h2).should == true
++  end
++
++  it 'returns a plain Hash without a default from #except' do
++    klass = Class.new(Hash)
++    h = klass.new(:default)
++    h[:bar] = 12
++    r = h.except(:foo)
++    r.should == { bar: 12 }
++    r.class.should == Hash
++    r.default.should == nil
++    r.default_proc.should == nil
++  end
++
++  it 'returns a lambda of arity 1 from #to_proc' do
++    p = { a: 1 }.to_proc
++    p.lambda?.should == true
++    p.arity.should == 1
++    p.call(:a).should == 1
++    -> { p.call }.should raise_error(ArgumentError)
++  end
++
++  it 'shifts the first entry without scanning the whole hash' do
++    h = {}
++    10_000.times { |i| h[i] = i }
++    h.shift.should == [0, 0]
++    h.size.should == 9999
++    {}.shift.should == nil
++  end
++
++  it 'deletes correctly while iterating in the bang methods' do
++    h = (1..10).to_a.map { |i| [i, i] }.to_h
++    h.delete_if { |k, _| k.even? }.size.should == 5
++    h.keep_if { |k, _| k < 4 }.size.should == 2
++    h.reject! { |k, _| k == 1 }.should == h
++    h.select! { |k, _| k == 3 }.should == nil
++    h.compact!.should == nil
++    h.should == { 3 => 3 }
++  end
++
++  it 'keeps transform_keys! working when new keys collide with old ones' do
++    h = { a: 1, b: 2, c: 3, d: 4 }
++    h.transform_keys! { |k| k }
++    h.should == { a: 1, b: 2, c: 3, d: 4 }
++    h = { a: 1, b: 2 }
++    h.transform_keys! { |k| k == :a ? :b : :a }
++    h.should == { b: 1, a: 2 }
++  end
+ end
+diff --git a/stdlib/json.rb b/stdlib/json.rb
+index 37d4b3ff8897ba046baa75f7df3b6337c66be941..8a57eb3134995500c4ec28f0debc0914a149fbeb 100644
+--- a/stdlib/json.rb
++++ b/stdlib/json.rb
+@@ -157,10 +157,9 @@ class Hash
+     %x{
+       var result = [];
+ 
+-      Opal.hash_each(self, false, function(key, value) {
+-        result.push(#{`key`.to_s.to_json} + ':' + #{`value`.to_json});
+-        return [false, false];
+-      });
++      for (var entry of self) {
++        result.push(#{`entry[0]`.to_s.to_json} + ':' + #{`entry[1]`.to_json});
++      }
+ 
+       return '{' + result.join(',') + '}';
+     }
+diff --git a/stdlib/native.rb b/stdlib/native.rb
+index 2ae2ec16f345fcdf697dce226880a30c5f2b90be..3c375e049a67a1e29cd84991767d17126a00d58d 100644
+--- a/stdlib/native.rb
++++ b/stdlib/native.rb
+@@ -600,10 +600,9 @@ unless Hash.method_defined? :_initialize
+       %x{
+         var result = {};
+ 
+-        Opal.hash_each(self, false, function(key, value) {
+-          result[#{Native.try_convert(`key`, `key`)}] = #{Native.try_convert(`value`, `value`)};
+-          return [false, false];
+-        });
++        for (var entry of self) {
++          result[#{Native.try_convert(`entry[0]`, `entry[0]`)}] = #{Native.try_convert(`entry[1]`, `entry[1]`)};
++        }
+ 
+         return result;
+       }

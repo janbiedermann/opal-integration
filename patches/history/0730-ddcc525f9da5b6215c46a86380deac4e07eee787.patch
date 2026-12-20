@@ -1,0 +1,131 @@
+From ddcc525f9da5b6215c46a86380deac4e07eee787 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 2 Dec 2026 07:03:19 +0000
+Subject: [PATCH] corelib: the SignalException family, and dying by an uncaught
+ signal
+
+SignalException.new follows CRuby 4: one argument (number or name), the
+canonical SIG-prefixed message, ArgumentError 'invalid signal number
+(999)' / "unsupported signal 'SIGfoo'", and #signo/#signm; Interrupt
+keeps its free default message. An uncaught SignalException runs the
+at_exit blocks and then dies by the signal itself (wait status
+128+signo): the bare class suppresses the report, Interrupt and other
+subclasses still print it. That is what makes ruby_exe("raise
+SignalException, 'TERM'") answer a signaled Process::Status, as the
+status specs pin.
+
+diff --git a/opal/corelib/error.rb b/opal/corelib/error.rb
+index 4c85eec90602b3f63f6af784928da60ba6daef0d..207c0cc1c205addae8c5f1a687944e07bf93e695 100644
+--- a/opal/corelib/error.rb
++++ b/opal/corelib/error.rb
+@@ -501,30 +501,41 @@ class ::SystemExit < ::Exception
+ end
+ 
+ class ::SignalException < ::Exception
++  # CRuby 4's shape: one argument - a signal number, or its name as a
++  # String/Symbol ("TERM" or "SIGTERM") - resolved to the #signo number and
++  # the canonical #signm ("SIGTERM"), which is also the message. Interrupt
++  # is the exception: its own default message is free text (CRuby never
++  # validates it) and signo stays SIGINT.
+   attr_reader :signo, :signm
+ 
+-  def initialize(signal, name = nil)
+-    if signal.is_a?(::Integer)
+-      nm = Signal.list.key(signal)
+-      raise(ArgumentError, 'unknown signal') unless nm
+-      @signo = signal
+-    elsif signal.is_a?(::String) || signal.is_a?(::Symbol)
+-      raise(ArgumentError, 'signal given as name and name arg given') if name
+-      nm = signal.to_s
+-      nm = nm[3..] if nm.start_with?('SIG')
+-      @signo = Signal.list[nm]
+-      raise(ArgumentError, 'unknown signal') unless @signo
++  def initialize(message)
++    if self.class == ::Interrupt
++      @signo = ::Signal.list['INT'] || 2
++      # (the $raise bridge pads with JS undefined, not Opal nil)
++      @signm = `message == null` ? 'Interrupt' : message
++    elsif message.is_a?(::Integer)
++      nm = ::Signal.list.key(message)
++      unless nm
++        raise(::ArgumentError, "invalid signal number (#{message})")
++      end
++      @signo = message
++      @signm = 'SIG' + nm
+     else
+-      raise(ArgumentError, 'signal must be Integer, String or Symbol')
++      name = message.to_s
++      bare = name.start_with?('SIG') ? name[3..] : name
++      unless (@signo = ::Signal.list[bare])
++        raise(::ArgumentError, "unsupported signal 'SIG#{name}'")
++      end
++      @signm = 'SIG' + bare
+     end
+-    @signm = name || 'SIG' + nm
+-    super(@signm) if @signm
++    super(@signm)
+   end
+ end
+ 
+ class ::Interrupt < ::SignalException
++  # CRuby's Interrupt.new takes no signal argument at all.
+   def initialize(message = nil)
+-    super(Signal.list['INT'] || 2, message || 'Interrupt')
++    super(message)
+   end
+ end
+ 
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index 3655e7eea813b33de956db1df1831eebd334d7d8..4d10e9b3941f8cced9f966f92e55807363635f7b 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -753,6 +753,24 @@
+     if (Opal.uncaught_exception_listener) {
+       return Opal.uncaught_exception_listener(error);
+     }
++    // An uncaught SignalException: CRuby runs the at_exit blocks and then
++    // dies by the signal itself (the wait status is 128+signo, not exit 1).
++    // The bare SignalException class also suppresses the report; Interrupt
++    // and other subclasses still print it. The signal number and its bare
++    // name ride for run_end_procs_and_exit's tail.
++    if (Opal.SignalException && error instanceof Opal.SignalException && error.signo) {
++      var bare = null,
++        list = Opal.platform.process_sig_list;
++      if (list) {
++        // the bare name for the OS kill: the list's first entry with that
++        // number, like the Ruby-level Hash#key
++        for (const ent of list) if (ent[1] === error.signo) { bare = ent[0]; break; }
++      }
++      if (bare) {
++        Opal.signal_death = bare;
++        if (error.$$class === Opal.SignalException) Opal.signal_death_quiet = true;
++      }
++    }
+     // An uncaught exception: CRuby runs the at_exit blocks first (with $!
+     // set to the exception) and prints the report after them, status 1.
+     // The CLI's trailing Kernel#exit reaches the walk again after this one;
+diff --git a/opal/runtime/misc.rb b/opal/runtime/misc.rb
+index 80f3d42cb595321a38a9390fdd59f734af9b5557..6dc5319dbce88440d7a857fabfa3339cfb0bcac2 100644
+--- a/opal/runtime/misc.rb
++++ b/opal/runtime/misc.rb
+@@ -101,10 +101,19 @@ module ::Opal
+     # The uncaught exception's report goes out after the handlers ran (the
+     # $uncaught_exception caller passed it in; its own printing moved here).
+     unless uncaught.nil?
+-      `Opal.print_uncaught_exception(uncaught)`
++      `Opal.print_uncaught_exception(uncaught)` unless `Opal.signal_death_quiet === true`
+     end
+ 
+     `delete Opal.recorded_exit_status`
++    # An uncaught SignalException (marked by $uncaught_exception): after the
++    # at_exit blocks CRuby dies by the signal itself, so re-send it to this
++    # process instead of taking an exit status. A platform without the kill
++    # seam falls through to the exit below.
++    %x{
++      if (Opal.signal_death && $platform.kill) {
++        try { $platform.kill($platform.getpid(), Opal.signal_death); } catch {}
++      }
++    }
+     `$platform.exit(status)`
+   end
+ 

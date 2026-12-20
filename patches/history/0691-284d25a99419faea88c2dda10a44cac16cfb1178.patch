@@ -1,0 +1,287 @@
+From 284d25a99419faea88c2dda10a44cac16cfb1178 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 27 Nov 2026 11:08:54 +0000
+Subject: [PATCH] corelib: read mutated boxed Strings through valueOf in length
+ fast paths
+
+A boxed String that mutates (String#<<, String#clear, or an in-place
+StringIO backend) keeps its characters in $$chars while the JS-native
+base value and length/index views stay stale. Readers that guarded on
+the native self.length answered about the stale view: chomp returned
+self unchanged (which silenced exe/irb's result echo over a
+StringIO-buffered accumulator), String#hash hashed stale lengths,
+capitalize/chr/split/next/delete_suffix/each_line/bytesize/self[index]
+short-circuited on a box built from an empty literal. All String
+receivers now go through valueOf (JS string methods ToPrimitive through
+the overridden toString already did); starts_with/ends_with unwrap
+boxed arguments too. spec/opal/core/string/boxed_mutation_readers_spec.rb
+pins the readers.
+
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index 923a00a8f1f51dcca38f75105ab923e84a3d4e87..900603735e2c8a8aff610abe6f97bd7113dc16e6 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -476,11 +476,16 @@ class ::String < `String`
+       return false;
+     }
+ 
++    // (both valueOf first: a boxed mutable String carries stale native
++    // length/index views; see the contract at the top of this file. Callers
++    // that already unwrapped answer themselves.)
+     function starts_with(str, prefix) {
++      if (typeof str !== 'string') str = str.valueOf();
+       return (str.length >= prefix.length && !ends_with_high_surrogate(prefix) && str.startsWith(prefix));
+     }
+ 
+     function ends_with(str, suffix) {
++      if (typeof str !== 'string') str = str.valueOf();
+       return (str.length >= suffix.length && !starts_with_low_surrogate(suffix) && str.endsWith(suffix));
+     }
+ 
+@@ -973,11 +978,14 @@ class ::String < `String`
+ 
+         def hash
+           %x{
+-            var hash = $opal32_init(), i, length = self.length;
++            // (self.valueOf(): for a boxed mutable String the native length/
++            // index views are the stale base value; see the contract at the
++            // top of this file)
++            var hash = $opal32_init(), i, s = self.valueOf(), length = s.length;
+             hash = $opal32_add(hash, 0x5);
+             hash = $opal32_add(hash, length);
+             for (i = 0; i < length; i++) {
+-              hash = $opal32_add(hash, self.charCodeAt(i));
++              hash = $opal32_add(hash, s.charCodeAt(i));
+             }
+             return hash;
+           }
+@@ -1074,9 +1082,12 @@ class ::String < `String`
+   def +(other)
+     other = `$coerce_to(#{other}, Opal.String, 'to_str')`
+     %x{
+-      if (other.length === 0 && self.$$class === Opal.String) return self;
+-      if (self.length === 0 && other.$$class === Opal.String) return other;
+-      return $str(self.valueOf() + other.valueOf(), self.encoding);
++      // (valueOf reads on both: a to_str coerced argument can be a boxed
++      // mutable String with the stale native length)
++      var s = self.valueOf(), o = other.valueOf();
++      if (o.length === 0 && self.$$class === Opal.String) return self;
++      if (s.length === 0 && other.$$class === Opal.String) return other;
++      return $str(s + o, self.encoding);
+     }
+   end
+ 
+@@ -1360,7 +1371,7 @@ class ::String < `String`
+   end
+ 
+   def bytesize
+-    binary_encoding.bytesize(self, `self.length`)
++    binary_encoding.bytesize(self, `self.valueOf().length`)
+   end
+ 
+   def byteslice(index, length = undefined)
+@@ -1398,7 +1409,7 @@ class ::String < `String`
+           $raise(Opal.RangeError, "bignum too big to convert into 'long'");
+         if (length < 0) return nil;
+         if (length == null || length === nil) {
+-          if (self.length === 0) return nil; // no match possible
++          if (self.valueOf().length === 0) return nil; // no match possible
+           length = 1;
+         }
+       }
+@@ -1585,7 +1596,7 @@ class ::String < `String`
+ 
+   def capitalize(*options)
+     %x{
+-      if (self.length === 0) return '';
++      if (self.valueOf().length === 0) return '';
+       const opts = case_options(options, false);
+       const locale = opts & 4 ? 'tr' : opts & 8 ? 'lt' : null;
+       let first = first_char(self);
+@@ -1684,25 +1695,27 @@ class ::String < `String`
+   end
+ 
+   def chomp(separator = $/)
+-    return self if `separator === nil || self.length === 0`
++    return self if `separator === nil || self.valueOf().length === 0`
+ 
+     separator = `$coerce_to_or_raise(separator, Opal.String, "to_str").valueOf()`
+ 
+     %x{
+       var result;
++      // (valueOf: for a boxed mutable String the native length view is the
++      // stale base value; see the contract at the top of this file)
++      var s = self.valueOf();
+ 
+       if (separator == "\n") {
+-        result = self.valueOf().replace(/\r?\n?$/, '');
++        result = s.replace(/\r?\n?$/, '');
+       }
+       else if (separator.length === 0) {
+-        result = self.valueOf().replace(/(\r?\n)+$/, '');
++        result = s.replace(/(\r?\n)+$/, '');
+       }
+-      else if (self.length >= separator.length &&
++      else if (s.length >= separator.length &&
+                !starts_with_low_surrogate(separator) &&
+                !ends_with_high_surrogate(separator)) {
+ 
+         // compare tail with separator
+-        var s = self.valueOf();
+         if (s.substring(s.length - separator.length) == separator) {
+           result = s.substring(0, s.length - separator.length);
+         }
+@@ -1738,7 +1751,7 @@ class ::String < `String`
+ 
+   def chr
+     %x{
+-      let result = self.length > 0 ? first_char(self.valueOf()) : '';
++      let s = self.valueOf(), result = s.length > 0 ? first_char(s) : '';
+       return $str(result, self.encoding);
+     }
+   end
+@@ -1873,8 +1886,9 @@ class ::String < `String`
+       if (!suffix.$$is_string) {
+         suffix = $coerce_to(suffix, Opal.String, 'to_str');
+       }
+-      if (ends_with(self, suffix)) {
+-        return $str(self.slice(0, self.length - suffix.length), self.encoding);
++      var s = self.valueOf();
++      if (ends_with(s, suffix)) {
++        return $str(s.slice(0, s.length - suffix.valueOf().length), self.encoding);
+       }
+       return self;
+     }
+@@ -2057,7 +2071,7 @@ class ::String < `String`
+         return self;
+       }
+ 
+-      if (self.length === 0) return self;
++      if (self.valueOf().length === 0) return self;
+ 
+       if (separator.length === 0) {
+         for (a = self.split(/((?:\r?\n){2})(?:(?:\r?\n)*)/), i = 0, n = a.length; i < n; i += 2) {
+@@ -2076,7 +2090,7 @@ class ::String < `String`
+       }
+ 
+       chomped  = #{chomp(separator)};
+-      trailing = self.length != chomped.length;
++      trailing = self.valueOf().length != chomped.length;
+ 
+       if (starts_with_low_surrogate(separator) || ends_with_high_surrogate(separator)) {
+         splitted = [chomped];
+@@ -2755,16 +2769,16 @@ class ::String < `String`
+     %x{
+       // CRuby returns a fresh String (a subclass receiver's succ answers a
+       // String instance, not the subclass)
+-      if (self.length === 0) return $str('', self.encoding);
++      if (self.valueOf().length === 0) return $str('', self.encoding);
+ 
+       // str_succ walks the string right to left: the first alphanumeric finds
+       // its successor, a wrapped run leaves its class start in the slot and
+       // carries, and the carry is finally INSERTED at the leftmost wrapped
+       // position
+-      var cps = [], ci, cu;
+-      for (ci = 0; ci < self.length; ci++) {
+-        cu = self.charCodeAt(ci);
+-        cps.push(self.codePointAt(ci));
++      var cps = [], ci, cu, s = self.valueOf();
++      for (ci = 0; ci < s.length; ci++) {
++        cu = s.charCodeAt(ci);
++        cps.push(s.codePointAt(ci));
+         if (cu >= 0xD800 && cu <= 0xDBFF) ci++; // surrogate pair: skip the low half
+       }
+       var carry = 1,
+@@ -3117,7 +3131,7 @@ class ::String < `String`
+ 
+   def split(pattern = undefined, limit = undefined, &block)
+     %x{
+-      if (self.length === 0) return (block && block !== nil) ? self : [];
++      if (self.valueOf().length === 0) return (block && block !== nil) ? self : [];
+ 
+       if (limit === undefined) {
+         limit = 0;
+diff --git a/spec/opal/core/string/boxed_mutation_readers_spec.rb b/spec/opal/core/string/boxed_mutation_readers_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..ccf13374a4b5ccf7edd0472ff184fcbebff602d9
+--- /dev/null
++++ b/spec/opal/core/string/boxed_mutation_readers_spec.rb
+@@ -0,0 +1,78 @@
++require 'spec_helper'
++
++# A boxed String that mutates (String#<<, String#clear, or an in-place
++# StringIO backend) keeps its characters in an own $$chars property: the
++# JavaScript base value and the length/index views of the String object are
++# non-configurable and stay stale (the contract at the top of
++# opal/corelib/string.rb). A reader that guards on the native `self.length`
++# therefore answers about the stale view instead of the current characters -
++# chomp returning self on a +""+"2\n" box is what took IRB's result echo
++# down. These readers must go through valueOf; pinned here so a fast path
++# cannot quietly re-introduce a native read.
++describe 'String readers on a boxed mutated String' do
++  def boxed(content)
++    s = +''
++    s << content unless content.nil?
++    s
++  end
++
++  it 'answers #hash of the same content' do
++    boxed('abc').hash.should == 'abc'.hash
++    boxed('').hash.should == ''.hash
++  end
++
++  it 'concatenates with #+' do
++    (boxed('abc') + 'd').should == 'abcd'
++    (boxed('') + 'abc').should == 'abc'
++    (boxed('abc') + '').should == 'abc'
++  end
++
++  it 'answers #bytesize from the current characters' do
++    boxed('abc').bytesize.should == 3
++    boxed('é').bytesize.should == 2
++    boxed('').bytesize.should == 0
++  end
++
++  it 'reads a character with self[index]' do
++    boxed('abc')[0].should == 'a'
++    boxed('abc')[3].should == nil
++  end
++
++  it 'chomps the current characters' do
++    boxed("2\n").chomp.should == '2'
++    boxed("a\n\n").chomp('').should == 'a'
++    boxed("ab\r\n").chomp("\r\n").should == 'ab'
++    boxed('').chomp.should == ''
++  end
++
++  it 'capitalizes the current characters' do
++    boxed('hELLO').capitalize.should == 'Hello'
++    boxed('').capitalize.should == ''
++  end
++
++  it 'answers #chr of the first current character' do
++    boxed('hi').chr.should == 'h'
++    boxed('').chr.should == ''
++  end
++
++  it 'deletes prefixes and suffixes of the current characters' do
++    boxed('file.rb').delete_suffix('.rb').should == 'file'
++    boxed('file.rb').delete_prefix('file').should == '.rb'
++    boxed('x').delete_suffix('xyz').should == 'x'
++  end
++
++  it 'splits the current characters' do
++    boxed('a,b').split(',').should == %w[a b]
++    boxed('').split(',').should == []
++  end
++
++  it 'answers #next of the current characters' do
++    boxed('a9').next.should == 'b0'
++    boxed('').next.should == ''
++  end
++
++  it 'walks each_line over the current characters' do
++    boxed("a\nb").each_line.to_a.should == ["a\n", 'b']
++    boxed("a\nb\n").each_line.to_a.should == %W[a\n b\n]
++  end
++end

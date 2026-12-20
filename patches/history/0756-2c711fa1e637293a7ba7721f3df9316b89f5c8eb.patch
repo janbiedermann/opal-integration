@@ -1,0 +1,163 @@
+From 2c711fa1e637293a7ba7721f3df9316b89f5c8eb Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 3 Dec 2026 04:34:07 +0000
+Subject: [PATCH] runtime: warn on constant re-assignment and fire const_added
+ again
+
+$const_set now emits CRuby's "already initialized constant OWNER::NAME"
+at the assignment stamp plus "previous definition of NAME was here"
+from the earlier $$const_locs entry, gated on $VERBOSE not nil (false
+still warns). The class/module keyword paths pass no_warn (CRuby
+raises is-not-a-class/module there with a previous-definition note,
+never a warning); autoload placeholders never warn. Module#const_added
+now fires on every set, re-definitions included, as CRuby's does.
+Closes the Module#const_added, Module#const_set-overwrite, compound-
+constant &&=/op= and privacy reassignment filter lines.
+
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index 4d10e9b3941f8cced9f966f92e55807363635f7b..4ddb9c87814e4355f5260bbb6dea4f837a6a5a92 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -243,9 +243,12 @@
+   // Register the constant on a cref and opportunistically set the name of
+   // unnamed classes/modules. `file` and `line` are the definition stamp the
+   // class/module keyword nodes and constant assignments pass (a per-file
+-  // temp plus a literal line at the call sites).
+-  function $const_set(cref, name, value, file, line) {
+-    var new_const = true;
++  // temp plus a literal line at the call sites). `no_warn` comes from the
++  // class/module keyword paths, which CRuby never warns through (a reopen
++  // reuses the constant, and the wrong-kind case raises with no warning).
++  function $const_set(cref, name, value, file, line, no_warn) {
++    var new_const = true,
++      prev_const_loc = null;
+ 
+     if (cref == null || cref === '::') cref = _Object;
+ 
+@@ -264,6 +267,7 @@
+     // classes: const_source_location answers [] for them, as for the C
+     // core).
+     if (typeof file === "string") {
++      if (Object.hasOwn(cref, "$$const_locs")) prev_const_loc = cref.$$const_locs[name] ?? null;
+       var loc_key = $const_loc_key(cref, name);
+       if (loc_key != null) Opal.const_locations[loc_key] = [file, line];
+       // The per-module map answers Module#const_source_location, which
+@@ -318,6 +322,28 @@
+       if (cref.$$autoload && name in cref.$$autoload) delete cref.$$autoload[name];
+     }
+ 
++    // CRuby's rb_const_set warns on re-assigning an existing constant:
++    // shown at $VERBOSE false or true (only nil silences it), located at
++    // the assignment site, with a second line pointing at the previous
++    // stamp. An autoload placeholder was never a value, so it does not
++    // warn; the class/module keyword paths pass no_warn (a reopen never
++    // comes through here with an entry, and the wrong-kind case raises
++    // with a "previous definition" note instead of a warning).
++    if (!no_warn && !new_const && typeof file === "string" && name in cref.$$const &&
++        Opal.gvars != null && Opal.gvars.VERBOSE !== nil &&
++        Opal.gvars.VERBOSE !== undefined) {
++      var warning = Opal.Warning;
++      if (warning) {
++        var label = cref === _Object ? "" : cref.$name();
++        if (label == null || label === nil) label = cref.$inspect().valueOf();
++        else label = String(label);
++        if (label !== "") label = label + "::";
++        warning.$warn(`${file}:${line}: warning: already initialized constant ${label}${name}\n`);
++        if (prev_const_loc != null)
++          warning.$warn(`${prev_const_loc[0]}:${prev_const_loc[1]}: warning: previous definition of ${name} was here\n`);
++      }
++    }
++
+     cref.$$const[name] = value;
+ 
+     // Add a short helper to navigate constants manually.
+@@ -341,7 +367,11 @@
+     // Name new class directly onto current scope (Opal.Foo.Baz = klass)
+     $prop(cref, name, value);
+ 
+-    if (new_const && cref.$const_added && !cref.$const_added.$$pristine) {
++    // CRuby fires Module#const_added on every constant SET, re-definitions
++    // included (probed: const_set over an existing name calls the hook
++    // again); the class/module keyword reopen path never re-enters
++    // $const_set, so it fires once per class definition as CRuby does.
++    if (cref.$const_added && !cref.$const_added.$$pristine) {
+       cref.$const_added(name);
+     }
+ 
+diff --git a/opal/runtime/class.rb b/opal/runtime/class.rb
+index ef5030026d60d10cffc6550213ef505d448f33cd..21177ee637e2096d8f401854b18e4957db65fba9 100644
+--- a/opal/runtime/class.rb
++++ b/opal/runtime/class.rb
+@@ -93,7 +93,10 @@ module ::Opal
+ 
+         // Create the class object (instance of Class)
+         klass = $allocate_class(name, superclass);
+-        $const_set(scope, name, klass, loc == null ? null : loc[0], loc == null ? null : loc[1]);
++        // no_warn: CRuby's class keyword never warns over an existing
++        // (wrong-kind) constant, it raises with a "previous definition"
++        // note instead.
++        $const_set(scope, name, klass, loc == null ? null : loc[0], loc == null ? null : loc[1], true);
+ 
+         // Call .inherited() hook with new class on the superclass
+         if (superclass.$inherited) {
+diff --git a/opal/runtime/module.rb b/opal/runtime/module.rb
+index 47cd7ed37c234875235af5020dd1a9e159c326fd..1ea224164b715ae0440278b693942c6d36fa5072 100644
+--- a/opal/runtime/module.rb
++++ b/opal/runtime/module.rb
+@@ -127,7 +127,10 @@ module ::Opal
+       if (module == null) {
+         // Module doesnt exist, create a new one...
+         module = $allocate_module(name);
+-        $const_set(scope, name, module, loc == null ? null : loc[0], loc == null ? null : loc[1]);
++        // no_warn: CRuby's module keyword never warns over an existing
++        // (wrong-kind) constant, it raises with a "previous definition"
++        // note instead.
++        $const_set(scope, name, module, loc == null ? null : loc[0], loc == null ? null : loc[1], true);
+       }
+ 
+       if (Opal.trace_class) { Opal.invoke_tracers_for('class', module); }
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index bf05113b99a095091090fe53fd60e1b49e5985b1..14b51104f3602abf45e34c8c2f2d72722e503493 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -110,8 +110,6 @@ opal_filter "language" do
+   fails "Numbered parameters cannot be accessed using eval()" # Binding#eval needs opal-parser, which the matrix doesn't provision; the NameError would come from the compiled eval
+   fails "Numbered parameters does not support more than 9 parameters" # Expected NameError (/undefined local variable or method `_10'/) but got: NoMethodError (undefined method `_10' for #<MSpecEnv:0x91b82>)
+   fails "Operators * / % are left-associative" # Expected 1 == 1 to be falsy but was true
+-  fails "Optional variable assignments using compounded constants with &&= assignments" # Expected warning to match: /already initialized constant/ but got: ""
+-  fails "Optional variable assignments using compounded constants with operator assignments" # Expected warning to match: /already initialized constant/ but got: ""
+   fails "Pattern matching Array pattern calls #deconstruct once for multiple patterns, caching the result" # Expected ["deconstruct", "deconstruct"] == ["deconstruct"] to be truthy but was false
+   fails "Pattern matching Array pattern raises TypeError if #deconstruct method does not return array" # Expected TypeError (/deconstruct must return Array/) but no exception was raised (nil was returned)
+   fails "Pattern matching Hash pattern does not match object if #deconstruct_keys method does not return Hash" # Expected TypeError (/deconstruct_keys must return Hash/) but got: NoMethodError (undefined method `key?' for "")
+diff --git a/spec/filters/bugs/module.rb b/spec/filters/bugs/module.rb
+index a3f8a43162fbae191c3f82bda3dea8800363a95d..4e438eb2ce772ccd80e787fa1cd6336934c35d2d 100644
+--- a/spec/filters/bugs/module.rb
++++ b/spec/filters/bugs/module.rb
+@@ -20,7 +20,6 @@ opal_filter "Module" do
+   fails "Module#class_eval resolves constants in the caller scope" # NameError: uninitialized constant ModuleSpecs::ClassEvalTest::Lookup
+   fails "Module#class_eval uses the optional filename and lineno parameters for error messages" # Expected ["test", 1] == ["test", 102] to be truthy but was false
+   fails "Module#class_variables returns the correct class variables when inherit is given" # ArgumentError: [SubCVars.class_variables] wrong number of arguments (given 1, expected 0)
+-  fails "Module#const_added records re-definition of existing constants" # Expected warning to match: /warning: already initialized constant .+::TEST/ but got: ""
+   fails "Module#const_defined? coerces the inherit flag to a boolean" # Expected true to be false
+   fails "Module#const_defined? returns true for toplevel constant when the name begins with '::'" # Expected false to be true
+   fails "Module#const_defined? returns true or false for the nested name" # Expected false == true to be truthy but was false
+@@ -32,7 +31,6 @@ opal_filter "Module" do
+   fails "Module#const_get raises a NameError when the nested constant does not exist on the module but exists in Object" # Expected NameError but no exception was raised ("const1" was returned)
+   fails "Module#const_set sets the name of a module scoped by an anonymous module" # NoMethodError: undefined method `end_with?' for nil
+   fails "Module#const_set when overwriting an existing constant does not warn after a failed autoload" # Expected NameError but got: LoadError (cannot load such file -- ruby/core/module/fixtures/autoload_o)
+-  fails "Module#const_set when overwriting an existing constant warns if the previous value was a normal value" # Expected warning to match: /already initialized constant/ but got: ""
+   fails "Module#const_source_location accepts a String or Symbol name" # the fixture constants are stamped under their requirable name (ruby/fixtures/constants.rb); the spec compares with File.expand_path realpaths
+   fails "Module#const_source_location accepts a scoped constant name" # same fixture path-spelling gap
+   fails "Module#const_source_location accepts a toplevel scope qualifier" # same fixture path-spelling gap
+diff --git a/spec/filters/unsupported/privacy.rb b/spec/filters/unsupported/privacy.rb
+index 12ac9dda97e92fdff5dd64660f81a56725b5a6f5..7f566eb8454bf9328319b1e598b33b99c463f5d9 100644
+--- a/spec/filters/unsupported/privacy.rb
++++ b/spec/filters/unsupported/privacy.rb
+@@ -11,7 +11,6 @@ opal_unsupported_filter "privacy" do
+   fails "Module#private_class_method makes a class method private" # the singleton-level marks are correct; the refused singleton call needs the dispatch gate
+   fails "Module#private_class_method makes an existing class method private up the inheritance tree" # the singleton-chain clone/mark is correct; the refused singleton call needs the dispatch gate
+   fails "Module#private_class_method makes an existing class method private" # the singleton-level marks are correct; the refused singleton call needs the dispatch gate
+-  fails "Module#private_constant marked constants remain private even when updated" # Opal never warns "already initialized constant" on re-assignment
+   fails "Module#protected makes an existing class method protected" # the singleton-level mark is correct; the refused singleton call needs the dispatch gate
+   fails "Module#public_class_method accepts more than one method at a time" # the mark/clone walk is correct; the re-privated call's refusal needs the dispatch gate
+   fails "Module#public_class_method makes an existing class method public up the inheritance tree" # the mark/clone walk is correct; the re-privated call's refusal needs the dispatch gate

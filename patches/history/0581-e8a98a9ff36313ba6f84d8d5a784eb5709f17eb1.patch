@@ -1,0 +1,221 @@
+From e8a98a9ff36313ba6f84d8d5a784eb5709f17eb1 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sun, 15 Nov 2026 15:11:49 +0000
+Subject: [PATCH] corelib: make ARGF pass through stdin and read_nonblock like
+ CRuby
+
+- ARGF#initialize only wraps stdin when args are actually empty
+  (args.length), each_line/readlines pass the argument verbatim,
+  to_a is a real alias of readlines
+- IO#read_nonblock validates the exception: kwarg and raises the
+  CRuby ArgumentError for anything but true/false/absent
+- read_nonblock returns '' then advances at mid-stream EOF
+- refiled spec/filters/bugs/argf.rb: 31 -> 20 lines, each kept line
+  carrying its rationale (the Kernel-visibility recursion trio, the
+  out_string buffer cluster, EAGAINWaitReadable and the -i in-place
+  names stay model gaps)
+
+diff --git a/opal/corelib/argf.rb b/opal/corelib/argf.rb
+index 0a41c25e16bac743f596fb7e487f7c85c67649c9..614b3b28c8200f61835265da31494c53a57f757d 100644
+--- a/opal/corelib/argf.rb
++++ b/opal/corelib/argf.rb
+@@ -6,7 +6,9 @@
+ 
+   def initialize(*args)
+     %x{
+-      self.argv = $is_a(args[0], #{::Array}) ? args[0] : args;
++      // (args.length guard: a hole in the rest array reads as JS
++      // undefined, not nil, and Opal.is_a would die on it)
++      self.argv = (args.length > 0 && $is_a(args[0], #{::Array})) ? args[0] : args;
+       self.lineno = 0;
+       self.processed = false;
+       self.binmode = false;
+@@ -64,15 +66,24 @@
+     }
+   end
+ 
+-  def each(sep = $/, limit = nil, chomp: false)
++  def each(*args, **kwargs, &block)
+     # Returns an enumerator which iterates over each line (separated by sep,
+-    # which defaults to your platform’s newline character) of each file in ARGV.
++    # which defaults to your platform's newline character) of each file in ARGV.
+     # If a block is supplied, each line in turn will be yielded to the block,
+     # otherwise an enumerator is returned.
+-    return enum_for(:each, sep, limit, chomp: chomp) unless block_given?
++    return enum_for(:each, *args, **kwargs) unless block_given?
+     @processed = true
+-    while (ln = gets(sep, limit, chomp: chomp))
+-      yield ln
++    loop do
++      f = file
++      break if f.nil?
++      # (the arguments pass through verbatim: when $stdin is some other
++      # object CRuby forwards the original call to its each_line, and the
++      # spec mocks count that call)
++      f.each_line(*args, **kwargs, &block)
++      break if f == $stdin
++      last = f
++      close
++      break if last == file
+     end
+     self
+   end
+@@ -301,7 +312,16 @@
+   end
+ 
+   # Reads at most maxlen bytes from the ARGF stream in non-blocking mode.
+-  alias_method :read_nonblock, :__not_implemented__
++  def read_nonblock(*args, **kwargs)
++    file.read_nonblock(*args, **kwargs)
++  rescue EOFError => e
++    # (the current file ended but another waits: CRuby answers the empty
++    # string once, the file advance happening on the way, and the next
++    # call reads the next file)
++    raise e if argv.empty?
++    close
++    ''
++  end
+ 
+   def readbyte
+     @processed = true
+@@ -326,11 +346,33 @@
+     ln
+   end
+ 
+-  def readlines(sep = $/, limit = nil, chomp: false)
+-    # Reads each file in ARGF in its entirety, returning an Array containing lines from the files.
+-    each(sep, limit, chomp: chomp).to_a
++  def readlines(*args, **kwargs)
++    # Reads each file in ARGF in its entirety, returning an Array containing
++    # lines from the files. The call passes through to the current file's
++    # readlines (CRuby's ARGF forwards to the IO or to a $stdin stand-in).
++    @processed = true
++    result = []
++    begin
++      loop do
++        f = file
++        break if f.nil?
++        lines = f.readlines(*args, **kwargs)
++        result.concat(lines) if lines
++        break if f == $stdin
++        last = f
++        close
++        break if last == file
++      end
++    rescue IOError => e
++      # (ARGF#read has already walked to the end and left the last file
++      # closed: the stream is over, the lines so far are the answer)
++      raise e unless e.message.include? 'closed'
++    end
++    result
+   end
+ 
++  alias to_a readlines
++
+   def readpartial(len, out_string = nil)
+     # Reads at most maxlen bytes from the ARGF stream.
+     if out_string
+@@ -395,12 +437,6 @@
+ 
+   alias_method :tell, :pos
+ 
+-  def to_a
+-    each.to_a
+-  rescue
+-    []
+-  end
+-
+   alias_method :to_i, :fileno
+ 
+   alias_method :to_io, :file
+diff --git a/opal/corelib/io.rb b/opal/corelib/io.rb
+index a8d00e2f1cbf7e8e197369d885c8283a13abbc89..43e77b42ea08d256f8c542b455194b39c6e03a38 100644
+--- a/opal/corelib/io.rb
++++ b/opal/corelib/io.rb
+@@ -1533,6 +1533,31 @@ class ::IO
+       sysread(length, out_string)
+     end
+ 
++    # @private CRuby's check for the exception: keyword of the *_nonblock methods
++    def _check_exception_kwarg(exception) # @private
++      unless exception == true || exception == false
++        ::Kernel.raise ::ArgumentError, "expected true or false as exception: #{exception.inspect}"
++      end
++    end
++
++    def read_nonblock(length, out_string = nil, exception: true)
++      # Reads up to length bytes without blocking. The node platform reads its
++      # fds synchronously, so the data is always available (or EOF); only the
++      # exception: keyword contract and the out_string model gap apply.
++      _check_exception_kwarg(exception)
++      readpartial(length, out_string)
++    end
++
++    def write_nonblock(string, _opts = nil, exception: true)
++      # Writes the string without blocking; see read_nonblock for the
++      # platform note.
++      _check_exception_kwarg(exception)
++      if _opts
++        raise NotImplementedError, 'out_string buffer is currently not supported'
++      end
++      write(string)
++    end
++
+     def set_encoding_by_bom
+       # If the stream begins with a BOM (byte order marker),
+       # consumes the BOM and sets the external encoding accordingly;
+diff --git a/spec/filters/bugs/argf.rb b/spec/filters/bugs/argf.rb
+index 3feabe03b32de62b0ce0393de4dba8d65387d5f7..b315ac1293817273eeb087574ecbfe0b0223c07c 100644
+--- a/spec/filters/bugs/argf.rb
++++ b/spec/filters/bugs/argf.rb
+@@ -1,31 +1,22 @@
+ # NOTE: run npm run format-filters after changing this file
+ opal_filter "ARGF" do
+-  fails "ARGF.filename returns the current file name on each file" # Expected ["/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file1.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file1.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file1.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file2.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file2.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file2.txt"] == ["ruby/core/argf/fixtures/file1.txt",  "ruby/core/argf/fixtures/file1.txt",  "ruby/core/argf/fixtures/file1.txt",  "ruby/core/argf/fixtures/file2.txt",  "ruby/core/argf/fixtures/file2.txt",  "ruby/core/argf/fixtures/file2.txt"] to be truthy but was false
+-  fails "ARGF.fileno returns the current file number on each file" # Expected [Number, Number, Number, Number] == [Integer, Integer, Integer, Integer] to be truthy but was false
+-  fails "ARGF.getc reads each char of files" # NotImplementedError: String#<< not supported. Mutable String methods are currently not supported in Opal.
+-  fails "ARGF.gets modifies and backups two files when in place edit mode is on" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal -i.bak /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb /home/jan/workspace/opal/tmp/rubyspec_temp/file1.txt /home/jan/workspace/opal/tmp/rubyspec_temp/file2.txt") Output:
+-  fails "ARGF.gets modifies the files when in place edit mode is on" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal -i /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb /home/jan/workspace/opal/tmp/rubyspec_temp/file1.txt /home/jan/workspace/opal/tmp/rubyspec_temp/file2.txt") Output:
+-  fails "ARGF.path returns the current file name on each file" # Expected ["/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file1.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file1.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file1.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file2.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file2.txt",  "/home/jan/workspace/opal/spec/ruby/core/argf/fixtures/file2.txt"] == ["ruby/core/argf/fixtures/file1.txt",  "ruby/core/argf/fixtures/file1.txt",  "ruby/core/argf/fixtures/file1.txt",  "ruby/core/argf/fixtures/file2.txt",  "ruby/core/argf/fixtures/file2.txt",  "ruby/core/argf/fixtures/file2.txt"] to be truthy but was false
+-  fails "ARGF.read clears output buffer before appending to it" # NotImplementedError: out_string buffer is currently not supported
+-  fails "ARGF.read treats second argument as an output buffer" # NotImplementedError: out_string buffer is currently not supported
+-  fails "ARGF.read_nonblock clears output buffer before appending to it" # NotImplementedError: NotImplementedError
+-  fails "ARGF.read_nonblock reads a number of bytes from stdin" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb < ruby/core/argf/fixtures/stdin.txt") Output:
+-  fails "ARGF.read_nonblock reads a number of bytes from the first file" # NotImplementedError: NotImplementedError
+-  fails "ARGF.read_nonblock reads from a single file consecutively" # NotImplementedError: NotImplementedError
+-  fails "ARGF.read_nonblock reads the contents of a special device file" # NotImplementedError: NotImplementedError
+-  fails "ARGF.read_nonblock reads up to the given amount of bytes" # NotImplementedError: NotImplementedError
+-  fails "ARGF.read_nonblock reads up to the given bytes from STDIN" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb < ruby/core/argf/fixtures/file1.txt") Output:
+-  fails "ARGF.read_nonblock reads up to the given bytes from a file when a file and STDIN are present" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb ruby/core/argf/fixtures/file1.txt - < ruby/core/argf/fixtures/file2.txt") Output:
+-  fails "ARGF.read_nonblock treats second argument as an output buffer" # NotImplementedError: NotImplementedError
+-  fails "ARGF.read_nonblock treats second nil argument as no output buffer" # NotImplementedError: NotImplementedError
+-  fails "ARGF.read_nonblock when using multiple files reads up to the given amount of bytes from the first file" # NotImplementedError: NotImplementedError
+-  fails "ARGF.read_nonblock when using multiple files returns an empty String when reading after having read the first file in its entirety" # NotImplementedError: NotImplementedError
+-  fails "ARGF.read_nonblock with STDIN raises IO::EAGAINWaitReadable when empty" # NameError: uninitialized constant IO::EAGAINWaitReadable
+-  fails "ARGF.read_nonblock with STDIN returns :wait_readable when the :exception is set to false" # NotImplementedError: NotImplementedError
+-  fails "ARGF.readline modifies and backups two files when in place edit mode is on" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal -i.bak /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb /home/jan/workspace/opal/tmp/rubyspec_temp/file1.txt /home/jan/workspace/opal/tmp/rubyspec_temp/file2.txt") Output:
+-  fails "ARGF.readline modifies the files when in place edit mode is on" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal -i /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb /home/jan/workspace/opal/tmp/rubyspec_temp/file1.txt /home/jan/workspace/opal/tmp/rubyspec_temp/file2.txt") Output:
+-  fails "ARGF.readpartial clears output buffer before appending to it" # NotImplementedError: out_string buffer is currently not supported
+-  fails "ARGF.readpartial clears output buffer even if EOFError is raised because @argf is at end" # NotImplementedError: out_string buffer is currently not supported
+-  fails "ARGF.readpartial treats second argument as an output buffer" # NotImplementedError: out_string buffer is currently not supported
+-  fails "ARGF.to_i returns the current file number on each file" # Expected [Number, Number, Number, Number] == [Integer, Integer, Integer, Integer] to be truthy but was false
++  fails "ARGF.fileno returns the current file number on each file" # JS numbers answer class Number, not Integer
++  fails "ARGF.getc reads each char of files" # the mock recorder formats through String#<< (unsupported)
++  fails "ARGF.gets modifies and backups two files when in place edit mode is on" # exe/ruby does not parse -i yet
++  fails "ARGF.gets modifies the files when in place edit mode is on" # exe/ruby does not parse -i yet
++  fails "ARGF.gets when reading $stdin and $stdin is not an IO raises NoMethodError when $stdin has no public gets" # Kernel methods are public: file.gets finds Kernel#gets, which recurses through $stdin.gets (visibility model gap)
++  fails "ARGF.read clears output buffer before appending to it" # no mutable Strings: the out_string buffer model gap
++  fails "ARGF.read treats second argument as an output buffer" # no mutable Strings: the out_string buffer model gap
++  fails "ARGF.read_nonblock clears output buffer before appending to it" # no mutable Strings: the out_string buffer model gap
++  fails "ARGF.read_nonblock treats second argument as an output buffer" # no mutable Strings: the out_string buffer model gap
++  fails "ARGF.read_nonblock with STDIN raises IO::EAGAINWaitReadable when empty" # no nonblocking fd seam: node reads fds synchronously
++  fails "ARGF.read_nonblock with STDIN returns :wait_readable when the :exception is set to false" # node reads fds synchronously, a read never reports wait_readable
++  fails "ARGF.readline modifies and backups two files when in place edit mode is on" # exe/ruby does not parse -i yet
++  fails "ARGF.readline modifies the files when in place edit mode is on" # exe/ruby does not parse -i yet
++  fails "ARGF.readline when reading $stdin and $stdin is not an IO raises NoMethodError when $stdin has no public readline" # Kernel methods are public: file.readline finds Kernel#readline, which recurses through $stdin.readline (visibility model gap)
++  fails "ARGF.readlines when reading $stdin and $stdin is not an IO raises NoMethodError when $stdin has no public readlines" # Kernel methods are public: file.readlines finds Kernel#readlines, which recurses through $stdin.readlines (visibility model gap)
++  fails "ARGF.readpartial clears output buffer before appending to it" # no mutable Strings: the out_string buffer model gap
++  fails "ARGF.readpartial clears output buffer even if EOFError is raised because @argf is at end" # no mutable Strings: the out_string buffer model gap
++  fails "ARGF.readpartial treats second argument as an output buffer" # no mutable Strings: the out_string buffer model gap
++  fails "ARGF.to_i returns the current file number on each file" # JS numbers answer class Number, not Integer
+ end

@@ -1,0 +1,2791 @@
+From 2a8e8e2e0091d31ec03ac89694c0168285246592 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 2 Nov 2026 15:09:19 +0000
+Subject: [PATCH] bundler: join the async fetches through the whole
+ lock-install path
+
+Every Bundler file that reaches the fetcher, the resolver or the
+installer got the `# await: <names>` magic comment so its call sites of
+the async surface join, and the blocks an async read would leak into an
+iterator became index loops (fetchers/api_fetchers selection,
+fetch_specs, remote_specs, dependency_names, Index#merge!,
+SpecGroup#dependencies/to_specs, what_required, spec-set platform
+walks, the parallel installer and Worker). Key shapes:
+
+- Fetcher#fetchers answers the compact-index availability probe, so
+  api_fetcher?/api_fetchers/dependency_api_available? all join it;
+  spec_group's merge now joins equivalent? (the guard saw the Promise
+  as truthy) and resolver.rb poisons the merge call.
+- Bundler::Retry joins its block's Promise through run and never
+  Kernel#sleeps - backoff uses a PromiseV2 timer.
+- Definition#initialize keeps the eager-unlock expansion deferred to
+  expand_gems_to_unlock!, the first awaited entry point joining it, and
+  StubSpecification stays sync for the sync TSort walkers.
+- Settings#temporary keeps its yield.__await__ join; the UI Shell
+  wrappers stay sync frames and callers switch level around an awaited
+  read when they need ordered output.
+- setup.rb's body joins Bundler.setup (level-switch around it), and
+  cli/exec joins the setup require so a binstub runs on an activated
+  bundle.
+
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
+index edbf77406ec4adbe25ff6f0cbc328967306185aa..647b7e08e221d459248ad179026971c3248553d8 100644
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: setup
+ 
+ # Opal: the port's entry point to Bundler. Upstream reaches for a host
+ # RubyGems wrapper (rubygems_ext), FileUtils, Pathname autoloads, an
+diff --git a/stdlib/bundler/cli.rb b/stdlib/bundler/cli.rb
+index a693d47d2c5a610581768977674e71acaefa49a2..388c209a3db3426d3cd047bc3a8746efea8d81fa 100644
+--- a/stdlib/bundler/cli.rb
++++ b/stdlib/bundler/cli.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: run, temporary
+ 
+ module Bundler
+   # Opal: upstream's CLI is a Thor subcommand - bundler vendors Thor, and
+diff --git a/stdlib/bundler/cli/add.rb b/stdlib/bundler/cli/add.rb
+index 5291dd5b933b67e56b8f74be2dd9ca0132f54e65..34454fd6a9d8262e296bfe9c622719c404c84d3c 100644
+--- a/stdlib/bundler/cli/add.rb
++++ b/stdlib/bundler/cli/add.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: install, cache, add, inject, inject_dependencies, perform_bundle_install
+ 
+ # Opal: upstream autoloads Injector from the bundler root; this port resolves
+ # requires at compile time, so the file names it here.
+diff --git a/stdlib/bundler/cli/binstubs.rb b/stdlib/bundler/cli/binstubs.rb
+index 8ce138df96ba3e445f5281541f2e89a4f5c4e9b1..27fa769c0b44d84c8a3af38dd079f684e6a42527 100644
+--- a/stdlib/bundler/cli/binstubs.rb
++++ b/stdlib/bundler/cli/binstubs.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: specs, generate_standalone_bundler_executable_stubs, generate_bundler_executable_stubs, temporary
+ 
+ module Bundler
+   class CLI::Binstubs
+@@ -31,11 +32,17 @@ module Bundler
+         exit 1
+       end
+ 
+-      gems.each do |gem_name|
+-        spec = Bundler.definition.specs.find {|s| s.name == gem_name }
++      # Opal: Definition#specs awaits, and the each block cannot join it, so
++      # the set is read once and the walk is an index loop.
++      bundle_specs = Bundler.definition.specs
++      i = 0
++      while i < gems.length
++        gem_name = gems[i]
++        i += 1
++        spec = bundle_specs.find {|s| s.name == gem_name }
+         unless spec
+           raise GemNotFound, Bundler::CLI::Common.gem_not_found_message(
+-            gem_name, Bundler.definition.specs
++            gem_name, bundle_specs
+           )
+         end
+ 
+diff --git a/stdlib/bundler/cli/check.rb b/stdlib/bundler/cli/check.rb
+index eb2c49ddd20755da4871a3330c0d7319450c10c6..635062cb11169f11e545fd24cf4aa1c2adb3279b 100644
+--- a/stdlib/bundler/cli/check.rb
++++ b/stdlib/bundler/cli/check.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: check!, missing_specs
+ 
+ module Bundler
+   class CLI::Check
+diff --git a/stdlib/bundler/cli/clean.rb b/stdlib/bundler/cli/clean.rb
+index 8ca39f2c549e315bf9c6056f82f56031f767dd7e..4ea6b21f25e5bde9168810d551da953ccb091af8 100644
+--- a/stdlib/bundler/cli/clean.rb
++++ b/stdlib/bundler/cli/clean.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: clean
+ 
+ module Bundler
+   class CLI::Clean
+diff --git a/stdlib/bundler/cli/common.rb b/stdlib/bundler/cli/common.rb
+index 4e5d85e903b2df87ac4429b1ac6a12e481ac1485..20d71e93404e44d449e2cfd55418021f50172736 100644
+--- a/stdlib/bundler/cli/common.rb
++++ b/stdlib/bundler/cli/common.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: specs, select_spec, select_spec_with_match_type
+ 
+ module Bundler
+   module CLI::Common
+@@ -96,7 +97,12 @@ module Bundler
+       specs = []
+       regexp = Regexp.new(name) if regex_match
+ 
+-      Bundler.definition.specs.each do |spec|
++      # Opal (async pass): Definition#specs joins the resolver (its "Resolving
++      # dependencies..." report must stay in the caller's silenced frame), so
++      # the memo is read through __await__ here and the walk stays an ordinary
++      # each - the block itself holds no await.
++      all = Bundler.definition.specs.__await__
++      all.each do |spec|
+         return spec if spec.name == name
+         specs << spec if regexp && spec.name.match?(regexp)
+       end
+diff --git a/stdlib/bundler/cli/exec.rb b/stdlib/bundler/cli/exec.rb
+index 53bc92699ad1d2e19127010a2035b8fc498ac32d..8b85ea70967efe6a056599613656f8b7d0f35476 100644
+--- a/stdlib/bundler/cli/exec.rb
++++ b/stdlib/bundler/cli/exec.rb
+@@ -1,4 +1,6 @@
+ # frozen_string_literal: true
++# backtick_javascript: true
++# await: __await__
+ 
+ require_relative "../current_ruby"
+ 
+@@ -75,15 +77,23 @@ module Bundler
+       $0 = file
+       Process.setproctitle(process_title(file, args)) if Process.respond_to?(:setproctitle)
+       Kernel.require "opal-parser" # Opal: the loaded file compiles in this process
+-      require_relative "../setup"
++      # Opal (async pass): bundler/setup's file body resolves and activates
++      # the bundle through the async resolver and answers that Promise from
++      # the require (Opal.load_normalized); join it here (kernel_load then
++      # becomes an async frame, and cli.rb's poisoned run name joins it from
++      # the command dispatch), or the binstub below runs before the bundle
++      # is activated and its Gem.activate_and_load_bin_path misses the gems.
++      require_relative("../setup").__await__
+       TRAPPED_SIGNALS.each {|s| trap(s, "DEFAULT") }
+       # Opal: Kernel#load hands the path to Opal.load, whose normalize drops
+       # the leading "/" - an absolute binstub path then gets searched as a
+       # relative one and answered with a ".rb" miss (exe/ruby's own loader
+       # compensates; the plain platform one does not). Upstream load means
+       # "run this file now", so the port reads it and evaluates it against
+-      # the toplevel binding.
+-      eval(File.read(file), TOPLEVEL_BINDING, file)
++      # the toplevel binding. String(...) inside the JavaScript: node's read
++      # answers a boxed String object and JS eval of a non-primitive argument
++      # is a silent no-op.
++      eval(`String(#{File.read(file)})`, TOPLEVEL_BINDING, file)
+     rescue SystemExit, SignalException
+       raise
+     rescue Exception # rubocop:disable Lint/RescueException
+diff --git a/stdlib/bundler/cli/info.rb b/stdlib/bundler/cli/info.rb
+index 7b0f323d1e890f1b6e21501ddf82894867c03ef1..d48cb05194ae7246f091a662359f9933dc867be5 100644
+--- a/stdlib/bundler/cli/info.rb
++++ b/stdlib/bundler/cli/info.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: spec_for_gem, lock, specs
+ 
+ module Bundler
+   class CLI::Info
+@@ -9,12 +10,19 @@ module Bundler
+     end
+ 
+     def run
+-      Bundler.ui.silence do
++      # Opal (async pass): see the same switch in bundler/cli/show.rb#run -
++      # the lock read joins the async resolver and must stay silenced.
++      ui = Bundler.ui
++      old_level = ui.level
++      ui.level = "silent"
++      begin
+         Bundler.definition.validate_runtime!
+-        Bundler.load.lock
++        Bundler.load.lock.__await__
++      ensure
++        ui.level = old_level
+       end
+ 
+-      spec = spec_for_gem(gem_name)
++      spec = spec_for_gem(gem_name).__await__
+ 
+       if spec
+         return print_gem_path(spec) if @options[:path]
+@@ -53,6 +61,9 @@ module Bundler
+     def print_gem_info(spec)
+       metadata = spec.metadata
+       name = spec.name
++      # Opal: the Reverse Dependencies walk below reads Definition#specs,
++      # which joins the async index; the memo is read once, awaited, here.
++      reverse_deps = gem_dependencies.__await__
+       # Opal: corelib's String#<< raises rather than mutating, so this
+       # builder concatenates; the answer is upstream's line for line.
+       gem_info = String.new
+@@ -68,7 +79,7 @@ module Bundler
+       gem_info += "\tMailing List: #{metadata["mailing_list_uri"]}\n" if metadata.key?("mailing_list_uri")
+       gem_info += "\tPath: #{spec.full_gem_path}\n"
+       gem_info += "\tDefault Gem: yes\n" if spec.respond_to?(:default_gem?) && spec.default_gem?
+-      gem_info += "\tReverse Dependencies: \n\t\t#{gem_dependencies.join("\n\t\t")}" if gem_dependencies.any?
++      gem_info += "\tReverse Dependencies: \n\t\t#{reverse_deps.join("\n\t\t")}" if reverse_deps.any?
+ 
+       if name != "bundler" && spec.installation_missing?
+         return Bundler.ui.warn "The gem #{name} is missing. Gemspec information is still available though:\n#{gem_info}"
+diff --git a/stdlib/bundler/cli/install.rb b/stdlib/bundler/cli/install.rb
+index c22aa5c83df0888a5e708249f7194aaf6837dedc..b51221f207e57482d272be2e11f216677dd417af 100644
+--- a/stdlib/bundler/cli/install.rb
++++ b/stdlib/bundler/cli/install.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: install, specs, cache, temporary
+ 
+ module Bundler
+   class CLI::Install
+@@ -51,7 +52,7 @@ module Bundler
+         Bundler.load.cache(nil, options[:local]) if Bundler.app_cache.exist? && !options["no-cache"] && !Bundler.frozen_bundle?
+       end
+ 
+-      Bundler.ui.confirm "Bundle complete! #{dependencies_count_for(definition)}, #{gems_installed_for(definition)}."
++      Bundler.ui.confirm "Bundle complete! #{dependencies_count_for(definition)}, #{gems_installed_for(definition).__await__}."
+       Bundler::CLI::Common.output_without_groups_message(:install)
+ 
+       if Bundler.use_system_gems?
+diff --git a/stdlib/bundler/cli/list.rb b/stdlib/bundler/cli/list.rb
+index 6a467f45a94ea28e0d92c17f719f432b219283af..6e16ce5d4a0bc17d7c04f585bc73e31ec0daee32 100644
+--- a/stdlib/bundler/cli/list.rb
++++ b/stdlib/bundler/cli/list.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: specs_for, specs
+ 
+ require "json"
+ 
+diff --git a/stdlib/bundler/cli/lock.rb b/stdlib/bundler/cli/lock.rb
+index 8ae57f3a60e661e817ce120fa5def3feb6698f82..eb4d485aed16137b88d62f90c5f370189942c1e2 100644
+--- a/stdlib/bundler/cli/lock.rb
++++ b/stdlib/bundler/cli/lock.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: add_checksums, normalize_platforms, to_lock, write_lock, remotely!, temporary
+ 
+ module Bundler
+   class CLI::Lock
+diff --git a/stdlib/bundler/cli/remove.rb b/stdlib/bundler/cli/remove.rb
+index b6e8c8b5a18718b37c2e17a797de4d42f8597b65..fc3b59d050be818b30dd3830aa00b9fed74d2347 100644
+--- a/stdlib/bundler/cli/remove.rb
++++ b/stdlib/bundler/cli/remove.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: install, remove
+ 
+ # Opal: upstream autoloads Injector from the bundler root; this port resolves
+ # requires at compile time, so the file names it here.
+diff --git a/stdlib/bundler/cli/show.rb b/stdlib/bundler/cli/show.rb
+index 8c80f58d15067ea9e94c63c231daadb8374236c6..4e349421d2f079ce2098994a05a92532712d8748 100644
+--- a/stdlib/bundler/cli/show.rb
++++ b/stdlib/bundler/cli/show.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: specs, spec_for_gem
+ 
+ module Bundler
+   class CLI::Show
+@@ -11,9 +12,18 @@ module Bundler
+     end
+ 
+     def run
+-      Bundler.ui.silence do
++      # Opal (async pass): the lock read joins the async resolver (whose
++      # "Resolving dependencies..." report must stay silenced); the UI level
++      # wrappers are sync frames, so the level is switched around the joined
++      # reads here rather than through the silence block.
++      ui = Bundler.ui
++      old_level = ui.level
++      ui.level = "silent"
++      begin
+         Bundler.definition.validate_runtime!
+-        Bundler.load.lock
++        Bundler.load.lock.__await__
++      ensure
++        ui.level = old_level
+       end
+ 
+       if gem_name
+@@ -24,7 +34,10 @@ module Bundler
+           # into it.
+           path = Bundler::SharedHelpers.program_path || File.expand_path("../../..", __dir__)
+         else
+-          spec = spec_for_gem(gem_name)
++          # Opal (async pass): spec_for_gem walks the resolved specs (an async
++          # memo joining the resolver's report); join it so the report stays
++          # inside the silenced frame above.
++          spec = spec_for_gem(gem_name).__await__
+           return unless spec
+           path = spec.full_gem_path
+           unless File.directory?(path)
+diff --git a/stdlib/bundler/cli/update.rb b/stdlib/bundler/cli/update.rb
+index 6963775a31d019417807ad6907d3844e6527768c..5cf807732e6268cdb85c37b75ac81edd00066015 100644
+--- a/stdlib/bundler/cli/update.rb
++++ b/stdlib/bundler/cli/update.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: install, specs, cache
+ 
+ # Opal: the self-manager line (restart under a --bundler-requested version)
+ # goes - there is no installed bundler to switch to, so `--bundler` parses
+diff --git a/stdlib/bundler/definition.rb b/stdlib/bundler/definition.rb
+index 0baa3755ae96c9bbc28d5cf3986816481d8aad1f..b10f08c2850ce1b6b2cac5ef4c1c3bad1a4b1150 100644
+--- a/stdlib/bundler/definition.rb
++++ b/stdlib/bundler/definition.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: resolve, start_resolution, reresolve_without, resolver, specs, specs_for, materialize, missing_specs, missing_specs_for, missing_specs?, install_needed?, refetch_needed?, resolve_remotely!, setup_domain!, converge_specs, converge_locked_specs, resolution_base, new_resolution_base, new_resolver, new_resolver_for_full_update, unlocked_resolution_base, additional_base_requirements_to_force_updates, start, for, filter_specs, incomplete_for_platform?, incomplete_specs_for_platform, add_extra_platforms!, add_originally_invalid_platforms!, normalize_platforms!, remove_invalid_platforms!, expand_gems_to_unlock!, base_requirements, to_lock, write_lock, lock, generate, raise_incomplete!, source_requirements, precompute_source_requirements_for_indirect_dependencies?, non_dependency_api_warning, dependency_api_available?
+ 
+ require_relative "lockfile_parser"
+ require_relative "worker"
+@@ -114,8 +115,13 @@ module Bundler
+         @locked_bundler_version = @locked_gems.bundler_version
+         @locked_ruby_version = @locked_gems.ruby_version
+         @locked_deps = @locked_gems.dependencies
+-        Override.attach(@locked_gems.specs, @overrides)
+-        @originally_locked_specs = SpecSet.new(@locked_gems.specs)
++        # Opal: "specs" is on this file's await list (Definition#specs and the
++        # async Source#specs readers), but this is the LockfileParser's plain
++        # Array reader, and an await here would turn initialize async - which
++        # no constructor can join. Read it through send, so no await lands.
++        parser_specs = @locked_gems.send(:specs)
++        Override.attach(parser_specs, @overrides)
++        @originally_locked_specs = SpecSet.new(parser_specs)
+         @originally_locked_sources = @locked_gems.sources
+         @locked_checksums = @locked_gems.checksums
+ 
+@@ -162,7 +168,14 @@ module Bundler
+         @gems_to_unlock = @explicit_unlocks.any? ? @explicit_unlocks : @dependencies.map(&:name)
+       else
+         eager_unlock = @explicit_unlocks.map {|name| Dependency.new(name, ">= 0") }
+-        @gems_to_unlock = @locked_specs.for(eager_unlock, platforms).map(&:name).uniq
++        # Opal (async pass): SpecSet#for now awaits the source index, and
++        # initialize is not an async join point (a class new cannot join an
++        # async body). The expansion is deferred to expand_gems_to_unlock!,
++        # run at the top of the first awaited entry (resolve/setup_domain!),
++        # before any read of the expanded set; converge_dependencies only
++        # appends, and every consumer treats the set membership-wise.
++        @gems_to_unlock = []
++        @pending_eager_unlock = eager_unlock
+       end
+ 
+       @dependency_changes = converge_dependencies
+@@ -194,6 +207,7 @@ module Bundler
+     # @return [Boolean] Whether fetching remote information will be necessary or not
+     #
+     def setup_domain!(options = {})
++      expand_gems_to_unlock!
+       prefer_local! if options[:"prefer-local"]
+ 
+       sources.cached!
+@@ -345,7 +359,18 @@ module Bundler
+     # are reused when resolving dependencies
+     #
+     # @return [SpecSet] resolved dependencies
++    # Opal: the deferred half of initialize's non-conservative unlock
++    # expansion (SpecSet#for awaits, which a constructor cannot join).
++    def expand_gems_to_unlock!
++      return unless @pending_eager_unlock
++
++      expanded = @locked_specs.for(@pending_eager_unlock, platforms).map(&:name).uniq
++      @pending_eager_unlock = nil
++      @gems_to_unlock = (@gems_to_unlock + expanded).uniq
++    end
++
+     def resolve
++      expand_gems_to_unlock!
+       return @resolve if @resolve
+ 
+       @resolve = if Bundler.frozen_bundle?
+@@ -775,10 +800,11 @@ module Bundler
+         resolve.delete(partially_missing_specs)
+       end
+ 
++      # Opal: the reresolve_without/resolver reads await, and a poisoned name
++      # in a loop-do block would compile it to an async arrow Kernel#loop
++      # drops, so this is a real while loop in this async frame.
+       incomplete_specs = resolve.incomplete_specs
+-      loop do
+-        break if incomplete_specs.empty?
+-
++      while !incomplete_specs.empty?
+         Bundler.ui.debug("The lockfile does not have all gems needed for the current platform though, Bundler will still re-resolve dependencies")
+         sources.remote!
+         reresolve_without(incomplete_specs)
+@@ -823,12 +849,18 @@ module Bundler
+ 
+       @resolved_bundler_version = result.find {|spec| spec.name == "bundler" }&.version
+ 
+-      @new_platforms.each do |platform|
+-        incomplete_specs = result.incomplete_specs_for_platform(current_dependencies, platform)
++      # Opal: the resolver reader awaits, and a poisoned name inside an each
++      # block would compile it to an async arrow the iterator drops, so this
++      # walk is an index loop in this async frame.
++      new_platforms = @new_platforms
++      p = 0
++      while p < new_platforms.length
++        incomplete_specs = result.incomplete_specs_for_platform(current_dependencies, new_platforms[p])
+ 
+         if incomplete_specs.any?
+           resolver.raise_incomplete! incomplete_specs
+         end
++        p += 1
+       end
+ 
+       if @most_specific_non_local_locked_platform
+@@ -849,16 +881,32 @@ module Bundler
+     end
+ 
+     def precompute_source_requirements_for_indirect_dependencies?
+-      if sources.non_global_rubygems_sources.all?(&:dependency_api_available?)
+-        true
+-      else
+-        non_dependency_api_warning
+-        false
++      # Opal (async pass): a source's dependency_api_available? joins the
++      # fetchers' availability probe (the compact-index check reaches the
++      # network), and an all? block around that join would be an async arrow
++      # Kernel#all? drops, so this walk is an index loop.
++      all = sources.non_global_rubygems_sources
++      i = 0
++      while i < all.length
++        unless all[i].dependency_api_available?
++          non_dependency_api_warning
++          return false
++        end
++        i += 1
+       end
++      true
+     end
+ 
+     def non_dependency_api_warning
+-      non_api_sources = sources.non_global_rubygems_sources.reject(&:dependency_api_available?)
++      # Opal (async pass): index loop over the joined dependency_api_available?
++      # reads (see precompute_source_requirements_for_indirect_dependencies?).
++      all = sources.non_global_rubygems_sources
++      non_api_sources = []
++      i = 0
++      while i < all.length
++        non_api_sources << all[i] unless all[i].dependency_api_available?
++        i += 1
++      end
+       non_api_source_names = non_api_sources.map {|d| "  * #{d}" }.join("\n")
+ 
+       # Opal: no mutable String#<<, the message concatenates.
+@@ -973,7 +1021,13 @@ module Bundler
+       locked_index = Index.new
+       locked_index.use(@locked_specs.select {|s| s.replace_source_with!(source) })
+ 
+-      !locked_index.subset?(source.specs)
++      # Opal: this whole cluster (converge_paths/converge_locals ->
++      # specs_changed?) only ever sees path and git sources, and it runs
++      # inside iterator blocks and near initialize, where an await would
++      # strand a Promise - the path source's #specs memo settles before any
++      # of these reads (the all_requirements walk joins it), so the sync
++      # reader is read through send, off the await list.
++      !locked_index.subset?(source.send(:specs))
+     rescue PathError, GitError => e
+       Bundler.ui.debug "Assuming that #{source} has not changed since fetching its specs errored (#{e})"
+       false
+@@ -1201,7 +1255,15 @@ module Bundler
+       converged = []
+       deps = []
+ 
+-      specs.each do |s|
++      # Opal: the source.specs reader (meth specs, awaited here for the
++      # Path/Gemspec fast sources, a pass-through for a sync one) poisons this
++      # block, so the each walk is an index loop in this frame. specs is a
++      # SpecSet, whose [] is name-keyed, so the walk runs on to_a.
++      entries = specs.to_a
++      i = 0
++      while i < entries.length
++        s = entries[i]
++        i += 1
+         name = s.name
+         next if @gems_to_unlock.include?(name)
+ 
+@@ -1264,7 +1326,9 @@ module Bundler
+     end
+ 
+     def source_requirements
+-      @source_requirements ||= find_source_requirements
++      # Opal: find_source_requirements walks the sources' spec_names, which
++      # join the async index reads; the memo stores the settled value.
++      @source_requirements ||= find_source_requirements.__await__
+     end
+ 
+     def preload_git_source_worker
+@@ -1311,7 +1375,9 @@ module Bundler
+       # specs will be available later when the resolver knows where to
+       # look for that gemspec (or its dependencies)
+       source_requirements = if precompute_source_requirements_for_indirect_dependencies?
+-        all_requirements = source_map.all_requirements(excluded)
++        # Opal: a source's spec_names/unmet_deps join the async index reads,
++        # so all_requirements is async - join it here.
++        all_requirements = source_map.all_requirements(excluded).__await__
+         { default: default_source }.merge(all_requirements)
+       else
+         { default: Source::RubygemsAggregate.new(sources, source_map, excluded) }.merge(source_map.direct_requirements)
+diff --git a/stdlib/bundler/endpoint_specification.rb b/stdlib/bundler/endpoint_specification.rb
+index fa4b843d23f7b4e9fc5755475eece4618ee82a8a..03b243e2f3eff0f452ebbe943482a37399d88ce8 100644
+--- a/stdlib/bundler/endpoint_specification.rb
++++ b/stdlib/bundler/endpoint_specification.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: fetch_spec, _remote_specification
+ 
+ module Bundler
+   # used for Creating Specifications from the Gemcutter Endpoint
+@@ -155,9 +156,12 @@ module Bundler
+ 
+     private
+ 
++    # Opal: the fetch awaits the network, so the ||= memo becomes an explicit
++    # memo (the Promise would be what ||= stores) read through __await__.
+     def _remote_specification
++      return @_remote_specification if @_remote_specification
+       suffix = @content_address || @platform
+-      @_remote_specification ||= @spec_fetcher.fetch_spec([@name, @version, suffix])
++      @_remote_specification = @spec_fetcher.fetch_spec([@name, @version, suffix]).__await__
+     end
+ 
+     def local_specification_path
+diff --git a/stdlib/bundler/fetcher.rb b/stdlib/bundler/fetcher.rb
+index c08077e4ea7bc393fda9fc900ffb43d5539b11dc..a300a5955a94b5e7c8c6e17aadde7cd2fa9f3ee8 100644
+--- a/stdlib/bundler/fetcher.rb
++++ b/stdlib/bundler/fetcher.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: fetch, attempts, specs, available?, fetchers, api_fetcher?, fetch_specs
+ 
+ # Opal: upstream vendors net-http, timeout and secure_random here. The port
+ # loads the gem side's Net shim and its timeouts through rubygems/remote_fetcher
+@@ -278,16 +279,43 @@ module Bundler
+       end
+     end
+ 
++    # Opal: available? awaits the network (the compact index HEAD probe),
++    # so the map/drop_while blocks - which would compile to async arrows the
++    # sync iterators drop - become an index loop in this frame.
+     def fetchers
+-      @fetchers ||= available_fetchers.map {|f| f.new(downloader, @remote, uri, gem_remote_fetcher) }.drop_while {|f| !f.available? }
++      return @fetchers if defined?(@fetchers) && @fetchers
++
++      all = available_fetchers.map {|f| f.new(downloader, @remote, uri, gem_remote_fetcher) }
++      i = 0
++      while i < all.length && !all[i].available?
++        i += 1
++      end
++      @fetchers = all[i..-1] || []
+     end
+ 
++    # Opal (async pass): #fetchers answers the availability probes (the
++    # compact-index check reaches the network) and #api_fetcher? joins the
++    # fetchers memo, so these walks are index loops - reject!/select blocks
++    # around those joins would compile to async arrows the sync iterators
++    # drop. The walk mutates the @fetchers memo the way reject! and the
++    # delete_at loop did.
+     def fetch_specs(gem_names)
+-      fetchers.reject!(&:api_fetcher?) unless gem_names
+-      fetchers.reject! do |f|
+-        specs = f.specs(gem_names)
++      all = fetchers
++      unless gem_names
++        i = 0
++        while i < all.length
++          if all[i].api_fetcher?
++            all.delete_at(i)
++          else
++            i += 1
++          end
++        end
++      end
++      i = 0
++      while i < all.length
++        specs = all[i].specs(gem_names)
+         return specs if specs
+-        true
++        all.delete_at(i)
+       end
+       []
+     end
+diff --git a/stdlib/bundler/fetcher/compact_index.rb b/stdlib/bundler/fetcher/compact_index.rb
+index 5b5255132c3b9332cb36272467f1103a5ce167dc..f559a4b496b6d0ab9b354bdf459e0a8ae2607002 100644
+--- a/stdlib/bundler/fetcher/compact_index.rb
++++ b/stdlib/bundler/fetcher/compact_index.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: fetch, fetch_gem_infos, in_parallel, info, available?, reset!, deq, bind_call
+ 
+ require_relative "base"
+ require_relative "../retry"
+@@ -101,14 +102,37 @@ module Bundler
+         @bundle_worker&.stop
+         @bundle_worker = nil # reset it.  Not sure if necessary
+         compact_index_client.reset!
+-        names.map {|name| compact_index_client.info(name) }
++        # Opal: info awaits the network; an iterator block doing it would
++        # compile to an async arrow whose Promises the iterator drops, so
++        # this drain is an index loop in this frame.
++        out = []
++        i = 0
++        while i < names.length
++          out << compact_index_client.info(names[i])
++          i += 1
++        end
++        out
+       end
+ 
++      # Opal (async pass): the Worker's deq awaits the job function (the
++      # info fetch), so both calls are awaited in this frame; the inputs.map
++      # block of upstream becomes an index loop for the same reason blocks
++      # with awaits are invisible to sync iterators.
+       def in_parallel(inputs, &blk)
+         func = lambda {|object, _index| blk.call(object) }
+         worker = bundle_worker(func)
+-        inputs.each {|input| worker.enq(input) }
+-        inputs.map { worker.deq }
++        i = 0
++        while i < inputs.length
++          worker.enq(inputs[i])
++          i += 1
++        end
++        out = []
++        i = 0
++        while i < inputs.length
++          out << worker.deq
++          i += 1
++        end
++        out
+       end
+ 
+       def bundle_worker(func = nil)
+diff --git a/stdlib/bundler/fetcher/connection_pools.rb b/stdlib/bundler/fetcher/connection_pools.rb
+index eb9c8fb405ef2244aa6972cb9fa16592129d8da8..9f9af070818172b3fe60b917b3a3c6b17a2165e4 100644
+--- a/stdlib/bundler/fetcher/connection_pools.rb
++++ b/stdlib/bundler/fetcher/connection_pools.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: request
+ 
+ require "rubygems/remote_fetcher"
+ 
+diff --git a/stdlib/bundler/fetcher/dependency.rb b/stdlib/bundler/fetcher/dependency.rb
+index fa6ee1cd1f76b7f8650009fcab1958a775b68400..3d057ae10387cd76caa6adfbe7f82599e75f596c 100644
+--- a/stdlib/bundler/fetcher/dependency.rb
++++ b/stdlib/bundler/fetcher/dependency.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: fetch, attempts, dependency_specs, specs
+ 
+ require_relative "base"
+ # Opal: upstream reaches CGI.escape through cgi/escape, falling back to
+diff --git a/stdlib/bundler/fetcher/downloader.rb b/stdlib/bundler/fetcher/downloader.rb
+index 4a1f477d6647cd0159b86e720d176a87c20592b4..1740596f29b0caddc4fe26ef7a1d7621f44749da 100644
+--- a/stdlib/bundler/fetcher/downloader.rb
++++ b/stdlib/bundler/fetcher/downloader.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: request
+ 
+ module Bundler
+   class Fetcher
+@@ -53,7 +54,10 @@ module Bundler
+             # that ConnectionPools adds from its override_headers.
+             headers = headers.merge("X-Gemfile-Source" => nil)
+           end
+-          fetch(new_uri, headers, counter + 1)
++          # Opal: #fetch is async (its #request awaits the async client), so
++          # the recursive tail adopts the Promise; the answer of this frame is
++          # awaited by the async caller.
++          fetch(new_uri, headers, counter + 1).__await__
+         # Opal: the shim's name for 416 is the net/http one,
+         # HTTPRangeNotSatisfiable, not upstream's HTTPRequestedRangeNotSatisfiable.
+         when Gem::Net::HTTPRangeNotSatisfiable
+@@ -61,7 +65,7 @@ module Bundler
+ 
+           new_headers = headers.dup
+           new_headers.delete("Range")
+-          fetch(uri, new_headers)
++          fetch(uri, new_headers).__await__
+         when Gem::Net::HTTPRequestEntityTooLarge
+           raise FallbackError, response.body
+         when Gem::Net::HTTPTooManyRequests
+diff --git a/stdlib/bundler/fetcher/gem_remote_fetcher.rb b/stdlib/bundler/fetcher/gem_remote_fetcher.rb
+index 1a71a9f4d66982af0874a5e7d2b3075e10992c52..f400ddfe1d502289ad53178c0e2becaa63bcc44e 100644
+--- a/stdlib/bundler/fetcher/gem_remote_fetcher.rb
++++ b/stdlib/bundler/fetcher/gem_remote_fetcher.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: *__await__*
+ 
+ require "rubygems/remote_fetcher"
+ 
+@@ -14,11 +15,15 @@ module Bundler
+         super
+       end
+ 
++      # Opal: the superclass request awaits the async client, so the super
++      # answer is adopted here; the await list names __await__ rather than
++      # request, since the name would also match this very method's own
++      # calls of it (self-poisoning).
+       def request(*args)
+         super do |req|
+           req.delete("User-Agent") if headers["User-Agent"]
+           yield req if block_given?
+-        end
++        end.__await__
+       end
+     end
+   end
+diff --git a/stdlib/bundler/fetcher/index.rb b/stdlib/bundler/fetcher/index.rb
+index 6e37e1e5d1fe7109955eae7414102cd79d6b4993..a1bcf06e55fc6b87459e5bd7255e7b143e1aaa23 100644
+--- a/stdlib/bundler/fetcher/index.rb
++++ b/stdlib/bundler/fetcher/index.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: attempts, fetch_all_remote_specs
+ 
+ require_relative "base"
+ 
+diff --git a/stdlib/bundler/friendly_errors.rb b/stdlib/bundler/friendly_errors.rb
+index 4cda67c674ff0ff61a3a841c11fe9d226c668dac..37360975a5aebfad424d5d004656b3ba9969a7c0 100644
+--- a/stdlib/bundler/friendly_errors.rb
++++ b/stdlib/bundler/friendly_errors.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: __await__
+ 
+ module Bundler
+   # Opal: two deviations from upstream's file. The `Thor::Error` arms (in
+@@ -118,7 +119,11 @@ module Bundler
+ 
+   def self.with_friendly_errors
+     FriendlyErrors.enable!
+-    yield
++    # Opal (async pass): the wrapped block is adopted async for the command
++    # dispatch (its fetcher calls await); join its Promise here so a rejection
++    # re-raises in this frame, where the rescue shapes it into the friendly
++    # error report and the exit status.
++    yield.__await__
+   rescue SignalException
+     raise
+   rescue Exception => e # rubocop:disable Lint/RescueException
+diff --git a/stdlib/bundler/index.rb b/stdlib/bundler/index.rb
+index 1c7196fa2e380b80e25b61bbf47fc45dc3940ee6..6ac63df9bd3478c81501f47763b203f361ae1e7c 100644
+--- a/stdlib/bundler/index.rb
++++ b/stdlib/bundler/index.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: __await__
+ 
+ module Bundler
+   class Index
+@@ -92,15 +93,29 @@ module Bundler
+     end
+ 
+     def unmet_dependency_names
+-      dependency_names.select do |name|
++      # Opal: dependency_names joins the async quick fetch; its Promise is
++      # adopted back by this async frame's return value after the read below.
++      names = dependency_names.__await__
++      names.select do |name|
+         search(name).empty?
+       end
+     end
+ 
+     def dependency_names
+       names = []
+-      each do |spec|
+-        spec.dependencies.each do |dep|
++      # Opal (async pass): a Stub/RemoteSpecification's dependencies join the
++      # async quick fetch, and an each block around that await would be an
++      # async arrow Kernel#each drops, so this walk is an index loop.
++      entries = to_a
++      i = 0
++      while i < entries.length
++        spec = entries[i]
++        i += 1
++        deps = spec.dependencies.__await__
++        j = 0
++        while j < deps.length
++          dep = deps[j]
++          j += 1
+           next if dep.type == :development
+           names << dep.name
+         end
+@@ -122,9 +137,16 @@ module Bundler
+     # Duplicate specs saved in `@duplicates`.
+     def merge!(other)
+       return unless other
+-      other.each do |spec|
++      # Opal (async pass): dependencies_eql? joins the async quick fetch (a
++      # Stub/Remote's runtime dependencies), and an each block around it would
++      # be an async arrow Kernel#each drops, so this is an index loop.
++      entries = other.to_a
++      i = 0
++      while i < entries.length
++        spec = entries[i]
++        i += 1
+         if existing = find_by_spec(spec)
+-          unless dependencies_eql?(existing, spec)
++          unless dependencies_eql?(existing, spec).__await__
+             Bundler.ui.warn "Local specification for #{spec.full_name} has different dependencies than the remote gem, ignoring it"
+             next
+           end
+diff --git a/stdlib/bundler/injector.rb b/stdlib/bundler/injector.rb
+index f10c5279e0f9fc9f36618188c64d6e51dc2cae41..72f231c62c9e590141e75d7cd65ebd6e4a90971a 100644
+--- a/stdlib/bundler/injector.rb
++++ b/stdlib/bundler/injector.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: inject, remove, lock, temporary, build_gem_lines
+ 
+ module Bundler
+   class Injector
+@@ -97,11 +98,16 @@ module Bundler
+     end
+ 
+     def build_gem_lines(conservative_versioning)
++      # Opal (async pass): Definition#specs joins the resolver, and a map
++      # block around that join would be an async arrow Kernel#map drops, so
++      # the resolved specs are read once in this frame and the map below
++      # stays a sync block.
++      definition_specs = conservative_versioning ? @definition.specs.__await__ : nil
+       @deps.map do |d|
+         name = d.name.dump
+ 
+         requirement = if conservative_versioning
+-          ", \"#{conservative_version(@definition.specs[d.name][0])}\""
++          ", \"#{conservative_version(definition_specs[d.name][0])}\""
+         else
+           ", #{d.requirement.as_list.map(&:dump).join(", ")}"
+         end
+diff --git a/stdlib/bundler/installer.rb b/stdlib/bundler/installer.rb
+index 4a0fc6e05d391df0737321a0886a469f9ffa9e08..0828962ced7133a37cace2e94bce59aad9213d94 100644
+--- a/stdlib/bundler/installer.rb
++++ b/stdlib/bundler/installer.rb
+@@ -1,5 +1,5 @@
+ # frozen_string_literal: true
+-
++# await: run, install, lock, setup_domain!, specs, load_plugins, generate, install_with_worker
+ require_relative "worker"
+ require_relative "installer/parallel_installer"
+ require_relative "installer/standalone"
+@@ -145,8 +145,11 @@ module Bundler
+ 
+       if options[:binstubs_cmd] && spec.executables.empty?
+         options = {}
++        # Opal: Definition#specs awaits, and the each block cannot join an
++        # awaited read, so the spec set is read once before the walk.
++        bundle_specs = @definition.specs
+         Override.rewrite_dependencies(@definition.overrides, spec.name, spec.runtime_dependencies).each do |dep|
+-          bins = @definition.specs[dep].first.executables
++          bins = bundle_specs[dep].first.executables
+           options[dep.name] = bins unless bins.empty?
+         end
+         if options.any?
+@@ -278,7 +281,7 @@ module Bundler
+       # The bundler spec itself is excluded because it comes from the
+       # metadata source and never goes through that path.
+       @definition.release_resolution_memory! if specs.none? {|s| s.default_gem? && s.source.is_a?(Source::Rubygems) }
+-      spec_installations = ParallelInstaller.call(self, specs, jobs, standalone, force, local: local)
++      spec_installations = ParallelInstaller.call(self, specs, jobs, standalone, force, local: local).__await__
+       spec_installations.each do |installation|
+         post_install_messages[installation.name] = installation.post_install_message if installation.has_post_install_message?
+       end
+diff --git a/stdlib/bundler/installer/gem_installer.rb b/stdlib/bundler/installer/gem_installer.rb
+index f3b43c31ee090a003e857adda18328975afd6d43..ed6ecd5280a4f9fa95150ae7cd08de7208f50d6d 100644
+--- a/stdlib/bundler/installer/gem_installer.rb
++++ b/stdlib/bundler/installer/gem_installer.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: download, install, install_from_spec
+ 
+ module Bundler
+   class GemInstaller
+diff --git a/stdlib/bundler/installer/parallel_installer.rb b/stdlib/bundler/installer/parallel_installer.rb
+index dfb0dbdf6f9161000c1df2b6a439dfb8f58e4d7d..5189329a924bd7b550f94e5e82ae65c43a63eed0 100644
+--- a/stdlib/bundler/installer/parallel_installer.rb
++++ b/stdlib/bundler/installer/parallel_installer.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: call, install_serially, install_with_worker, process_specs, do_download, do_install, deq, download, install_from_spec
+ 
+ require_relative "../worker"
+ require_relative "gem_installer"
+@@ -236,7 +237,9 @@ module Bundler
+     end
+ 
+     def require_tree_for_spec(spec)
+-      tree = @spec_set.what_required(spec)
++      # Opal: SpecSet#what_required walks runtime dependencies, which join the
++      # async quick fetch; its Promise is joined here.
++      tree = @spec_set.what_required(spec).__await__
+       gemfile_name = begin
+         File.basename(SharedHelpers.default_gemfile)
+       rescue GemfileNotFound
+diff --git a/stdlib/bundler/installer/standalone.rb b/stdlib/bundler/installer/standalone.rb
+index 8b4de64df52eb9ccf771754242f81c438b61efe1..78c441bec0e3e3e7e768489d87eb0f8f0ffba6a5 100644
+--- a/stdlib/bundler/installer/standalone.rb
++++ b/stdlib/bundler/installer/standalone.rb
+@@ -1,12 +1,18 @@
+ # frozen_string_literal: true
++# await: specs_for
+ 
+ module Bundler
+   class Standalone
+     def initialize(groups, definition)
+-      @specs = definition.specs_for(groups)
++      # Opal (async pass): specs_for awaits the remote index and initialize
++      # is not an async join point, so the read is deferred to generate.
++      @groups = groups
++      @definition = definition
+     end
+ 
+     def generate
++      @specs = @definition.specs_for(@groups)
++
+       SharedHelpers.filesystem_access(bundler_path) do |p|
+         FileUtils.mkdir_p(p)
+       end
+diff --git a/stdlib/bundler/lazy_specification.rb b/stdlib/bundler/lazy_specification.rb
+index 418a1be05636ddbcd9cd9b35c36d1cf702b7e200..4d5da92cba25fcb8a78c33476c89512b867732b0 100644
+--- a/stdlib/bundler/lazy_specification.rb
++++ b/stdlib/bundler/lazy_specification.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: materialize, specs, runtime_dependencies, validate_dependencies, choose_compatible
+ 
+ require_relative "force_platform"
+ 
+@@ -149,7 +150,10 @@ module Bundler
+     end
+ 
+     def materialized_for_installation(locked_platforms = nil)
+-      @materialization = materialize_for_installation(locked_platforms)
++      # Opal: the materialize walk reads source.specs, which awaits the
++      # remote index; __await__ here keeps @materialization the spec, not a
++      # Promise.
++      @materialization = materialize_for_installation(locked_platforms).__await__
+ 
+       self unless incomplete?
+     end
+@@ -212,7 +216,15 @@ module Bundler
+     end
+ 
+     def find_compatible_platform_spec(specs, locked_platforms: nil)
+-      candidate_platforms(locked_platforms: locked_platforms).each do |plat|
++      # Opal (async pass): choose_compatible joins the (async) quick fetch for
++      # its dependency validation, and an each block around it would be an
++      # async arrow Kernel#each drops, so this is an index loop that keeps the
++      # return-early semantics.
++      plats = candidate_platforms(locked_platforms: locked_platforms)
++      i = 0
++      while i < plats.length
++        plat = plats[i]
++        i += 1
+         candidates = MatchPlatform.select_best_platform_match(specs, plat)
+         spec = choose_compatible(candidates, fallback_to_non_installable: false)
+         return spec if spec
+diff --git a/stdlib/bundler/lockfile_generator.rb b/stdlib/bundler/lockfile_generator.rb
+index 023ad4b2ce6265caad0088798a5604e5a9b68752..a4074cd275e237e51ab4f7399c206765f6fd06b7 100644
+--- a/stdlib/bundler/lockfile_generator.rb
++++ b/stdlib/bundler/lockfile_generator.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: resolve, add_sources, generate!
+ 
+ module Bundler
+   class LockfileGenerator
+@@ -18,7 +19,7 @@ module Bundler
+     end
+ 
+     def generate!
+-      add_sources
++      add_sources.__await__
+       add_platforms
+       add_dependencies
+       add_content_addresses
+@@ -32,15 +33,23 @@ module Bundler
+     private
+ 
+     def add_sources
+-      definition.sources.lock_sources.each_with_index do |source, idx|
++      # Opal (async pass): Definition#resolve joins the remote index, and an
++      # each_with_index block around that await would be an async arrow the
++      # iterator drops, so this walk is an index loop in this async frame.
++      resolved = definition.resolve
++      sources = definition.sources.lock_sources
++      idx = 0
++      while idx < sources.length
++        source = sources[idx]
+         @out += "\n" unless idx.zero?
+ 
+         # Add the source header
+         @out += source.to_lock
+ 
+         # Find all specs for this source
+-        specs = definition.resolve.select {|s| source.can_lock?(s) }
++        specs = resolved.select {|s| source.can_lock?(s) }
+         add_specs(specs)
++        idx += 1
+       end
+     end
+ 
+diff --git a/stdlib/bundler/match_metadata.rb b/stdlib/bundler/match_metadata.rb
+index 92aeb2e893cb698a400c7e76e58e8277254ce7b2..1ed134e17a72dcdd235b535a3d79cc726e800543 100644
+--- a/stdlib/bundler/match_metadata.rb
++++ b/stdlib/bundler/match_metadata.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: runtime_dependencies
+ 
+ module Bundler
+   module MatchMetadata
+diff --git a/stdlib/bundler/match_platform.rb b/stdlib/bundler/match_platform.rb
+index 566067c905a0f76d953b4eaa71ef849db77d650d..a30a02ec2d1ccd71929e6e99b8c1be1b7e1ab753 100644
+--- a/stdlib/bundler/match_platform.rb
++++ b/stdlib/bundler/match_platform.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: materialized_for_installation
+ 
+ module Bundler
+   module MatchPlatform
+@@ -39,8 +40,16 @@ module Bundler
+     def self.select_best_local_platform_match(specs, force_ruby: false, locked_platforms: nil)
+       local = Bundler.local_platform
+       matching = select_all_platform_match(specs, local, force_ruby: force_ruby)
+-      matching = matching.filter_map {|spec| spec.materialized_for_installation(locked_platforms) }
+-      matching = prefer_content_addressable(matching)
++      # Opal: materialized_for_installation reads source.specs, which awaits
++      # the remote index; the filter_map block becomes an index loop.
++      materialized = []
++      i = 0
++      while i < matching.length
++        m = matching[i].materialized_for_installation(locked_platforms)
++        materialized << m if m
++        i += 1
++      end
++      matching = prefer_content_addressable(materialized)
+ 
+       Gem::Platform.sort_best_platform_match(matching, local)
+     end
+diff --git a/stdlib/bundler/materialization.rb b/stdlib/bundler/materialization.rb
+index 0a59d7fdb795a127fd8b626af705fe410dbc237b..0512fda7742df70069c8943aafc9c8d2335b233b 100644
+--- a/stdlib/bundler/materialization.rb
++++ b/stdlib/bundler/materialization.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: select_best_local_platform_match
+ 
+ module Bundler
+   #
+@@ -15,8 +16,15 @@ module Bundler
+       @locked_platforms = candidates&.map(&:platform)
+     end
+ 
++    # Opal (async pass): the platform match runs materialized_for_installation,
++    # which awaits the remote index, so the specs memo is async. Its warm-memo
++    # readers below read the @specs ivar directly - a call of the async getter
++    # answers a Promise even when the memo is warm, and callers like
++    # SpecSet#missing_specs reach these methods through &:sym, where no await
++    # can sit. The memo warms inside SpecSet#materialize_dependencies' awaited
++    # complete? before any reader runs.
+     def complete?
+-      specs.any?
++      specs.__await__.any?
+     end
+ 
+     def specs
+@@ -30,27 +38,29 @@ module Bundler
+     end
+ 
+     def dependencies
+-      spec = materialized_spec || specs.first
+-      overrides = specs.first.overrides if specs.first.is_a?(LazySpecification)
+-      Override.rewrite_dependencies(overrides, spec.name, spec.runtime_dependencies).map {|d| [d, platform] }
++      spec = materialized_spec || @specs.first
++      overrides = @specs.first.overrides if @specs.first.is_a?(LazySpecification)
++      # Opal (async pass): a Remote/Stub's runtime_dependencies join the async
++      # quick fetch; join the Promise before rewriting.
++      Override.rewrite_dependencies(overrides, spec.name, spec.runtime_dependencies.__await__).map {|d| [d, platform] }
+     end
+ 
+     def materialized_spec
+-      specs.reject(&:missing?).first&.materialization
++      @specs.reject(&:missing?).first&.materialization
+     end
+ 
+     def completely_missing_specs
+-      return [] unless specs.all?(&:missing?)
++      return [] unless @specs.all?(&:missing?)
+ 
+-      specs
++      @specs
+     end
+ 
+     def partially_missing_specs
+-      specs.select(&:missing?)
++      @specs.select(&:missing?)
+     end
+ 
+     def incomplete_specs
+-      return [] if complete?
++      return [] if @specs.any?
+ 
+       @candidates || LazySpecification.new(dep.name, nil, nil)
+     end
+diff --git a/stdlib/bundler/process_lock.rb b/stdlib/bundler/process_lock.rb
+index 784b17e3636dcd5226cbac5c9be1a3c039e37b6f..06beabc3ee92159a8b4753ab9a57e0863e55c201 100644
+--- a/stdlib/bundler/process_lock.rb
++++ b/stdlib/bundler/process_lock.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: filesystem_access, open_file_with_lock
+ 
+ module Bundler
+   class ProcessLock
+diff --git a/stdlib/bundler/remote_specification.rb b/stdlib/bundler/remote_specification.rb
+index cc6372e9e58e34e746ce1023288eaa199809ef0c..edb0e17222cded03a8bcaa32913e277e6bb523e1 100644
+--- a/stdlib/bundler/remote_specification.rb
++++ b/stdlib/bundler/remote_specification.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: fetch_spec, _remote_specification, method_missing
+ 
+ module Bundler
+   # Represents a lazily loaded gem specification, where the full specification
+@@ -96,8 +97,10 @@ module Bundler
+       end
+     end
+ 
++    # Opal (async pass): dependencies joins the async quick fetch, so it is
++    # async too - __await__ joins the (possibly warm) Promise here.
+     def runtime_dependencies
+-      dependencies.select(&:runtime?)
++      dependencies.__await__.select(&:runtime?)
+     end
+ 
+     def git_version
+@@ -111,14 +114,18 @@ module Bundler
+       nil
+     end
+ 
++    # Opal: the quick-index fetch awaits the network, so the ||= memo becomes
++    # an explicit memo read through __await__ (the Promise would be what the
++    # ||= stores); method_missing and fetch_platform join it the same way.
+     def _remote_specification
+-      @_remote_specification ||= @spec_fetcher.fetch_spec([@name, @version, @original_platform])
++      return @_remote_specification if @_remote_specification
++      @_remote_specification = @spec_fetcher.fetch_spec([@name, @version, @original_platform]).__await__
+       @_remote_specification || raise(GemspecError, "Gemspec data for #{full_name} was" \
+         " missing from the server!")
+     end
+ 
+     def method_missing(method, *args, &blk)
+-      _remote_specification.send(method, *args, &blk)
++      _remote_specification.send(method, *args, &blk).__await__
+     end
+ 
+     def respond_to?(method, include_all = false)
+diff --git a/stdlib/bundler/resolver.rb b/stdlib/bundler/resolver.rb
+index 7b1921d1c1635a6ff817f29477f50f1947e39be9..eda018ac9dcb916ec7d8264f2988b44ec81bf542 100644
+--- a/stdlib/bundler/resolver.rb
++++ b/stdlib/bundler/resolver.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: specs, solve, setup_solver, prepare_dependencies, find_names_to_relax, versions_for, select_all_versions, all_versions_for, all_specs_for, sorted_versions_for, all_versions_memo, filtered_versions_for, filter_invalid_self_dependencies, dependencies_for_package, cached_dependencies_for, base_requirements, to_specs, raise_not_found!, raise_all_versions_filtered_out!, raise_incomplete!, dependency_api_available?, merge
+ 
+ module Bundler
+   #
+@@ -36,7 +37,7 @@ module Bundler
+ 
+       Bundler.ui.info "Resolving dependencies...", true
+ 
+-      solve_versions(root: root, logger: logger)
++      solve_versions(root: root, logger: logger).__await__
+     end
+ 
+     def setup_solver
+@@ -45,7 +46,31 @@ module Bundler
+ 
+       @cooldown_skipped_specs = {}
+ 
+-      @all_specs = Hash.new do |specs, name|
++      # Opal: the default-proc memos upstream keeps here run inside Hash#[],
++      # where no await can sit (the spec search and the version lists reach
++      # the network through Source#specs), so the memos are the explicit
++      # *_for methods below over plain hashes.
++      @all_specs = {}
++      @all_versions = {}
++      @sorted_versions = {}
++      @cached_dependencies = {}
++
++      @sorted_versions[root] = [root_version]
++
++      root_dependencies = prepare_dependencies(@requirements, @packages)
++
++      @cached_dependencies[root] = { root_version => root_dependencies }
++
++      logger = Bundler::UI::Shell.new
++      logger.level = debug? ? "debug" : "warn"
++
++      [root, logger]
++    end
++
++    # Opal: Source#specs awaits the remote index, so the search runs in this
++    # async frame and the ||= memo keeps the Index result, never a Promise.
++    def all_specs_for(name)
++      @all_specs[name] ||= begin
+         source = source_for(name)
+         matches = source.specs.search(name)
+ 
+@@ -56,45 +81,51 @@ module Bundler
+           matches = filter_invalid_self_dependencies(matches, name)
+         end
+ 
+-        specs[name] = matches.sort_by {|s| [s.version, s.platform.to_s] }
+-      end
+-
+-      @all_versions = Hash.new do |candidates, package|
+-        candidates[package] = all_versions_for(package)
++        matches.sort_by {|s| [s.version, s.platform.to_s] }
+       end
++    end
+ 
+-      @sorted_versions = Hash.new do |candidates, package|
+-        candidates[package] = filtered_versions_for(package).sort
+-      end
++    def all_versions_memo(package)
++      @all_versions[package] ||= all_versions_for(package)
++    end
+ 
+-      @sorted_versions[root] = [root_version]
++    def sorted_versions_for(package)
++      @sorted_versions[package] ||= filtered_versions_for(package).sort
++    end
+ 
+-      root_dependencies = prepare_dependencies(@requirements, @packages)
++    def dependencies_for_package(package)
++      @cached_dependencies[package] ||= {}
++    end
+ 
+-      @cached_dependencies = Hash.new do |dependencies, package|
+-        dependencies[package] = Hash.new do |versions, version|
+-          deps = version.dependencies.reject {|d| d.name == package.name }
+-          deps = Override.rewrite_dependencies(@base.overrides, package.name, deps)
+-          deps = apply_metadata_overrides(deps, package.name)
+-          versions[version] = to_dependency_hash(deps, @packages)
+-        end
++    def cached_dependencies_for(package, version)
++      deps_by_version = dependencies_for_package(package)
++      deps_by_version[version] ||= begin
++        # Opal: an EndpointSpecification's dependencies are local, a
++        # RemoteSpecification's come through the (async) quick fetch.
++        deps = version.dependencies.__await__.reject {|d| d.name == package.name }
++        deps = Override.rewrite_dependencies(@base.overrides, package.name, deps)
++        deps = apply_metadata_overrides(deps, package.name)
++        to_dependency_hash(deps, @packages)
+       end
+-
+-      @cached_dependencies[root] = { root_version => root_dependencies }
+-
+-      logger = Bundler::UI::Shell.new
+-      logger.level = debug? ? "debug" : "warn"
+-
+-      [root, logger]
+     end
+ 
+     def solve_versions(root:, logger:)
+       solver = Gem::PubGrub::VersionSolver.new(source: self, root: root, strategy: Strategy.new(self), logger: logger)
+       result = solver.solve
+-      resolved_specs = result.flat_map {|package, version| version.to_specs(package, @most_specific_locked_platform) }
++      # Opal (async pass): Candidate#to_specs joins the async quick fetch for
++      # the spec dependencies, and a flat_map block around it would be an
++      # async arrow flat_map never joins, so this walk is an index loop.
++      resolved_specs = []
++      decisions = result.to_a
++      i = 0
++      while i < decisions.length
++        package, version = decisions[i]
++        i += 1
++        resolved_specs.concat(version.to_specs(package, @most_specific_locked_platform))
++      end
+       check_replaced_gems(resolved_specs)
+       Override.attach(resolved_specs, @base.overrides)
+-      spec_set = SpecSet.new(resolved_specs).specs_with_additional_variants_from(@base.locked_specs)
++      spec_set = SpecSet.new(resolved_specs).specs_with_additional_variants_from(@base.locked_specs).__await__
+       @cooldown_skipped = cooldown_skipped_summary(spec_set)
+       spec_set
+     rescue Gem::PubGrub::SolveFailure => e
+@@ -188,15 +219,21 @@ module Bundler
+         cause = incompatibility.cause
+         incompatibility = cause.incompatibility
+ 
+-        incompatibility.terms.each do |term|
++        # Opal: the all_specs memo read awaits the source index, so the
++        # terms.each block becomes an index loop in this async frame.
++        terms = incompatibility.terms
++        t = 0
++        while t < terms.length
++          term = terms[t]
++          t += 1
+           package = term.package
+           name = package.name
+ 
+           if base_requirements[name]
+             names_to_unlock << name
+-          elsif package.ignores_prereleases? && @all_specs[name].any? {|s| s.version.prerelease? }
++          elsif package.ignores_prereleases? && all_specs_for(name).any? {|s| s.version.prerelease? }
+             names_to_allow_prereleases_for << name
+-          elsif package.prefer_local? && @all_specs[name].any? {|s| !s.is_a?(StubSpecification) }
++          elsif package.prefer_local? && all_specs_for(name).any? {|s| !s.is_a?(StubSpecification) }
+             names_to_allow_remote_specs_for << name
+           end
+ 
+@@ -221,7 +258,7 @@ module Bundler
+     end
+ 
+     def versions_for(package, range = VersionRange.any)
+-      range.select_versions(@sorted_versions[package])
++      range.select_versions(sorted_versions_for(package))
+     end
+ 
+     def no_versions_incompatibility_for(package, unsatisfied_term)
+@@ -235,7 +272,7 @@ module Bundler
+         custom_explanation = "the current Bundler version (#{Bundler::VERSION}) does not satisfy #{constraint}"
+         extended_explanation = bundler_not_found_message(requirements)
+       else
+-        specs_matching_other_platforms = filter_matching_specs(@all_specs[name], requirements)
++        specs_matching_other_platforms = filter_matching_specs(all_specs_for(name), requirements)
+ 
+         platforms_explanation = specs_matching_other_platforms.any? ? " for any resolution platforms (#{package.platforms.join(", ")})" : ""
+         custom_explanation = "#{constraint} could not be found in #{repository_for(package)}#{platforms_explanation}"
+@@ -259,13 +296,21 @@ module Bundler
+     end
+ 
+     def incompatibilities_for(package, version)
+-      package_deps = @cached_dependencies[package]
+-      sorted_versions = @sorted_versions[package]
+-      package_deps[version].map do |dep_package, dep_constraint|
++      package_deps = dependencies_for_package(package)
++      sorted_versions = sorted_versions_for(package)
++      # Opal: computing one version's dependencies can await (a
++      # RemoteSpecification's come over the network), and a map block around
++      # it would be an async arrow map never joins, so this walk keeps the
++      # block's body inline in this async frame, as an index loop.
++      self_deps = cached_dependencies_for(package, version).to_a
++      out = []
++      j = 0
++      while j < self_deps.length
++        dep_package, dep_constraint = self_deps[j]
+         low = high = sorted_versions.index(version)
+ 
+         # find version low such that all >= low share the same dep
+-        while low > 0 && package_deps[sorted_versions[low - 1]][dep_package] == dep_constraint
++        while low > 0 && cached_dependencies_for(package, sorted_versions[low - 1])[dep_package] == dep_constraint
+           low -= 1
+         end
+         low =
+@@ -276,7 +321,7 @@ module Bundler
+           end
+ 
+         # find version high such that all < high share the same dep
+-        while high < sorted_versions.length && package_deps[sorted_versions[high]][dep_package] == dep_constraint
++        while high < sorted_versions.length && cached_dependencies_for(package, sorted_versions[high])[dep_package] == dep_constraint
+           high += 1
+         end
+         high =
+@@ -297,13 +342,15 @@ module Bundler
+           "current #{dep_package} version is #{dep_constraint.constraint_string}"
+         end
+ 
+-        Gem::PubGrub::Incompatibility.new([self_term, dep_term], cause: :dependency, custom_explanation: custom_explanation)
++        out << Gem::PubGrub::Incompatibility.new([self_term, dep_term], cause: :dependency, custom_explanation: custom_explanation)
++        j += 1
+       end
++      out
+     end
+ 
+     def all_versions_for(package)
+       name = package.name
+-      results = (@base[name] + filter_specs(@all_specs[name], package)).uniq {|spec| [spec.version.hash, spec.platform, spec.content_address] }
++      results = (@base[name] + filter_specs(all_specs_for(name), package)).uniq {|spec| [spec.version.hash, spec.platform, spec.content_address] }
+ 
+       if name == "bundler" && !bundler_pinned_to_current_version?
+         bundler_spec = Gem.loaded_specs["bundler"]
+@@ -313,7 +360,16 @@ module Bundler
+       locked_requirement = base_requirements[name]
+       results = filter_matching_specs(results, locked_requirement) if locked_requirement
+ 
+-      results.group_by(&:version).reduce([]) do |groups, (version, specs)|
++      # Opal: SpecGroup#merge reads #dependencies, which awaits the quick
++      # fetch for a RemoteSpecification, so this walk is an index loop in
++      # this async frame (the reduce block would be an async arrow
++      # Enumerable never joins).
++      groups = []
++      version_groups = results.group_by(&:version).to_a
++      g = 0
++      while g < version_groups.length
++        version, specs = version_groups[g]
++        g += 1
+         platform_specs = package.platform_specs(specs)
+ 
+         # If package is a top-level dependency,
+@@ -324,34 +380,35 @@ module Bundler
+         #   a dependency for a platform specific variant, so it will only need to have a valid version for that platform.
+         #
+         if package.top_level?
+-          next groups if platform_specs.any?(&:empty?)
++          next if platform_specs.any?(&:empty?)
+         else
+-          next groups if platform_specs.all?(&:empty?)
++          next if platform_specs.all?(&:empty?)
+         end
+ 
+         ruby_specs = MatchPlatform.select_best_platform_match(specs, Gem::Platform::RUBY)
+         ruby_group = Resolver::SpecGroup.new(ruby_specs)
+ 
+         unless ruby_group.empty?
+-          platform_specs.each do |s|
+-            ruby_group.merge(Resolver::SpecGroup.new(s))
++          p = 0
++          while p < platform_specs.length
++            ruby_group.merge(Resolver::SpecGroup.new(platform_specs[p]))
++            p += 1
+           end
+ 
+           groups << Resolver::Candidate.new(version, group: ruby_group, priority: -1)
+-          next groups if package.force_ruby_platform?
++          next if package.force_ruby_platform?
+         end
+ 
+         platform_specs = platform_specs.flatten.uniq
+         platform_group = Resolver::SpecGroup.new((platform_specs + ruby_specs).uniq)
+-        next groups if platform_group == ruby_group
++        next if platform_group == ruby_group
+ 
+         groups << Resolver::Candidate.new(version, group: platform_group, priority: 1)
+ 
+         platform_only_group = Resolver::SpecGroup.new(platform_specs)
+         groups << Resolver::Candidate.new(version, group: platform_only_group, priority: 0) unless platform_only_group == platform_group
+-
+-        groups
+       end
++      groups
+     end
+ 
+     def source_for(name)
+@@ -385,7 +442,7 @@ module Bundler
+     def raise_not_found!(package)
+       name = package.name
+       source = source_for(name)
+-      specs = @all_specs[name]
++      specs = all_specs_for(name)
+       matching_part = name
+       requirement_label = SharedHelpers.pretty_dependency(package.dependency)
+       cache_message = begin
+@@ -442,7 +499,7 @@ module Bundler
+     end
+ 
+     def filtered_versions_for(package)
+-      @gem_version_promoter.filter_versions(package, @all_versions[package])
++      @gem_version_promoter.filter_versions(package, all_versions_memo(package))
+     end
+ 
+     def raise_all_versions_filtered_out!(package)
+@@ -588,9 +645,17 @@ module Bundler
+ 
+     # Ignore versions that depend on themselves incorrectly
+     def filter_invalid_self_dependencies(specs, name)
+-      specs.reject do |s|
+-        s.dependencies.any? {|d| d.name == name && !d.requirement.satisfied_by?(s.version) }
++      # Opal: a RemoteSpecification's dependencies come from the (async)
++      # quick fetch, so the reject block becomes an index loop here.
++      out = []
++      i = 0
++      while i < specs.length
++        s = specs[i]
++        i += 1
++        next if s.dependencies.__await__.any? {|d| d.name == name && !d.requirement.satisfied_by?(s.version) }
++        out << s
+       end
++      out
+     end
+ 
+     def requirement_satisfied_by?(requirement, spec)
+@@ -606,37 +671,52 @@ module Bundler
+     end
+ 
+     def prepare_dependencies(requirements, packages)
+-      to_dependency_hash(requirements, packages).filter_map do |dep_package, dep_constraint|
++      # Opal: versions_for/select_all_versions read the version memos, which
++      # await the source index, so the filter_map block becomes an index loop
++      # keeping its next-with-value (filter_map skip) semantics inline.
++      out = {}
++      entries = to_dependency_hash(requirements, packages).to_a
++      i = 0
++      while i < entries.length
++        dep_package, dep_constraint = entries[i]
++        i += 1
+         name = dep_package.name
+ 
+-        next [dep_package, dep_constraint] if name == "bundler"
++        unless name == "bundler"
++          dep_range = dep_constraint.range
++          versions = versions_for(dep_package, dep_range)
++          if versions.empty?
++            if dep_package.ignores_prereleases? || dep_package.prefer_local?
++              @all_versions.delete(dep_package)
++              @sorted_versions.delete(dep_package)
++            end
++            dep_package.consider_prereleases! if dep_package.ignores_prereleases?
++            dep_package.consider_remote_versions! if dep_package.prefer_local?
++            versions = versions_for(dep_package, dep_range)
++          end
+ 
+-        dep_range = dep_constraint.range
+-        versions = versions_for(dep_package, dep_range)
+-        if versions.empty?
+-          if dep_package.ignores_prereleases? || dep_package.prefer_local?
+-            @all_versions.delete(dep_package)
+-            @sorted_versions.delete(dep_package)
++          if versions.empty? && select_all_versions(dep_package, dep_range).any?
++            raise_all_versions_filtered_out!(dep_package)
+           end
+-          dep_package.consider_prereleases! if dep_package.ignores_prereleases?
+-          dep_package.consider_remote_versions! if dep_package.prefer_local?
+-          versions = versions_for(dep_package, dep_range)
+-        end
+ 
+-        if versions.empty? && select_all_versions(dep_package, dep_range).any?
+-          raise_all_versions_filtered_out!(dep_package)
+-        end
++          unless versions.empty?
++            out[dep_package] = dep_constraint
++            next
++          end
+ 
+-        next [dep_package, dep_constraint] unless versions.empty?
++          next unless dep_package.current_platform?
+ 
+-        next unless dep_package.current_platform?
++          raise_not_found!(dep_package)
++          next
++        end
+ 
+-        raise_not_found!(dep_package)
+-      end.to_h
++        out[dep_package] = dep_constraint
++      end
++      out
+     end
+ 
+     def select_all_versions(package, range)
+-      range.select_versions(@all_versions[package])
++      range.select_versions(all_versions_memo(package))
+     end
+ 
+     def other_specs_matching_message(specs, requirement)
+diff --git a/stdlib/bundler/resolver/base.rb b/stdlib/bundler/resolver/base.rb
+index 6a5c9f8d6e15298a4d3028c7979b8906e33b876a..88b70e87e412954b41a23e94176f0b6e6b74790a 100644
+--- a/stdlib/bundler/resolver/base.rb
++++ b/stdlib/bundler/resolver/base.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: specs, build_base_requirements, base_requirements
+ 
+ require_relative "package"
+ 
+@@ -111,9 +112,15 @@ module Bundler
+         end
+       end
+ 
++      # Opal: a Rubygems source's #specs awaits the remote index, so the
++      # @base.each walk becomes an index loop in this async frame.
+       def build_base_requirements
+         base_requirements = {}
+-        @base.each do |ls|
++        entries = @base.to_a
++        i = 0
++        while i < entries.length
++          ls = entries[i]
++          i += 1
+           if ls.source_changed? && ls.source.specs.search(ls.name).empty?
+             raise GemNotFound, "Could not find gem '#{ls.name}' in #{ls.source}"
+           end
+diff --git a/stdlib/bundler/resolver/candidate.rb b/stdlib/bundler/resolver/candidate.rb
+index 5298b2530f6788b1935a2a3562fcbb7819b5bc94..0e120ec67815c8bcf0e2d5ffa5d0a61e1137abff 100644
+--- a/stdlib/bundler/resolver/candidate.rb
++++ b/stdlib/bundler/resolver/candidate.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: to_specs
+ 
+ require_relative "spec_group"
+ 
+@@ -37,6 +38,8 @@ module Bundler
+       def to_specs(package, most_specific_locked_platform)
+         return [] if package.meta?
+ 
++        # Opal: SpecGroup#to_specs awaits the specs' dependencies (the async
++        # quick fetch), so the poisoned name joins it here.
+         @spec_group.to_specs(package.force_ruby_platform?, most_specific_locked_platform)
+       end
+ 
+diff --git a/stdlib/bundler/resolver/spec_group.rb b/stdlib/bundler/resolver/spec_group.rb
+index ac6ba86c4c066c2015928bc039bbf38b66dcb3f8..b5dfefa8817a60ec72b78e7aadffc863b359452b 100644
+--- a/stdlib/bundler/resolver/spec_group.rb
++++ b/stdlib/bundler/resolver/spec_group.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: __await__
+ 
+ module Bundler
+   class Resolver
+@@ -26,20 +27,38 @@ module Bundler
+       end
+ 
+       def to_specs(force_ruby_platform, most_specific_locked_platform)
+-        @specs.map do |s|
+-          lazy_spec = LazySpecification.from_spec(s)
++        # Opal (async pass): LazySpecification.from_spec reads the specs'
++        # dependencies, which join the async quick fetch for remote/stub
++        # candidates; a map block around that await would be an async arrow
++        # map never joins, so this walk is an index loop in this async frame.
++        out = []
++        i = 0
++        while i < @specs.length
++          lazy_spec = LazySpecification.from_spec(@specs[i]).__await__
+           lazy_spec.force_ruby_platform = force_ruby_platform
+           lazy_spec.most_specific_locked_platform = most_specific_locked_platform
+-          lazy_spec
++          out << lazy_spec
++          i += 1
+         end
++        out
+       end
+ 
+       def to_s
+         sorted_spec_names.join(", ")
+       end
+ 
++      # Opal: the deps of a RemoteSpecification arrive over the quick fetch
++      # (async), so the flat_map block becomes an index loop and the memo
++      # keeps a real Array, not a Promise.
+       def dependencies
+-        @dependencies ||= @specs.flat_map(&:expanded_dependencies).uniq.sort
++        return @dependencies if @dependencies
++        out = []
++        i = 0
++        while i < @specs.length
++          out.concat(@specs[i].expanded_dependencies.__await__)
++          i += 1
++        end
++        @dependencies = out.uniq.sort
+       end
+ 
+       def ==(other)
+@@ -47,7 +66,11 @@ module Bundler
+       end
+ 
+       def merge(other)
+-        return false unless equivalent?(other)
++        # Opal (async pass): equivalent? joins the async dependencies read,
++        # so its answer is a Promise - the guard would see it as truthy even
++        # for a non-equivalent group. __await__ unwraps it in this frame
++        # (making merge async); resolver.rb's all_specs_for joins the call.
++        return false unless equivalent?(other).__await__
+ 
+         @specs |= other.specs
+ 
+@@ -63,7 +86,7 @@ module Bundler
+       private
+ 
+       def equivalent?(other)
+-        name == other.name && version == other.version && source == other.source && dependencies == other.dependencies
++        name == other.name && version == other.version && source == other.source && dependencies.__await__ == other.dependencies.__await__
+       end
+ 
+       def exemplary_spec
+diff --git a/stdlib/bundler/resolver/strategy.rb b/stdlib/bundler/resolver/strategy.rb
+index 7519d38968c0432323ad81a838ee06f389aad593..34ae31f879692624a02f92fa6bfa437c0beee9f3 100644
+--- a/stdlib/bundler/resolver/strategy.rb
++++ b/stdlib/bundler/resolver/strategy.rb
+@@ -1,10 +1,15 @@
+ # frozen_string_literal: true
++# await: next_package_and_version, next_term_to_try_from, most_preferred_version_of, priority_key_for, versions_for, sort_versions_by_preferred
+ 
+ module Bundler
+   class Resolver
+     class Strategy
+       def initialize(source)
+         @source = source
++        # Opal (async pass): versions_for awaits the remote index, and the
++        # default-proc memo upstream kept here would run inside Hash#[],
++        # where no await can sit; the memo becomes the priority_key_for
++        # method below over a plain hash.
+         @package_priority_cache = {}
+       end
+ 
+@@ -17,14 +22,33 @@ module Bundler
+       private
+ 
+       def next_term_to_try_from(unsatisfied)
+-        unsatisfied.min_by do |package, range|
+-          @package_priority_cache[[package, range]] ||= begin
+-            matching_versions = @source.versions_for(package, range)
+-            higher_versions = @source.versions_for(package, range.upper_invert)
+-
+-            [matching_versions.count <= 1 ? 0 : 1, higher_versions.count]
++        # Opal: the priority key awaits, and a min_by block around it would
++        # be an async arrow Enumerable never joins, so this walks the pairs
++        # and keeps min_by's first-of-equals behaviour.
++        entries = unsatisfied.to_a
++        best = nil
++        best_key = nil
++        i = 0
++        while i < entries.length
++          package, range = entries[i]
++          key = priority_key_for(package, range)
++          if best_key.nil? || (key <=> best_key) < 0
++            best = [package, range]
++            best_key = key
+           end
++          i += 1
+         end
++        best
++      end
++
++      def priority_key_for(package, range)
++        cached = @package_priority_cache[[package, range]]
++        return cached if cached
++
++        matching_versions = @source.versions_for(package, range)
++        higher_versions = @source.versions_for(package, range.upper_invert)
++
++        @package_priority_cache[[package, range]] = [matching_versions.count <= 1 ? 0 : 1, higher_versions.count]
+       end
+ 
+       def most_preferred_version_of(package, range)
+diff --git a/stdlib/bundler/retry.rb b/stdlib/bundler/retry.rb
+index 49b0f638387d8542e24ffdf8f9545780002c9dce..55ed6692218d93c46b09473ce994f6381f1ac9c8 100644
+--- a/stdlib/bundler/retry.rb
++++ b/stdlib/bundler/retry.rb
+@@ -1,4 +1,8 @@
+ # frozen_string_literal: true
++# await: run, fail_attempt, backoff_sleep
++# backtick_javascript: true
++
++require "promise/v2"
+ 
+ module Bundler
+   # General purpose class for retrying code that may fail
+@@ -45,7 +49,10 @@ module Bundler
+     def run(&block)
+       @failed = false
+       @current_run += 1
+-      @result = block.call
++      # Opal: an adopted block that awaits the network is an async block (a
++      # JS async arrow), so its answer is a Promise; __await__ unwraps it in
++      # this frame, which the awaited #attempt joins.
++      @result = block.call.__await__
+     rescue StandardError => e
+       fail_attempt(e)
+     end
+@@ -72,11 +79,19 @@ module Bundler
+       jitter_amount = rand * @jitter
+       total_delay = delay + jitter_amount
+       Bundler.ui.debug "Sleeping for #{total_delay.round(2)} seconds before retry"
+-      sleep(total_delay)
++      wait(total_delay)
+     end
+ 
+-    def sleep(duration)
+-      Kernel.sleep(duration)
++    # Opal: the backoff must not use Kernel#sleep - the blocking node version
++    # stalls the event loop (the very loop the pending fetch of the retry runs
++    # on), and the async Kernel#sleep of stdlib/await.rb is a global
++    # redefinition this file may not assume. The timer is Retry's own: a
++    # PromiseV2 a setTimeout resolves; the awaited #backoff_sleep call in
++    # fail_attempt joins it before the next run.
++    def wait(seconds)
++      prom = PromiseV2.new
++      `setTimeout(#{proc { prom.resolve }}, #{seconds * 1000})`
++      prom
+     end
+ 
+     def keep_trying?
+diff --git a/stdlib/bundler/rubygems_integration.rb b/stdlib/bundler/rubygems_integration.rb
+index 3d8ac30596c76c5be305614e68a0bd6c780db9cf..9a7f387b5980712e586e30e3c61cd9b77bd18b2c 100644
+--- a/stdlib/bundler/rubygems_integration.rb
++++ b/stdlib/bundler/rubygems_integration.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: fetch_path, cache_update_path, attempts, fetch_specs, fetch_all_remote_specs
+ 
+ require "rubygems" unless defined?(Gem)
+ 
+diff --git a/stdlib/bundler/runtime.rb b/stdlib/bundler/runtime.rb
+index f70879fb3a469774f3940cf85dd77c893f508b2f..07fb7f09fa34442527c54d1153184c26d241a842 100644
+--- a/stdlib/bundler/runtime.rb
++++ b/stdlib/bundler/runtime.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: specs_for, resolve, materialized_for_all_platforms, lock
+ 
+ # Opal: Runtime landed with M8.2 because `bundle list`, `Bundler.load` and the
+ # install layer ask it for specs, cache and clean; M8.3a made its setup half
+@@ -97,7 +98,11 @@ module Bundler
+     def self.definition_method(meth)
+       define_method(meth) do
+         raise ArgumentError, "no definition when calling Runtime##{meth}" unless @definition
+-        @definition.send(meth)
++        # Opal (async pass): some of the Definition methods delegated by name
++        # (specs, requested_specs) await the remote index, and no await can
++        # sit at a send; __await__ joins the Promise of an async definition
++        # method and passes a sync one straight through.
++        @definition.send(meth).__await__
+       end
+     end
+     private_class_method :definition_method
+@@ -185,7 +190,7 @@ module Bundler
+       spec_cache_paths     = []
+       spec_gemspec_paths   = []
+       spec_extension_paths = []
+-      specs_to_keep = Bundler.rubygems.add_default_gems_to(specs).values
++      specs_to_keep = Bundler.rubygems.add_default_gems_to(specs.__await__).values
+ 
+       current_bundler = Bundler.rubygems.find_bundler(Bundler.gem_version)
+       if current_bundler
+diff --git a/stdlib/bundler/settings.rb b/stdlib/bundler/settings.rb
+index d126a19ea5c6fd350f8085e3d7de4a3d48e528f5..27d64da6a8c122b651d5ce865b16aeb34a1b5e91 100644
+--- a/stdlib/bundler/settings.rb
++++ b/stdlib/bundler/settings.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: __await__
+ 
+ module Bundler
+   class Settings
+@@ -147,7 +148,11 @@ module Bundler
+       end
+       return unless block_given?
+       begin
+-        yield
++        # Opal (async pass): a temporary-scoped block may be adopted async
++        # (the CLI wraps command dispatch, which awaits the fetchers); join
++        # its Promise so the settings restore below still runs after the
++        # awaited block, and an async failure still reaches the caller.
++        yield.__await__
+       ensure
+         existing.each {|k, v| set_key(k, v, @temporary, nil) }
+       end
+diff --git a/stdlib/bundler/setup.rb b/stdlib/bundler/setup.rb
+index a61208ec90f27eb0f547d8471d0aaceae96ed4a7..daf93845e33924f7ebbc330a451b727a0a0a59c7 100644
+--- a/stdlib/bundler/setup.rb
++++ b/stdlib/bundler/setup.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: setup
+ 
+ require_relative "shared_helpers"
+ 
+@@ -18,7 +19,21 @@ if Bundler::SharedHelpers.in_bundle?
+   Bundler.auto_install
+ 
+   begin
+-    Bundler.ui.silence { Bundler.setup }
++    # Opal (async pass): Bundler.setup joins the async resolver (whose
++    # "Resolving dependencies..." report must stay silenced) and answers its
++    # Promise to the require of this file (Opal.load_normalized chains an
++    # async module body - that is how exe/ruby's -r queue items join it).
++    # The UI silence wrapper is a sync frame (bundler/ui/shell.rb), so the
++    # level switches around the joined read here (the pattern of
++    # bundler/cli/show.rb#run).
++    ui = Bundler.ui
++    old_level = ui.level
++    ui.level = "silent"
++    begin
++      Bundler.setup
++    ensure
++      ui.level = old_level
++    end
+   rescue Bundler::BundlerError => e
+     Bundler.ui.error e.message
+     Bundler.ui.warn e.backtrace.join("\n") if ENV["DEBUG"]
+diff --git a/stdlib/bundler/source.rb b/stdlib/bundler/source.rb
+index d34cd4b01ab35a44d7db32dd3cac8684f45f90f4..92cc914577d1d0e3980eb818001b039f51ebc4ba 100644
+--- a/stdlib/bundler/source.rb
++++ b/stdlib/bundler/source.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: __await__, spec_names
+ 
+ module Bundler
+   class Source
+@@ -11,7 +12,10 @@ module Bundler
+     attr_reader :checksum_store
+ 
+     def unmet_deps
+-      specs.unmet_dependency_names
++      # Opal: Source#specs is an async memo (the remote index read); join its
++      # Promise, and the Index#unmet_dependency_names Promise it answers is
++      # adopted by this async frame's return.
++      specs.__await__.unmet_dependency_names
+     end
+ 
+     def version_message(spec, locked_spec = nil)
+@@ -54,11 +58,13 @@ module Bundler
+     def double_check_for(*); end
+ 
+     def dependency_names_to_double_check
+-      specs.dependency_names
++      specs.__await__.dependency_names
+     end
+ 
+     def spec_names
+-      specs.spec_names
++      # Opal: the path source's local_specs joins the async gemspec
++      # validation, so specs is an async memo - join it here.
++      specs.__await__.spec_names
+     end
+ 
+     def include?(other)
+diff --git a/stdlib/bundler/source/rubygems.rb b/stdlib/bundler/source/rubygems.rb
+index fe330e9dccbccc13dcb4c834145754500c1cf869..a02ec376f23696e65914a71387248f19ecbc2955 100644
+--- a/stdlib/bundler/source/rubygems.rb
++++ b/stdlib/bundler/source/rubygems.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: remote_specs, remote_spec_for, fetch_names, specs_with_retry, fetch_gem_if_possible, fetch_gem, download_gem, cached_gem, rubygems_gem_installer, api_fetchers, api_fetcher?, dependency_api_available?
+ 
+ require "rubygems/user_interaction"
+ # Opal: corelib carries no Thread/Mutex until the stdlib thread library is
+@@ -157,35 +158,36 @@ module Bundler
+       alias_method :to_gemfile, :identifier
+ 
+       def specs
+-        @specs ||= begin
+-          # remote_specs usually generates a way larger Index than the other
+-          # sources, and large_idx.merge! small_idx is way faster than
+-          # small_idx.merge! large_idx.
+-          index = @allow_remote ? remote_specs.dup : Index.new
+-
+-          # Snapshot per-version `created_at` from the remote info before installed
+-          # / cached specs overwrite the EndpointSpecification objects that carry
+-          # it. The cooldown filter consults `created_at` on every candidate, so
+-          # local stubs need the published date back-filled to participate.
+-          remote_created_at = collect_remote_created_at(index)
+-
+-          index.merge!(cached_specs) if @allow_cached
+-          index.merge!(installed_specs) if @allow_local
+-
+-          if @allow_local
+-            if @prefer_local
+-              index.merge!(default_specs)
+-            else
+-              # complete with default specs, only if not already available in the
+-              # index through remote, cached, or installed specs
+-              index.use(default_specs)
+-            end
++        # Opal: remote_specs awaits the network, so the ||= memo becomes an
++        # explicit memo (a Promise is what ||= would store).
++        return @specs if @specs
++        # remote_specs usually generates a way larger Index than the other
++        # sources, and large_idx.merge! small_idx is way faster than
++        # small_idx.merge! large_idx.
++        index = @allow_remote ? remote_specs.__await__.dup : Index.new
++
++        # Snapshot per-version `created_at` from the remote info before installed
++        # / cached specs overwrite the EndpointSpecification objects that carry
++        # it. The cooldown filter consults `created_at` on every candidate, so
++        # local stubs need the published date back-filled to participate.
++        remote_created_at = collect_remote_created_at(index)
++
++        index.merge!(cached_specs).__await__ if @allow_cached
++        index.merge!(installed_specs).__await__ if @allow_local
++
++        if @allow_local
++          if @prefer_local
++            index.merge!(default_specs)
++          else
++            # complete with default specs, only if not already available in the
++            # index through remote, cached, or installed specs
++            index.use(default_specs)
+           end
++        end
+ 
+-          backfill_created_at(index, remote_created_at) unless remote_created_at.empty?
++        backfill_created_at(index, remote_created_at) unless remote_created_at.empty?
+ 
+-          index
+-        end
++        @specs = index
+       end
+ 
+       def download(spec, options = {})
+@@ -284,7 +286,8 @@ module Bundler
+ 
+       def spec_names
+         if dependency_api_available?
+-          remote_specs.spec_names
++          # Opal: remote_specs is an async memo (the quick fetch); join it.
++          remote_specs.__await__.spec_names
+         else
+           []
+         end
+@@ -292,7 +295,8 @@ module Bundler
+ 
+       def unmet_deps
+         if dependency_api_available?
+-          remote_specs.unmet_dependency_names
++          # Opal: remote_specs is an async memo (the quick fetch); join it.
++          remote_specs.__await__.unmet_dependency_names
+         else
+           []
+         end
+@@ -313,12 +317,14 @@ module Bundler
+       def double_check_for(unmet_dependency_names)
+         return unless dependency_api_available?
+ 
+-        unmet_dependency_names = unmet_dependency_names.call
++        # Opal: the names come from an await-aware supplier (a Promise from an
++        # async block); read it through __await__ before walking.
++        unmet_dependency_names = unmet_dependency_names.call.__await__
+         unless unmet_dependency_names.nil?
+           if api_fetchers.size <= 1
+             # can't do this when there are multiple fetchers because then we might not fetch from _all_
+             # of them
+-            unmet_dependency_names -= remote_specs.spec_names # avoid re-fetching things we've already gotten
++            unmet_dependency_names -= remote_specs.__await__.spec_names # avoid re-fetching things we've already gotten
+           end
+           return if unmet_dependency_names.empty?
+         end
+@@ -327,15 +333,22 @@ module Bundler
+ 
+         fetch_names(api_fetchers, unmet_dependency_names, remote_specs)
+ 
+-        specs.use remote_specs
++        specs.__await__.use(remote_specs)
+       end
+ 
+       def dependency_names_to_double_check
+         names = []
+-        remote_specs.each do |spec|
++        # Opal (async pass): a Stub/Remote's runtime_dependencies join the async
++        # quick fetch, and an each block around that await would be an async
++        # arrow Kernel#each drops, so this walk is an index loop.
++        entries = remote_specs.to_a
++        i = 0
++        while i < entries.length
++          spec = entries[i]
++          i += 1
+           case spec
+           when EndpointSpecification, Gem::Specification, StubSpecification, LazySpecification
+-            names.concat(spec.runtime_dependencies.map(&:name))
++            names.concat(spec.runtime_dependencies.__await__.map(&:name))
+           when RemoteSpecification # from the full index
+             return nil
+           else
+@@ -436,39 +449,54 @@ module Bundler
+         end
+       end
+ 
++      # Opal (async pass): Fetcher#api_fetcher? joins the fetcher's async
++      # availability probe (the compact-index check reaches the network), and
++      # a select block around that join would be an async arrow Kernel#select
++      # drops, so this walk is an index loop.
+       def api_fetchers
+-        fetchers.select(&:api_fetcher?)
++        all = fetchers
++        out = []
++        i = 0
++        while i < all.length
++          out << all[i] if all[i].api_fetcher?
++          i += 1
++        end
++        out
+       end
+ 
++      # Opal (async pass): the fetch awaits the network, so the mutex-wrapped
++      # Index.build shape (whose block's Promise an unawaited yield would drop)
++      # becomes the same walk inline, in this async frame.
+       def remote_specs
+-        @remote_specs ||= @remote_specs_mutex.synchronize do
+-          @remote_specs ||= Index.build do |idx|
+-            index_fetchers = fetchers - api_fetchers
+-
+-            if index_fetchers.empty?
+-              fetch_names(api_fetchers, dependency_names, idx)
+-            else
+-              fetch_names(fetchers, nil, idx)
+-            end
+-          end
++        return @remote_specs if @remote_specs
++
++        index = Index.new
++        index_fetchers = fetchers - api_fetchers
++
++        if index_fetchers.empty?
++          fetch_names(api_fetchers, dependency_names, index)
++        else
++          fetch_names(fetchers, nil, index)
+         end
++        @remote_specs = index
+       end
+ 
+       # Looks up a single spec in the remote sources, fetching only its own
+       # name when the full remote index is not already materialized.
+       def remote_spec_for(spec)
+-        @remote_spec_for_mutex.synchronize do
+-          return remote_specs.search(spec).first if @remote_specs || api_fetchers.empty?
++        return remote_specs.search(spec).first if @remote_specs || api_fetchers.empty?
+ 
+-          index = Index.build do |idx|
+-            fetch_names(api_fetchers, [spec.name], idx)
+-          end
+-          index.search(spec).first
+-        end
++        index = Index.new
++        fetch_names(api_fetchers, [spec.name], index)
++        index.search(spec).first
+       end
+ 
++      # Opal: specs_with_retry awaits the fetchers, so the each block (with
++      # its network walk) becomes an index loop in this frame.
+       def fetch_names(fetchers, dependency_names, index)
+-        fetchers.each do |f|
++        i = 0
++        while i < fetchers.length
++          f = fetchers[i]
+           if dependency_names
+             Bundler.ui.info "Fetching gem metadata from #{URICredentialsFilter.credential_filtered_uri(f.uri)}", Bundler.ui.debug?
+             index.use f.specs_with_retry(dependency_names, self)
+@@ -477,14 +505,17 @@ module Bundler
+             Bundler.ui.info "Fetching source index from #{URICredentialsFilter.credential_filtered_uri(f.uri)}"
+             index.use f.specs_with_retry(nil, self)
+           end
++          i += 1
+         end
+       end
+ 
++      # Opal: refetch_gem is async (its fetches await), so the ||-expression
++      # reads it through __await__.
+       def fetch_gem_if_possible(spec, previous_spec = nil)
+         if spec.remote
+           fetch_gem(spec, previous_spec)
+         else
+-          cached_gem(spec) || refetch_gem(spec, previous_spec)
++          cached_gem(spec) || refetch_gem(spec, previous_spec).__await__
+         end
+       end
+ 
+@@ -627,28 +658,34 @@ module Bundler
+       # until a thread finishes downloading a gem, leaving the other threads waiting
+       # doing nothing.
+       def rubygems_gem_installer(spec, options)
+-        @gem_installers_mutex.synchronize { @gem_installers[spec.name] } || begin
+-          path = fetch_gem_if_possible(spec, options[:previous_spec])
+-          raise GemNotFound, "Could not find #{spec.file_name} for installation" unless path
+-
+-          REQUIRE_MUTEX.synchronize { require_relative "../rubygems_gem_installer" }
+-
+-          installer = Bundler::RubyGemsGemInstaller.at(
+-            path,
+-            content_address: (spec.content_address if Gem::ContentAddress.content_addressed?(spec, validate_ruby_abi: false)),
+-            security_policy: Bundler.rubygems.security_policies[Bundler.settings["trust-policy"]],
+-            install_dir: rubygems_dir.to_s,
+-            bin_dir: Bundler.system_bindir.to_s,
+-            ignore_dependencies: true,
+-            wrappers: true,
+-            env_shebang: true,
+-            build_args: options[:build_args],
+-            bundler_extension_cache_path: extension_cache_path(spec),
+-            build_extension: Bundler.settings[:no_build_extension] ? false : nil,
+-            install_plugin: Bundler.settings[:no_install_plugin] ? false : nil
+-          )
+-          @gem_installers_mutex.synchronize { @gem_installers[spec.name] ||= installer }
+-        end
++        # Opal (async pass): fetch_gem_if_possible awaits the download, so
++        # the fetch moves out of the synchronize-||-begin shape (an awaited
++        # call in that block form would hide the memo assign); the memo hash
++        # keeps its mutex on the fast path and the store.
++        installer = @gem_installers_mutex.synchronize { @gem_installers[spec.name] }
++        return installer if installer
++
++        path = fetch_gem_if_possible(spec, options[:previous_spec])
++        raise GemNotFound, "Could not find #{spec.file_name} for installation" unless path
++
++        REQUIRE_MUTEX.synchronize { require_relative "../rubygems_gem_installer" }
++
++        installer = Bundler::RubyGemsGemInstaller.at(
++          path,
++          content_address: (spec.content_address if Gem::ContentAddress.content_addressed?(spec, validate_ruby_abi: false)),
++          security_policy: Bundler.rubygems.security_policies[Bundler.settings["trust-policy"]],
++          install_dir: rubygems_dir.to_s,
++          bin_dir: Bundler.system_bindir.to_s,
++          ignore_dependencies: true,
++          wrappers: true,
++          env_shebang: true,
++          build_args: options[:build_args],
++          bundler_extension_cache_path: extension_cache_path(spec),
++          build_extension: Bundler.settings[:no_build_extension] ? false : nil,
++          install_plugin: Bundler.settings[:no_install_plugin] ? false : nil
++        )
++        @gem_installers_mutex.synchronize { @gem_installers[spec.name] ||= installer }
++        installer
+       end
+     end
+   end
+diff --git a/stdlib/bundler/source/rubygems_aggregate.rb b/stdlib/bundler/source/rubygems_aggregate.rb
+index 8c74b0b8b76ed027c027c6ee3186b9778ece1588..c49fbde87fd83374c249a0133e4db61aeaead917 100644
+--- a/stdlib/bundler/source/rubygems_aggregate.rb
++++ b/stdlib/bundler/source/rubygems_aggregate.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: specs, unmet_deps, double_check_for, dependency_names_to_double_check
+ 
+ module Bundler
+   class Source
+@@ -10,11 +11,14 @@ module Bundler
+         @source_map = source_map
+         @excluded_sources = excluded_sources
+ 
+-        @index = build_index
++        # Opal (async pass): build_index reads each member source's specs,
++        # which join the async remote index, and a constructor cannot join a
++        # Promise - so the build defers to the first specs read.
++        @index = nil
+       end
+ 
+       def specs
+-        @index
++        @index ||= build_index
+       end
+ 
+       def identifier
+@@ -28,19 +32,27 @@ module Bundler
+       private
+ 
+       def build_index
+-        Index.build do |idx|
+-          dependency_names = source_map.pinned_spec_names | source_map.replacement_names
++        # Opal (async pass): source.specs and source.unmet_deps join the async
++        # remote index, and Index.build's tap-style block would drop the async
++        # block's join, so this builds the index in this frame with index loops.
++        idx = Index.new
+ 
+-          sources.all_sources.each do |source|
+-            next if @excluded_sources.include?(source)
++        dependency_names = source_map.pinned_spec_names | source_map.replacement_names
+ 
+-            source.dependency_names = dependency_names - source_map.pinned_spec_names(source)
+-            idx.add_source source.specs
+-            dependency_names.concat(source.unmet_deps).uniq!
+-          end
++        all = sources.all_sources
++        i = 0
++        while i < all.length
++          source = all[i]
++          i += 1
++          next if @excluded_sources.include?(source)
+ 
+-          double_check_for_index(idx, dependency_names)
++          source.dependency_names = dependency_names - source_map.pinned_spec_names(source)
++          idx.add_source source.specs
++          dependency_names.concat(source.unmet_deps).uniq!
+         end
++
++        double_check_for_index(idx, dependency_names)
++        idx
+       end
+ 
+       # Suppose the gem Foo depends on the gem Bar.  Foo exists in Source A.  Bar has some versions that exist in both
+@@ -54,7 +66,17 @@ module Bundler
+         names = :names # do this so we only have to traverse to get dependency_names from the index once
+         unmet_dependency_names = lambda do
+           return names unless names == :names
+-          new_names = sources.all_sources.map(&:dependency_names_to_double_check)
++          # Opal (async pass): dependency_names_to_double_check joins the async
++          # quick fetch - the poisoned name awaits each read at frame level of
++          # this lambda - and the lambda's Promise is joined by
++          # double_check_for's .call.__await__ on the other side.
++          new_names = []
++          all = sources.all_sources
++          i = 0
++          while i < all.length
++            new_names << all[i].dependency_names_to_double_check
++            i += 1
++          end
+           return names = nil if new_names.compact!
+           names = new_names.flatten(1).concat(dependency_names)
+           names.uniq!
+@@ -62,8 +84,11 @@ module Bundler
+           names
+         end
+ 
+-        sources.all_sources.each do |source|
+-          source.double_check_for(unmet_dependency_names)
++        all = sources.all_sources
++        i = 0
++        while i < all.length
++          all[i].double_check_for(unmet_dependency_names)
++          i += 1
+         end
+       end
+     end
+diff --git a/stdlib/bundler/source_map.rb b/stdlib/bundler/source_map.rb
+index 81f10bdf38b6ad15432d44fbc85cd9dec3ca6428..e54f977ef065fb01ef09ace90902fef82375ed87 100644
+--- a/stdlib/bundler/source_map.rb
++++ b/stdlib/bundler/source_map.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: all_requirements
+ 
+ module Bundler
+   class SourceMap
+@@ -24,9 +25,20 @@ module Bundler
+         excluded_sources.include?(source)
+       end
+ 
+-      unmet_deps = explicit_sources.map do |source|
++      unmet_deps = []
++      # Opal (async pass): a source's spec_names/unmet_deps join its async
++      # specs memo, and a map block around that await would be an async
++      # arrow Kernel#map drops, so this walk is an index loop.
++      i = 0
++      while i < explicit_sources.length
++        source = explicit_sources[i]
++        i += 1
+         source.add_dependency_names(replacement_names)
+-        (source.spec_names - pinned_spec_names).each do |indirect_dependency_name|
++        names = source.spec_names.__await__ - pinned_spec_names
++        j = 0
++        while j < names.length
++          indirect_dependency_name = names[j]
++          j += 1
+           previous_source = requirements[indirect_dependency_name]
+           if previous_source.nil?
+             requirements[indirect_dependency_name] = source
+@@ -40,7 +52,7 @@ module Bundler
+           end
+         end
+ 
+-        source.unmet_deps
++        unmet_deps << source.unmet_deps.__await__
+       end
+ 
+       sources.default_source.add_dependency_names(unmet_deps.flatten + replacement_names - requirements.keys)
+diff --git a/stdlib/bundler/spec_set.rb b/stdlib/bundler/spec_set.rb
+index 7227ad7147b74e1c39f11f71c28f6c37cda1f40c..03ade096e4c61acb51dc33f730282cdd5c42f5b1 100644
+--- a/stdlib/bundler/spec_set.rb
++++ b/stdlib/bundler/spec_set.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: materialize_dependencies, for, complete?, complete_platform, all_platforms, incomplete_specs_for_platform, incomplete_for_platform?, materialize_for_cache, specs, add_extra_platforms!, add_originally_invalid_platforms!, normalize_platforms!, remove_invalid_platforms!
+ 
+ # Opal: upstream vendors tsort here as Gem::TSort; the port uses the stdlib
+ # tsort library under its own name, as request_set.rb and
+@@ -23,44 +24,71 @@ module Bundler
+ 
+       materialize_dependencies(dependencies, platforms, skips: skips)
+ 
+-      @materializations.flat_map(&:specs).uniq
++      # Opal: the Materialization#specs memo awaits the platform match, and a
++      # &:specs symbol never joins the async getter's Promise even on a warm
++      # memo, so this flat_map is an index loop with an awaited read.
++      out = []
++      i = 0
++      while i < @materializations.length
++        out.concat(@materializations[i].specs)
++        i += 1
++      end
++      out.uniq
+     end
+ 
+     def normalize_platforms!(deps, platforms)
+       remove_invalid_platforms!(deps, platforms)
+       add_extra_platforms!(platforms)
+ 
+-      platforms.map! do |platform|
+-        next platform if platform == Gem::Platform::RUBY
++      # Opal: incomplete_for_platform? awaits (it re-runs materialization),
++      # so the map! block with its next-with-value becomes an index loop.
++      i = 0
++      while i < platforms.length
++        platform = platforms[i]
++        unless platform == Gem::Platform::RUBY
++          begin
++            Integer(platform.version)
++          rescue ArgumentError, TypeError
++            i += 1
++            next
++          end
+ 
+-        begin
+-          Integer(platform.version)
+-        rescue ArgumentError, TypeError
+-          next platform
++          less_specific_platform = Gem::Platform.new([platform.cpu, platform.os, nil])
++          unless incomplete_for_platform?(deps, less_specific_platform)
++            platforms[i] = less_specific_platform
++          end
+         end
++        i += 1
++      end
+ 
+-        less_specific_platform = Gem::Platform.new([platform.cpu, platform.os, nil])
+-        next platform if incomplete_for_platform?(deps, less_specific_platform)
+-
+-        less_specific_platform
+-      end.uniq!
++      platforms.uniq!
+     end
+ 
+     def add_originally_invalid_platforms!(platforms, originally_invalid_platforms)
+-      originally_invalid_platforms.each do |originally_invalid_platform|
+-        platforms << originally_invalid_platform if complete_platform(originally_invalid_platform)
++      # Opal: complete_platform awaits the remote index, so the each block
++      # becomes an index loop in this async frame.
++      entries = originally_invalid_platforms
++      i = 0
++      while i < entries.length
++        platforms << entries[i] if complete_platform(entries[i])
++        i += 1
+       end
+     end
+ 
+     def remove_invalid_platforms!(deps, platforms, skips: [])
+       invalid_platforms = []
+ 
+-      platforms.reject! do |platform|
+-        next false if skips.include?(platform)
+-
+-        invalid = incomplete_for_platform?(deps, platform)
+-        invalid_platforms << platform if invalid
+-        invalid
++      # Opal: incomplete_for_platform? awaits, so the reject! walk becomes an
++      # index loop that mutates platforms the same way reject! did.
++      i = 0
++      while i < platforms.length
++        platform = platforms[i]
++        if !skips.include?(platform) && incomplete_for_platform?(deps, platform)
++          invalid_platforms << platform
++          platforms.delete_at(i)
++        else
++          i += 1
++        end
+       end
+ 
+       invalid_platforms
+@@ -72,11 +100,18 @@ module Bundler
+         return
+       end
+ 
+-      new_platforms = all_platforms.select do |platform|
++      # Opal: all_platforms and complete_platform await, so the select block
++      # becomes an index loop in this async frame.
++      new_platforms = []
++      candidates = all_platforms
++      i = 0
++      while i < candidates.length
++        platform = candidates[i]
++        i += 1
+         next if platforms.include?(platform)
+         next unless Gem::Platform.generic(platform) == Gem::Platform::RUBY
+ 
+-        complete_platform(platform)
++        new_platforms << platform if complete_platform(platform)
+       end
+       return if new_platforms.empty?
+ 
+@@ -88,7 +123,15 @@ module Bundler
+     end
+ 
+     def validate_deps(s, overrides = s.is_a?(LazySpecification) ? Array(s.overrides) : [])
+-      Override.rewrite_dependencies(overrides, s.name, s.runtime_dependencies).each do |dep|
++      # Opal (async pass): a Remote/StubSpecification's dependencies join the
++      # async quick fetch, and an each block around that await would be an
++      # async arrow Enumerable never joins, so this walk is an index loop in
++      # this async frame.
++      deps = Override.rewrite_dependencies(overrides, s.name, s.runtime_dependencies.__await__)
++      i = 0
++      while i < deps.length
++        dep = deps[i]
++        i += 1
+         next if dep.name == "bundler"
+ 
+         return :missing unless names.include?(dep.name)
+@@ -137,12 +180,22 @@ module Bundler
+     # Materialize for all the specs in the spec set, regardless of what platform they're for
+     # @return [Array<Gem::Specification>]
+     def materialized_for_all_platforms
+-      @specs.map do |s|
+-        next s unless s.is_a?(LazySpecification)
++      # Opal: materialize_for_cache awaits the remote index, so the map
++      # block becomes an index loop in this async frame.
++      out = []
++      i = 0
++      while i < @specs.length
++        s = @specs[i]
++        i += 1
++        unless s.is_a?(LazySpecification)
++          out << s
++          next
++        end
+         spec = s.materialize_for_cache
+         raise GemNotFound, "Could not find #{s.full_name} in any of the sources" unless spec
+-        spec
++        out << spec
+       end
++      out
+     end
+ 
+     def incomplete_for_platform?(deps, platform)
+@@ -188,7 +241,9 @@ module Bundler
+     end
+ 
+     def specs_with_additional_variants_from(other)
+-      sorted | additional_variants_from(other)
++      # Opal: additional_variants_from joins the async dependency validation;
++      # its Promise is joined here.
++      sorted | additional_variants_from(other).__await__
+     end
+ 
+     def delete_by_name(name)
+@@ -204,10 +259,27 @@ module Bundler
+     end
+ 
+     def what_required(spec)
+-      unless req = find {|s| s.runtime_dependencies.any? {|d| d.name == spec.name } }
++      # Opal (async pass): the deps read can join the async quick fetch, and a
++      # find block around it would be an async arrow Enumerable never joins, so
++      # this walk is an index loop with find's first-truthy semantics.
++      entries = to_a
++      req = nil
++      i = 0
++      while i < entries.length
++        s = entries[i]
++        i += 1
++        if s.runtime_dependencies.__await__.any? {|d| d.name == spec.name }
++          req = s
++          break
++        end
++      end
++      unless req
+         return [spec]
+       end
+-      what_required(req) << spec
++      # Opal (async pass): this method is async (the deps read above joins),
++      # so the recursive call answers a Promise too - __await__ joins it here
++      # before the append.
++      what_required(req).__await__ << spec
+     end
+ 
+     def <<(spec)
+@@ -249,8 +321,11 @@ module Bundler
+       deps = dependencies.product(platforms)
+       @materializations = []
+ 
+-      loop do
+-        break unless dep = deps.shift
++      # Opal (async pass): complete? awaits the platform match (the remote
++      # index), and Kernel#loop would drop an async block's Promise, so this
++      # drain is a real while loop in this async frame.
++      dep = nil
++      while (dep = deps.shift)
+ 
+         dependency = dep[0]
+         platform = dep[1]
+@@ -263,7 +338,7 @@ module Bundler
+ 
+         materialization = Materialization.new(dependency, platform, candidates: lookup[name])
+ 
+-        deps.concat(materialization.dependencies) if materialization.complete?
++        deps.concat(materialization.dependencies.__await__) if materialization.complete?
+ 
+         @materializations << materialization unless skips.include?(name)
+       end
+@@ -278,7 +353,14 @@ module Bundler
+     def complete_platform(platform)
+       new_specs = []
+ 
+-      valid_platform = lookup.all? do |_, specs|
++      # Opal: the source.specs read awaits the remote index, so the all?
++      # walk (with its short-circuit) becomes an index loop in this frame.
++      valid_platform = true
++      entries = lookup.to_a
++      i = 0
++      while i < entries.length
++        specs = entries[i][1]
++        i += 1
+         spec = specs.first
+         # The matching candidates returned by source.specs.search are remote
+         # specs that do not carry the override list themselves. Borrow it from
+@@ -286,22 +368,34 @@ module Bundler
+         # the same overrides the install/resolve path already applies.
+         overrides = spec.is_a?(LazySpecification) ? Array(spec.overrides) : []
+         matching_specs = spec.source.specs.search([spec.name, spec.version])
+-        platform_spec = MatchPlatform.select_best_platform_match(matching_specs, platform).find do |s|
+-          s.matches_current_metadata_with_overrides?(overrides) && validate_deps(s, overrides) == :valid
++        # Opal: validate_deps joins the async quick fetch (runtime
++        # dependencies), and a find block around it would be an async arrow
++        # Enumerable never joins, so this is an index loop keeping find's
++        # first-truthy semantics.
++        platform_spec = nil
++        platform_candidates = MatchPlatform.select_best_platform_match(matching_specs, platform)
++        k = 0
++        while k < platform_candidates.length
++          s = platform_candidates[k]
++          k += 1
++          if s.matches_current_metadata_with_overrides?(overrides) && validate_deps(s, overrides).__await__ == :valid
++            platform_spec = s
++            break
++          end
+         end
+ 
+         if platform_spec
+           unless specs.include?(platform_spec)
+-            new_lazy = LazySpecification.from_spec(platform_spec)
++            new_lazy = LazySpecification.from_spec(platform_spec).__await__
+             # Carry the overrides forward so a follow-up complete_platform
+             # call that picks this synthesized variant as its exemplar still
+             # honors the user's override list.
+             new_lazy.overrides = overrides if overrides.any?
+             new_specs << new_lazy
+           end
+-          true
+         else
+-          false
++          valid_platform = false
++          break
+         end
+       end
+ 
+@@ -313,22 +407,41 @@ module Bundler
+     end
+ 
+     def all_platforms
+-      @specs.flat_map {|spec| spec.source.specs.search([spec.name, spec.version]).map(&:platform) }.uniq
++      # Opal: the source.specs read awaits, so the flat_map becomes an index
++      # loop in this async frame.
++      out = []
++      i = 0
++      while i < @specs.length
++        spec = @specs[i]
++        i += 1
++        out.concat(spec.source.specs.search([spec.name, spec.version]).map(&:platform))
++      end
++      out.uniq
+     end
+ 
+     def additional_variants_from(other)
+-      other.select do |other_spec|
++      # Opal (async pass): valid_dependencies? joins the async quick fetch
++      # (validate_deps), and a select block around it would be an async arrow
++      # Enumerable never joins, so this walk is an index loop keeping the
++      # select semantics (and the source back-assignment).
++      out = []
++      entries = other.to_a
++      i = 0
++      while i < entries.length
++        other_spec = entries[i]
++        i += 1
+         spec = exemplary_spec(other_spec.name)
+         next unless spec
+ 
+-        selected = spec.version == other_spec.version && valid_dependencies?(other_spec)
++        selected = spec.version == other_spec.version && valid_dependencies?(other_spec).__await__
+         other_spec.source = spec.source if selected
+-        selected
++        out << other_spec if selected
+       end
++      out
+     end
+ 
+     def valid_dependencies?(s)
+-      validate_deps(s) == :valid
++      validate_deps(s).__await__ == :valid
+     end
+ 
+     def sorted
+diff --git a/stdlib/bundler/stub_specification.rb b/stdlib/bundler/stub_specification.rb
+index 985cd3403970d9c71e6119d75e5275ae5d0deb91..9fb42b013f53eafc51ba7b9cbfdc2bdfcbb1a49b 100644
+--- a/stdlib/bundler/stub_specification.rb
++++ b/stdlib/bundler/stub_specification.rb
+@@ -27,10 +27,34 @@ module Bundler
+       stub.extension_dir = File.expand_path(path)
+     end
+ 
++    # Opal (async pass): the stub answers its full spec from disk, and sync
++    # walkers (SpecSet's TSort ordering, the install path's file_name/remote
++    # reads) reach the delegate chain where no await can sit, so the whole
++    # method_missing chain stays synchronous here.
++    def method_missing(method, *args, &blk)
++      _remote_specification.send(method, *args, &blk)
++    end
++
++    def respond_to_missing?(method, include_all = false)
++      super || _remote_specification.respond_to?(method, include_all)
++    end
++
+     def to_yaml
+       _remote_specification.to_yaml
+     end
+ 
++    # Opal (async pass): the stub answers its full spec from disk, and sync
++    # walkers (SpecSet's TSort ordering, the installer) read dependencies
++    # where no await can sit, so the Stub dependency chain bypasses the
++    # (async-compiled) RemoteSpecification memo and reads it locally.
++    def dependencies
++      @dependencies ||= _remote_specification.dependencies
++    end
++
++    def runtime_dependencies
++      dependencies.select(&:runtime?)
++    end
++
+     # @!group Stub Delegates
+ 
+     def ignored?
+diff --git a/stdlib/bundler/ui/shell.rb b/stdlib/bundler/ui/shell.rb
+index 92326bc62bddd51b6466aff24064ca08b3d3c50f..634a89cd8324a9741106580afd5f95188f52ab99 100644
+--- a/stdlib/bundler/ui/shell.rb
++++ b/stdlib/bundler/ui/shell.rb
+@@ -180,6 +180,13 @@ module Bundler
+         end * "\n"
+       end
+ 
++      # Opal (async pass): the level/stream wrappers stay sync frames - a
++      # joined (async) wrapper would answer a Promise its sync callers (the
++      # spec-validation walks inside sync Index and Definition clusters)
++      # cannot join, and a detached join races the level restore with the
++      # caller's next output. Callers whose block body is adopted async and
++      # whose output must keep order switch the level around an awaited read
++      # instead (see bundler/cli/show.rb#run).
+       def with_level(desired_level)
+         old_level = @level
+         @level = desired_level
+diff --git a/stdlib/bundler/worker.rb b/stdlib/bundler/worker.rb
+index f4b5afbb6ef91d0aab143397b096c11a9c671662..0453bd6eda4001f278a1765759ab22a61c361db9 100644
+--- a/stdlib/bundler/worker.rb
++++ b/stdlib/bundler/worker.rb
+@@ -1,4 +1,5 @@
+ # frozen_string_literal: true
++# await: apply_func
+ 
+ module Bundler
+   # Opal: upstream's Worker is a pool of Thread-backed queue consumers. Opal
+@@ -9,6 +10,12 @@ module Bundler
+   # (raising the job's exception, wrapped on the way, exactly as the threads
+   # did). Callers that enqueue a batch and then drain get the same values,
+   # one at a time. The size argument is kept for the interface.
++  #
++  # Opal (async pass): the job function is often an adopted block that awaits
++  # the network (a JS async arrow), so its answer is a Promise; deq awaits it
++  # through apply_func, which makes deq async - its callers drain the queue
++  # from await-aware frames, keeping the sequential order the interface
++  # promises.
+   class Worker
+     POISON = Object.new
+ 

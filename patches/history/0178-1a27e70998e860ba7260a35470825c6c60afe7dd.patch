@@ -1,0 +1,353 @@
+From 1a27e70998e860ba7260a35470825c6c60afe7dd Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 17 Oct 2026 08:13:01 +0000
+Subject: [PATCH] compiler: do not enter the DCE code at all when DCE is off
+
+The dce* helpers tested the option and returned null, and push/unshift dropped
+the null. That worked, but every call site still ran the call and built its
+option literal first: 99,908 of them per compile over the corpus plus seven
+corelib files, 90,430 from the three call.mjs sites alone. The check now lives
+at the call sites, so with DCE off the directive code is never entered, the
+helpers always return a Directive, and push/unshift no longer need to filter.
+
+A Directive in a fragments array still means a directive something will
+consume: tmp/tc-directives.mjs counts 0 of them in a DCE-off compile over the
+21 files, against 237,569 before any of this.
+
+Guarding at the call sites has one sharp edge, which caught us on the way:
+where the guard wraps compileDefault() rather than the pushes, forgetting the
+else deletes the call being compiled. The === and autoload specials did exactly
+that, emitting invalid JS - $truthy(($ret_or_1 = )) - in benchmark.rb, date.rb,
+optparse.rb, prettyprint.rb and corelib/enumerable.rb. The node suites passed
+anyway; only lint of the built corelib saw it. The new spec closes that gap: a
+directive emits no code, so compiling with DCE on and off must produce
+identical output, over snippets covering attr_accessor, alias_method, ===,
+autoload, undef, constant assignment and class. It fails when the else is
+dropped.
+
+Measured against the previous form: 99,908 option literals per compile no
+longer built, but no measurable speed change - total 1426.1 -> 1420.0 ms mean
+over three paired rounds (-0.4%, slower in 2/3, inside the +-1% floor) and GC
+share 24.42% -> 24.67% (mixed). The literals are small young-gen objects,
+~0.5 MB of the ~145 MB, unlike the 237,569 Directive+params graphs removed
+earlier. The reason to do it is that the dead path is gone, not speed.
+
+Emitted code byte-identical over the 21 files; node, chrome, firefox and lint
+green.
+
+diff --git a/lib/opal/compiler/builder/builder.mjs b/lib/opal/compiler/builder/builder.mjs
+index 2d4cd21dceb7c65c755e29ed4cbe80acc6364a20..7e514ed14b66327ce1f1205de3746626d2d84c08 100644
+--- a/lib/opal/compiler/builder/builder.mjs
++++ b/lib/opal/compiler/builder/builder.mjs
+@@ -73,15 +73,15 @@ export class Builder {
+     this.missingRequireSeverity = missingRequireSeverity;
+     this.cache = cache || defaultCache();
+     this.dce = dce;
+-    // Runs .rb.erb/.js.erb templates at build time: in the running Opal
+-    // when the builder runs inside one (opal-builder), else in a vm context
+-    // (see renderErb in ../erb.mjs).
+-    this.erbRunner = erbRunner || (globalThis.Opal && globalThis.Opal.top ? opalErbRunner(globalThis.Opal) : nodeErbRunner(Builder));
+     if (dce) {
+       this.compilerOptions.cache_fragments = true;
+       // The compiler only emits the directives DCE reads when DCE will run.
+       this.compilerOptions.dce = dce;
+     }
++    // Runs .rb.erb/.js.erb templates at build time: in the running Opal
++    // when the builder runs inside one (opal-builder), else in a vm context
++    // (see renderErb in ../erb.mjs).
++    this.erbRunner = erbRunner || (globalThis.Opal && globalThis.Opal.top ? opalErbRunner(globalThis.Opal) : nodeErbRunner(Builder));
+     // Functions (processed, builder) => processed run on the processed
+     // files before output (lib/opal/builder/post_processor.rb); DCE by
+     // default. A post-processor replacing fragments needs the
+diff --git a/lib/opal/compiler/nodes/base.mjs b/lib/opal/compiler/nodes/base.mjs
+index 794a7df452b9959db44924298607ac5ce7483032..a3a42579461c089c141c62938dd6f4a73aaccd25 100644
+--- a/lib/opal/compiler/nodes/base.mjs
++++ b/lib/opal/compiler/nodes/base.mjs
+@@ -40,26 +40,18 @@ export class Base {
+     throw new Error(`compile not implemented for ${this.type}`);
+   }
+ 
+-  // A nullish entry is a directive DCE will not read (see the dce* helpers
+-  // below); it never reaches the fragments array, so a Directive there always
+-  // means a directive that something will consume.
+   push(...strs) {
+     const fragments = this.fragments;
+     for (let i = 0; i < strs.length; i++) {
+       const str = strs[i];
+-      if (str == null) continue;
+       fragments.push(typeof str === "string" ? new Fragment(str, this.scope, this.node) : str);
+     }
+   }
+ 
+   unshift(...strs) {
+-    let n = 0;
+     for (let i = 0; i < strs.length; i++) {
+-      const str = strs[i];
+-      if (str == null) continue;
+-      strs[n++] = typeof str === "string" ? new Fragment(str, this.scope, this.node) : str;
++      if (typeof strs[i] === "string") strs[i] = new Fragment(strs[i], this.scope, this.node);
+     }
+-    strs.length = n;
+     this.fragments.unshift(...strs);
+   }
+ 
+@@ -225,19 +217,16 @@ export class Base {
+   }
+ 
+   dceDefBegin(name, { placeholder = null, type = "method" } = {}) {
+-    if (!this.compiler.isDce) return null;
+     placeholder = placeholder == null ? "nil" : placeholder;
+     if (placeholder !== "") placeholder += " ";
+     return this.postProcessorDirective("dce_def_begin", { name, placeholder, type });
+   }
+ 
+   dceDefEnd(name, { type = "method" } = {}) {
+-    if (!this.compiler.isDce) return null;
+     return this.postProcessorDirective("dce_def_end", { name, type });
+   }
+ 
+   dceUse(name, { type = "method", force = false } = {}) {
+-    if (!this.compiler.isDce) return null;
+     return this.postProcessorDirective("dce_use", { name, type, force });
+   }
+ 
+diff --git a/lib/opal/compiler/nodes/call.mjs b/lib/opal/compiler/nodes/call.mjs
+index a7d9f8544ce9e30c20c56ab5a0fc202001203fd5..40b689dce8150223cfa59c6a88294787dfbabf0c 100644
+--- a/lib/opal/compiler/nodes/call.mjs
++++ b/lib/opal/compiler/nodes/call.mjs
+@@ -175,7 +175,7 @@ export class CallNode extends Base {
+   compileUsingSend() {
+     this.helper("send");
+ 
+-    this.push(this.dceUse(this.meth));
++    if (this.compiler.isDce) this.push(this.dceUse(this.meth));
+ 
+     this.push("$send(");
+     this.compileReceiver();
+@@ -192,7 +192,7 @@ export class CallNode extends Base {
+   compileUsingRefinedSend() {
+     this.helper("refined_send");
+ 
+-    this.push(this.dceUse(this.meth));
++    if (this.compiler.isDce) this.push(this.dceUse(this.meth));
+ 
+     this.push("$refined_send(");
+     this.compileRefinements();
+@@ -236,7 +236,7 @@ export class CallNode extends Base {
+ 
+   compileSimpleCallChain() {
+     this.push(this.conditionalRecvr || this.compiler.process(this.receiverNode(), "recv"));
+-    this.push(this.dceUse(this.meth));
++    if (this.compiler.isDce) this.push(this.dceUse(this.meth));
+     this.push(this.methodJsid(), "(", this.expr(this.arglistNode()), ")");
+   }
+ 
+diff --git a/lib/opal/compiler/nodes/call_specials.mjs b/lib/opal/compiler/nodes/call_specials.mjs
+index 0141c2e036ba8994021b6a37f991cf6eddde4f17..cfb68a6d05ac488d28035215527e01ae3bb6c078 100644
+--- a/lib/opal/compiler/nodes/call_specials.mjs
++++ b/lib/opal/compiler/nodes/call_specials.mjs
+@@ -259,10 +259,14 @@ function dceSymbolArgumentsMatcher(node, transform = (m) => m) {
+ 
+ function dceAttr(transform) {
+   return function (compileDefault) {
+-    const [matcher, placeholder] = dceSymbolArgumentsMatcher(this, transform);
+-    if (matcher) this.push(this.dceDefBegin(matcher, { placeholder }));
+-    compileDefault();
+-    if (matcher) this.push(this.dceDefEnd(matcher));
++    if (this.compiler.isDce) {
++      const [matcher, placeholder] = dceSymbolArgumentsMatcher(this, transform);
++      if (matcher) this.push(this.dceDefBegin(matcher, { placeholder }));
++      compileDefault();
++      if (matcher) this.push(this.dceDefEnd(matcher));
++    } else {
++      compileDefault();
++    }
+   };
+ }
+ 
+@@ -275,10 +279,14 @@ addSpecial("alias_method", function (compileDefault) {
+     const [newFunc, oldFunc] = this.arglist.map((c) => c.unescaped);
+     const placeholder = this.isStmt() ? null : JSON.stringify(newFunc);
+ 
+-    this.push(this.dceDefBegin(newFunc, { placeholder }));
+-    this.push(this.dceUse(oldFunc));
+-    compileDefault();
+-    this.push(this.dceDefEnd(newFunc));
++    if (this.compiler.isDce) {
++      this.push(this.dceDefBegin(newFunc, { placeholder }));
++      this.push(this.dceUse(oldFunc));
++      compileDefault();
++      this.push(this.dceDefEnd(newFunc));
++    } else {
++      compileDefault();
++    }
+   } else {
+     compileDefault();
+   }
+@@ -301,10 +309,12 @@ function dceMakeConstantDefinition(node, compileDefault, name) {
+ addSpecial("===", function (compileDefault) {
+   const recv = this.recvr;
+   const isConst = recv && (recv.type === "ConstantReadNode" || recv.type === "ConstantPathNode");
+-  dceMakeConstantDefinition(this, compileDefault, isConst ? recv.name : null);
++  if (this.compiler.isDce) dceMakeConstantDefinition(this, compileDefault, isConst ? recv.name : null);
++  else compileDefault();
+ });
+ 
+ addSpecial("autoload", function (compileDefault) {
+   const first = this.arglist[0];
+-  dceMakeConstantDefinition(this, compileDefault, first && isSym(first) ? first.unescaped : null);
++  if (this.compiler.isDce) dceMakeConstantDefinition(this, compileDefault, first && isSym(first) ? first.unescaped : null);
++  else compileDefault();
+ });
+diff --git a/lib/opal/compiler/nodes/constants.mjs b/lib/opal/compiler/nodes/constants.mjs
+index fadce281454ad6bad42f92802afe9fed2f8c611a..63c0e4f2b9611232d944c6c2dc1ccfb647bddebc 100644
+--- a/lib/opal/compiler/nodes/constants.mjs
++++ b/lib/opal/compiler/nodes/constants.mjs
+@@ -23,7 +23,7 @@ export class ConstNode extends Base {
+ 
+   compile() {
+     const { name, constScope } = this;
+-    this.push(this.dceUse(name, { type: "const" }));
++    if (this.compiler.isDce) this.push(this.dceUse(name, { type: "const" }));
+ 
+     if (this.isMagicalDataConst()) {
+       this.push("$__END__");
+@@ -77,13 +77,13 @@ export class ConstAssignNode extends Base {
+ 
+     // Constant definitions like: Separator = SEPARATOR = "/"
+     // can be unwittingly removed.
+-    if (!chained) this.push(this.dceDefBegin(name, { type: "const" }));
++    if (!chained && this.compiler.isDce) this.push(this.dceDefBegin(name, { type: "const" }));
+     if (base) {
+       this.push("$const_set(", base.type ? this.expr(base) : base, `, '${name}', `, this.expr(value), ")");
+     } else {
+       this.push(`$const_set(${this.scope.getNesting()}[0], '${name}', `, this.expr(value), ")");
+     }
+-    if (!chained) this.push(this.dceDefEnd(name, { type: "const" }));
++    if (!chained && this.compiler.isDce) this.push(this.dceDefEnd(name, { type: "const" }));
+   }
+ }
+ 
+diff --git a/lib/opal/compiler/nodes/definitions.mjs b/lib/opal/compiler/nodes/definitions.mjs
+index 5b1e0f0daea6989957513cbc0f64eec158e3ce76..a7b107a41d48bf3a4608b2765f26028f5b9144ba 100644
+--- a/lib/opal/compiler/nodes/definitions.mjs
++++ b/lib/opal/compiler/nodes/definitions.mjs
+@@ -11,11 +11,17 @@ export class UndefNode extends Base {
+   compile() {
+     this.helper("udef");
+ 
+-    for (const child of this.node.names) {
+-      const sym = child.type === "SymbolNode";
+-      if (sym) this.push(this.dceDefBegin(child.unescaped));
+-      this.line(`$udef(${this.scope.getSelf()}, '$' + `, this.expr(child), ");");
+-      if (sym) this.push(this.dceDefEnd(child.unescaped));
++    if (this.compiler.isDce) {
++      for (const child of this.node.names) {
++        const sym = child.type === "SymbolNode";
++        if (sym) this.push(this.dceDefBegin(child.unescaped));
++        this.line(`$udef(${this.scope.getSelf()}, '$' + `, this.expr(child), ");");
++        if (sym) this.push(this.dceDefEnd(child.unescaped));
++      }
++    } else {
++      for (const child of this.node.names) {
++        this.line(`$udef(${this.scope.getSelf()}, '$' + `, this.expr(child), ");");
++      }
+     }
+   }
+ }
+@@ -31,11 +37,13 @@ export class AliasMethodNode extends Base {
+     this.helper("alias");
+     if (oldName.type === "SymbolNode") {
+       this.compiler.recordMethodCall(oldName.unescaped);
+-      if (newName.type === "SymbolNode") this.push(this.dceDefBegin(newName.unescaped));
+-      this.push(this.dceUse(oldName.unescaped));
++      if (this.compiler.isDce) {
++        if (newName.type === "SymbolNode") this.push(this.dceDefBegin(newName.unescaped));
++        this.push(this.dceUse(oldName.unescaped));
++      }
+     }
+     this.push(`$alias(${this.scope.getSelf()}, `, this.expr(newName), ", ", this.expr(oldName), ")");
+-    if (oldName.type === "SymbolNode" && newName.type === "SymbolNode") {
++    if (this.compiler.isDce && oldName.type === "SymbolNode" && newName.type === "SymbolNode") {
+       this.push(this.dceDefEnd(newName.unescaped));
+     }
+   }
+diff --git a/lib/opal/compiler/nodes/module.mjs b/lib/opal/compiler/nodes/module.mjs
+index 6a5ce1247386c162aef5ca991798fb1d9ec98c1c..2fffa08b31826c879ad3d2183d036741ef083f60 100644
+--- a/lib/opal/compiler/nodes/module.mjs
++++ b/lib/opal/compiler/nodes/module.mjs
+@@ -43,7 +43,7 @@ export class ModuleNode extends ScopeNode {
+       this.line(`}${this.defineNesting ? `, ${this.scope.getNesting()}` : ""})${awaitEnd}`);
+     }
+ 
+-    this.markDce(name);
++    if (this.compiler.isDce) this.markDce(name);
+   }
+ 
+   awaitParts() {
+@@ -117,10 +117,12 @@ export class ClassNode extends ModuleNode {
+ 
+     // a bridged class can't be removed
+     const sup = this.node.superclass;
+-    if (sup && (sup.type === "XStringNode" || sup.type === "InterpolatedXStringNode")) {
+-      this.push(this.dceUse(name, { type: "*", force: true }));
++    if (this.compiler.isDce) {
++      if (sup && (sup.type === "XStringNode" || sup.type === "InterpolatedXStringNode")) {
++        this.push(this.dceUse(name, { type: "*", force: true }));
++      }
++      this.markDce(name);
+     }
+-    this.markDce(name);
+   }
+ 
+   superCode() {
+diff --git a/lib/opal/compiler/nodes/scope.mjs b/lib/opal/compiler/nodes/scope.mjs
+index 780f80faf79321e66348b3b41acab549a5f728fa..70ca1d1f19e4c4ac6c09ba2fc15b873cef730e25 100644
+--- a/lib/opal/compiler/nodes/scope.mjs
++++ b/lib/opal/compiler/nodes/scope.mjs
+@@ -159,11 +159,13 @@ export class ScopeNode extends Base {
+       const helper = m && m[1];
+       // toVars assembles a plain array, not the fragments array, so it takes a
+       // directive only when the dce* helper actually produced one.
+-      const begin = helper && this.dceDefBegin(helper, { placeholder: "" });
+-      const end = helper && this.dceDefEnd(helper);
+-      if (begin) vars.push(begin);
+-      vars.push(f(t), f(", "));
+-      if (end) vars.push(end);
++      if (helper && this.compiler.isDce) {
++        vars.push(this.dceDefBegin(helper, { placeholder: "" }));
++        vars.push(f(t), f(", "));
++        vars.push(this.dceDefEnd(helper));
++      } else {
++        vars.push(f(t), f(", "));
++      }
+     }
+ 
+     for (const l of this.locals) vars.push(f(`${l} = nil`), f(", "));
+diff --git a/spec/lib/compiler/compiler.test.mjs b/spec/lib/compiler/compiler.test.mjs
+index 26eeae60be0ca7ec9008ad14db14eaad40f67d5f..451218477d01d37ae3b20a27acf7187b8c88a6a6 100644
+--- a/spec/lib/compiler/compiler.test.mjs
++++ b/spec/lib/compiler/compiler.test.mjs
+@@ -435,4 +435,22 @@ describe("the DCE post-processor directives", () => {
+   test("are absent, not placeholders, when DCE will not read them", () => {
+     assert.deepEqual(directivesOf({}), []);
+   });
++
++  // A directive emits no code, so turning DCE on or off must not change the
++  // output. This is what catches a guard placed around compileDefault() rather
++  // than around the pushes: the call being compiled disappears with it.
++  test("compiles the same with DCE on and off", () => {
++    const samples = [
++      "class Foo\n  attr_accessor :bar\nend\n",
++      "class Foo\n  def bar; end\n  alias_method :baz, :bar\nend\n",
++      "Array === []\n",
++      "autoload :Foo, 'foo'\n",
++      "class Foo\n  def bar; end\n  undef bar\nend\n",
++      "module M\n  X = 1\nend\n",
++      "class C < Object\nend\n",
++    ];
++    for (const src of samples) {
++      assert.equal(compiled(src, { dce: ["method", "const", "*"] }), compiled(src, {}), src);
++    }
++  });
+ });

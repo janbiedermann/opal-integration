@@ -1,0 +1,643 @@
+From 0c5442a2eb4c378d1f892a7e6ab7877c7d002655 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 02:39:29 +0000
+Subject: [PATCH] compiler: .rb.erb and .js.erb templates again
+
+The builder renders Ruby ERB templates at build time again, without
+Ruby: erbToRuby (lib/opal/compiler/erb.mjs) translates a template into
+Ruby code (as Ruby's ERB does in its default mode, lines kept in sync),
+which is compiled and run in Opal by a pluggable runner:
+
+- in a Node.js build: a worker thread with the Opal runtime and the
+  nodejs stdlib (File, Dir, ENV, __dir__), started once per process
+  (builder/erb_runner.mjs, erb_worker.mjs). A vm context would share the
+  host's arrays, which lack Opal's methods. The builder is synchronous,
+  so it waits with Atomics.wait; ENV is shared with the builder.
+- inside a running Opal (opal-builder, a browser page): opalErbRunner
+  runs the code in that runtime. opal-parser has Opal::ERB.render.
+
+`.rb.erb` files are rendered and compiled as Ruby, `.js.erb` (any .erb)
+are rendered into JavaScript and loaded as modules, as with the former
+Ruby processors. The output matches Ruby's ERB on the tested templates.
+The build_order spec uses its .rb.erb fixture again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/POTCH.md b/POTCH.md
+index 2dfd998f14052809e29265c9ad71edc60061ab0d..6530be8cbfaae5e06d6820dd852f9705bab29197 100644
+--- a/POTCH.md
++++ b/POTCH.md
+@@ -422,10 +422,12 @@ passed since the switch to potch and the JS compiler).
+      prefork scheduler: compile files in parallel with `worker_threads` (or
+      child processes), keeping the output order deterministic as the
+      scheduler's OrderCorrector does.
+-   * **TODO:** the `.rb.erb` and `.js.erb` processors are dropped: they run
+-     arbitrary Ruby through Ruby's ERB at build time, which a Node-only
+-     toolchain can't do. Revisit later, e.g. by evaluating the templates
+-     through Opal in Node. `.opalerb` is unaffected.
++   * ~~**TODO:** the `.rb.erb` and `.js.erb` processors~~ (done): templates
++     are translated to Ruby (`erbToRuby` in `lib/opal/compiler/erb.mjs`) and
++     run in Opal: in a worker thread with the nodejs stdlib during a Node.js
++     build (`builder/erb_runner.mjs`), in the running Opal otherwise
++     (`opalErbRunner`, also `Opal::ERB.render` in opal-parser, browsers
++     included). The output matches Ruby's ERB.
+ 2. Port to `lib/opal/compiler/cli/`:
+    * the CLI and its options
+    * runners: Node first; then the browser runners (Chrome/Firefox/Safari/
+@@ -610,8 +612,8 @@ Later:
+ * ~~fix the Ruby compiler bugs kept for parity~~ (done, see "Phase 2 results")
+ * ~~optimize the transform tree walks~~ (done: 3–9× faster, see BASELINE.md)
+ * move the Firefox runner to WebDriver BiDi (Firefox 129+ has no CDP)
+-* the TODOs of phase 3: the forking builder, the `.rb.erb`/`.js.erb`
+-  processors, opal-builder bundling the compiler only once
++* the TODOs of phase 3: the forking builder and opal-builder bundling the
++  compiler only once (the `.rb.erb`/`.js.erb` processors are done)
+ 
+ ---
+ 
+diff --git a/docs/templates.md b/docs/templates.md
+index 4beee748f791b677907ea8a5b3e77a261c55fa77..a5f32394c81c693e9b1aa5c2e448f95cabbd5317 100644
+--- a/docs/templates.md
++++ b/docs/templates.md
+@@ -79,6 +79,34 @@ puts template.render(user)
+ # => "<div class="row">...</div>"
+ ```
+ 
++## Ruby ERB templates at build time (`.rb.erb`, `.js.erb`)
++
++The builder (and so `opal`) also renders Ruby ERB templates while building,
++like Ruby's `ERB.new(source).result` (`<%= expr %>`, `<% code %>`,
++`<%# comment %>`, `<%%` for a literal `<%`):
++
++* `name.rb.erb` is rendered, then compiled as Ruby (`require "name"`)
++* `name.js.erb` (any `.erb`) is rendered into JavaScript, loaded as the
++  module `name`
++
++```erb
++# app/config.rb.erb
++BUILT_AT = <%= Time.now.to_i %>
++VERSION = <%= File.read(File.join(__dir__, "VERSION")).strip.inspect %>
++```
++
++The template's code runs in Opal (with the Node.js stdlib: `File`, `Dir`,
++`ENV`, `__dir__`, ...), in a worker thread of the build. It can't `require`
++other files of your program.
++
++At runtime, with `opal-parser` (also in the browser), `Opal::ERB.render`
++renders a template in the running program:
++
++```ruby
++require "opal-parser"
++Opal::ERB.render("1 + 1 = <%= 1 + 1 %>") # => "1 + 1 = 2"
++```
++
+ ## Haml templates
+ 
+ `opal-haml` allows `.haml` templates to be compiled, just like opal compiles
+diff --git a/lib/opal/compiler/builder/builder.mjs b/lib/opal/compiler/builder/builder.mjs
+index 8594a893a7220b1ab4a8bee26f8f85c5165d650d..aa13622dc328b02858777819b7e4e57aa1b8f2c0 100644
+--- a/lib/opal/compiler/builder/builder.mjs
++++ b/lib/opal/compiler/builder/builder.mjs
+@@ -10,6 +10,8 @@ import { ProjectCollection } from "./project.mjs";
+ import { FileCache, NullCache } from "./cache.mjs";
+ import { SourceMapIndex } from "../source_map/index.mjs";
+ import { DCE } from "./dce.mjs";
++import { nodeErbRunner } from "./erb_runner.mjs";
++import { opalErbRunner } from "../erb.mjs";
+ import { Compiler, cleanpath } from "../compiler.mjs";
+ import { OPAL_ROOT } from "../paths.mjs";
+ import { VERSION } from "../version.mjs";
+@@ -60,6 +62,7 @@ export class Builder {
+     cache = null,
+     dce = false,
+     postProcessors = null,
++    erbRunner = null,
+     warn = (msg) => console.warn(msg),
+   } = {}) {
+     this.stubs = [...stubs];
+@@ -68,6 +71,10 @@ export class Builder {
+     this.missingRequireSeverity = missingRequireSeverity;
+     this.cache = cache || defaultCache();
+     this.dce = dce;
++    // Runs .rb.erb/.js.erb templates at build time: in the running Opal
++    // when the builder runs inside one (opal-builder), else in a vm context
++    // (see renderErb in ../erb.mjs).
++    this.erbRunner = erbRunner || (globalThis.Opal && globalThis.Opal.top ? opalErbRunner(globalThis.Opal) : nodeErbRunner(Builder));
+     if (dce) this.compilerOptions.cache_fragments = true;
+     // Functions (processed, builder) => processed run on the processed
+     // files before output (lib/opal/builder/post_processor.rb); DCE by
+@@ -237,7 +244,7 @@ export class Builder {
+       if (autoload) return null;
+       throw new ProcessorNotFound(`can't find processor for rel_path: ${JSON.stringify(relPath)}, abs_path: ${JSON.stringify(absPath)}`);
+     }
+-    return new Processor(source, relPath, absPath, { ...this.compilerOptions, ...options, cache: this.cache });
++    return new Processor(source, relPath, absPath, { ...this.compilerOptions, ...options, cache: this.cache, erbRunner: this.erbRunner });
+   }
+ 
+   read(path, autoload) {
+diff --git a/lib/opal/compiler/builder/erb_runner.mjs b/lib/opal/compiler/builder/erb_runner.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c46cfe6bdaa2b2981c36b6a2115011080969bdb
+--- /dev/null
++++ b/lib/opal/compiler/builder/erb_runner.mjs
+@@ -0,0 +1,57 @@
++// Runs ERB templates at build time in Node.js (see renderErb in ../erb.mjs):
++// in a worker thread with the Opal runtime and the nodejs stdlib (File,
++// Dir, ENV, ...), started once per process, so the builder's own process
++// doesn't load Opal. (A vm context would share the host's arrays, which
++// lack Opal's methods; a worker has its own realm with real Node.js
++// globals.) The builder is synchronous, so a call blocks on Atomics.wait
++// until the worker replies. (Inside a running Opal, the builder uses
++// opalErbRunner.)
++import { Worker, MessageChannel, receiveMessageOnPort, SHARE_ENV } from "node:worker_threads";
++import { join } from "node:path";
++import { OPAL_ROOT } from "../paths.mjs";
++
++
++let state = null;
++
++function start(Builder) {
++  const builder = new Builder({ warn: () => {} });
++  builder.build("opal", { requirable: true, load: true });
++  builder.build("nodejs", { requirable: true, load: true });
++  // 0 until the worker has replied
++  const shared = new Int32Array(new SharedArrayBuffer(4));
++  const { port1, port2 } = new MessageChannel();
++  const worker = new Worker(new URL("./erb_worker.mjs", import.meta.url), {
++    // (--input-type, e.g. from `node --input-type=module -e`, is invalid for a worker file)
++    execArgv: process.execArgv.filter((arg) => !arg.startsWith("--input-type")),
++    // ENV is the builder's (also when it changes later)
++    env: SHARE_ENV,
++    workerData: { runtime: builder.toString(), shared, port: port2, nodeModules: join(OPAL_ROOT, "stdlib", "nodejs", "node_modules", "_") },
++    transferList: [port2],
++  });
++  worker.unref();
++  port1.unref();
++  const state = { shared, port: port1 };
++  // the worker's first reply: the runtime loaded (or why not)
++  const ready = wait(state, 30000, "the ERB worker thread didn't start (see its error output)");
++  if (ready.error !== undefined) throw new Error(ready.error);
++  return state;
++}
++
++// The next reply of the worker, waiting at most `timeout` ms.
++function wait(state, timeout, timeoutMessage) {
++  if (Atomics.wait(state.shared, 0, 0, timeout) === "timed-out") throw new Error(timeoutMessage);
++  Atomics.store(state.shared, 0, 0);
++  return receiveMessageOnPort(state.port).message;
++}
++
++// A run(js) function for renderErb. (Builder is passed in to avoid an
++// import cycle with builder.mjs.)
++export function nodeErbRunner(Builder, { timeout = 60000 } = {}) {
++  return (js) => {
++    state ||= start(Builder);
++    state.port.postMessage(js);
++    const reply = wait(state, timeout, `ERB template timed out after ${timeout} ms`);
++    if (reply.error !== undefined) throw new Error(`ERB template error: ${reply.error}`);
++    return reply.value;
++  };
++}
+diff --git a/lib/opal/compiler/builder/erb_worker.mjs b/lib/opal/compiler/builder/erb_worker.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..29e10676775ecd290ea134a5ce37b77d058037bd
+--- /dev/null
++++ b/lib/opal/compiler/builder/erb_worker.mjs
+@@ -0,0 +1,30 @@
++// The worker thread of erb_runner.mjs: loads the Opal runtime (with the
++// nodejs stdlib) and runs compiled ERB templates, replying on `port` and
++// waking the waiting builder through `shared`.
++import { workerData } from "node:worker_threads";
++import { createRequire } from "node:module";
++
++const { runtime, shared, port, nodeModules } = workerData;
++
++const reply = (message) => {
++  port.postMessage(message);
++  Atomics.store(shared, 0, 1);
++  Atomics.notify(shared, 0);
++};
++
++// the first reply says whether the runtime loaded
++try {
++  globalThis.require = createRequire(nodeModules);
++  (0, eval)(runtime);
++  reply({ ready: true });
++} catch (e) {
++  reply({ error: `loading the Opal runtime failed: ${(e && e.message) || e}` });
++}
++
++port.on("message", (js) => {
++  try {
++    reply({ value: String(new Function("Opal", "self", "return " + js)(globalThis.Opal, globalThis.Opal.top)) });
++  } catch (e) {
++    reply({ error: (e && e.message) || String(e) });
++  }
++});
+diff --git a/lib/opal/compiler/builder/processors.mjs b/lib/opal/compiler/builder/processors.mjs
+index 9111f039d0feef463a945c05753b2b643f63c924..f4382ce1af0de2c4f75af79a990ef96934515c94 100644
+--- a/lib/opal/compiler/builder/processors.mjs
++++ b/lib/opal/compiler/builder/processors.mjs
+@@ -3,7 +3,7 @@
+ // not ported: they evaluate Ruby at build time, see POTCH.md.)
+ import { Compiler } from "../compiler.mjs";
+ import { SourceMapFile } from "../source_map/file.mjs";
+-import { prepareErb } from "../erb.mjs";
++import { prepareErb, renderErb } from "../erb.mjs";
+ import { rubyInspect } from "../helpers.mjs";
+ import { extname } from "node:path";
+ import { link, hasModuleSyntax } from "./esm_linker.mjs";
+@@ -38,6 +38,9 @@ export class Processor {
+     this.options = { ...options };
+     this.cache = this.options.cache;
+     delete this.options.cache;
++    // a run(js) function for renderErb, for ERB templates (see builder.mjs)
++    this.erbRunner = this.options.erbRunner;
++    delete this.options.erbRunner;
+     this.requires = [];
+     this.requiredTrees = [];
+     this.autoloads = [];
+@@ -74,19 +77,20 @@ export class JsProcessor extends Processor {
+   }
+ 
+   get sourceMap() {
+-    if (!this.sourceMapValue) {
+-      // one segment per line, at its first non-space character
+-      const source = this.source;
+-      const lines = source.split(/(?<=\n)/);
+-      const fragments = lines.map((code, index) => {
+-        const column = code.search(/\S/);
+-        return { code, line: index + 1, column: column === -1 ? null : column, sourceMapName: null, node: null };
+-      });
+-      this.sourceMapValue = new SourceMapFile(fragments, this.filename, source);
+-    }
++    if (!this.sourceMapValue) this.sourceMapValue = this.lineSourceMap(this.source);
+     return this.sourceMapValue;
+   }
+ 
++  // A source map with one segment per line, at its first non-space character.
++  lineSourceMap(source) {
++    const lines = source.split(/(?<=\n)/);
++    const fragments = lines.map((code, index) => {
++      const column = code.search(/\S/);
++      return { code, line: index + 1, column: column === -1 ? null : column, sourceMapName: null, node: null };
++    });
++    return new SourceMapFile(fragments, this.filename, source);
++  }
++
+   get source() {
+     return this.sourceValue + this.markAsRequired(this.filename);
+   }
+@@ -181,5 +185,51 @@ export class OpalERBProcessor extends RubyProcessor {
+   set requires(_value) {}
+ }
+ 
++// Renders a Ruby ERB template at build time with the builder's ERB runner.
++function renderTemplate(processor) {
++  const run = processor.erbRunner;
++  if (!run) throw new Error(`no ERB runner to render ${processor.filename}`);
++  return renderErb(processor.sourceValue, { file: processor.absPath || processor.filename, run });
++}
++
++// .rb.erb: a Ruby ERB template, rendered at build time, whose result is
++// compiled with Opal. Not cached (the template may read files, ENV, ...).
++export class RubyERBProcessor extends RubyProcessor {
++  static extensions = ["rb.erb"];
++
++  get compiled() {
++    if (!this.compiledValue) {
++      const result = renderTemplate(this);
++      this.sourceValue = result.endsWith("\n") ? result : result + "\n";
++      this.originalSourceValue = this.sourceValue;
++      const compiler = new Compiler(this.sourceValue, { ...this.options, file: this.filename });
++      compiler.compile();
++      if (this.options.cache_fragments) this.compiler = compiler;
++      this.compiledValue = this.resultOf(compiler);
++    }
++    return this.compiledValue;
++  }
++}
++
++// .js.erb (any .erb): a Ruby ERB template, rendered at build time, whose
++// result is JavaScript, loaded as the module of the file.
++export class ERBProcessor extends Processor {
++  static extensions = ["erb"];
++
++  get source() {
++    if (this.renderedValue === undefined) {
++      const result = renderTemplate(this);
++      const moduleName = Compiler.moduleName(this.filename);
++      this.renderedValue = `Opal.modules[${rubyInspect(moduleName)}] = function() {${result}};`;
++    }
++    return this.renderedValue;
++  }
++
++  // one segment per line, as for JS files
++  get sourceMap() {
++    return JsProcessor.prototype.lineSourceMap.call(this, this.source);
++  }
++}
++
+ // In the order of lib/opal/builder/processor.rb.
+-export const PROCESSORS = [JsProcessor, RubyProcessor, OpalERBProcessor];
++export const PROCESSORS = [JsProcessor, RubyProcessor, OpalERBProcessor, RubyERBProcessor, ERBProcessor];
+diff --git a/lib/opal/compiler/erb.mjs b/lib/opal/compiler/erb.mjs
+index 72edd895fe2b2a28129167997aa3896a4ed67c53..c1f0c17058c1b527c5eb754a84f9f6ce7169be03 100644
+--- a/lib/opal/compiler/erb.mjs
++++ b/lib/opal/compiler/erb.mjs
+@@ -1,5 +1,7 @@
+ // Turns an .opalerb template into Ruby code for Opal's Template class.
+ // Port of the former Ruby lib/opal/erb.rb.
++import { Compiler } from "./compiler.mjs";
++
+ const BLOCK_EXPR = /\s+(do|\{)(\s*\|[^|]*\|)?\s*$/;
+ 
+ export function prepareErb(source, fileName = "(erb)") {
+@@ -14,3 +16,77 @@ export function prepareErb(source, fileName = "(erb)") {
+   result = `Template.new('${path}') do |output_buffer|\noutput_buffer.append("${result}")\noutput_buffer.join\nend\n`;
+   return 'require "erb";' + result;
+ }
++
++// Ruby ERB templates (.rb.erb, .js.erb), evaluated at build time.
++//
++// erbToRuby turns a template into Ruby code that returns the result, like
++// Ruby's ERB in its default mode: <%= expr %> outputs, <% code %> runs,
++// <%# comment %> is ignored, <%% is a literal <% (and %%> a literal %> in
++// a tag). Lines stay in sync with the template (for __LINE__ and errors).
++export function erbToRuby(source) {
++  const out = ["_erbout = []; "];
++  const text = (str) => {
++    if (str === "") return;
++    out.push(`_erbout << ${rubyStringLiteral(str)}; `, "\n".repeat((str.match(/\n/g) || []).length));
++  };
++  let i = 0;
++  let pending = "";
++  while (i < source.length) {
++    const open = source.indexOf("<%", i);
++    if (open === -1) {
++      pending += source.slice(i);
++      break;
++    }
++    pending += source.slice(i, open);
++    if (source[open + 2] === "%") {
++      // <%% is a literal <%
++      pending += "<%";
++      i = open + 3;
++      continue;
++    }
++    text(pending);
++    pending = "";
++    let start = open + 2;
++    const kind = source[start] === "=" || source[start] === "#" ? source[start++] : "";
++    // the tag ends at the first %> that isn't %%>
++    let code = "";
++    let j = start;
++    for (;;) {
++      const close = source.indexOf("%>", j);
++      if (close === -1) throw new SyntaxError("ERB: a tag is not closed (missing %>)");
++      if (source[close - 1] === "%") {
++        code += source.slice(j, close - 1) + "%>";
++        j = close + 2;
++        continue;
++      }
++      code += source.slice(j, close);
++      i = close + 2;
++      break;
++    }
++    if (kind === "=") out.push(`_erbout << ((${code}).to_s); `);
++    else if (kind === "#") out.push("\n".repeat((code.match(/\n/g) || []).length));
++    else out.push(`${code}; `);
++  }
++  text(pending);
++  out.push("_erbout.join");
++  return out.join("");
++}
++
++// A Ruby double-quoted string literal of str.
++function rubyStringLiteral(str) {
++  return '"' + str.replace(/[\\"#\n\r\t]/g, (c) => ({ "\\": "\\\\", '"': '\\"', "#": "\\#", "\n": "\\n", "\r": "\\r", "\t": "\\t" })[c]) + '"';
++}
++
++// Renders a Ruby ERB template: run(js) runs compiled Ruby code (compiled
++// in eval mode) in an Opal runtime and returns its value. `file` is the
++// template's path (__FILE__, __dir__ and error messages).
++export function renderErb(source, { file = "(erb)", run }) {
++  const js = new Compiler(erbToRuby(source), { file, eval: true }).compile();
++  return String(run(js));
++}
++
++// A runner for the Opal runtime the code runs in (a browser page with
++// opal-parser, or any Opal program): renderErb(source, { run: opalErbRunner(Opal) }).
++export function opalErbRunner(Opal) {
++  return (js) => new Function("Opal", "self", `return ${js}`)(Opal, Opal.top);
++}
+diff --git a/lib/opal/compiler/index.mjs b/lib/opal/compiler/index.mjs
+index 71a4b9062d21857837c45039faf61abdd88d6e23..67253fd0a368bee38232b0fc1a2eb8fd30009d5b 100644
+--- a/lib/opal/compiler/index.mjs
++++ b/lib/opal/compiler/index.mjs
+@@ -4,7 +4,7 @@
+ //   compile("puts 'hello'", { file: "hello.rb" }); // => JavaScript source
+ export { Compiler, OpalSyntaxError } from "./compiler.mjs";
+ export { VERSION } from "./version.mjs";
+-export { prepareErb } from "./erb.mjs";
++export { prepareErb, erbToRuby, renderErb, opalErbRunner } from "./erb.mjs";
+ import { Compiler } from "./compiler.mjs";
+ 
+ // Compiles ruby source to javascript. Options are the Ruby compiler's
+diff --git a/spec/lib/compiler/builder.test.mjs b/spec/lib/compiler/builder.test.mjs
+index e3da4b0a79805a8e60913bca16bd12f94cf163ee..675f30de8b8c46e0f402db82e64a46c0dec6d00e 100644
+--- a/spec/lib/compiler/builder.test.mjs
++++ b/spec/lib/compiler/builder.test.mjs
+@@ -4,7 +4,7 @@
+ // builder/post_processor/dce_spec.rb.
+ import { test, describe } from "node:test";
+ import assert from "node:assert/strict";
+-import { mkdtempSync, readdirSync, statSync, readFileSync, cpSync, rmSync, writeFileSync } from "node:fs";
++import { mkdtempSync, readdirSync, statSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join, relative, resolve } from "node:path";
+ import { Builder, MissingRequire } from "../../../lib/opal/compiler/builder/builder.mjs";
+@@ -101,23 +101,9 @@ describe("Builder", () => {
+   });
+ 
+   test("preserves the output order", () => {
+-    // spec/lib/fixtures/build_order, with file5 as a plain .rb file
+-    // (the .rb.erb processor isn't part of the JS builder)
+-    const dir = mkdtempSync(join(tmpdir(), "opal-build-order-"));
+-    try {
+-      cpSync(join(FIXTURES, "build_order.rb"), join(dir, "fixtures", "build_order.rb"));
+-      cpSync(join(FIXTURES, "build_order"), join(dir, "fixtures", "build_order"), { recursive: true });
+-      const erb = join(dir, "fixtures", "build_order", "file5.rb.erb");
+-      const source = readFileSync(erb, "utf8").replace('<%= __dir__.inspect[1..-2] %>', join(dir, "fixtures", "build_order"));
+-      writeFileSync(join(dir, "fixtures", "build_order", "file5.rb"), source);
+-      rmSync(erb);
+-      const builder = newBuilder();
+-      builder.appendPaths(dir);
+-      const order = [...builder.build("fixtures/build_order").toString().matchAll(/(FILE_[0-9]+)/g)].map((m) => m[1]);
+-      assert.deepEqual([...new Set(order)], ["FILE_1", "FILE_2", "FILE_3", "FILE_4", "FILE_51", "FILE_5", "FILE_61", "FILE_62", "FILE_63", "FILE_64", "FILE_6", "FILE_7"]);
+-    } finally {
+-      rmSync(dir, { recursive: true, force: true });
+-    }
++    // (file5 is a .rb.erb template)
++    const order = [...builderWithPaths().build("fixtures/build_order").toString().matchAll(/(FILE_[0-9]+)/g)].map((m) => m[1]);
++    assert.deepEqual([...new Set(order)], ["FILE_1", "FILE_2", "FILE_3", "FILE_4", "FILE_51", "FILE_5", "FILE_61", "FILE_62", "FILE_63", "FILE_64", "FILE_6", "FILE_7"]);
+   });
+ 
+   for (const esm of [true, false]) {
+diff --git a/spec/lib/compiler/erb.test.mjs b/spec/lib/compiler/erb.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ce7a3eb7a507436c90893348672ef87765bfaa2
+--- /dev/null
++++ b/spec/lib/compiler/erb.test.mjs
+@@ -0,0 +1,92 @@
++// Ruby ERB templates: the translation (erbToRuby), rendering (renderErb)
++// and the .rb.erb/.js.erb builder processors.
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync } from "node:child_process";
++import { erbToRuby, renderErb } from "../../../lib/opal/compiler/erb.mjs";
++import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
++import { NullCache } from "../../../lib/opal/compiler/builder/cache.mjs";
++import { nodeErbRunner } from "../../../lib/opal/compiler/builder/erb_runner.mjs";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const run = nodeErbRunner(Builder);
++const render = (source, file = "/tmp/t.erb") => renderErb(source, { file, run });
++
++describe("erbToRuby", () => {
++  test("translates text, output, code and comments", () => {
++    assert.equal(erbToRuby("a <%= x %> b"), '_erbout = []; _erbout << "a "; _erbout << (( x ).to_s); _erbout << " b"; _erbout.join');
++    assert.equal(erbToRuby("<% if y %>z<% end %>"), '_erbout = [];  if y ; _erbout << "z";  end ; _erbout.join');
++    assert.equal(erbToRuby("<%# c %>q"), '_erbout = []; _erbout << "q"; _erbout.join');
++  });
++
++  test("keeps lines in sync with the template", () => {
++    const ruby = erbToRuby("a\nb\n<%# x\ny %>\n<%= __LINE__ %>");
++    assert.equal(ruby.split("\n").length, 5);
++  });
++
++  test("escapes <%% and %%>, and Ruby string syntax in text", () => {
++    assert.equal(erbToRuby('<%% "#{x}" \\ <%= "%%>" %>'), '_erbout = []; _erbout << "<% \\"\\#{x}\\" \\\\ "; _erbout << (( "%>" ).to_s); _erbout.join');
++  });
++
++  test("raises for an unclosed tag", () => {
++    assert.throws(() => erbToRuby("a <%= x"), /not closed/);
++  });
++});
++
++describe("renderErb (in a worker thread)", () => {
++  // the expected results are Ruby's ERB.new(source).result
++  test("renders like Ruby's ERB", () => {
++    assert.equal(render("a <%= 1 + 1 %> b\n<% 2.times do |i| %>[<%= i %>]<% end %>\n"), "a 2 b\n[0][1]\n");
++    assert.equal(render('<%# comment\nover lines %>x #{y} "q" \\ <%% <%= "%%>" %>\n<%= __LINE__ %> <%= File.basename(__FILE__) %>\n', "/tmp/t2.erb"), 'x #{y} "q" \\ <% %>\n3 t2.erb\n');
++    assert.equal(render("<%\n  list = %w[a b c]\n%>\n<% list.each_with_index do |e, i| %>\n<%= i %>:<%= e.upcase %>\n<% end %>\ntail"), "\n\n0:A\n\n1:B\n\n2:C\n\ntail");
++    assert.equal(render(""), "");
++  });
++
++  test("has the nodejs stdlib (File, ENV, __dir__)", () => {
++    assert.equal(render("<%= __dir__ %> <%= File.exist?(__FILE__) %> <%= ENV.key?('PATH') %>", join(OPAL_ROOT, "Opalfile")), `${OPAL_ROOT} true true`);
++  });
++
++  test("reports errors of the template", () => {
++    assert.throws(() => render("<%= raise 'boom' %>"), /ERB template error: boom/);
++    assert.throws(() => render("<%= 1 + %>"), /expected an expression/);
++  });
++});
++
++describe("processors", () => {
++  test("build .rb.erb and .js.erb files", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-erb-"));
++    try {
++      writeFileSync(join(dir, "app.rb"), 'require "conf"\nrequire "data"\nputs CONF.inspect\nputs DATA_JS\n');
++      writeFileSync(join(dir, "conf.rb.erb"), "# from <%= File.basename(__FILE__) %>\nCONF = <%= [1, 2].map { |i| i * 10 }.inspect %>\n");
++      writeFileSync(join(dir, "data.js.erb"), 'Opal.Object.$const_set("DATA_JS", "<%= ENV.fetch("ERB_TEST") %>");\n');
++      process.env.ERB_TEST = "in-process";
++      const builder = new Builder({ cache: new NullCache() });
++      builder.appendPaths(dir);
++      builder.build("app.rb");
++      assert.ok(builder.toString().includes('"DATA_JS", "in-process"'));
++      assert.ok(builder.toString().includes('Opal.modules["data"] = function() {Opal.Object.$const_set("DATA_JS", "'));
++      const result = spawnSync(process.execPath, [join(OPAL_ROOT, "exe", "opal"), "--no-source-map", "-I", dir, join(dir, "app.rb")], { encoding: "utf8", env: { ...process.env, ERB_TEST: "hello", OPAL_CACHE_DISABLE: "1" } });
++      assert.equal(result.stdout, "[10, 20]\nhello\n");
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("use the builder's ERB runner", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-erb-"));
++    try {
++      writeFileSync(join(dir, "t.rb.erb"), "X = <%= 1 %>\n");
++      const calls = [];
++      const builder = new Builder({ cache: new NullCache(), erbRunner: (js) => { calls.push(js); return "X = :custom\n"; } });
++      builder.appendPaths(dir);
++      builder.build("t");
++      assert.equal(calls.length, 1);
++      assert.ok(builder.toString().includes('"custom"'));
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
+diff --git a/spec/opal/stdlib/erb/render_spec.rb b/spec/opal/stdlib/erb/render_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d9c9b769a5dc61577ebf1170498dcee727ff92b
+--- /dev/null
++++ b/spec/opal/stdlib/erb/render_spec.rb
+@@ -0,0 +1,17 @@
++require 'opal-parser'
++
++describe "Opal::ERB.render" do
++  it "renders a Ruby ERB template" do
++    Opal::ERB.render("a <%= 1 + 1 %> b").should == "a 2 b"
++    Opal::ERB.render("<% 2.times do |i| %>[<%= i %>]<% end %>").should == "[0][1]"
++    Opal::ERB.render("<%# comment %>x <%% y").should == "x <% y"
++  end
++
++  it "uses the given file name" do
++    Opal::ERB.render("<%= __FILE__ %>", "t.erb").should == "t.erb"
++  end
++
++  it "raises a SyntaxError for invalid code" do
++    -> { Opal::ERB.render("<%= 1 + %>") }.should raise_error(SyntaxError)
++  end
++end
+diff --git a/stdlib/opal-parser.rb b/stdlib/opal-parser.rb
+index 7af5f5db64d2b5cbf3df92b0b2f7f1d9fd62f11d..b1d083cfffa0963c9fcf36ba13dc52be6b63065e 100644
+--- a/stdlib/opal-parser.rb
++++ b/stdlib/opal-parser.rb
+@@ -121,12 +121,29 @@ module Opal
+ 
+   singleton_class.alias_method :opal_compile, :compile
+ 
+-  # Templates (.opalerb) at runtime
++  # Templates at runtime: .opalerb (compile) and Ruby ERB (render)
+   module ERB
+     def self.compile(source, file_name = '(erb)')
+       Compiler.new(source, file_name).compile
+     end
+ 
++    # Renders a Ruby ERB template (<%= %>, <% %>, <%# %>) in this runtime;
++    # the template's code sees no local variables of the caller.
++    #
++    #   Opal::ERB.render("1 + 1 = <%= 1 + 1 %>") # => "1 + 1 = 2"
++    def self.render(source, file_name = '(erb)')
++      source = ::Opal.coerce_to!(source, ::String, :to_str)
++      %x{
++        var js = Opal.esm["opal/compiler/index"];
++        try {
++          return js.renderErb(source.valueOf(), { file: file_name, run: js.opalErbRunner(Opal) });
++        } catch (e) {
++          if (e.name === "OpalSyntaxError") #{::Kernel.raise ::SyntaxError, `e.message`};
++          throw e;
++        }
++      }
++    end
++
+     class Compiler
+       def initialize(source, file_name = '(erb)')
+         @source, @file_name = source, file_name

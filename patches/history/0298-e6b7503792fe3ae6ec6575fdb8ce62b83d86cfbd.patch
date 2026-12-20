@@ -1,0 +1,1115 @@
+From e6b7503792fe3ae6ec6575fdb8ce62b83d86cfbd Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 24 Oct 2026 13:39:52 +0000
+Subject: [PATCH] lsp: P8a - JS core skeleton, first vertical slice (scoreboard
+ 16/45)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The P8 port (LSP.md §13) starts: plain-JS modules under
+lib/opal/language-server/js/ mirroring the Ruby tree - transport
+(the fs.writeSync framing as-is), protocol, parse_result (POJO
+envelope, line table, diagnostics), document (incremental utf-16
+edits), store, node walk, the documentSymbol slice, --check and the
+--stdio/--check/--version CLI in main.mjs.
+
+The lsp_cli harness gains the LSP_EXE parity override (the bundle
+case stays pinned to exe/lsp); ESLint now covers the new tree.
+Scoreboard: LSP_EXE=lib/opal/language-server/js/main.mjs node --test
+spec/lib/compiler/lsp_cli.test.mjs -> 16/45: handshake, lifecycle,
+parse gate push+pull, UTF-16 edits, --check, documentSymbol (nest,
+P7c clamp, big frame), legend. The 29 failures are exactly the
+unported features (indexer P8b, navigation P8c, gates/text P8d).
+--check output is byte-identical to exe/lsp's, including the
+envelope's diagnostic order.
+
+diff --git a/eslint.config.mjs b/eslint.config.mjs
+index 25e62cd2d012a4c42211f7fe201c65b171290dbc..55939e5e2320a04adc02c3e9768da7c956a2717a 100644
+--- a/eslint.config.mjs
++++ b/eslint.config.mjs
+@@ -17,6 +17,7 @@ const parserFiles = [
+ // recommended rules.
+ const compilerFiles = [
+   "lib/opal/compiler/**/*.mjs",
++  "lib/opal/language-server/js/**/*.mjs",
+   "spec/lib/compiler/**/*.mjs",
+   "lib/opal/gems/**/*.mjs",
+   "spec/lib/gems/**/*.mjs",
+diff --git a/lib/opal/language-server/js/check.mjs b/lib/opal/language-server/js/check.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..00bbedbf012f92272f228438ab953e5a0f3b2c72
+--- /dev/null
++++ b/lib/opal/language-server/js/check.mjs
+@@ -0,0 +1,53 @@
++// Batch mode: run the parse gate over a tree and answer a process exit
++// status - CI's way to ask "does everything here parse under Opal?" with no
++// protocol involved (LSP.md §6; port of ../check.rb).
++import fs from "node:fs";
++import path from "node:path";
++import { ParseResult } from "./parse_result.mjs";
++
++const SEVERITIES = { 1: "error", 2: "warning", 3: "information", 4: "hint" };
++
++function rubyFiles(dir) {
++  // Dir.glob(File.join(dir, "**", "*.rb")).sort: recursive, *.rb only, and
++  // glob does not descend into dot-directories or match dotfiles.
++  const found = [];
++  const walk = (current) => {
++    let entries;
++    try {
++      entries = fs.readdirSync(current, { withFileTypes: true });
++    } catch {
++      return;
++    }
++    for (const entry of entries) {
++      if (entry.name.startsWith(".")) continue;
++      const full = path.join(current, entry.name);
++      if (entry.isDirectory()) walk(full);
++      else if (entry.name.endsWith(".rb")) found.push(full);
++    }
++  };
++  walk(dir);
++  found.sort();
++  return found;
++}
++
++export function run(dir) {
++  const files = rubyFiles(dir);
++  let errors = 0;
++  let warnings = 0;
++
++  for (const file of files) {
++    const result = new ParseResult(fs.readFileSync(file, "utf8"));
++    for (const diagnostic of result.diagnostics()) {
++      const severity = diagnostic.severity;
++      if (severity === 1) errors++;
++      if (severity === 2) warnings++;
++      const start = diagnostic.range.start;
++      // human output is 1-based, LSP positions are 0-based
++      console.log(`${file}:${start.line + 1}:${start.character + 1}: ` +
++                  `${SEVERITIES[severity]}: ${diagnostic.message} [${diagnostic.code}]`);
++    }
++  }
++
++  console.log(`opal-lsp: ${files.length} files, ${errors} errors, ${warnings} warnings`);
++  return errors === 0 ? 0 : 1;
++}
+diff --git a/lib/opal/language-server/js/document.mjs b/lib/opal/language-server/js/document.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9b576829f5df46645a8a3510aaadfeb90d1a23d
+--- /dev/null
++++ b/lib/opal/language-server/js/document.mjs
+@@ -0,0 +1,105 @@
++// A text document the client has open: source, version, incremental edits
++// and the memoized parse (port of ../document.rb plus the RubyDocument half
++// of ../ruby_document.rb - in JS one class covers both).
++//
++// Positions are LSP {line, character} with character in UTF-16 code units -
++// the unit JS strings are measured in - so an edit splices the source with
++// plain slice arithmetic. Only utf-16 exists here: it is what initialize
++// offers (LSP.md §1/§3).
++import { ParseResult } from "./parse_result.mjs";
++import { childNodes } from "./node.mjs";
++
++// Line start offsets (UTF-16 units) for a source string, splitting on
++// \r\n, \r and \n as LSP line semantics require.
++function lineOffsets(s) {
++  const offs = [0];
++  for (let i = 0; i < s.length; i++) {
++    const c = s.charCodeAt(i);
++    if (c === 10) {
++      offs.push(i + 1);
++    } else if (c === 13) {
++      offs.push(i + 1);
++      if (s.charCodeAt(i + 1) === 10) i++;
++    }
++  }
++  return offs;
++}
++
++// An LSP {line, character} position to a UTF-16 offset, clamped so a
++// client racing its own edits cannot slice outside the source.
++function offsetFor(offs, length, line, character) {
++  if (line >= offs.length) return length;
++  const lineStart = offs[line];
++  const nextStart = line + 1 < offs.length ? offs[line + 1] : length + 1;
++  let off = lineStart + character;
++  if (off > nextStart - 1) off = nextStart - 1; // end of line, before the newline
++  return off > length ? length : off;
++}
++
++export class Document {
++  constructor({ uri, source, version = 0, languageId = "ruby" }) {
++    this.uri = uri;
++    this.source = source;
++    this.version = version;
++    this.languageId = languageId;
++    this.needsParsing = true;
++    this.parseResult = null;
++  }
++
++  // Reparse when the source changed; the parse is one pass of Opal's
++  // parser and stays on the keystroke path (the compile gate of LSP.md §2
++  // does not - it runs on save, P5).
++  parse() {
++    if (this.needsParsing) {
++      this.parseResult = new ParseResult(this.source);
++      this.needsParsing = false;
++    }
++    return this.parseResult;
++  }
++
++  get syntaxError() {
++    return this.parse().syntaxError;
++  }
++
++  get diagnostics() {
++    return this.parse().diagnostics();
++  }
++
++  // LSP TextDocumentContentChangeEvent[]: each change replaces a range
++  // with its text, in order. A change without a range replaces the whole
++  // source (sync kind Full, kept for robustness).
++  pushEdits(changes) {
++    for (const change of changes) {
++      const range = change.range;
++      if (range == null) {
++        this.source = change.text ?? "";
++        continue;
++      }
++      const text = change.text ?? "";
++      const offs = lineOffsets(this.source);
++      const a = offsetFor(offs, this.source.length, range.start.line, range.start.character);
++      const b = offsetFor(offs, this.source.length, range.end.line, range.end.character);
++      this.source = this.source.slice(0, a) + text + this.source.slice(b);
++    }
++    this.needsParsing = true;
++  }
++
++  // The innermost node containing an LSP {line, character} position (and
++  // the chain of nodes containing it, innermost first): the shape
++  // ruby-lsp's locate_node answers, used by selectionRange and by the
++  // on-type-formatting `end` auto-indent.
++  locateNode(line, character) {
++    const result = this.parse();
++    const offset = result.offsetFor(line, character);
++    const containing = [];
++    const stack = [result.ast];
++    while (stack.length > 0) {
++      const node = stack.pop();
++      if (!(node.location.start <= offset && offset <= node.location.end)) continue;
++      containing.push(node);
++      stack.push(...childNodes(node));
++    }
++    containing.sort((a, b) => a.location.end - a.location.start - (b.location.end - b.location.start));
++    return { node: containing[0] ?? null, ancestors: containing };
++  }
++}
+diff --git a/lib/opal/language-server/js/features/document_symbol.mjs b/lib/opal/language-server/js/features/document_symbol.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a2b536ecd4517ade24f2767e46af272a5ffdf66
+--- /dev/null
++++ b/lib/opal/language-server/js/features/document_symbol.mjs
+@@ -0,0 +1,141 @@
++// The textDocument/documentSymbol request: the symbols a document declares,
++// nested as a DocumentSymbol tree (LSP prefers the hierarchical shape over
++// flat SymbolInformation). Port of ../features/document_symbol.rb: the
++// visit-by-node-type collapses into one switch over node.type, and the
++// nesting is unchanged - source ranges decide it, walking symbols in start
++// order with a stack, the smallest other symbol strictly around a symbol is
++// its parent.
++import { walk } from "../node.mjs";
++
++// LSP SymbolKind values.
++const KIND_MODULE = 2;
++const KIND_CLASS = 5;
++const KIND_METHOD = 6;
++const KIND_CONSTANT = 14;
++
++// Lexicographic comparison of two LSP Positions ({line, character}).
++function posCmp(a, b) {
++  return a.line !== b.line ? a.line - b.line : a.character - b.character;
++}
++
++// Clamps an LSP Range into a container Range (a Prism-recovered loc can
++// escape its node's location) and keeps the result non-inverted.
++// null means "no separate selection: the container itself".
++function clampSelection(sel, container) {
++  if (sel == null) return container;
++  const lo = container.start;
++  const hi = container.end;
++  let start = sel.start;
++  if (posCmp(start, lo) < 0) start = lo;
++  if (posCmp(start, hi) > 0) start = hi;
++  let end = sel.end;
++  if (posCmp(end, lo) < 0) end = lo;
++  if (posCmp(end, hi) > 0) end = hi;
++  if (posCmp(end, start) < 0) end = start;
++  return { start, end };
++}
++
++// One found declaration.
++class Symbol {
++  constructor(name, kind, node, parseResult, selectionRange) {
++    this.name = name;
++    this.kind = kind;
++    this.start = node.location.start;
++    this.end = node.location.end;
++    this.range = parseResult.rangeForNode(node);
++    // Prism error recovery can hand a loc outside the node's own
++    // location: a bare `def ` at EOF recovers to a DefNode with an
++    // empty-string name whose name_loc sits one past the node end.
++    // VS Code validates selectionRange inside range and rejects the
++    // whole documentSymbol response when it is not, so clamp.
++    this.selectionRange = clampSelection(selectionRange, this.range);
++  }
++
++  get span() {
++    return this.end - this.start;
++  }
++}
++
++function perform(document) {
++  const parseResult = document.parse();
++  const symbols = [];
++
++  const add = (name, kind, node, selectionRange) => {
++    if (name == null) return;
++    symbols.push(new Symbol(name, kind, node, parseResult, selectionRange));
++  };
++  const childRange = (node, field) => {
++    const child = node[field];
++    return child == null ? null : parseResult.rangeForNode(child);
++  };
++
++  walk(parseResult.ast, (node) => {
++    switch (node.type) {
++      case "ClassNode":
++        add(node.name, KIND_CLASS, node, childRange(node, "constant_path"));
++        break;
++      case "ModuleNode":
++        add(node.name, KIND_MODULE, node, childRange(node, "constant_path"));
++        break;
++      case "SingletonClassNode":
++        add("self", KIND_CLASS, node, null);
++        break;
++      case "DefNode":
++        add(node.name, KIND_METHOD, node, parseResult.rangeForLoc(node.name_loc));
++        break;
++      case "ConstantWriteNode":
++        add(node.name, KIND_CONSTANT, node, parseResult.rangeForLoc(node.name_loc));
++        break;
++      case "ConstantPathWriteNode": {
++        const target = node.target;
++        add(node.name, KIND_CONSTANT, node, target == null ? null : parseResult.rangeForNode(target));
++        break;
++      }
++      default:
++    }
++  });
++
++  return nest(symbols);
++}
++
++// Sort outer-first (start ascending, span descending) and walk with a
++// stack: the live top is the innermost strict container.
++function nest(symbols) {
++  const ordered = symbols.slice().sort((a, b) => a.start - b.start || b.span - a.span);
++  const children = new Map();
++  const parents = new Map();
++  const stack = [];
++
++  for (const sym of ordered) {
++    let top;
++    while ((top = stack[stack.length - 1]) != null &&
++           (top.end < sym.end || (top.start === sym.start && top.end === sym.end))) {
++      stack.pop();
++    }
++    top = stack[stack.length - 1];
++    if (top != null && top.span > sym.span) {
++      parents.set(sym, top);
++      const kids = children.get(top) ?? [];
++      kids.push(sym);
++      children.set(top, kids);
++    }
++    stack.push(sym);
++  }
++
++  const roots = ordered.filter((s) => !parents.has(s));
++  return roots.map((s) => toPOJO(s, children));
++}
++
++function toPOJO(symbol, children) {
++  const pojo = {
++    name: symbol.name,
++    kind: symbol.kind,
++    range: symbol.range,
++    selectionRange: symbol.selectionRange,
++  };
++  const kids = children.get(symbol);
++  if (kids && kids.length > 0) pojo.children = kids.map((k) => toPOJO(k, children));
++  return pojo;
++}
++
++export { perform };
+diff --git a/lib/opal/language-server/js/indexer/global_state.mjs b/lib/opal/language-server/js/indexer/global_state.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b856da45eb918663e15c9e40892925d7b1f637c1
+--- /dev/null
++++ b/lib/opal/language-server/js/indexer/global_state.mjs
+@@ -0,0 +1,30 @@
++// The server's long-lived state (LSP.md §5). P8a stopgap: only the client
++// info the features read; the Index with the baked corelib/stdlib payload,
++// the workspace-folder indexing and the stale-corelib re-check land with
++// P8b (js/indexer/), at which point this file grows into the full port of
++// ../indexer/global_state.rb.
++export class GlobalState {
++  constructor() {
++    this.index = null;
++    this.clientCapabilities = {};
++    this.clientName = "";
++    this.opalHome = null;
++    this.formatter = null;
++  }
++
++  // Answered from initialize: client info, the optional opalHome, and the
++  // external formatter. Answers a summary string for the logMessage -
++  // empty until P8b, so no notification is sent (a stray message would
++  // shift the publish/response sequence for clients and tests).
++  clientInitialized(params) {
++    this.clientCapabilities = params.capabilities ?? {};
++    this.clientName = params.clientInfo?.name ?? "";
++    const init = params.initializationOptions ?? {};
++    this.opalHome = init.opalHome ?? null;
++    // External formatter command (LSP.md §9 P7): none configured, none
++    // advertised. The environment is the fallback for clients that
++    // cannot send initializationOptions.
++    this.formatter = init.formatter ?? process.env.OPAL_LSP_FORMATTER ?? null;
++    return "";
++  }
++}
+diff --git a/lib/opal/language-server/js/main.mjs b/lib/opal/language-server/js/main.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e710b871c7cb8c4376a41730582e9c356d92afa
+--- /dev/null
++++ b/lib/opal/language-server/js/main.mjs
+@@ -0,0 +1,51 @@
++#!/usr/bin/env node
++// The `opal-language-server` command: Opal's Ruby language server over
++// LSP, on stdio (JS port of lib/opal/exe/lsp.rb).
++//
++// Until the P8e flip, this is the development entry (LSP.md §13): run it
++// directly, `node lib/opal/language-server/js/main.mjs --stdio`; the
++// committed exe/lsp is still built from the Ruby tree by tasks/lsp.mjs.
++import { Server } from "./server.mjs";
++import * as Check from "./check.mjs";
++import { OPAL_VERSION } from "../../../../opal/corelib/version.mjs";
++
++function usage() {
++  return `Usage: opal-lsp [--stdio] [--check DIR] [--version] [--help]
++
++    --stdio                      Speak LSP over stdin/stdout (default)
++    --check DIR                  Parse-gate every .rb under DIR,
++                                 print them, exit 1 on any error
++    --version, -v                Print the version
++    --help, -h                   Print this help
++
++The server is configured by the client through the LSP initialize
++request; there are no other command-line options yet (LSP.md §6).
++`;
++}
++
++const args = process.argv.slice(2);
++switch (args[0]) {
++  case undefined:
++  case "":
++  case "--stdio":
++    // stdio is the only transport: VS Code spawns the server and pipes
++    // it. --stdio names it explicitly, as other language servers do.
++    new Server().run();
++    break;
++  case "--check":
++    // Parse gate over a tree, no protocol (LSP.md §6): exit 1 when any
++    // file fails to parse under Opal's parser.
++    process.exit(Check.run(args[1] ?? process.cwd()));
++    break;
++  case "--version":
++  case "-v":
++    console.log(`opal-language-server ${OPAL_VERSION} (Opal ${OPAL_VERSION})`);
++    break;
++  case "--help":
++  case "-h":
++    console.log(usage());
++    break;
++  default:
++    console.error(`opal-lsp: unknown option ${args[0]} (-h will show valid options)`);
++    process.exit(1);
++}
+diff --git a/lib/opal/language-server/js/node.mjs b/lib/opal/language-server/js/node.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1278489f4d29bcc1753314b06663647f16ea5441
+--- /dev/null
++++ b/lib/opal/language-server/js/node.mjs
+@@ -0,0 +1,37 @@
++// Thin helpers over the raw Prism POJO tree (the walk layer of
++// ../prism/node.rb and ../prism/dispatcher.rb, without the wrapper class:
++// in JS the POJO *is* the node).
++
++// Every child node of a node, in field order. POJO field names differ per
++// node type (statements/body, body, arguments, elements...), so the walk
++// is structural: object-valued fields with a `type` key are child nodes;
++// locs ({start, end}, no type), nulls and scalars are skipped; arrays are
++// one level deep. (Verbatim semantics of $prismChildNodes.)
++export function childNodes(n) {
++  const out = [];
++  for (const k in n) {
++    const v = n[k];
++    if (v === null || typeof v !== "object") continue;
++    if (Array.isArray(v)) {
++      for (const el of v) {
++        if (el !== null && typeof el === "object" && el.type) out.push(el);
++      }
++    } else if (v.type) {
++      out.push(v);
++    }
++  }
++  return out;
++}
++
++// Depth-first, children in source order; enter(node) may return false to
++// skip the node's children. Iterative (the corpus nests deeper than the
++// JS stack would like).
++export function walk(root, enter) {
++  const stack = [root];
++  while (stack.length > 0) {
++    const node = stack.pop();
++    if (enter(node) !== false) {
++      for (const child of childNodes(node)) stack.push(child);
++    }
++  }
++}
+diff --git a/lib/opal/language-server/js/parse_result.mjs b/lib/opal/language-server/js/parse_result.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..198058c1cfb5f8e5cbfbb9a1b63ee6e87036e7a3
+--- /dev/null
++++ b/lib/opal/language-server/js/parse_result.mjs
+@@ -0,0 +1,118 @@
++// One parse of a document through Opal's own parser (lib/opal/parser, the
++// Prism 1.9 port): the parse gate of LSP.md §2. Port of the JS-facing half
++// of ../prism/parser.rb - and unlike the Ruby original this is a plain JS
++// class over the envelope, no bridge anywhere.
++//
++// The envelope ({ast, comments, magic_comments, errors, warnings, offsets,
++// ...}) carries UTF-16 code-unit offsets - LSP's default position unit,
++// since JS strings are UTF-16 - so offset -> Position is a binary search
++// over the envelope's own line table and Position -> offset is
++// line_start + character. No code-unit conversion anywhere.
++import { parseWithMetadata } from "../../parser/index.mjs";
++
++export class ParseResult {
++  constructor(source) {
++    this.source = source;
++    this.envelope = parseWithMetadata(source);
++    this.offsets = this.envelope.offsets;
++    this.lineCount = this.offsets.length;
++  }
++
++  get syntaxError() {
++    return this.envelope.errors.length > 0;
++  }
++
++  get errorCount() {
++    return this.envelope.errors.length;
++  }
++
++  get warningCount() {
++    return this.envelope.warnings.length;
++  }
++
++  // The parse tree root: the raw Prism POJO. Features visit POJOs
++  // directly (js/node.mjs supplies the generic child walk).
++  get ast() {
++    return this.envelope.ast;
++  }
++
++  // The envelope's comments: {type: "inline"|"embdoc", start:, end:} -
++  // raw UTF-16 offsets, not location objects (they are not AST nodes).
++  get comments() {
++    return this.envelope.comments;
++  }
++
++  // [line, character] (both 0-based, both UTF-16 units) for a UTF-16
++  // offset into the parsed source.
++  positionAt(offset) {
++    let lo = 0;
++    let hi = this.lineCount - 1;
++    while (lo < hi) {
++      const mid = (lo + hi + 1) >> 1;
++      if (this.offsets[mid] <= offset) lo = mid;
++      else hi = mid - 1;
++    }
++    return [lo, offset - this.offsets[lo]];
++  }
++
++  // The inverse: an LSP {line, character} to a UTF-16 offset, clamped to
++  // the line end and the source (the same defense Document#pushEdits
++  // uses against a client racing its own edits).
++  offsetFor(line, character) {
++    if (line >= this.lineCount) return this.source.length;
++    let off = this.offsets[line] + character;
++    const lineEnd = (line + 1 < this.lineCount ? this.offsets[line + 1] : this.source.length + 1) - 1;
++    if (off > lineEnd) off = lineEnd;
++    return off > this.source.length ? this.source.length : off;
++  }
++
++  // An LSP Range for a Prism loc POJO ({start, end} UTF-16 offsets, the
++  // optional *_loc fields), or null when the loc is absent.
++  rangeForLoc(loc) {
++    if (loc === null || loc === undefined) return null;
++    return {
++      start: this.position(loc.start),
++      end: this.position(loc.end),
++    };
++  }
++
++  // An LSP Range for an AST node's own location.
++  rangeForNode(node) {
++    if (node === null || node === undefined) return null;
++    return {
++      start: this.position(node.location.start),
++      end: this.position(node.location.end),
++    };
++  }
++
++  // A whole source line as an LSP Range: wide enough that a position
++  // inside the line overlaps it, which is what makes a line-level warning
++  // associable with code actions.
++  lineRange(line) {
++    if (line < 0) line = 0;
++    if (line >= this.lineCount) line = this.lineCount - 1;
++    const endAt = line + 1 < this.lineCount ? this.offsets[line + 1] - 1 : this.source.length;
++    return { start: { line, character: 0 }, end: this.position(endAt) };
++  }
++
++  position(offset) {
++    const [line, character] = this.positionAt(offset);
++    return { line, character };
++  }
++
++  // The parse gate as LSP Diagnostics: errors as severity 1, parser
++    // warnings as severity 2, carrying the Prism diagnostic id as code.
++  diagnostics() {
++    return [...this.diagnosticsFrom("errors", 1), ...this.diagnosticsFrom("warnings", 2)];
++  }
++
++  diagnosticsFrom(key, severity) {
++    const list = [];
++    for (const d of this.envelope[key]) {
++      const start = this.position(d.start);
++      const end = this.position(d.end);
++      list.push({ range: { start, end }, message: d.message, severity, source: "opal", code: d.type });
++    }
++    return list;
++  }
++}
+diff --git a/lib/opal/language-server/js/protocol.mjs b/lib/opal/language-server/js/protocol.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8445c91bf5e384384004173fdbd70f7ebde89e29
+--- /dev/null
++++ b/lib/opal/language-server/js/protocol.mjs
+@@ -0,0 +1,38 @@
++// The message layer of the Language Server Protocol: JSON-RPC 2.0 builders
++// and the protocol constants (port of ../protocol.rb). Messages are plain
++// objects - transport.write stringifies them - so there is no wrapper
++// class layer here.
++
++export const ErrorCodes = {
++  // https://microsoft.github.io/language-server-protocol/specifications/lsp/3_18/specification/#errorCodes
++  PARSE_ERROR: -32700,
++  INVALID_REQUEST: -32600,
++  METHOD_NOT_FOUND: -32601,
++  INVALID_PARAMS: -32602,
++  INTERNAL_ERROR: -32603,
++  // LSP-defined:
++  SERVER_NOT_INITIALIZED: -32002,
++  UNKNOWN_ERROR_CODE: -32001,
++  REQUEST_CANCELLED: -32800,
++};
++
++// MessageType for window/logMessage and window/showMessage:
++// 1=Error 2=Warning 3=Info 4=Log.
++export function logMessage(type, message) {
++  return { jsonrpc: "2.0", method: "window/logMessage", params: { type, message } };
++}
++
++export function notification(method, params) {
++  if (params === undefined || params === null) {
++    return { jsonrpc: "2.0", method };
++  }
++  return { jsonrpc: "2.0", method, params };
++}
++
++export function result(id, value) {
++  return { jsonrpc: "2.0", id, result: value === undefined ? null : value };
++}
++
++export function error(id, code, message) {
++  return { jsonrpc: "2.0", id, error: { code, message } };
++}
+diff --git a/lib/opal/language-server/js/server.mjs b/lib/opal/language-server/js/server.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d90ee94980ffd7f934aaf106b141551b37c513d8
+--- /dev/null
++++ b/lib/opal/language-server/js/server.mjs
+@@ -0,0 +1,268 @@
++// The server loop: read a message, answer it, repeat. Single-threaded by
++// design - one synchronous loop for lifecycle and requests, as in
++// ../server.rb (there everything is already JS-native: no opal, no bridge;
++// the transport read is blocking fs.readSync).
++//
++// P8a note: the dispatch table carries the ported cases only; a request for
++// a not-yet-ported feature answers METHOD_NOT_FOUND, which is the scoreboard
++// signal in LSP.md §13. Capabilities are the full shipped set from day one
++// so the initialize parity case passes early.
++import { Transport } from "./transport.mjs";
++import { ErrorCodes, logMessage, notification, result, error } from "./protocol.mjs";
++import { Store } from "./store.mjs";
++import { Document } from "./document.mjs";
++import { GlobalState } from "./indexer/global_state.mjs";
++import { perform as documentSymbol } from "./features/document_symbol.mjs";
++import { OPAL_VERSION } from "../../../../opal/corelib/version.mjs";
++
++// The semantic-tokens legend, the subset this server emits (the token
++// tables of ../features/semantic_highlighting.rb; the emitter itself joins
++// in P8d and reads these from here).
++export const TOKEN_TYPES = [
++  "namespace", // module name
++  "class",     // class name
++  "method",    // method with an explicit receiver, and every def
++  "function",  // bare method call (no receiver)
++  "parameter", // block/method parameters
++  "property",  // instance/class variables
++  "variable",  // locals, globals, constants
++];
++
++export const TOKEN_MODIFIERS = [
++  "declaration", // a def
++  "readonly",    // constant reads
++];
++
++export class Server {
++  constructor(transport = new Transport()) {
++    this.transport = transport;
++    this.store = new Store();
++    this.stopped = false;
++    this.shutdown = false;
++    this.state = new GlobalState();
++  }
++
++  // Read messages until the client closes stdin or asks to exit.
++  run() {
++    while (!this.stopped) {
++      const message = this.transport.nextMessage();
++      if (message === null) break;
++      this.process(message);
++    }
++  }
++
++  process(message) {
++    const method = message.method;
++    const params = message.params;
++    const id = message.id;
++
++    try {
++      switch (method) {
++        case "initialize":
++          this.runInitialize(id, params);
++          break;
++        case "initialized":
++          // P1: nothing to warm up yet (indexing arrives with P8b).
++          break;
++        case "textDocument/didOpen":
++          this.openDocument(params);
++          break;
++        case "textDocument/didChange":
++          this.changeDocument(params);
++          break;
++        case "textDocument/didClose":
++          this.store.delete(params?.textDocument?.uri);
++          break;
++        case "textDocument/didSave":
++          // The compile gate (LSP.md §2 gate 2) runs on save, never on a
++          // keystroke: it is a full Compiler pass.
++          {
++            const document = this.store.get(params?.textDocument?.uri);
++            if (document) this.publishCompileGate(document);
++          }
++          break;
++        case "textDocument/documentSymbol":
++          this.withDocument(id, params, (d) => documentSymbol(d));
++          break;
++        case "textDocument/diagnostic":
++          // Pull diagnostics (3.17, LSP.md §9 P6): the same gates as the
++          // push pair, answered on demand; documents the server does not
++          // know report none.
++          {
++            const document = this.store.get(params?.textDocument?.uri);
++            this.transport.write(result(id, {
++              kind: "full",
++              items: document === null ? [] : this.gateDiagnostics(document),
++            }));
++          }
++          break;
++        case "shutdown":
++          this.shutdown = true;
++          this.transport.write(result(id, null));
++          break;
++        case "exit":
++          // The spec: exit status 0 after a shutdown, 1 otherwise.
++          this.stopped = true;
++          process.exit(this.shutdown ? 0 : 1);
++          break;
++        case "$/cancelRequest":
++          // Single-threaded: a request runs to completion; accepted and
++          // honored between chunks once long work exists.
++          break;
++        case undefined:
++        case null:
++          // A response to a request the server sent (window/showMessage
++          // etc.) - no such requests yet.
++          break;
++        default:
++          if (id == null) {
++            // Unknown notifications are silently ignored, as the spec says.
++            break;
++          }
++          this.transport.write(error(id, ErrorCodes.METHOD_NOT_FOUND, `Method not found: ${method}`));
++      }
++    } catch (e) {
++      // A request must not die silently: answer it as an internal error
++      // (ruby-lsp answers the same shape, with the class in the data).
++      if (id != null) {
++        this.transport.write(error(id, ErrorCodes.INTERNAL_ERROR, `${e.name}: ${e.message}`));
++      }
++    }
++  }
++
++  runInitialize(id, params) {
++    params = params ?? {};
++    const summary = this.state.clientInitialized(params);
++    if (summary !== "") this.log(3, `opal-language-server: ${summary}`);
++
++    // The shipped capabilities map (../server.rb): incremental sync, push
++    // diagnostics (the 3.17 shape), pull diagnostics and the AST features.
++    // Only utf-16 is offered: JS strings are UTF-16 and the parser reports
++    // UTF-16 offsets (lib/opal/parser/index.mjs).
++    const capabilities = {
++      positionEncoding: "utf-16",
++      textDocumentSync: {
++        openClose: true,
++        change: 2, // TextDocumentSyncKind.Incremental
++        save: { includeText: false },
++      },
++      documentSymbolProvider: true,
++      foldingRangeProvider: true,
++      selectionRangeProvider: true,
++      documentHighlightProvider: true,
++      definitionProvider: true,
++      referencesProvider: true,
++      renameProvider: { prepareProvider: true },
++      workspaceSymbolProvider: true,
++      hoverProvider: true,
++      signatureHelpProvider: { triggerCharacters: ["(", ","] },
++      typeHierarchyProvider: true,
++      completionProvider: {
++        resolveProvider: true,
++        triggerCharacters: [".", ":", "@", "\"", "'"],
++      },
++      codeActionProvider: { codeActionKinds: ["quickfix", "refactor.extract"] },
++      // Pull diagnostics (3.17): per-document only - the three gates
++      // are per-file, no cross-file claims (workspaceDiagnostics off).
++      diagnosticProvider: {
++        interFileDependencies: false,
++        workspaceDiagnostics: false,
++      },
++      semanticTokensProvider: {
++        legend: { tokenTypes: TOKEN_TYPES, tokenModifiers: TOKEN_MODIFIERS },
++        full: true,
++        range: false,
++      },
++      inlayHintProvider: true,
++      documentOnTypeFormattingProvider: {
++        firstTriggerCharacter: "{",
++        moreTriggerCharacter: ["\n", "|", "d"],
++      },
++      // Custom requests (opalLsp/showSyntaxTree, opalLsp/compileToJs)
++      // are advertised under flat extension keys, as LSP's capability
++      // section allows.
++      opalLspShowSyntaxTreeProvider: true,
++      opalLspCompileToJsProvider: true,
++    };
++    // Formatting is delegation, so it is advertised only when a
++    // formatter command is configured (LSP.md §9 P7): no formatter,
++    // no claim, and clients keep their own or none.
++    if (this.state.formatter != null) capabilities.documentFormattingProvider = true;
++    this.transport.write(result(id, {
++      capabilities,
++      serverInfo: {
++        name: "opal-language-server",
++        version: OPAL_VERSION,
++      },
++    }));
++  }
++
++  // ---- document synchronization (P1) ----
++
++  // Answer with the feature's result for the request's document; null
++  // when the document is not open (the client raced a didClose).
++  withDocument(id, params, fn) {
++    const document = this.store.get(params?.textDocument?.uri);
++    this.transport.write(result(id, document === null ? null : fn(document)));
++  }
++
++  openDocument(params) {
++    const textDocument = params.textDocument;
++    if (!this.rubyLanguage(textDocument.languageId)) return;
++    const document = new Document({
++      uri: textDocument.uri,
++      source: textDocument.text ?? "",
++      version: textDocument.version ?? 0,
++      languageId: textDocument.languageId,
++    });
++    this.store.set(document);
++    this.publishParseGate(document);
++    // Live indexing of open documents joins in P8b.
++  }
++
++  changeDocument(params) {
++    const document = this.store.get(params?.textDocument?.uri);
++    if (document === null) return;
++    if (params.textDocument?.version != null) document.version = params.textDocument.version;
++    document.pushEdits(params.contentChanges ?? []);
++    this.publishParseGate(document);
++    // Live indexing of open documents joins in P8b.
++  }
++
++  // window/logMessage: severity 1=error 2=warning 3=info 4=log.
++  log(severity, message) {
++    this.transport.write(logMessage(severity, message));
++  }
++
++  // The parse gate on every edit (LSP.md §9 P1). The API gate (§2 gate 3)
++  // joins this call in P8d. Publishing an empty array clears the squiggles.
++  publishParseGate(document) {
++    this.publishDiagnostics(document, document.diagnostics);
++  }
++
++  // The compile gate on save (§2 gate 2). A document that does not
++  // parse is left to the parse diagnostics already on screen: feeding
++  // broken syntax to the Compiler would only re-report the same error.
++  publishCompileGate(document) {
++    if (document.syntaxError) return;
++    this.publishDiagnostics(document, this.gateDiagnostics(document));
++  }
++
++  // All three gates for one document (push-on-save and pull share it):
++  // parse + API always, the Compiler pass only over parsing source. P8a:
++  // parse only, until the API and compile gates port in P8d.
++  gateDiagnostics(document) {
++    return document.diagnostics;
++  }
++
++  publishDiagnostics(document, diagnostics) {
++    this.transport.write(notification("textDocument/publishDiagnostics", {
++      uri: document.uri,
++      diagnostics,
++    }));
++  }
++
++  rubyLanguage(languageId) {
++    return languageId == null || languageId === "ruby";
++  }
++}
+diff --git a/lib/opal/language-server/js/store.mjs b/lib/opal/language-server/js/store.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b0259cf8177f376dcf8190c18f504e2c7a60173
+--- /dev/null
++++ b/lib/opal/language-server/js/store.mjs
+@@ -0,0 +1,30 @@
++// The open documents, keyed by their LSP uri (port of ../store.rb).
++export class Store {
++  constructor() {
++    this.documents = new Map();
++  }
++
++  get(uri) {
++    return this.documents.get(uri) ?? null;
++  }
++
++  set(document) {
++    this.documents.set(document.uri, document);
++  }
++
++  has(uri) {
++    return this.documents.has(uri);
++  }
++
++  delete(uri) {
++    this.documents.delete(uri);
++  }
++
++  each(fn) {
++    for (const document of this.documents.values()) fn(document);
++  }
++
++  get size() {
++    return this.documents.size;
++  }
++}
+diff --git a/lib/opal/language-server/js/transport.mjs b/lib/opal/language-server/js/transport.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a423cd2f3329bfd469314bbc56b7c2bf5925cdab
+--- /dev/null
++++ b/lib/opal/language-server/js/transport.mjs
+@@ -0,0 +1,89 @@
++// The stdio transport: JSON-RPC messages behind Content-Length framing,
++// the way VS Code launches a server. Port of ../transport.rb; the read
++// and write bodies are that file's x-string JS verbatim, now at home.
++//
++// LSP counts UTF-8 bytes; JS strings are UTF-16, so the read accumulates
++// raw bytes through fs.readSync and decodes each body with
++// TextDecoder('utf8'), and the write frames by Buffer.byteLength. The
++// writes use fs.writeSync, not process.stdout.write: the stdout pipe
++// drains inline only up to its ~64KB capacity and would queue the rest
++// as an async libuv write this synchronous loop never pumps (LSP.md
++// §9 P7d - that was a deadlock).
++import fs from "node:fs";
++
++export class Transport {
++  constructor() {
++    this.frameBuf = Buffer.alloc(65536);
++    this.pending = []; // bytes read but not yet part of a consumed frame
++  }
++
++  findSeparator(bytes) {
++    for (let i = 0; i + 3 < bytes.length; i++) {
++      if (bytes[i] === 13 && bytes[i + 1] === 10 && bytes[i + 2] === 13 && bytes[i + 3] === 10) return i;
++    }
++    return -1;
++  }
++
++  // One readSync into the pending bytes; 0 on EOF. EAGAIN (an O_NONBLOCK
++  // pipe between frames) retries, as the node platform's io_read does.
++  readMore() {
++    const fd = 0; // process.stdin.fd
++    for (;;) {
++      try {
++        const n = fs.readSync(fd, this.frameBuf, 0, this.frameBuf.length, null);
++        for (let i = 0; i < n; i++) this.pending.push(this.frameBuf[i]);
++        return n;
++      } catch (e) {
++        if (e.code === "EAGAIN") continue;
++        return 0; // EOF, or a closed/invalid stdin
++      }
++    }
++  }
++
++  // The next framed message as a plain object, or null at end of input.
++  // Throws SyntaxError on a malformed JSON body (the loop reports it).
++  nextMessage() {
++    const text = this.readFrame();
++    if (text === null) return null;
++    return JSON.parse(text);
++  }
++
++  readFrame() {
++    // Headers end at CRLF CRLF; the header block itself is ASCII.
++    let sep = this.findSeparator(this.pending);
++    while (sep < 0) {
++      if (this.readMore() === 0) return null;
++      sep = this.findSeparator(this.pending);
++    }
++    const headers = Buffer.from(this.pending.slice(0, sep)).toString("latin1");
++    const match = /content-length:\s*(\d+)/i.exec(headers);
++    if (match === null) return null; // malformed stream
++    const length = parseInt(match[1], 10);
++    while (this.pending.length < sep + 4 + length) {
++      if (this.readMore() === 0) return null;
++    }
++    const body = Buffer.from(this.pending.slice(sep + 4, sep + 4 + length));
++    this.pending = this.pending.slice(sep + 4 + length);
++    return new TextDecoder("utf-8").decode(body);
++  }
++
++  // Serialize and write one message (a plain object): the JSON body plus
++  // its UTF-8 byte count, in one writeSync pass that blocks in-kernel
++  // until the client's reads drain the pipe (EAGAIN just retries).
++  write(message) {
++    const json = JSON.stringify(message);
++    const frame = Buffer.concat([
++      Buffer.from("Content-Length: " + Buffer.byteLength(json, "utf8") + "\r\n\r\n", "ascii"),
++      Buffer.from(json, "utf8"),
++    ]);
++    const fd = 1; // process.stdout.fd
++    let off = 0;
++    while (off < frame.length) {
++      try {
++        off += fs.writeSync(fd, frame, off, frame.length - off, null);
++      } catch (e) {
++        if (e.code !== "EAGAIN") throw e;
++      }
++    }
++  }
++}
+diff --git a/spec/lib/compiler/lsp_cli.test.mjs b/spec/lib/compiler/lsp_cli.test.mjs
+index d743f38bb591e7c41a691dc98e5f88f17f5d6732..61192ca60a39055db65d53dea9c53122b0b8de5e 100644
+--- a/spec/lib/compiler/lsp_cli.test.mjs
++++ b/spec/lib/compiler/lsp_cli.test.mjs
+@@ -7,10 +7,14 @@ import assert from "node:assert/strict";
+ import { spawn, spawnSync } from "node:child_process";
+ import { readFileSync, mkdtempSync, writeFileSync, rmSync, existsSync } from "node:fs";
+ import { tmpdir } from "node:os";
+-import { join } from "node:path";
++import { join, resolve } from "node:path";
+ import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+ 
+-const LSP = join(OPAL_ROOT, "exe", "lsp");
++// The parity scoreboard of LSP.md §13: LSP_EXE points the suite at another
++// server entry (the JS port's dev tree) while the bundle-shape case stays
++// pinned to the committed exe/lsp below.
++const LSP_BUNDLE = join(OPAL_ROOT, "exe", "lsp");
++const LSP = process.env.LSP_EXE ? resolve(OPAL_ROOT, process.env.LSP_EXE) : LSP_BUNDLE;
+ 
+ // The version the server must answer comes from the single source (LSP.md §0).
+ const OPAL_VERSION = /OPAL_VERSION = "([^"]+)"/.exec(
+@@ -98,6 +102,7 @@ async function handshake(opts = {}) {
+ 
+ describe("the opal-language-server command", () => {
+   before(() => {
++    if (process.env.LSP_EXE) return; // the substitute is run as-is (LSP.md §13)
+     const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "lsp.mjs")], { encoding: "utf8" });
+     assert.equal(build.status, 0, build.stderr);
+   });
+@@ -109,7 +114,7 @@ describe("the opal-language-server command", () => {
+   });
+ 
+   test("the bundle bakes no checkout path (relocatable exe)", () => {
+-    const bundle = readFileSync(LSP, "utf8");
++    const bundle = readFileSync(LSP_BUNDLE, "utf8");
+     assert.ok(!bundle.includes(OPAL_ROOT), "exe/lsp must not name the checkout it was built in");
+   });
+ 
+diff --git a/tasks/lint.mjs b/tasks/lint.mjs
+index f811ff19b616ec2e7bc2afcb00fa86f624a30772..7357ac62d37bbf565677fcd947f938ad489f6818 100644
+--- a/tasks/lint.mjs
++++ b/tasks/lint.mjs
+@@ -17,7 +17,7 @@ async function main() {
+   const steps = [
+     ["parser:assemble --check", () => run(process.execPath, ["tasks/parser/assemble.mjs", "--check"])],
+     ["parser", () => eslint("lib/opal/parser", "spec/lib/parser", "tasks/parser", "benchmark/parser", "exe/potch")],
+-    ["compiler", () => eslint("lib/opal/compiler", "spec/lib/compiler", "lib/opal/gems", "spec/lib/gems", "tasks/compiler", "tasks/language-server", ...glob("tasks/*.mjs"), "tasks/testing")],
++    ["compiler", () => eslint("lib/opal/compiler", "lib/opal/language-server/js", "spec/lib/compiler", "lib/opal/gems", "spec/lib/gems", "tasks/compiler", "tasks/language-server", ...glob("tasks/*.mjs"), "tasks/testing")],
+     ["corelib and stdlib", async () => {
+       rmSync("tmp/lint", { recursive: true, force: true });
+       const built = await run(process.execPath, ["tasks/dist.mjs"], { env: { ...process.env, DIR: "tmp/lint", FORMATS: "js,map" } });

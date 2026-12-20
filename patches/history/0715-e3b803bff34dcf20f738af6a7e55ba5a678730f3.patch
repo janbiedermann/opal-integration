@@ -1,0 +1,384 @@
+From e3b803bff34dcf20f738af6a7e55ba5a678730f3 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 30 Nov 2026 12:07:14 +0000
+Subject: [PATCH] corelib: carry String encodings through Marshal and close the
+ cheap Encoding-family gaps
+
+Marshal: dump/load the w_encoding synthetic ivar (TYPE_IVAR prefix, the
+symbol E answering F/T or the symbol encoding answering the name, merged
+with real ivars under one count, symlinked symbols); Marshal.dump gains
+the IO-port/depth-limit argument split (GetWriteIO TypeError, 'exceed
+depth limit' maxdepth guard) and binmode+write for ports; Float dump
+bodies are the shortest round-trip form (JavaScript's String(f), with
+the -0.0 sign kept).
+
+Encoding: seed aliases/name_list/find with the 'locale' alias (the
+charmap encoding carries the name, find case-folds the special names);
+register CESU-8, CP50221, Emacs-Mule and IBM775 (as CP775's alias, one
+class); add a minimal Encoding::Converter answering
+ConverterNotFoundError for the Emacs-Mule pairs, which String#encode
+now raises too (7-bit content still moves through the generic loop).
+
+String#ord raises ArgumentError 'empty string' on an empty receiver;
+Integer#to_s (every base) and the whole-valued Number#to_s tail answer
+US-ASCII tagged Strings, as CRuby's do.
+
+diff --git a/opal/corelib/marshal.rb b/opal/corelib/marshal.rb
+index aa93dc60f72a2bde64b733213fa2f396f3bd4fe8..5c58f7e48e7f053bc1ac7cdd3cafa95c423418bd 100644
+--- a/opal/corelib/marshal.rb
++++ b/opal/corelib/marshal.rb
+@@ -6,8 +6,24 @@ module ::Marshal
+   MINOR_VERSION = 8
+ 
+   class << self
+-    def dump(object)
+-      self::WriteBuffer.new(object).write
++    def dump(object, port_or_limit = nil, line_length = nil)
++      # CRuby's rb_marshal_dump: the 2nd argument is the depth limit when
++      # it is an Integer (and no 3rd argument follows), otherwise the IO
++      # port; a non-IO port answers the GetWriteIO TypeError
++      limit = nil
++      port = port_or_limit
++      if line_length.nil? && Integer === port_or_limit
++        port = nil
++        limit = port_or_limit
++      end
++
++      buffer = self::WriteBuffer.new(object, limit).write
++      return buffer if port.nil? && line_length.nil?
++
++      raise ::TypeError, 'instance of IO needed' unless port.respond_to?(:write)
++      port.binmode if port.respond_to?(:binmode)
++      port.write(buffer)
++      port
+     end
+ 
+     def load(marshaled)
+diff --git a/opal/corelib/marshal/read_buffer.rb b/opal/corelib/marshal/read_buffer.rb
+index 5731bc1716445433ab09d490ffad834474f19540..2cfbae0948bbc7bb751fc4e2941c8ebfec034791 100644
+--- a/opal/corelib/marshal/read_buffer.rb
++++ b/opal/corelib/marshal/read_buffer.rb
+@@ -471,16 +471,31 @@ module ::Marshal
+ 
+       primitive_ivars = read_hash(cache: false)
+ 
++      # CRuby's w_encoding ivar: the symbol E answers T (UTF-8) or F
++      # (US-ASCII), the symbol encoding the encoding name; they restamp
++      # the loaded String's encoding rather than join the ivars
++      encoding = nil
++      real_ivars = {}
++      primitive_ivars.each do |name, value|
++        if name == 'E'
++          encoding = value == true ? 'UTF-8' : 'US-ASCII'
++        elsif name == 'encoding' && object.is_a?(::String)
++          encoding = value
++        else
++          real_ivars[name] = value
++        end
++      end
++
++      object = object.force_encoding(encoding) if encoding && object.is_a?(::String)
++
+       # box a primitive string so it can carry the ivars; an already boxed
+       # one (extended into a singleton class by an 'e' stream) keeps its box
+-      if primitive_ivars.any? && object.is_a?(String) && `typeof object !== 'object'`
++      if real_ivars.any? && object.is_a?(String) && `typeof object !== 'object'`
+         object = `Opal.str(object)`
+       end
+ 
+-      primitive_ivars.each do |name, value|
+-        if name != 'E'
+-          object.instance_variable_set(name, value)
+-        end
++      real_ivars.each do |name, value|
++        object.instance_variable_set(name, value)
+       end
+ 
+       object
+diff --git a/opal/corelib/marshal/write_buffer.rb b/opal/corelib/marshal/write_buffer.rb
+index 4a674105899db3799c23e3024d943f99a047c677..1b40203641e3270ddb2136b8b0d50a1f5127d5d4 100644
+--- a/opal/corelib/marshal/write_buffer.rb
++++ b/opal/corelib/marshal/write_buffer.rb
+@@ -39,11 +39,26 @@ end
+ class ::String
+   def __marshal__(buffer)
+     buffer.save_link(self)
+-    buffer.write_ivars_prefix(self)
++    # CRuby precedes any String whose encoding is neither ASCII-8BIT nor
++    # dummy with TYPE_IVAR ('I') and follows the body with an ivar section
++    # holding the synthetic ivar first: the symbol E answering F (US-ASCII)
++    # or T (UTF-8), or the symbol encoding answering the encoding name
++    # (w_encoding), merged with any real ivars under one count.
++    enc_ivar = buffer.dump_encoding_ivar?(self)
++    ivars = instance_variables
++    buffer.append('I') if enc_ivar || !ivars.empty?
+     buffer.write_extends(self)
+     buffer.write_user_class(::String, self)
+     buffer.append('"')
+     buffer.write_string(self)
++    if enc_ivar || !ivars.empty?
++      buffer.write_fixnum(ivars.length + (enc_ivar ? 1 : 0))
++      buffer.write_encoding_ivar(self) if enc_ivar
++      ivars.each do |ivar_name|
++        buffer.append_symbol(ivar_name)
++        buffer.write(instance_variable_get(ivar_name))
++      end
++    end
+   end
+ end
+ 
+@@ -191,8 +206,10 @@ module ::Marshal
+   class self::WriteBuffer
+     attr_reader :buffer
+ 
+-    def initialize(object)
++    def initialize(object, limit = nil)
+       @object = object
++      @limit = limit
++      @depth = 0
+       @buffer = ''
+       @cache = []
+       @symbol_cache = []
+@@ -201,6 +218,25 @@ module ::Marshal
+     end
+ 
+     def write(object = @object)
++      # CRuby's maxdepth guard (w_object): the depth counts the nested
++      # write chain and raises past the limit; a nil or negative limit
++      # never binds
++      if @limit.nil? || @limit < 0
++        write_entry(object)
++      else
++        @depth += 1
++        raise ::ArgumentError, 'exceed depth limit' if @depth > @limit
++        begin
++          write_entry(object)
++        ensure
++          @depth -= 1
++        end
++      end
++
++      `Opal.str(#{@buffer}, "BINARY")`
++    end
++
++    def write_entry(object)
+       if idx = @cache.index(object.object_id)
+         write_object_link(idx)
+       elsif object.respond_to?(:marshal_dump, true)
+@@ -285,6 +321,30 @@ module ::Marshal
+       append(s)
+     end
+ 
++    # whether a String dumps through the TYPE_IVAR form because of its
++    # encoding (CRuby's w_encoding; ASCII-8BIT and dummy encodings never
++    # carry one)
++    def dump_encoding_ivar?(object)
++      enc = object.encoding
++      !enc.nil? && !enc.dummy? && enc != ::Encoding::ASCII_8BIT
++    end
++
++    # the synthetic encoding ivar CRuby's w_encoding writes into a
++    # String's ivar section (the count belongs to the section, not here)
++    def write_encoding_ivar(object)
++      enc = object.encoding
++      if enc == ::Encoding::US_ASCII || enc == ::Encoding::UTF_8
++        append_symbol('E')
++        append(enc == ::Encoding::US_ASCII ? 'F' : 'T')
++      else
++        append_symbol('encoding')
++        # the name is an ivar VALUE object, so it carries its own
++        # TYPE_STRING byte before write_string's length (w_encoding)
++        append('"')
++        write_string(enc.name)
++      end
++    end
++
+     def append_symbol(sym)
+       # structural names (class names, ivar names, member names) intern into
+       # the symbol link table, a repeat is written as ';' + its index; data
+@@ -357,7 +417,10 @@ module ::Marshal
+       elsif f.equal?(::Float::NAN)
+         write_string('nan')
+       else
+-        write_string(f.to_s)
++        # CRuby's rb_float_to_str is the shortest round-trip form, which
++        # is JavaScript's own rendering (1e-5, 98743561239011); only the
++        # sign of -0.0 differs, since JS String(-0) drops it
++        write_string(`Object.is(#{f}, -0) ? '-0' : String(#{f})`)
+       end
+     end
+ 
+diff --git a/opal/corelib/number.rb b/opal/corelib/number.rb
+index 633a57db56e9a04d1e4472695909b3f657b633aa..274b7573a80cb8d7f294158f93dd3b8da58a217c 100644
+--- a/opal/corelib/number.rb
++++ b/opal/corelib/number.rb
+@@ -1280,7 +1280,13 @@ class ::Number < ::Numeric
+       }
+     end
+ 
+-    `self.toString(base)`
++    # The whole-valued tail (CRuby's Integer rendering, and any base) is
++    # US-ASCII tagged too, as Integer#to_s below stamps it.
++    %x{
++      var ts = self.toString(base);
++      var tenc = Opal.Encoding && Opal.Encoding.US_ASCII;
++      return tenc ? Opal.str(ts, tenc) : ts;
++    }
+   end
+ 
+   def truncate(ndigits = 0)
+@@ -1608,7 +1614,14 @@ class ::Integer < ::Numeric
+       ::Kernel.raise ::ArgumentError, "invalid radix #{base}"
+     end
+ 
+-    `self.toString(base)`
++    # CRuby tags every Integer#to_s answer US-ASCII (any base): the
++    # digits never carry the process locale's encoding. Same tagging as
++    # Float#to_s above.
++    %x{
++      var s = self.toString(base);
++      var enc = Opal.Encoding && Opal.Encoding.US_ASCII;
++      return enc ? Opal.str(s, enc) : s;
++    }
+   end
+ 
+   alias inspect to_s
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index 27432af586a97b3d9978b09f676ac25afb9288f5..f7c24449b066f483260b3ec6321744431c756d05 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -2162,6 +2162,17 @@ class ::String < `String`
+              end
+     end
+ 
++    # Emacs-Mule has no codec pair in CRuby's converter database (see
++    # Encoding.no_converter_for?): 7-bit content crosses on the generic
++    # ASCII loop, anything else raises ConverterNotFoundError.
++    if !to.nil? && ::Encoding.no_converter_for?(to.name)
++      if body.ascii_only?
++        return `Opal.str(#{body}, to.name)`
++      end
++      raise(::Encoding::ConverterNotFoundError,
++            "code converter not found (#{src.name} to #{to.name})")
++    end
++
+     # an ASCII-incompatible destination keeps the current tag-copy behavior:
+     # only the codec tables CRuby has would say more, and those specs stay
+     # filtered
+@@ -2886,6 +2897,9 @@ class ::String < `String`
+   end
+ 
+   def ord
++    if `self.valueOf().length === 0`
++      ::Kernel.raise ::ArgumentError, 'empty string'
++    end
+     `self.valueOf().codePointAt(0)`
+   end
+ 
+diff --git a/opal/corelib/string/encoding.rb b/opal/corelib/string/encoding.rb
+index 26374beda91ea8fb0839b65846fdc972b7c915ed..5b8aa31611e4d68f2adc9fb931abdfe75e47ff18 100644
+--- a/opal/corelib/string/encoding.rb
++++ b/opal/corelib/string/encoding.rb
+@@ -34,7 +34,32 @@ class ::Encoding
+     end
+ 
+     def aliases
+-      @aliases ||= {}
++      # CRuby's alias table names 'locale' for the encoding of the
++      # process locale captured at boot (the same one locale_charmap
++      # spells); 'external' joins when default_external= assigns one.
++      # CRuby's name table also keeps the alias on the encoding it
++      # names; register seeds this getter during corelib boot, before
++      # the charmap encoding is registered, so the join is attempted
++      # on every call (idempotent).
++      @aliases ||= {'locale' => locale_charmap}
++      begin
++        enc = find(locale_charmap)
++        # runtime/string pre-seeds the register with a plain placeholder
++        # object; only a real Encoding instance can carry the alias name
++        if `enc.$$class != null`
++          enc.names << 'locale' unless enc.names.include?('locale')
++        end
++      rescue ::ArgumentError
++      end
++      @aliases
++    end
++
++    # CRuby's converter database carries no codec pair at all for
++    # Emacs-Mule: 7-bit content still moves through its generic ASCII
++    # loop, anything else raises Encoding::ConverterNotFoundError. Both
++    # Kernel#encode and Encoding::Converter.new follow that rule.
++    def no_converter_for?(name)
++      name == 'Emacs-Mule'
+     end
+ 
+     def compatible?(obj1, obj2)
+@@ -146,8 +171,8 @@ class ::Encoding
+       if `enc != null && enc !== nil` && !enc.ascii_compatible?
+         raise ::ArgumentError, 'invalid encoding name (non ASCII)'
+       end
+-      return default_external if %w[external filesystem locale].include?(name)
+-      return default_internal if name == 'internal'
++      return default_external if %w[external filesystem locale].include?(name.downcase)
++      return default_internal if name.downcase == 'internal'
+       `Opal.find_encoding(name)`
+     end
+ 
+@@ -199,7 +224,9 @@ class ::Encoding
+     end
+ 
+     def name_list
+-      list.map(&:names).flatten
++      # 'locale' is an alias but names no encoding of its own, so it
++      # rides the list the way CRuby's does
++      list.map(&:names).flatten + ['locale']
+     end
+   end
+ 
+@@ -307,6 +334,27 @@ class ::Encoding
+   class InvalidByteSequenceError < ::EncodingError; end
+   class UndefinedConversionError < ::EncodingError; end
+   class ConverterNotFoundError < ::EncodingError; end
++
++  # CRuby builds Encoding::Converter objects from its converter database.
++  # Opal ships no transcoder tables, but the pair lookup still answers
++  # what CRuby does for the pairs its database lacks: Emacs-Mule has no
++  # converter, so both Converter.new and String#encode raise for it
++  # (String#encode lets 7-bit strings through on the generic ASCII loop,
++  # as CRuby's rb_str_transcode does).
++  class Converter
++    def initialize(source, destination, **_options)
++      @source_encoding = ::Encoding.find(source)
++      @destination_encoding = ::Encoding.find(destination)
++
++      if ::Encoding.no_converter_for?(@source_encoding.name) ||
++         ::Encoding.no_converter_for?(@destination_encoding.name)
++        raise ::Encoding::ConverterNotFoundError,
++              "code converter not found (#{@source_encoding.name} to #{@destination_encoding.name})"
++      end
++    end
++
++    attr_reader :source_encoding, :destination_encoding
++  end
+ end
+ 
+ %x{
+diff --git a/opal/corelib/string/encoding/dummy.rb b/opal/corelib/string/encoding/dummy.rb
+index 9c1688b87dc59581a8b001b1047a45f5239abef3..1e5c40747ccadfeb02002a69296a2f4fbb25a9ab 100644
+--- a/opal/corelib/string/encoding/dummy.rb
++++ b/opal/corelib/string/encoding/dummy.rb
+@@ -10,10 +10,14 @@ require 'corelib/string/encoding/sjis'
+ # ISO-2022-JP and the UTF-16/32 wrappers are dummy there), and the flags have
+ # to match: Encoding#ascii_compatible? answers false for dummies in CRuby, and
+ # the specs iterate the dummy set expecting that.
++::Encoding.register 'CESU-8', inherits: ::Encoding::UTF_8, ascii: true
++::Encoding.register 'CP50221', inherits: ::Encoding::UTF_16LE, dummy: true
+ ::Encoding.register 'CP932', inherits: ::Encoding::Shift_JIS, ascii: true
++::Encoding.register 'Emacs-Mule', inherits: ::Encoding::UTF_8, ascii: true
+ ::Encoding.register 'EUC_KR', inherits: ::Encoding::UTF_16LE, ascii: true
+ ::Encoding.register 'IBM437', aliases: ['CP437'], inherits: ::Encoding::ASCII_8BIT, ascii: true
+ ::Encoding.register 'IBM720', inherits: ::Encoding::UTF_16LE, ascii: true
++::Encoding.register 'IBM775', aliases: ['CP775'], inherits: ::Encoding::ASCII_8BIT, ascii: true
+ ::Encoding.register 'IBM866', inherits: ::Encoding::UTF_16LE, ascii: true
+ ::Encoding.register 'ISO-8859-15', inherits: ::Encoding::UTF_16LE, ascii: true
+ ::Encoding.register 'ISO-8859-16', inherits: ::Encoding::UTF_16LE, ascii: true

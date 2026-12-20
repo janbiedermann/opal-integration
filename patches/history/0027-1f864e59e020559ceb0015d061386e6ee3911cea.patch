@@ -1,0 +1,366 @@
+From 1f864e59e020559ceb0015d061386e6ee3911cea Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 06:45:03 +0000
+Subject: [PATCH] compiler: faster code generation
+
+Small changes in the code generators, found with CPU and allocation
+profiles:
+
+- Compiler#compile concatenates the fragment codes in a loop instead of
+  map().join().
+- Symbol literals no longer create a TextEncoder each; their inspected
+  form is cached.
+- uniqueTemp skips its replacements for plain names.
+- toVars builds its fragment list without flat(Infinity) and tests the
+  helper-temp regexp only on temps starting with "$".
+- push/unshift/fragment without per-call option objects; unshift with
+  one array operation.
+- Methods and blocks without parameters share frozen empty argument
+  lists (planArgs, Arguments, the arity check) instead of building them
+  twice.
+- The refinement check of every call walks the scopes without
+  collecting an array (Scope#hasRefinements).
+
+Code generation is 7-24 % faster on files above 30 KB (s4 17 %, s5 13 %,
+s6 12 %); the output, code and source maps, is unchanged on all 13,071
+files of the comparison corpus. BASELINE.md has the numbers and what was
+tried without a gain.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/BASELINE.md b/BASELINE.md
+index 0edc0827a1b715f65d34c964ee1830a838ad4e36..9224cc51ef6cf34f13e9df428460dc20a2d62a94 100644
+--- a/BASELINE.md
++++ b/BASELINE.md
+@@ -155,6 +155,58 @@ The output is unchanged (all 13,068 files of the comparison corpus).
+ The transforms are 3–9× faster and are now a small part of the total
+ (code generation is the largest); totals vary by ±10 % between runs.
+ 
++### Faster code generation (2026-10-05)
++
++Small changes in the code generators, found with CPU and allocation
++profiles; the output (code and source maps) is unchanged on all 13,071
++files of the comparison corpus:
++
++* `Compiler#compile` concatenates the fragment codes in a loop instead of
++  `map().join()`
++* symbol literals no longer create a `TextEncoder` each (their inspected
++  form is cached)
++* `uniqueTemp` skips its 17 replacements for plain names
++* `toVars` builds its fragment list without `flat(Infinity)`
++* `push`/`unshift`/`fragment` without per-call option objects, and
++  `unshift` with one array operation
++* methods and blocks without parameters share empty argument lists
++  instead of building them twice
++* the refinement check of every call no longer allocates
++
++`codegen_ms` here is the total minus parse and transforms (it also
++carries GC work left over by the parse); the best of two medians each:
++
++| file | bytes | codegen_ms before | codegen_ms after | total_ms before | total_ms after |
++|---|---:|---:|---:|---:|---:|
++| s0_201b.rb | 201 | 0.14 | 0.13 | 0.23 | 0.22 |
++| synth_deep_nest.rb | 206 | 0.48 | 0.47 | 0.84 | 0.85 |
++| s1_324b.rb | 324 | 0.46 | 0.46 | 0.76 | 0.74 |
++| synth_method_chain.rb | 4006 | 1.65 | 1.48 | 2.62 | 2.56 |
++| synth_binop_chain.rb | 5892 | 2.87 | 2.67 | 4.89 | 4.60 |
++| s2_pack.rb | 6019 | 2.27 | 2.13 | 3.51 | 3.34 |
++| s3_34kb.rb | 34065 | 13.02 | 12.01 | 18.99 | 17.36 |
++| s4_114kb.rb | 114391 | 41.05 | 34.10 | 55.88 | 50.49 |
++| synth_big_array.rb | 338895 | 66.03 | 50.30 | 124.17 | 98.47 |
++| synth_many_locals.rb | 317790 | 119.24 | 104.41 | 198.63 | 191.36 |
++| synth_many_methods.rb | 408902 | 325.84 | 304.48 | 477.87 | 458.37 |
++| s5_639kb.rb | 638935 | 170.64 | 148.02 | 236.94 | 223.23 |
++| synth_many_strings.rb | 648890 | 447.67 | 417.11 | 664.06 | 629.56 |
++| s6_mega_2.5mb.rb | 2555740 | 696.97 | 615.47 | 991.76 | 939.07 |
++
++Code generation is 7–24 % faster on the files above 30 KB (s4 17 %,
++s5 13 %, s6 12 %). What remains has no single hot spot: it scales linearly
++with the input, and is spread over node dispatch (`process`,
++`compileToFragments`), fragment objects (about 590,000 for s6) and the GC
++for them (20–40 % of the code generation time). Tried without a measurable
++gain, and left out: joining adjacent fragments of a node (9 % fewer
++fragments, changes the source maps' bytes), exact-size fragment arrays,
++setting `fragments` in the constructor, a larger young generation
++(`--max-semi-space-size`, 2–4 %). Larger gains need design changes:
++generating code into one buffer with source-map positions instead of
++fragment trees, and, on the parse side, potch building the plain AST
++directly (its conversion step, `convertNode`, is the largest single
++allocator, about 60 MB per compile of s5 and s6).
++
+ ## How to reproduce
+ 
+ The scripts live in `benchmark/potch/`:
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+index 509b02a27ef46094a017be56e54e064d553eaf52..612a8fb492b8541426ad84a9c4592e90516826c9 100644
+--- a/lib/opal/compiler/compiler.mjs
++++ b/lib/opal/compiler/compiler.mjs
+@@ -88,6 +88,8 @@ const OPTIONS = {
+   rubyspec_specials: { default: false },
+ };
+ 
++
++const PLAIN_TEMP_NAME = /^[\w$]*$/;
+ export class Compiler {
+   // Path without extension, normalized (Compiler.module_name).
+   static moduleName(path) {
+@@ -211,7 +213,11 @@ export class Compiler {
+ 
+   // Compile some ruby code to a string.
+   compile() {
+-    if (this.result == null) this.result = this.fragments.map((f) => f.code).join("");
++    if (this.result == null) {
++      let result = "";
++      for (const fragment of this.fragments) result += fragment.code;
++      this.result = result;
++    }
+     return this.result;
+   }
+ 
+@@ -368,7 +374,8 @@ export class Compiler {
+   // mainly to name method bodies for methods that use blocks.
+   uniqueTemp(name) {
+     name = String(name);
+-    if (name !== "") {
++    // (only names with operator characters need replacements)
++    if (name !== "" && !PLAIN_TEMP_NAME.test(name)) {
+       name = name
+         .replaceAll("<=>", "$lt_eq_gt")
+         .replaceAll("===", "$eq_eq_eq")
+diff --git a/lib/opal/compiler/nodes/args.mjs b/lib/opal/compiler/nodes/args.mjs
+index 8c38fb2e99eb50c24719d664764147efea5f205f..49a4e121951745960f2aaacf10495fd2a601aa16 100644
+--- a/lib/opal/compiler/nodes/args.mjs
++++ b/lib/opal/compiler/nodes/args.mjs
+@@ -124,9 +124,17 @@ function finish(list) {
+   return list;
+ }
+ 
++// An empty argument list (shared by methods and blocks without parameters)
++const NO_ARGS = Object.freeze([]);
++
+ // The parser gem's argument kinds sorted into groups
+ // (Opal::Rewriters::Arguments).
+ export class Arguments {
++  // The Arguments of a list, shared for an empty list.
++  static of(args) {
++    return args.length === 0 ? NO_ARGUMENTS : new Arguments(args);
++  }
++
+   constructor(args) {
+     this.args = [];
+     this.optargs = [];
+@@ -188,6 +196,10 @@ export class Arguments {
+   }
+ }
+ 
++// (frozen, with its lists)
++const NO_ARGUMENTS = Object.freeze(new Arguments(NO_ARGS));
++for (const value of Object.values(NO_ARGUMENTS)) if (Array.isArray(value)) Object.freeze(value);
++
+ // The mlhs of a parameter as a multiple assignment target (MlhsRewriter).
+ function mlhsTargets(origin, mlhs) {
+   const lefts = [];
+@@ -212,6 +224,8 @@ function mlhsTargets(origin, mlhs) {
+ // arguments after mlhs parameters were replaced by $mlhs_tmpN temps.
+ // type is "def", "defs" or "iter".
+ export function planArgs(origin, originalArgs, type) {
++  if (originalArgs.length === 0) return { inline: [], initialization: NO_ARGS, mlhsInit: NO_ARGS, args: originalArgs };
++
+   // MlhsArgs: def m((a, b)) -> def m($mlhs_tmp1); (a, b) = $mlhs_tmp1
+   let counter = 0;
+   const mlhsInit = [];
+@@ -229,7 +243,7 @@ export function planArgs(origin, originalArgs, type) {
+   });
+ 
+   // InlineArgs
+-  const a = new Arguments(args);
++  const a = Arguments.of(args);
+   const inline = [];
+   const initialization = [];
+   const argsToKeep = a.postargs.length;
+diff --git a/lib/opal/compiler/nodes/base.mjs b/lib/opal/compiler/nodes/base.mjs
+index 5cbcf49f34cd6444866fb8070e0d180dbd346354..21bc966a70d47a778ead5f822edf176cec258c83 100644
+--- a/lib/opal/compiler/nodes/base.mjs
++++ b/lib/opal/compiler/nodes/base.mjs
+@@ -41,18 +41,18 @@ export class Base {
+   }
+ 
+   push(...strs) {
+-    for (let str of strs) {
+-      if (typeof str === "string") str = this.fragment(str);
+-      this.fragments.push(str);
++    const fragments = this.fragments;
++    for (let i = 0; i < strs.length; i++) {
++      const str = strs[i];
++      fragments.push(typeof str === "string" ? new Fragment(str, this.scope, this.node) : str);
+     }
+   }
+ 
+   unshift(...strs) {
+-    for (let i = strs.length - 1; i >= 0; i--) {
+-      let str = strs[i];
+-      if (typeof str === "string") str = this.fragment(str);
+-      this.fragments.unshift(str);
++    for (let i = 0; i < strs.length; i++) {
++      if (typeof strs[i] === "string") strs[i] = new Fragment(strs[i], this.scope, this.node);
+     }
++    this.fragments.unshift(...strs);
+   }
+ 
+   wrap(pre, post) {
+@@ -60,9 +60,10 @@ export class Base {
+     this.push(post);
+   }
+ 
+-  fragment(str, { loc = true } = {}) {
+-    // without a location the fragment is skipped in source maps
+-    return new Fragment(str, this.scope, loc ? this.node : false);
++  fragment(str, options) {
++    // without a location ({ loc: false }) the fragment is skipped in
++    // source maps
++    return new Fragment(str, this.scope, options !== undefined && !options.loc ? false : this.node);
+   }
+ 
+   // "'::'" for the top-level scope of a ::Const path (s(:cbase)).
+diff --git a/lib/opal/compiler/nodes/call.mjs b/lib/opal/compiler/nodes/call.mjs
+index 6f6409d69f49dbe8b665e1cd53e6dc007b8d660e..3c2a453d3c7066a611c0b1c2858a1fe951560b9b 100644
+--- a/lib/opal/compiler/nodes/call.mjs
++++ b/lib/opal/compiler/nodes/call.mjs
+@@ -140,7 +140,7 @@ export class CallNode extends Base {
+   }
+ 
+   invokeUsingRefinement() {
+-    return this.scope.scope.collectRefinementsTemps().length > 0;
++    return this.scope.scope.hasRefinements();
+   }
+ 
+   // Is it a conditional send, ie. `foo&.bar`?
+@@ -323,7 +323,7 @@ export class CallNode extends Base {
+   }
+ 
+   callIsWriterThatNeedsHandling() {
+-    return (this.isExpr() || this.isRecv()) && (/^\w+=$/.test(this.meth) || this.meth === "[]=");
++    return (this.isExpr() || this.isRecv()) && this.meth.endsWith("=") && (/^\w+=$/.test(this.meth) || this.meth === "[]=");
+   }
+ 
+   // Handle safe-operator calls: foo&.bar / foo&.bar ||= baz / ...
+diff --git a/lib/opal/compiler/nodes/def.mjs b/lib/opal/compiler/nodes/def.mjs
+index 53fd773694b3d437f38e2a3906bdcb4a34f8a6ef..7afcdd82c48bdf054b45d68ec2f6ef39a8ded1ac 100644
+--- a/lib/opal/compiler/nodes/def.mjs
++++ b/lib/opal/compiler/nodes/def.mjs
+@@ -334,8 +334,12 @@ export class ArityCheckNode extends Base {
+ 
+   constructor(node, level, compiler) {
+     super(node, level, compiler);
+-    const a = new Arguments(node.args);
++    const a = Arguments.of(node.args);
+     this.a = a;
++    if (node.args.length === 0) {
++      this.kwargs = this.allArgs = node.args;
++      return;
++    }
+     this.kwargs = [...a.kwargs, ...a.kwoptargs, ...(a.kwrestarg ? [a.kwrestarg] : [])];
+     this.allArgs = [...a.args, ...a.optargs, ...(a.restarg ? [a.restarg] : []), ...a.postargs, ...this.kwargs];
+   }
+diff --git a/lib/opal/compiler/nodes/literal.mjs b/lib/opal/compiler/nodes/literal.mjs
+index c7c1036c46323ffaa9080572a7b5fab63e110002..9eef222df6fdc88df1127e2d642dee84500fa75c 100644
+--- a/lib/opal/compiler/nodes/literal.mjs
++++ b/lib/opal/compiler/nodes/literal.mjs
+@@ -158,7 +158,7 @@ export class StringNode extends Base {
+     if (this.type === "OpalStrPiece") return this.push(pieceCode(this, this.node.piece));
+     // (a regexp part in a binary source)
+     if (this.type === "OpalStr" && this.node.binary) {
+-      return this.push(pieceCode(this, { bytes: [...new TextEncoder().encode(this.value)], encoding: "ASCII-8BIT" }));
++      return this.push(pieceCode(this, { bytes: [...utf8Encoder.encode(this.value)], encoding: "ASCII-8BIT" }));
+     }
+     if (this.type !== "StringNode") return this.push(jsStringLiteral(this.value));
+ 
+@@ -189,11 +189,24 @@ export class SymbolNode extends Base {
+     // source a binary string (as Symbol#to_s in the Ruby compiler)
+     const flags = this.node.flags || [];
+     const binary = this.type === "SymbolNode" && this.compiler.envelope.encoding === "ASCII-8BIT" && !flags.includes("forced_utf8_encoding");
+-    if (binary || isAscii(value)) return this.push(inspectBinary([...new TextEncoder().encode(value)]));
++    if (binary || isAscii(value)) return this.push(inspectedBytes(value));
+     this.push(rubyInspect(value));
+   }
+ }
+ 
++// inspectBinary of a string's UTF-8 bytes, cached (symbols repeat a lot).
++const utf8Encoder = new TextEncoder();
++const inspectedBytesCache = new Map();
++function inspectedBytes(value) {
++  let code = inspectedBytesCache.get(value);
++  if (code === undefined) {
++    code = inspectBinary(utf8Encoder.encode(value));
++    if (inspectedBytesCache.size > 10000) inspectedBytesCache.clear();
++    inspectedBytesCache.set(value, code);
++  }
++  return code;
++}
++
+ // The parts of a string/symbol with interpolation: plain strings stay as
+ // they are, `#{...}` and `#@var` are converted with $to_s().
+ export class DynamicStringNode extends Base {
+diff --git a/lib/opal/compiler/nodes/scope.mjs b/lib/opal/compiler/nodes/scope.mjs
+index 131d1badf919463b0a64423d273cd39d4a063c93..01eac6f91678c67787e264e1572185d4b8df5018 100644
+--- a/lib/opal/compiler/nodes/scope.mjs
++++ b/lib/opal/compiler/nodes/scope.mjs
+@@ -28,6 +28,9 @@ function succ(str) {
+   }
+ }
+ 
++// A helper temp of the top scope: "$send = Opal.send"
++const HELPER_TEMP = /^\$([a-z][a-zA-Z0-9_]*) = Opal\.\1$/;
++
+ export class ScopeNode extends Base {
+   constructor(node, level, compiler) {
+     super(node, level, compiler);
+@@ -146,18 +149,16 @@ export class ScopeNode extends Base {
+   toVars() {
+     const f = (x) => this.fragment(x);
+ 
+-    let vars = this.temps.map((t) => {
+-      const m = /^\$([a-z][a-zA-Z0-9_]*) = Opal\.\1$/.exec(t);
++    const vars = [];
++    for (const t of this.temps) {
++      const m = t.charCodeAt(0) === 36 ? HELPER_TEMP.exec(t) : null;
+       const helper = m && m[1];
+-      const a = [];
+-      if (helper) a.push(this.dceDefBegin(helper, { placeholder: "" }));
+-      a.push(f(t));
+-      a.push(f(", "));
+-      if (helper) a.push(this.dceDefEnd(helper));
+-      return a;
+-    });
++      if (helper) vars.push(this.dceDefBegin(helper, { placeholder: "" }));
++      vars.push(f(t), f(", "));
++      if (helper) vars.push(this.dceDefEnd(helper));
++    }
+ 
+-    vars.push(...this.locals.map((l) => [f(`${l} = nil`), f(", ")]));
++    for (const l of this.locals) vars.push(f(`${l} = nil`), f(", "));
+ 
+     const iv = this.ivars.map((ivar) => `if (self${ivar} == null) self${ivar} = nil;\n`);
+     const gv = this.gvars.map((gvar) => `if ($gvars${gvar} == null) $gvars${gvar} = nil;\n`);
+@@ -166,7 +167,6 @@ export class ScopeNode extends Base {
+       vars.push(f("$proto = self.$$prototype"), f(", "));
+     }
+ 
+-    vars = vars.flat(Infinity);
+     if (vars.length > 0 && vars[vars.length - 1].code === ", ") vars.pop();
+ 
+     const indent = this.compiler.parserIndent;
+@@ -416,6 +416,12 @@ export class ScopeNode extends Base {
+     return ["top", "module", "class", "iter"].includes(this.scopeType);
+   }
+ 
++  // Is a refinement active here (collectRefinementsTemps not empty)?
++  hasRefinements() {
++    for (let scope = this; scope; scope = scope.parent) if (scope.refinementsTempName) return true;
++    return false;
++  }
++
+   collectRefinementsTemps(temps = []) {
+     if (this.refinementsTempName) temps.push(this.refinementsTempName);
+     if (this.parent) return this.parent.collectRefinementsTemps(temps);

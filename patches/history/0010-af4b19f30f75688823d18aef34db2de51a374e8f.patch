@@ -1,0 +1,1009 @@
+From af4b19f30f75688823d18aef34db2de51a374e8f Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Sun, 4 Oct 2026 20:58:54 +0000
+Subject: [PATCH] compiler: builder and CLI specs, post-processor hook
+
+- spec/lib/compiler/builder.test.mjs and cli.test.mjs port the builder,
+  processor, path reader, project, post-processor, DCE, CLI, runner,
+  server and REPL RSpec specs (bin/rake compiler: 245 specs)
+- Builder takes `postProcessors`, the counterpart of
+  Builder::PostProcessor (DCE by default)
+- SimpleServer takes a builder, a builder function or nothing (builds
+  the requested path), like the Ruby one
+- Opalfile load paths can use __dir__ and + (fixture p5)
+- --sexp prints potch's Prism tree as parsed (not the transformed one)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/POTCH.md b/POTCH.md
+index 2ab6ad117da22cbc94a69fd6eaefb3c0ec7520e9..95bdc6d996ffc9d856237477601e4d5a4a92a17b 100644
+--- a/POTCH.md
++++ b/POTCH.md
+@@ -482,9 +482,17 @@ CLI changes:
+   the self-hosted JS compiler replaces it. `stdlib/nodejs/opal-paths.rb.erb`
+   (its gem paths) is gone.
+ 
++* Specs: `spec/lib/compiler/builder.test.mjs` and `cli.test.mjs` port the
++  builder, processor, path reader, project, post-processor, DCE, CLI,
++  runner, server and REPL RSpec specs (`bin/rake compiler`: 245 specs).
++  The builder takes `postProcessors` (functions `(processed, builder) =>
++  processed`; DCE by default) as the counterpart of
++  `Builder::PostProcessor`.
++
+ Remaining:
+-* The browser runners are ported but untested here (no browser installed).
+-* Port the builder/CLI RSpec specs to `spec/lib/compiler/**/*.test.mjs`.
++* The browser runners are ported but untested: no browser here, and Chrome
++  for Testing needs system libraries (atk, at-spi, libX*, mesa-libgbm,
++  libxkbcommon, alsa-lib).
+ * opal-builder bundles the compiler twice (once for opal-parser, once in the
+   builder's module graph).
+ 
+diff --git a/eslint.config.mjs b/eslint.config.mjs
+index b1fb7ccae5b040be566a0d46e86854470309cc93..e395a1b41a565788e55627842aea00a7f991ee7c 100644
+--- a/eslint.config.mjs
++++ b/eslint.config.mjs
+@@ -17,6 +17,8 @@ const compilerFiles = [
+   "lib/opal/compiler/**/*.mjs",
+   "spec/lib/compiler/**/*.mjs",
+   "tasks/compiler/**/*.mjs",
++  "tasks/dist.mjs",
++  "tasks/testing/**/*.mjs",
+ ];
+ 
+ export default [
+diff --git a/lib/opal/compiler/builder/builder.mjs b/lib/opal/compiler/builder/builder.mjs
+index ff99acae4f492111e5287bfb704e31ead5e45421..f048e4981b1187fae271d906c802646449549402 100644
+--- a/lib/opal/compiler/builder/builder.mjs
++++ b/lib/opal/compiler/builder/builder.mjs
+@@ -58,6 +58,7 @@ export class Builder {
+     missingRequireSeverity = "error",
+     cache = null,
+     dce = false,
++    postProcessors = null,
+     warn = (msg) => console.warn(msg),
+   } = {}) {
+     this.stubs = [...stubs];
+@@ -67,6 +68,11 @@ export class Builder {
+     this.cache = cache || defaultCache();
+     this.dce = dce;
+     if (dce) this.compilerOptions.cache_fragments = true;
++    // Functions (processed, builder) => processed run on the processed
++    // files before output (lib/opal/builder/post_processor.rb); DCE by
++    // default. A post-processor replacing fragments needs the
++    // cache_fragments compiler option (see RubyProcessor#replaceFragments).
++    this.postProcessors = postProcessors || [(processed, builder) => (builder.dce ? builder.dceProcess(processed) : processed)];
+     this.warn = warn;
+     const extensions = Builder.extensions(processors).flatMap((e) => [`.${e}`, `.js.${e}`]);
+     this.pathReader = new PathReader([], extensions);
+@@ -140,7 +146,7 @@ export class Builder {
+ 
+   get postprocessed() {
+     if (!this.postprocessedValue) {
+-      this.postprocessedValue = this.dce ? this.dceProcess(this.processed) : this.processed;
++      this.postprocessedValue = this.postProcessors.reduce((processed, fn) => fn(processed, this), this.processed);
+     }
+     return this.postprocessedValue;
+   }
+diff --git a/lib/opal/compiler/builder/project.mjs b/lib/opal/compiler/builder/project.mjs
+index 7f8a551b2cada91ea8618c1283dc71aae0ed2db8..57e3abf2b46031f61636a32eec5b9365ba22428b 100644
+--- a/lib/opal/compiler/builder/project.mjs
++++ b/lib/opal/compiler/builder/project.mjs
+@@ -33,8 +33,8 @@ export function evaluateOpalfile(source, rootDir, collection, warn = console.war
+       stack.pop();
+     } else if (!active()) {
+       continue;
+-    } else if ((m = /^add_load_paths?\s*\(?\s*(.*?)\s*\)?$/.exec(line))) {
+-      const paths = [...m[1].matchAll(/["']([^"']*)["']/g)].map((x) => x[1]);
++    } else if ((m = /^add_load_paths?(?:\s+|\s*\()(.*?)\)?$/.exec(line))) {
++      const paths = splitArguments(m[1]).map((arg) => evaluateString(arg, rootDir, line));
+       collection.appendPaths(...paths.map((p) => (isAbsolute(p) ? p : realpathOrResolve(resolve(rootDir, p)))));
+     } else if ((m = /^add_gem_dependency\s*\(?\s*["']([^"']*)["']/.exec(line))) {
+       warn(`Opal: gems are not available in Node.js. The directive \`add_gem_dependency ${m[1]}\` has been ignored.`);
+@@ -44,6 +44,38 @@ export function evaluateOpalfile(source, rootDir, collection, warn = console.war
+   }
+ }
+ 
++// The arguments of a call, split at top-level commas.
++function splitArguments(str) {
++  const args = [];
++  let current = "";
++  let quote = null;
++  for (const ch of str) {
++    if (quote) {
++      if (ch === quote) quote = null;
++    } else if (ch === '"' || ch === "'") {
++      quote = ch;
++    } else if (ch === ",") {
++      args.push(current.trim());
++      current = "";
++      continue;
++    }
++    current += ch;
++  }
++  if (current.trim()) args.push(current.trim());
++  return args;
++}
++
++// A string expression: string literals and __dir__ joined with +.
++function evaluateString(expr, rootDir, line) {
++  return expr.split("+").map((part) => {
++    part = part.trim();
++    if (part === "__dir__") return rootDir;
++    const m = /^(["'])(.*)\1$/.exec(part);
++    if (!m) throw new UnknownOpalfileDirective(`unsupported expression in Opalfile: ${line}`);
++    return m[2];
++  }).join("");
++}
++
+ function realpathOrResolve(path) {
+   try {
+     return realpathSync(path);
+diff --git a/lib/opal/compiler/cli/cli.mjs b/lib/opal/compiler/cli/cli.mjs
+index a8e0b8bf824b303e7cea7992ad710306f2c89bb4..35d4b5d2004b28525e5ce89303ef2db86fe4c968 100644
+--- a/lib/opal/compiler/cli/cli.mjs
++++ b/lib/opal/compiler/cli/cli.mjs
+@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
+ import { Builder } from "../builder/builder.mjs";
+ import { NullCache } from "../builder/cache.mjs";
+ import { Compiler } from "../compiler.mjs";
++import { parseWithMetadata } from "../../potch/index.mjs";
+ import { parseOptions, InvalidOption } from "./options.mjs";
+ import { RUNNERS } from "./runners/index.mjs";
+ import { RunnerError } from "./runners/system.mjs";
+@@ -170,10 +171,10 @@ export class CLI {
+   showSexp() {
+     const source = this.source;
+     if (source == null) return 0;
+-    const compiler = new Compiler(source, { file: this.filename, ...this.compilerOptions });
+-    compiler.parse();
+-    this.stdout.write(sexp(compiler.ast) + "\n");
+-    return 0;
++    const { ast, errors } = parseWithMetadata(source);
++    for (const error of errors) this.stderr.write(`${this.filename}: ${error.message}\n`);
++    this.stdout.write(sexp(ast) + "\n");
++    return errors.length ? 1 : 0;
+   }
+ 
+   showDebugSourceMap() {
+diff --git a/lib/opal/compiler/cli/runners/server.mjs b/lib/opal/compiler/cli/runners/server.mjs
+index ef424ee8a6cdce69e12bcad6ec8da8f67bf7f0b7..9c341af6b4c035a5ee2879e819f53fd8801d32cf 100644
+--- a/lib/opal/compiler/cli/runners/server.mjs
++++ b/lib/opal/compiler/cli/runners/server.mjs
+@@ -3,23 +3,41 @@
+ import { createServer } from "node:http";
+ import { readFileSync, statSync } from "node:fs";
+ import { resolve, join, extname, normalize } from "node:path";
++import { Builder } from "../../builder/builder.mjs";
+ 
+ const CONTENT_TYPES = { ".html": "text/html", ".js": "application/javascript", ".mjs": "application/javascript", ".css": "text/css", ".json": "application/json", ".map": "application/json", ".svg": "image/svg+xml", ".png": "image/png" };
+ 
+ // Serves /<prefix>/<main>.js (the built program) and an index page that
+-// loads it. builder: a function returning a fresh builder.
++// loads it. builder: a Builder, a function returning one (given the
++// requested path if it takes an argument), or nothing (a new Builder
++// building the requested path, with the paths given to appendPath).
+ export class SimpleServer {
+-  constructor({ prefix = "assets", main = "application", builder }) {
++  constructor({ prefix = "assets", main = "application", builder = null } = {}) {
+     this.prefix = prefix.replace(/^\//, "");
+     this.main = main;
+-    this.builderFn = builder;
++    this.builderOption = builder;
++    this.paths = [];
+     this.builders = new Map();
+   }
+ 
++  appendPath(path) {
++    this.paths.push(path);
++  }
++
++  newBuilder(path) {
++    const option = this.builderOption;
++    if (option instanceof Builder) return option;
++    if (typeof option === "function") return option.length === 0 ? option() : option(path);
++    const builder = new Builder();
++    builder.appendPaths(...this.paths);
++    builder.build(path.replace(/(\.(?:rb|m?js|opal))*$/, ""));
++    return builder;
++  }
++
+   builder(path, uncache = false) {
+     if (uncache || ![...this.builders.keys()].every((k) => k === path)) this.builders.clear();
+     if (!this.builders.has(path)) {
+-      const builder = this.builderFn(path);
++      const builder = this.newBuilder(path);
+       this.esm = !!builder.compilerOptions.esm;
+       this.directory = !!builder.compilerOptions.directory;
+       this.builders.set(path, builder);
+diff --git a/spec/lib/compiler/builder.test.mjs b/spec/lib/compiler/builder.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1254184310a5c617fdcdc00c7bd4e4c0fd74e75
+--- /dev/null
++++ b/spec/lib/compiler/builder.test.mjs
+@@ -0,0 +1,406 @@
++// The JS builder (lib/opal/compiler/builder). Ported from
++// spec/lib/builder_spec.rb, builder_processors_spec.rb, path_reader_spec.rb,
++// project_spec.rb, builder/post_processor_spec.rb and
++// builder/post_processor/dce_spec.rb.
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, readdirSync, statSync, readFileSync, cpSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join, relative, resolve } from "node:path";
++import { Builder, MissingRequire } from "../../../lib/opal/compiler/builder/builder.mjs";
++import { NullCache } from "../../../lib/opal/compiler/builder/cache.mjs";
++import { JsProcessor, RubyProcessor } from "../../../lib/opal/compiler/builder/processors.mjs";
++import { PathReader } from "../../../lib/opal/compiler/builder/path_reader.mjs";
++import { UnknownOpalfileDirective, evaluateOpalfile } from "../../../lib/opal/compiler/builder/project.mjs";
++import { link, LinkError } from "../../../lib/opal/compiler/builder/esm_linker.mjs";
++import { Fragment } from "../../../lib/opal/compiler/fragment.mjs";
++import { defaultPaths, OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++import { VERSION } from "../../../lib/opal/compiler/version.mjs";
++
++const SPEC_LIB = resolve(OPAL_ROOT, "spec", "lib");
++const FIXTURES = join(SPEC_LIB, "fixtures");
++const VERSION_MAJOR_MINOR = VERSION.split(".").slice(0, 2).join(".");
++
++const newBuilder = (options = {}) => new Builder({ cache: new NullCache(), ...options });
++const builderWithPaths = (options = {}) => {
++  const builder = newBuilder(options);
++  builder.appendPaths(SPEC_LIB);
++  return builder;
++};
++
++function filesIn(dir) {
++  return readdirSync(dir).flatMap((entry) => {
++    const path = join(dir, entry);
++    return statSync(path).isDirectory() ? [path, ...filesIn(path)] : [path];
++  });
++}
++
++describe("Builder", () => {
++  test("compiles opal", () => {
++    assert.match(newBuilder().build("opal").toString(), /\(Opal\);/);
++  });
++
++  test("respects require_tree calls", () => {
++    assert.ok(builderWithPaths().build("fixtures/require_tree_test").toString().includes('Opal.modules["fixtures/required_tree_test/required_file1"]'));
++  });
++
++  test("compiles stubs as empty files", () => {
++    const builder = newBuilder({ stubs: ["foo"] });
++    builder.buildStr('require "foo"', "bar.rb");
++    const foo = builder.processed.find((p) => p.filename.endsWith("foo.rb") || p.filename === "foo");
++    assert.equal(foo.originalSource, "\n");
++    assert.ok(builder.toString().includes('Opal.modules["foo"] = Opal.return_val(Opal.nil)'));
++  });
++
++  test("requires a native .js file with or without the extension", () => {
++    for (const path of ["fixtures/required_file", "fixtures/required_file.js"]) {
++      const builder = builderWithPaths();
++      builder.buildStr(`require "${path}"`, "foo");
++      assert.ok(builder.toString().includes("console.log('required file');"), path);
++    }
++  });
++
++  test("passes the compiler options", () => {
++    const withoutCheck = newBuilder({ compilerOptions: { arity_check: false } });
++    withoutCheck.buildStr("def foo; end", "foo");
++    assert.ok(!withoutCheck.toString().includes("$$parameters: []"));
++    const withCheck = newBuilder({ compilerOptions: { arity_check: true } });
++    withCheck.buildStr("def foo; end", "foo");
++    assert.ok(withCheck.toString().includes("$$parameters: []"));
++  });
++
++  describe("missingRequireSeverity", () => {
++    test("defaults to error", () => {
++      assert.equal(newBuilder().missingRequireSeverity, "error");
++      assert.throws(() => newBuilder().buildStr("require 'non-existen-file'", "foo.rb"), MissingRequire);
++    });
++
++    test("warns with warning", () => {
++      const warnings = [];
++      const builder = newBuilder({ missingRequireSeverity: "warning", warn: (m) => warnings.push(m) });
++      builder.buildStr("require 'non-existen-file'", "foo.rb");
++      assert.ok(warnings.length >= 1);
++      assert.ok(warnings[0].startsWith(`Warning: can't find file: "non-existen-file"`));
++    });
++
++    test("does nothing with ignore", () => {
++      const warnings = [];
++      const builder = newBuilder({ missingRequireSeverity: "ignore", warn: (m) => warnings.push(m) });
++      builder.buildStr("require 'non-existen-file'", "foo.rb");
++      assert.deepEqual(warnings, []);
++    });
++
++    test("names the requiring file", () => {
++      assert.throws(() => newBuilder().buildStr("require 'non-existen-file'", "foo.rb"), /A file required by "foo\.rb" wasn't found/);
++    });
++  });
++
++  test("uses relative paths and front slashes as module names", () => {
++    assert.ok(newBuilder().build("stringio", { requirable: true }).toString().includes('Opal.modules["stringio"]'));
++    assert.ok(newBuilder().build("opal/platform", { requirable: true }).toString().includes('Opal.modules["opal/platform"]'));
++  });
++
++  test("preserves the output order", () => {
++    // spec/lib/fixtures/build_order, with file5 as a plain .rb file
++    // (the .rb.erb processor isn't part of the JS builder)
++    const dir = mkdtempSync(join(tmpdir(), "opal-build-order-"));
++    try {
++      cpSync(join(FIXTURES, "build_order.rb"), join(dir, "fixtures", "build_order.rb"));
++      cpSync(join(FIXTURES, "build_order"), join(dir, "fixtures", "build_order"), { recursive: true });
++      const erb = join(dir, "fixtures", "build_order", "file5.rb.erb");
++      const source = readFileSync(erb, "utf8").replace('<%= __dir__.inspect[1..-2] %>', join(dir, "fixtures", "build_order"));
++      writeFileSync(join(dir, "fixtures", "build_order", "file5.rb"), source);
++      rmSync(erb);
++      const builder = newBuilder();
++      builder.appendPaths(dir);
++      const order = [...builder.build("fixtures/build_order").toString().matchAll(/(FILE_[0-9]+)/g)].map((m) => m[1]);
++      assert.deepEqual([...new Set(order)], ["FILE_1", "FILE_2", "FILE_3", "FILE_4", "FILE_51", "FILE_5", "FILE_61", "FILE_62", "FILE_63", "FILE_64", "FILE_6", "FILE_7"]);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  for (const esm of [true, false]) {
++    describe(`directory mode${esm ? " with ESM" : ""}`, () => {
++      const ext = esm ? "mjs" : "js";
++      const ver = VERSION_MAJOR_MINOR;
++
++      test("builds a correct directory structure", () => {
++        const dir = mkdtempSync(join(tmpdir(), "opal-test-"));
++        try {
++          const builder = newBuilder({ compilerOptions: { directory: true, esm } });
++          builder.build("console");
++          builder.compileToDirectory(join(dir, "UniqueString"));
++          const files = filesIn(join(dir, "UniqueString")).map((f) => relative(join(dir, "UniqueString"), f));
++          const expected = [`index.${ext}`, "opal", `opal/${ver}`, `opal/${ver}/console.${ext}`, `opal/${ver}/console.map`,
++            `opal/${ver}/native.${ext}`, `opal/${ver}/native.map`, "opal/src", "opal/src/console.rb", "opal/src/native.rb"];
++          if (esm) expected.push("index.html");
++          assert.deepEqual(files.sort(), expected.sort());
++        } finally {
++          rmSync(dir, { recursive: true, force: true });
++        }
++      });
++
++      test("builds a single file if requested", () => {
++        const builder = newBuilder({ compilerOptions: { directory: true, esm } });
++        builder.build("console");
++        const file = builder.compileToDirectory(null, { singleFile: "opal/src/console.rb" });
++        assert.equal(file, readFileSync(join(OPAL_ROOT, "stdlib", "console.rb"), "utf8"));
++      });
++    });
++  }
++
++  test("builds the same output with the file cache", () => {
++    const cacheDir = mkdtempSync(join(tmpdir(), "opal-cache-test-"));
++    const previous = process.env.OPAL_CACHE_DIR;
++    process.env.OPAL_CACHE_DIR = cacheDir;
++    try {
++      const build = () => new Builder().buildStr("puts [1, 2].sum", "-e").toString();
++      const fresh = build();
++      assert.ok(readdirSync(cacheDir).length > 0);
++      assert.equal(build(), fresh);
++      assert.equal(fresh, newBuilder().buildStr("puts [1, 2].sum", "-e").toString());
++    } finally {
++      if (previous === undefined) delete process.env.OPAL_CACHE_DIR;
++      else process.env.OPAL_CACHE_DIR = previous;
++      rmSync(cacheDir, { recursive: true, force: true });
++    }
++  });
++
++  test("appends an embedded source map", () => {
++    const code = newBuilder().buildStr("puts 1", "-e").compiledSource();
++    const m = /\/\/# sourceMappingURL=data:application\/json;base64,(\S+)$/.exec(code);
++    assert.ok(m);
++    const map = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
++    assert.equal(map.version, 3);
++    assert.deepEqual(map.sections[0].offset, { line: 0, column: 0 });
++  });
++});
++
++describe("processors", () => {
++  test("JsProcessor maps to one fragment per line", () => {
++    const processor = new JsProcessor("line1\n line2\n  line3", "file.js");
++    const map = processor.sourceMap;
++    assert.deepEqual(map.fragments.map((f) => f.code), ["line1\n", " line2\n", "  line3\n", 'Opal.loaded(["file.js"]);']);
++  });
++
++  test("JsProcessor adds loading code at the end of the source", () => {
++    const processor = new JsProcessor("line1\n line2\n  line3", "file.js");
++    assert.equal(processor.source, 'line1\n line2\n  line3\nOpal.loaded(["file.js"]);');
++  });
++
++  test("RubyProcessor compiles ruby to js", () => {
++    assert.ok(new RubyProcessor("puts 5", "-e").toString().includes("$puts(5)"));
++  });
++
++  test("RubyProcessor respects :requirable (default false)", () => {
++    assert.ok(new RubyProcessor("puts 5", "-e", null, { requirable: true }).toString().includes("Opal.modules["));
++    assert.ok(!new RubyProcessor("puts 5", "-e").toString().includes("Opal.modules["));
++  });
++
++  test("RubyProcessor fills requiredTrees", () => {
++    assert.deepEqual(new RubyProcessor('require_tree "./pippo"', "-e").requiredTrees, ["./pippo"]);
++  });
++
++  test("an .mjs module is linked and its exports go to Opal.esm", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-esm-test-"));
++    try {
++      writeFileSync(join(dir, "dep.mjs"), "export const answer = 42;\nexport function double(x) { return x * 2; }\n");
++      writeFileSync(join(dir, "main.mjs"), 'import { answer, double as twice } from "./dep.mjs";\nexport const result = twice(answer);\nexport { answer };\n');
++      const processor = new JsProcessor(readFileSync(join(dir, "main.mjs"), "utf8"), "lib/main.mjs", join(dir, "main.mjs"));
++      const Opal = { loaded() {} };
++      new Function("Opal", processor.source)(Opal);
++      assert.deepEqual({ ...Opal.esm["lib/main"] }, { result: 84, answer: 42 });
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
++
++describe("ESM linker", () => {
++  test("links the compiler into a working script", () => {
++    const ns = (0, eval)(link(join(OPAL_ROOT, "lib", "opal", "compiler", "index.mjs")));
++    assert.equal(ns.VERSION, VERSION);
++    assert.ok(ns.compile("puts 1").includes("$puts(1)"));
++  });
++
++  test("rejects import cycles and package imports", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-esm-test-"));
++    try {
++      writeFileSync(join(dir, "a.mjs"), 'import { b } from "./b.mjs";\nexport const a = 1;\n');
++      writeFileSync(join(dir, "b.mjs"), 'import { a } from "./a.mjs";\nexport const b = 2;\n');
++      assert.throws(() => link(join(dir, "a.mjs")), (e) => e instanceof LinkError && /import cycle: a\.mjs -> b\.mjs -> a\.mjs/.test(e.message));
++      writeFileSync(join(dir, "c.mjs"), 'import x from "some-package";\nexport default x;\n');
++      assert.throws(() => link(join(dir, "c.mjs")), /can't link the package import "some-package"/);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("supports namespace, default, star and node: imports", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-esm-test-"));
++    try {
++      writeFileSync(join(dir, "dep.mjs"), "export const x = 1;\nexport default function f() { return 2; }\n");
++      writeFileSync(join(dir, "star.mjs"), 'export * from "./dep.mjs";\nexport const y = 3;\n');
++      writeFileSync(join(dir, "main.mjs"), [
++        'import * as ns from "./star.mjs";',
++        'import f, { x } from "./dep.mjs";',
++        'import { join } from "node:path";',
++        "export const out = [ns.x, ns.y, f(), x, join(\"a\", \"b\"), typeof import.meta.url];",
++      ].join("\n"));
++      assert.deepEqual((0, eval)(link(join(dir, "main.mjs"))).out, [1, 3, 2, 1, "a/b", "string"]);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
++
++describe("PathReader", () => {
++  const reader = () => new PathReader(defaultPaths());
++
++  test("includes Opal's paths", () => {
++    const paths = reader().paths;
++    for (const path of defaultPaths()) assert.ok(paths.includes(path));
++  });
++
++  test("reads files from the load paths, nil if missing", () => {
++    const r = new PathReader([FIXTURES]);
++    assert.equal(r.read("opal_file"), readFileSync(join(FIXTURES, "opal_file.rb"), "utf8"));
++    assert.equal(r.read("unexpected-path!"), null);
++  });
++
++  test("works with absolute and relative paths", () => {
++    const r = reader();
++    assert.notEqual(r.read(join(SPEC_LIB, "spec_helper.rb")), null);
++    const cwd = process.cwd();
++    try {
++      process.chdir(OPAL_ROOT);
++      assert.notEqual(r.read("./spec/lib/spec_helper.rb"), null);
++      assert.notEqual(r.read(`../${OPAL_ROOT.split("/").pop()}/spec/lib/spec_helper.rb`), null);
++    } finally {
++      process.chdir(cwd);
++    }
++  });
++});
++
++describe("projects", () => {
++  const projectBuilder = () => {
++    const builder = newBuilder({ warn: () => {} });
++    builder.appendPaths(join(FIXTURES, "project"));
++    return builder;
++  };
++
++  test("adds a load path from an Opalfile when a file of the project is built", () => {
++    const b = projectBuilder();
++    b.build("p1/test");
++    b.build("require_from_p3");
++    assert.ok(b.toString().includes("require_from_p3_working"));
++  });
++
++  test("adds a load path from an Opalfile when a path is appended", () => {
++    const b = projectBuilder();
++    b.appendPaths(join(FIXTURES, "project", "p1"));
++    b.build("require_from_p3");
++    assert.ok(b.toString().includes("require_from_p3_working"));
++  });
++
++  test("adds an absolute load path (__dir__ + ...) from an Opalfile", () => {
++    const b = projectBuilder();
++    b.appendPaths(join(FIXTURES, "project", "p5"));
++    b.build("require_from_p3");
++    assert.ok(b.toString().includes("require_from_p3_working"));
++  });
++
++  test("warns about gem dependencies (no gems in Node.js)", () => {
++    const warnings = [];
++    const b = newBuilder({ warn: (m) => warnings.push(m) });
++    b.appendPaths(join(FIXTURES, "project", "p2"));
++    assert.ok(warnings.some((w) => w.includes("add_gem_dependency rake")));
++  });
++
++  test("raises when an Opalfile contains an unknown directive", () => {
++    assert.throws(() => projectBuilder().appendPaths(join(FIXTURES, "project", "p4")), UnknownOpalfileDirective);
++  });
++
++  test("doesn't break when adding a non-existent load path", () => {
++    projectBuilder().appendPaths(join(FIXTURES, "project", "non_existent"));
++  });
++
++  test("evaluates RUBY_ENGINE conditions as Opal", () => {
++    const paths = [];
++    evaluateOpalfile("if RUBY_ENGINE == 'opal'\n  add_load_path 'a'\nelse\n  add_load_path 'b'\nend\nunless RUBY_ENGINE == 'opal'\n  add_gem_dependency 'x'\nend\n",
++      "/root", { appendPaths: (...p) => paths.push(...p) }, () => assert.fail("no warning expected"));
++    assert.deepEqual(paths, ["/root/a"]);
++  });
++});
++
++describe("post-processors", () => {
++  const SOURCE = "module Sample\n  VALUE = 1\n\n  def self.alpha\n    VALUE\n  end\n\n  def self.beta\n    VALUE + 1\n  end\nend\n";
++
++  test("get the processed files and the builder", () => {
++    const calls = [];
++    const builder = newBuilder({ compilerOptions: { cache_fragments: true }, postProcessors: [(processed, b) => { calls.push([processed, b]); return processed; }] });
++    builder.buildStr(SOURCE, "(sample)").toString();
++    assert.equal(calls.length, 1);
++    assert.equal(calls[0][1], builder);
++    assert.ok(calls[0][0].every((p) => p instanceof RubyProcessor || p instanceof JsProcessor));
++  });
++
++  test("can replace everything, in the result and the source map", () => {
++    const builder = newBuilder({ postProcessors: [() => [new JsProcessor("Replaced!", "replaced.js")]] });
++    builder.buildStr(SOURCE, "(sample)");
++    assert.ok(builder.toString().startsWith("Replaced!"));
++    assert.ok(JSON.stringify(builder.sourceMap.map()).includes("Replaced!"));
++  });
++
++  test("can replace fragments", () => {
++    const builder = newBuilder({
++      compilerOptions: { cache_fragments: true },
++      postProcessors: [(processed) => {
++        for (const file of processed) {
++          if (!file.compiler) continue;
++          file.replaceFragments(file.compiler.fragments.filter((f) => f instanceof Fragment).map((f) => new Fragment("Badger", f.scope, f.node)));
++        }
++        return processed;
++      }],
++    });
++    builder.buildStr(SOURCE, "(sample)");
++    assert.ok(builder.toString().split("Badger").length - 1 > 5);
++  });
++});
++
++describe("DCE", () => {
++  const build = (code, dce) => newBuilder({ dce }).buildStr(code, "input.rb").toString();
++
++  test("strips methods that are never referenced", () => {
++    const output = build("class Foo\n  def used; 1; end\n  def unused; 2; end\nend\n\nFoo.new.used\n", ["method"]);
++    assert.ok(output.includes("$def(self, '$used'"));
++    assert.ok(!output.includes("$def(self, '$unused'"));
++    assert.ok(output.includes("Removed by DCE: unused"));
++  });
++
++  test("strips unused constant definitions with const DCE", () => {
++    const output = build("module M\n  VALUE = 123\nend\n", ["const"]);
++    assert.ok(output.includes("Removed by DCE: M"));
++    assert.ok(!output.includes("VALUE"));
++  });
++
++  test("keeps constants without const DCE", () => {
++    const output = build("module M\n  VALUE = 123\nend\n", ["method"]);
++    assert.ok(output.includes("VALUE"));
++    assert.ok(!output.includes("Removed by DCE"));
++  });
++
++  test("removes unused attr_* readers and writers", () => {
++    const output = build("class Foo\n  attr_accessor :bar\nend\n", ["method"]);
++    assert.ok(output.includes("Removed by DCE: [:bar, :bar=]"));
++    assert.ok(!output.includes("$def(self, '$bar'"));
++  });
++
++  test("keeps aliased methods when the alias is used", () => {
++    const output = build("class Foo\n  def bar; 1; end\n  alias_method :baz, :bar\n  baz\nend\n", ["method"]);
++    assert.ok(output.includes("$def(self, '$bar'"));
++    assert.ok(output.includes("alias_method"));
++    assert.ok(!output.includes("Removed by DCE: bar"));
++  });
++});
+diff --git a/spec/lib/compiler/cli.test.mjs b/spec/lib/compiler/cli.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9174465526d68810922310f48a64d587969416ad
+--- /dev/null
++++ b/spec/lib/compiler/cli.test.mjs
+@@ -0,0 +1,360 @@
++// The JS CLI (lib/opal/compiler/cli). Ported from spec/lib/cli_spec.rb,
++// cli_runners_spec.rb, cli_runners/server_spec.rb, simple_server_spec.rb
++// and repl_spec.rb.
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join, resolve } from "node:path";
++import { spawnSync } from "node:child_process";
++import { CLI } from "../../../lib/opal/compiler/cli/cli.mjs";
++import { parseOptions, InvalidOption, helpText } from "../../../lib/opal/compiler/cli/options.mjs";
++import { RUNNERS } from "../../../lib/opal/compiler/cli/runners/index.mjs";
++import { SimpleServer } from "../../../lib/opal/compiler/cli/runners/server.mjs";
++import { shellwords } from "../../../lib/opal/compiler/cli/runners/system.mjs";
++import { isIncomplete } from "../../../lib/opal/compiler/cli/repl.mjs";
++import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++import { VERSION } from "../../../lib/opal/compiler/version.mjs";
++
++const FIXTURES = resolve(OPAL_ROOT, "spec", "lib", "fixtures");
++const FILE = join(FIXTURES, "opal_file.rb");
++const EXE = join(OPAL_ROOT, "exe", "opal");
++const VERSION_MAJOR_MINOR = VERSION.split(".").slice(0, 2).join(".");
++
++// A writable stream collecting its output.
++function sink() {
++  const chunks = [];
++  return { write: (s) => { chunks.push(String(s)); return true; }, get text() { return chunks.join(""); } };
++}
++
++async function outputOf(options) {
++  const stdout = sink();
++  const stderr = sink();
++  const cli = new CLI({ no_cache: true, ...options, stdout, stderr });
++  const status = await cli.run();
++  return { output: stdout.text, errors: stderr.text, status, cli };
++}
++
++const compile = (options) => outputOf({ runner: "compiler", skip_opal_require: true, no_exit: true, ...options });
++
++describe("CLI", () => {
++  test("runs a file", async () => {
++    const run = spawnSync(process.execPath, [EXE, "--no-source-map", FILE], { encoding: "utf8" });
++    assert.equal(run.stdout, "hi from opal!\n");
++    assert.equal(run.status, 0);
++  });
++
++  test("raises with lib_only and a file or evals", () => {
++    assert.throws(() => new CLI({ argv: [FILE], lib_only: true }), /library only/);
++    assert.throws(() => new CLI({ evals: ['puts "hello"'], lib_only: true }), /library only/);
++  });
++
++  test("uses stdin without evals and paths", () => {
++    const cli = new CLI({ stdin: "puts 1" });
++    assert.equal(cli.filename, "-");
++    assert.deepEqual(cli.argv, []);
++    assert.equal(cli.source, "puts 1");
++  });
++
++  test("compiles only the libraries with lib_only", async () => {
++    const { output } = await outputOf({ lib_only: true, runner: "compiler", no_exit: true });
++    assert.ok(output.length > 1000);
++    assert.throws(() => new CLI({ lib_only: true, runner: "compiler", skip_opal_require: true, no_exit: true }), /no libraries to compile/);
++  });
++
++  test("compiles one or many evals, in order", async () => {
++    assert.ok((await compile({ evals: ['puts "hello"'] })).output.includes('.$puts("hello")'));
++    const { output } = await compile({ evals: ['puts "hello"', 'puts "ciao"'] });
++    assert.ok(output.indexOf('.$puts("hello")') < output.indexOf('.$puts("ciao")'));
++  });
++
++  test("considers a file path arg part of ARGV with evals", () => {
++    const cli = new CLI({ evals: ['puts "hello"'], argv: [FILE] });
++    assert.deepEqual(cli.argv, [FILE]);
++    assert.equal(cli.source, 'puts "hello"');
++    assert.equal(cli.filename, "-e");
++  });
++
++  test("appends a Kernel#exit unless no_exit", async () => {
++    assert.ok((await compile({ evals: [""], no_exit: false })).output.includes(".$exit()"));
++    assert.ok(!(await compile({ evals: [""], no_exit: true })).output.includes(".$exit();"));
++  });
++
++  test("requires files by absolute path or relative to a load path", async () => {
++    assert.ok((await compile({ requires: [FILE], evals: [""] })).output.includes('.$puts("hi from opal!")'));
++    assert.ok((await compile({ load_paths: [FIXTURES], requires: ["opal_file.rb"], evals: [""] })).output.includes('.$puts("hi from opal!")'));
++  });
++
++  test("stubs files as empty modules", async () => {
++    const { output } = await compile({ stubs: ["an_unparsable_lib"], evals: ['require "an_unparsable_lib"'] });
++    assert.ok(output.includes('Opal.modules["an_unparsable_lib"] = Opal.return_val(Opal.nil)'));
++    assert.ok(output.includes('.$require("an_unparsable_lib")'));
++  });
++
++  test("ignores gems with a warning", async () => {
++    const { errors } = await compile({ gems: ["ast"], evals: [""] });
++    assert.ok(errors.includes("--gem ast"));
++  });
++
++  test("outputs the compiled javascript with the compiler runner, and a map file", async () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-map-"));
++    try {
++      const mapFile = join(dir, "file.map");
++      const { output } = await outputOf({ runner: "compiler", evals: ["puts 2342"], skip_opal_require: true, runner_options: { map_file: mapFile } });
++      assert.ok(output.includes(".$puts(2342)"));
++      assert.ok(!output.includes("2342\n"));
++      assert.ok(readFileSync(mapFile, "utf8").includes('"version":3'));
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("writes the output to a file", async () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-out-"));
++    try {
++      const out = join(dir, "out.js");
++      await compile({ evals: ["puts 1"], output: out });
++      assert.ok(readFileSync(out, "utf8").includes(".$puts(1)"));
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("builds a directory", async () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-dir-"));
++    try {
++      await outputOf({ runner: "compiler", evals: ["puts 1"], directory: true, output: dir, skip_opal_require: true });
++      assert.ok(existsSync(join(dir, "index.js")));
++      assert.ok(existsSync(join(dir, "opal", VERSION_MAJOR_MINOR, "-e.js")));
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("prints the syntax tree with sexp", async () => {
++    const { output } = await outputOf({ evals: ["puts 4"], sexp: true });
++    assert.ok(output.startsWith("(program"));
++    assert.ok(output.includes("(call"));
++    assert.ok(output.includes('name: "puts"'));
++    assert.ok(output.includes("value: 4"));
++  });
++
++  test("sets $$comments with parse_comments", async () => {
++    const { output } = await compile({ parse_comments: true, evals: ["        # multiline\n        # comment\n        def m\n        end\n"] });
++    assert.ok(output.includes('$$comments: ["# multiline", "# comment"]'));
++  });
++
++  test("sets $$source_location with enable_source_location", async () => {
++    const { output } = await compile({ enable_source_location: true, argv: [join(FIXTURES, "source_location_test.rb")] });
++    assert.ok(output.includes("source_location_test.rb', 6]"));
++  });
++
++  test("generates a source map visualization link with debug_source_map", async () => {
++    const { output } = await outputOf({ debug_source_map: true, evals: ["puts 123"] });
++    assert.ok(output.startsWith("https://sokra.github.io/source-map-visualization/#base64,"));
++  });
++
++  test("applies DCE and enables fragment caching", async () => {
++    const cli = new CLI({ dce: ["const"], runner: "compiler", evals: ["puts :hi"], no_exit: true, skip_opal_require: true });
++    const builder = cli.createBuilder();
++    assert.deepEqual(builder.dce, ["const"]);
++    assert.equal(builder.compilerOptions.cache_fragments, true);
++    assert.ok((await compile({ dce: ["const"], evals: ["module M; X = 1; end"] })).output.includes("Removed by DCE: M"));
++  });
++
++  test("runs a plugin before compiling", async () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-plugin-"));
++    try {
++      const plugin = join(dir, "plugin.mjs");
++      (await import("node:fs")).writeFileSync(plugin, "export default (cli) => { cli.compilerOptions.arity_check = true; };\n");
++      assert.ok((await compile({ plugins: [plugin], evals: ["def foo; end"] })).output.includes("$$parameters: []"));
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("rejects unknown options", () => {
++    assert.throws(() => new CLI({ evals: [""], bogus: 1 }), /unknown options: bogus/);
++  });
++});
++
++describe("exe/opal", () => {
++  const run = (args, input) => spawnSync(process.execPath, [EXE, ...args], { encoding: "utf8", input, env: { ...process.env, OPAL_CACHE_DISABLE: "1" } });
++
++  test("runs the provided source through pipes", () => {
++    assert.equal(run(["--no-source-map", "-ropal/platform", "-e", "puts gets.reverse"], "foo\n").stdout.trim(), "oof");
++  });
++
++  test("compiles the provided source from stdin", () => {
++    assert.ok(run(["--no-source-map", "-c", "-E", "-O"], "puts 123\n").stdout.includes("self.$puts(123)"));
++  });
++
++  test("passes the program arguments", () => {
++    assert.equal(run(["--no-source-map", "-rnodejs", "-e", "p ARGV", "--", "a", "-b"]).stdout, '["a", "-b"]\n');
++  });
++
++  test("returns the program's exit status", () => {
++    assert.equal(run(["-rnodejs", "-e", "exit 3"]).status, 3);
++  });
++
++  test("exits with 64 for invalid options", () => {
++    const result = run(["--bogus"]);
++    assert.equal(result.status, 64);
++    assert.match(result.stderr, /invalid option: --bogus/);
++  });
++
++  test("prints the version", () => {
++    assert.equal(run(["--version"]).stdout, `Opal v${VERSION}\n`);
++  });
++});
++
++describe("options", () => {
++  const parse = (args) => {
++    const out = [];
++    return { ...parseOptions(args, { out: (s) => out.push(s), err: () => {}, exit: (s) => { throw s; } }), out };
++  };
++
++  test("parses clustered short flags and attached arguments", () => {
++    const { options, argv } = parse(["-cOE", "-Ilib", "-I", "spec", "-rjson", "file.rb", "arg"]);
++    assert.equal(options.runner, "compiler");
++    assert.equal(options.skip_opal_require, true);
++    assert.equal(options.no_exit, true);
++    assert.deepEqual(options.load_paths, ["lib", "spec"]);
++    assert.deepEqual(options.requires, ["json"]);
++    assert.deepEqual(argv, ["file.rb", "arg"]);
++  });
++
++  test("parses long options with = or a separate argument, and abbreviations", () => {
++    const { options } = parse(["--output=x.js", "--runner", "node", "--no-source", "--missing-require", "warning"]);
++    assert.equal(options.output, "x.js");
++    assert.equal(options.runner, "node");
++    assert.equal(options.runner_options.no_source_map, true);
++    assert.equal(options.missing_require_severity, "warning");
++  });
++
++  test("parses --dce with the default and a list", () => {
++    assert.deepEqual(parse(["--dce"]).options.dce, ["method"]);
++    assert.deepEqual(parse(["--dce", "method,const"]).options.dce, ["method", "const"]);
++    assert.deepEqual(parse(["--dce=const"]).options.dce, ["const"]);
++  });
++
++  test("stops at --", () => {
++    assert.deepEqual(parse(["-e", "1", "--", "-c"]).argv, ["-c"]);
++  });
++
++  test("rejects invalid options and values", () => {
++    assert.throws(() => parse(["-x"]), InvalidOption);
++    assert.throws(() => parse(["--runner", "nope"]), InvalidOption);
++    assert.throws(() => parse(["-e"]), InvalidOption);
++  });
++
++  test("-v prints the version and turns on verbose mode", () => {
++    const { options, out } = parse(["-v"]);
++    assert.equal(options.verbose, true);
++    assert.deepEqual(out, [`Opal v${VERSION}\n`]);
++    assert.equal(parse(["--verbose"]).out.length, 0);
++  });
++
++  test("the help lists the options", () => {
++    const help = helpText();
++    assert.ok(help.startsWith("Usage: opal [options] -- [programfile]"));
++    for (const flag of ["--eval SOURCE", "--runner RUNNER", "--dce [OPTIONS]", "--plugin MODULE", "--sexp"]) assert.ok(help.includes(flag), flag);
++  });
++});
++
++describe("runners", () => {
++  test("node is an alias of nodejs", () => {
++    assert.equal(RUNNERS.node, RUNNERS.nodejs);
++  });
++
++  test("shellwords splits like a shell", () => {
++    assert.deepEqual(shellwords(`--a "b c" 'd e' f\\ g`), ["--a", "b c", "d e", "f g"]);
++    assert.deepEqual(shellwords(undefined), []);
++  });
++});
++
++describe("SimpleServer", () => {
++  for (const [directory, esm] of [[false, false], [true, true]]) {
++    describe(directory ? "in directory, ESM mode" : "in non-directory, non-ESM mode", () => {
++      const ext = esm ? "mjs" : "js";
++      const sub = (name) => (directory ? `/opal/${VERSION_MAJOR_MINOR}/${name}.mjs` : "");
++      const builderFor = (setup) => () => {
++        const builder = new Builder({ compilerOptions: { directory, esm } });
++        setup(builder);
++        return builder;
++      };
++      const server = (opts = {}) => new SimpleServer({ main: "console", builder: builderFor((b) => b.build("console")), ...opts });
++
++      test("serves opal assets", () => {
++        const [status, , body] = server().call(`/assets/console.${ext}${sub("console")}`);
++        assert.equal(status, 200);
++        assert.ok(body.includes('self["native"].trace()'));
++      });
++
++      test("serves the index for all non opal paths", () => {
++        for (const path of ["/", "/foo", "/foo/bar/baz"]) {
++          const [, headers, body] = server().call(path);
++          assert.ok(body.includes("<html>"));
++          assert.ok(body.includes(`src="/assets/console.${ext}${directory ? "/index.mjs" : ""}"`));
++          assert.equal(body.includes('type="module"'), esm);
++          assert.equal(headers["content-type"], "text/html");
++        }
++      });
++
++      test("serves the source map", () => {
++        const app = server();
++        const [, , body] = app.call(`/assets/console.${ext}${sub("console")}`);
++        if (directory) {
++          assert.ok(body.includes("\n//# sourceMappingURL=./console.map"));
++          const [, , map] = app.call(`/assets/console.mjs/opal/${VERSION_MAJOR_MINOR}/console.map`);
++          assert.ok(map.includes("../../opal/src"));
++          assert.ok(map.includes("console.rb"));
++        } else {
++          assert.ok(body.includes("\n//# sourceMappingURL=data:application/json;base64,"));
++        }
++      });
++
++      test("takes a prefix option", () => {
++        for (const prefix of ["foo", "/foo"]) {
++          const [, , body] = server({ prefix }).call(`/foo/console.${ext}${sub("console")}`);
++          assert.ok(body.includes('self["native"].trace()'));
++        }
++      });
++
++      test("supports a custom builder (instance or function)", () => {
++        const setup = (b) => { b.build("console"); b.buildStr("1312312313", "(test)"); };
++        const instance = new Builder({ compilerOptions: { directory, esm } });
++        setup(instance);
++        for (const builder of [instance, builderFor(setup)]) {
++          const app = new SimpleServer({ main: "console", builder });
++          assert.ok(app.call(`/assets/console.${ext}${sub("console")}`)[2].includes('self["native"].trace()'));
++          assert.ok(app.call(`/assets/console.${ext}${sub("(test)")}`)[2].includes("1312312313"));
++        }
++      });
++    });
++  }
++
++  test("builds the requested path by default", () => {
++    const app = new SimpleServer({ main: "opal_file" });
++    app.appendPath(FIXTURES);
++    assert.ok(app.call("/assets/opal_file.js")[2].includes('.$puts("hi from opal!")'));
++  });
++});
++
++describe("REPL", () => {
++  test("recognizes incomplete input", () => {
++    for (const code of ["def foo", '"abc', "[1,", "foo(", "class A", "1 +", "{a: ", "foo do |x|", "if x", "%w(a", "<<~E\nabc"]) {
++      assert.ok(isIncomplete(code), code);
++    }
++    for (const code of ["1)", "end", "puts 1", "def foo; end"]) assert.ok(!isIncomplete(code), code);
++  });
++
++  test("evaluates user inputs", () => {
++    const input = ["puts 5", "a = 1", "a += 1", "a + 3", '"#{a} + 3"', "def m", "  :x", "end"].join("\n") + "\n";
++    const result = spawnSync(process.execPath, [join(OPAL_ROOT, "exe", "opal-repl")], { input, encoding: "utf8", env: { ...process.env, HOME: tmpdir() } });
++    const output = result.stdout.replace(new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g"), "");
++    for (const expected of ["5\n=> nil", "=> 1", "=> 2", "=> 5", '=> "2 + 3"', '=> "m"']) assert.ok(output.includes(expected), expected);
++    assert.equal(result.status, 0);
++  });
++});
+diff --git a/tasks/compiler.rake b/tasks/compiler.rake
+index 95ec100e49957e75a4a557bdd655205732517ca4..22be313a733905971ffff957a0359e56d7d072f3 100644
+--- a/tasks/compiler.rake
++++ b/tasks/compiler.rake
+@@ -26,6 +26,6 @@ end
+ namespace :lint do
+   desc 'Lint the JS compiler'
+   task :compiler do
+-    sh 'yarn', 'run', 'eslint', 'lib/opal/compiler', 'spec/lib/compiler', 'tasks/compiler'
++    sh 'yarn', 'run', 'eslint', 'lib/opal/compiler', 'spec/lib/compiler', 'tasks/compiler', 'tasks/dist.mjs', 'tasks/testing'
+   end
+ end

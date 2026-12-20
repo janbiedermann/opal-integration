@@ -1,0 +1,1091 @@
+From 202732588c11e0a30cc0aeb0c2e1ac9919ef5d37 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 6 Nov 2026 07:53:36 +0000
+Subject: [PATCH] stdlib: rack.hijack, both Rack interfaces, on the net/http
+ server
+
+The application can now take the HTTP/1 connection over, at the core
+level (Response#hijack / #partial_hijack / #hijacked?) and through the
+Rack handler (env['rack.hijack'] full, env['rack.hijack?'] plus the
+rack.hijack response header partial). What it gets is a
+Net::HTTP::Server::Hijack, an IO over the socket: writes go straight
+to the wire; reads are event-loop-side only - a read answers what has
+arrived or raises Errno::EAGAIN, and on_data drives the connection,
+so a hijacked request never blocks the loop. An HTTP/2 stream shares
+its connection, so there hijackable? answers false and the env offers
+nothing.
+
+- runtime: the http_res_hijack seam (node_compatible.js):
+  flushHeaders for the partial form, detachSocket guarded by
+  socket._httpMessage (node's own resOnFinish re-detaches after an
+  ended response), drop the parser's data/end/aborted listeners.
+- corelib: IO::WaitReadable/WaitWritable marker modules; Errno::EAGAIN
+  includes both, the Ruby non-blocking rescue idiom.
+- rack layer: rack.input on every request - rack 3.0.9.1's Lint
+  insists even on GETs - and a binary-tagged StringIO for request
+  bodies, what Rack's ASCII-8BIT input requires. The hijacked full
+  response tuple is dropped, its body still closed.
+- tests: three hijack cases in test_net_http_server (raw-socket
+  round trip, headers-first partial, http2 refusal), two Rack::Lint
+  hijack checks in rack_handler_smoke - which now runs fully wrapped,
+  7/7, on rack 3.0.9.1 and 3.2.7 after the regexp passes made Lint
+  loadable; the TLS fixture the http2 case reads is self-signed and
+  test-only.
+- docs: Hijack section, the Follow-ups bullet rewritten: HTTP/2
+  WebSocket upgrade is not reachable on node's own http2 (no
+  ENABLE_CONNECT_PROTOCOL advertisement, no session#connect, extended
+  CONNECT answers PROTOCOL_ERROR on node 22 and 26) - recorded in
+  AGENTS.md too; RACK_COMPAT.md notes gap 9 hits 3.0.9.1 as well.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index e86b3f12757664aa3d17130660bd80ea5dc94dfb..65e8543d6be136ffc12bc02f94d878ca3b1a2b76 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -582,6 +582,15 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+    `stdlib/dependencies/` only - never part of a required graph); the
+    unpack key is the payload's own sha256, so a rebuilt drill gets a
+    fresh `sources-<key>` directory.
++- HTTP/2 WebSocket upgrade (RFC 8441 extended CONNECT) cannot be
++  built on node's own `http2`, probed on 22.23.2 and 26.12.1: the
++  server never advertises `ENABLE_CONNECT_PROTOCOL`
++  (`remoteSettings.enableConnectProtocol: false`, there is no
++  `enableConnect` server option), an extended CONNECT (`:method
++  CONNECT` + `:protocol websocket`) is answered
++  `NGHTTP2_PROTOCOL_ERROR`, and the client session has no `connect`
++  method (`session.connect: undefined`). Do not re-probe this; the
++  evidence is in the docs/net_http.md Follow-ups bullet.
+ - The gem port (the ported gems, `stdlib/rubygems/`) requires its files eagerly - no
+   `autoload` - so a compiled bundle can carry them; `tasks/ruby/bundle.mjs`
+   bundles `stdlib/rubygems.rb` into `exe/ruby` (1.4MB -> 2.06MB as the port grew) and
+diff --git a/docs/net_http.md b/docs/net_http.md
+index 88cb9cd7f13dba60208d24275f0fd1ea77cfa37e..ea7077ae176c9185f3461940ee21920fbbc30400 100644
+--- a/docs/net_http.md
++++ b/docs/net_http.md
+@@ -304,6 +304,44 @@ platform handle).
+   callables. With a block, it runs with the new connection before the
+   `:open` event fires, which is where `WebSocket#on` registers handlers
+   (see below). `websocket?` says whether the upgrade was accepted.
++- `hijackable?` / `hijack` / `partial_hijack { |io| … }` — take the
++  connection over (see Hijack below).
++
++### Hijack (`Net::HTTP::Server::Hijack`)
++
++`res.hijack` hands the application the raw HTTP/1 connection — the
++server writes **no** HTTP response for that request, and the
++application's first byte is the wire's next byte. It answers a
++`Net::HTTP::Server::Hijack`, an `IO` subclass, and `nil` when the
++connection cannot be taken over (`hijackable?` answers the same
++question: an HTTP/1 connection, not an upgrade, whose response has not
++gone out yet — an HTTP/2 stream shares its connection, so there is
++nothing to hand over there).
++
++```ruby
++server.on_request do |req, res|
++  io = res.hijack
++  io.write 'RAW-PROTOCOL hi'
++  io.on_data { |s| s.write("ECHO:#{s.gets}") }   # the event-loop way
++end
++```
++
++- **Writing** is immediate: `write`/`<<` hand the bytes to the socket,
++  which queues them (so a write neither blocks nor loses data);
++  `pending` answers what the socket has not sent, `flush` is a no-op,
++  `close` ends the connection.
++- **Reading** belongs to the event loop: bytes are buffered as the
++  socket delivers them. `gets`/`readpartial`/`read` answer what has
++  already arrived, and raise `Errno::EAGAIN` — which answers
++  `IO::WaitReadable`, the marker modules a non-blocking read is rescued
++  through — when nothing has yet; `eof?` and a `nil`/`EOFError` read end
++  at the peer's close. No read ever blocks the server: an `on_data`
++  handler is how a hijacked connection is driven.
++- Reads and writes carry text (UTF-8 in both directions), since Opal
++  strings hold characters rather than bytes.
++- `partial_hijack { |io| … }` is the response-header form: status and
++  headers go out first, the buffered body is dropped, and the block gets
++  the same IO.
+ 
+ ### WebSocket (`Net::HTTP::Server::WebSocket`)
+ 
+@@ -363,6 +401,8 @@ http_server_on_request / http_server_on_upgrade       // the raw upgrade event:
+                                                       // Backend completes the ws handshake
+ http_req_method / http_req_path / http_req_query / http_req_headers
+ http_res_write_status / http_res_write_chunk / http_res_end
++http_res_hijack                                     // rack.hijack: detach
++                                                    // the connection, or nil for an HTTP/2 stream
+ ipc_send / ipc_on_cluster_message / ipc_on_worker_message
+ ipc_worker_send / ipc_worker_kill                     // cluster: process.send / workers
+ ```
+@@ -391,13 +431,18 @@ appending `" OK"`.
+ 
+ `require 'rack/handler/up'` provides a Rack 3 handler over this API,
+ registered with `Rackup::Handler` under the name `up` when rackup is
+-available. It builds the Rack env into an Opal Hash (`rack.input` as
+-StringIO), reads the response status/headers/body (`each`/`call`/
+-`close`), routes handler errors through the server logger, and offers
+-the iodine-style `rack.upgrade` WebSocket/pubsub API
++available. It builds the Rack env into an Opal Hash (`rack.input` as a
++binary-mode StringIO on every request), reads the response
++status/headers/body (`each`/`call`/`close`), routes handler errors
++through the server logger, and offers the iodine-style
++`rack.upgrade` WebSocket/pubsub API
+ (`on_open`/`on_message`/`on_drained`/`on_close` with a
+-`PubSubClient`) — the original up! surface; `rack.hijack` was already
+-absent there. Sync Rack apps behave as always; an app that returns a
++`PubSubClient`) — the original up! surface. Both Rack hijack
++interfaces work on an HTTP/1 server: `env['rack.hijack']` (full) and
++`env['rack.hijack?']` with the `rack.hijack` response header
++(partial), handing over a `Net::HTTP::Server::Hijack` (see Hijack
++above); an HTTP/2 env offers neither, since a stream shares its
++connection. Sync Rack apps behave as always; an app that returns a
+ Promise (an async app) finishes through the same handler wrapper.
+ rack itself is not vendored: the audit kit under
+ `test/opal/rack_compat/` records how the rack gem fares on this
+@@ -447,17 +492,20 @@ node exe/ruby test/opal/rack_handler_smoke.rb      # 5 checks
+ ```
+ 
+ `rack_handler_smoke.rb` wraps its HTTP phase in `Rack::Lint` when the
+-rack gem is installed and Lint can load; on today's tree Lint cannot
+-(its regex literals hit the gap documented in
+-`test/opal/rack_compat/RACK_COMPAT.md`), so the test reports that and
+-runs the checks unwrapped — it tightens itself once Lint loads.
++rack gem is installed and Lint can load — since the Onigmo regexp
++passes landed, Lint loads (rack 3.0.9.1 and 3.2.7 both), so every HTTP
++and hijack check there runs spec-checked.
+ 
+-Last results on this tree (2026-11-03): net smoke 8/8 (status 418,
++Last results on this tree (2026-11-06): net smoke 8/8 (status 418,
+ POST+PUT bodies, query, headers, 404, WS echo + pubsub through the
+-vendored `ws`); rack handler smoke 5/5 (GET/POST/PUT echo/404, then
+-WS upgrade echo/pubsub); cluster `workers: 2` (controller + 2
+-workers, HTTP round-robin, pubsub delivered to a WS client);
+-rack-gem probe 32/45 with every failure mapped to the gap table.
++vendored `ws`); rack handler smoke 7/7 through Rack::Lint
++(GET/POST/PUT echo/404, full `rack.hijack`, the `rack.hijack`
++response header, then WS upgrade echo/pubsub); cluster `workers: 2`
++(controller + 2 workers, HTTP round-robin, pubsub delivered to a WS
++client); rack-gem probe 39/45 on rack 3.2.7, every failure mapped to
++the gap table — rack 3.0.9.1 scores 31/45: like 3.1.10 its mock
++chain hits gap 9 (`rack/mock_response` needs `cgi/cookie`), so the
++MockRequest cascade rides over thirteen checks.
+ 
+ One tree quirk the drivers work around: a script run through
+ `exe/ruby` gets an implicit `Kernel#exit` at the end of the program,
+@@ -516,6 +564,14 @@ upstream's; the transport and lifecycle are not. Deliberate deviations:
+ 
+ ## Follow-ups
+ 
+-- HTTP/2 WebSocket upgrade and `rack.hijack` remain unsupported;
+-  consider a `Net::WebSocket#on(:event)` sugar API if review prefers
+-  it over the options hash
++- HTTP/2 WebSocket upgrade (RFC 8441 extended CONNECT) is out of
++  reach on node's built-in `http2`, probed on node 22.23.2 and
++  26.12.1: the server never advertises `ENABLE_CONNECT_PROTOCOL`
++  (`enableConnectProtocol: false` in its SETTINGS, and no
++  `enableConnect` server option exists), an extended CONNECT stream
++  is refused with `NGHTTP2_PROTOCOL_ERROR`, and the client session
++  has no `connect` method; the vendored `ws` has no h2 transport
++  either. It needs a server that speaks the setting — a hand-rolled
++  h2 layer or a native binding — or it stays a documented gap. The
++  HTTP/1 `Upgrade: websocket` path and `rack.hijack` (both Rack
++  interfaces) are supported instead.
+diff --git a/opal/corelib/io.rb b/opal/corelib/io.rb
+index eb872d6817d766439c267b6810ac1ffa68183ccc..18c911581387a88e8a73f0d0a5fa768d9efbb556 100644
+--- a/opal/corelib/io.rb
++++ b/opal/corelib/io.rb
+@@ -14,6 +14,18 @@ class ::IO
+   PRIORITY = 2
+   WRITABLE = 4
+ 
++  # Ruby's non-blocking IO contract: a read or write that would block
++  # answers Errno::EAGAIN, and that class answers these marker modules -
++  # applications rescue IO::WaitReadable rather than the errno.
++  module WaitReadable
++  end
++
++  module WaitWritable
++  end
++
++  ::Errno::EAGAIN.include ::IO::WaitReadable
++  ::Errno::EAGAIN.include ::IO::WaitWritable
++
+   %x{
+     const DEFAULT_BUFFER_SIZE = #{::IO::Buffer::DEFAULT_SIZE};
+ 
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index 1a5d29501cdb202bf9a599fda848bc463b8ed14d..2e78b70e6c9495e87462a91c41a8e709b68ff17c 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -401,6 +401,40 @@ if (Opal.platform.name == "node") {
+       raw.end();
+     };
+ 
++    // rack.hijack: take the connection out of the HTTP parser's hands so
++    // the Ruby layer can speak any protocol on it. Answers {socket, fd}
++    // for an HTTP/1 connection, nil when there is no raw connection to
++    // hand over: an HTTP/2 response is a stream sharing a connection
++    // (hijacking it would break every other stream on it), and a socket
++    // that is already gone is nothing to hijack.
++    //
++    // The second argument says whether the response's status and headers
++    // should go out first - the partial (response header) form of
++    // hijacking, where the server speaks the HTTP half; a full hijack
++    // writes no HTTP at all, so it must not flush implicit headers.
++    //
++    // detachSocket is node's own detach (it clears the response's claim on
++    // the socket); the parser consumes the connection through the
++    // socket's "data" listener, so dropping that listener stops the
++    // parsing - the bytes and the writing are the application's from here
++    // on. The server's keep-alive timeout must not close the connection
++    // under the application either.
++    platform.http_res_hijack = (raw, flush_headers) => {
++      if (raw.stream) return Opal.nil; // an Http2ServerResponse
++      const socket = raw.socket;
++      if (!socket || socket.destroyed) return Opal.nil;
++      if (flush_headers && typeof raw.flushHeaders === "function") raw.flushHeaders();
++      // detachSocket asserts the socket still belongs to this response,
++      // so only call it while that is true
++      if (socket._httpMessage === raw && typeof raw.detachSocket === "function") raw.detachSocket(raw.socket);
++      socket.removeAllListeners("data");
++      socket.removeAllListeners("end");
++      socket.removeAllListeners("aborted");
++      socket.setTimeout(0);
++      if (socket.setNoDelay) socket.setNoDelay();
++      return { socket: socket, fd: socket._handle ? socket._handle.fd : Opal.nil };
++    };
++
+     // cluster IPC: the pubsub channel of the Ruby server layer travels as
+     // {c, m} payloads of primitive strings.
+     platform.ipc_send = (channel, message) => {
+diff --git a/stdlib/net/http/server.rb b/stdlib/net/http/server.rb
+index 8b1bbf09017aea1cab35e7846f4b60abb20fc3f7..361663ab800fed36b7974dc88e4b42f423f38031 100644
+--- a/stdlib/net/http/server.rb
++++ b/stdlib/net/http/server.rb
+@@ -39,6 +39,7 @@ require 'json'
+ require 'net/http/server/request'
+ require 'net/http/server/response'
+ require 'net/http/server/web_socket'
++require 'net/http/server/hijack'
+ require 'net/http/server/backend'
+ 
+ module Net
+diff --git a/stdlib/net/http/server/backend.rb b/stdlib/net/http/server/backend.rb
+index e560821560af921edc95b6450edb38159d3309f8..0422acb07c21b74e200e24db4b27b41f8dfcf9e8 100644
+--- a/stdlib/net/http/server/backend.rb
++++ b/stdlib/net/http/server/backend.rb
+@@ -154,6 +154,37 @@ module Net
+           `raw.readyState > 1 ? -1 : (raw.bufferedAmount || 0)`
+         end
+ 
++        # -- hijack ----------------------------------------------------------
++
++        # Rack's hijack, and the core's own Response#hijack: the
++        # application takes the HTTP/1 connection over. The seam answers
++        # the raw handle pair for it; the Hijack IO owns the socket from
++        # then on. nil when there is no connection to hand over.
++        # +send_headers+ is the partial (response header) form: the status
++        # and headers go out through node before the hand-over.
++        def hijack(raw, send_headers: false)
++          pair = `$platform.http_res_hijack ? $platform.http_res_hijack(#{raw}, #{send_headers}) : nil`
++          # the pair is a plain JavaScript object, so the guard is one too
++          return nil unless `pair`
++          Hijack.new(self, pair)
++        end
++
++        # Whether this server can hand a connection over at all: an
++        # HTTP/2 response is a stream over a shared connection, so it has
++        # no raw connection, and a platform whose driver has no hijack
++        # seam has none either.
++        def hijackable?
++          @server.scheme != 'http2' &&
++            `typeof($platform.http_res_hijack) === "function"`
++        end
++
++        # internal use: an application's on_data handler failed; the
++        # event loop keeps running and the failure is only logged
++        def hijack_error(error)
++          @server.logger.error { "hijack handler raised #{error}" }
++          nil
++        end
++
+         # -- pubsub ---------------------------------------------------------
+ 
+         # called through WebSocket#subscribe/#unsubscribe; the Ruby
+@@ -235,9 +266,11 @@ module Net
+           end
+         end
+ 
+-        # body is a String or nil
++        # body is a String or nil; the StringIO is tagged binary: an HTTP
++        # body is bytes, and Rack's input stream must answer ASCII-8BIT
++        # external_encoding (Rack::Lint checks it).
+         def handle_http_request(raw_req, raw_res, body)
+-          body = StringIO.new(body) unless body.nil?
++          body = StringIO.new(body).binmode unless body.nil?
+           request = Request.new(self, raw_req, body)
+           response = Response.new(self, request, raw_res)
+           @server.call_request(request, response)
+diff --git a/stdlib/net/http/server/hijack.rb b/stdlib/net/http/server/hijack.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ac093d54a8ed9b2a6f8b606503ddf65221a34e2
+--- /dev/null
++++ b/stdlib/net/http/server/hijack.rb
+@@ -0,0 +1,250 @@
++# backtick_javascript: true
++
++module Net
++  module HTTP
++    class Server
++      # The raw connection a hijacked request hands to the application
++      # (Response#hijack, and the Rack handler's env['rack.hijack']): an
++      # IO over the HTTP/1 socket. The server stops speaking HTTP on that
++      # connection - the application's first byte is the wire's next byte.
++      #
++      # The write side is immediate: #write hands the bytes to the socket,
++      # which queues them, so a write neither blocks nor loses data
++      # (#pending reports what is still queued). The read side belongs to
++      # the event loop: bytes are buffered as the socket delivers them,
++      # and a read answers what has already come in or raises
++      # Errno::EAGAIN - which answers IO::WaitReadable - when nothing has
++      # yet. A hijacked connection therefore never blocks the server;
++      # #on_data says when there is more to read.
++      #
++      # Reads and writes carry text: a read decodes the bytes as UTF-8, a
++      # write encodes them the same way (Opal strings hold characters, not
++      # bytes, as everywhere in this library).
++      class Hijack < ::IO
++        # internal use: created by the backend from the seam's handle
++        # pair {socket:, fd:}
++        def initialize(backend, pair)
++          @backend = backend
++          @raw = pair
++          @closed = false
++          @ended = false
++          @handlers = []
++          %x{
++            self.hijack_queue = [];
++            var io = self;
++            var socket = #@raw.socket;
++            socket.on('data', (chunk) => {
++              self.hijack_queue.push(chunk);
++              io.$hijack_arrive();
++            });
++            socket.on('end', () => { io.$hijack_eof(); });
++            socket.on('close', () => { io.$hijack_eof(); });
++            if (socket.readableEnded) io.$hijack_eof();
++          }
++        end
++
++        # -- reading --------------------------------------------------------
++
++        # Register a handler called whenever data arrives on the
++        # connection (and once when the peer closes it); it is called with
++        # this IO and reads the bytes itself. Data that arrived before the
++        # handler was registered is delivered straight away, so a handler
++        # never misses a byte.
++        def on_data(&handler)
++          @handlers << handler
++          handler.call(self) if `#@ended || self.hijack_queue.length > 0`
++          self
++        end
++
++        # Reads like IO#sysread: up to length bytes, at least one. It
++        # raises Errno::EAGAIN when nothing has arrived yet, and EOFError
++        # once the connection closed and the buffer drained.
++        def sysread(length, out_string = nil)
++          raise NotImplementedError, 'out_string buffer is currently not supported' unless out_string.nil?
++          raise IOError, 'closed stream' if closed_for_reading?
++          data = hijack_take(length)
++          return data unless data.nil?
++          raise EOFError, 'end of file reached' if @ended
++          raise Errno::EAGAIN, 'Read failed: temporary would block'
++        end
++
++        def readpartial(maxlen, out_string = nil)
++          sysread(maxlen, out_string)
++        end
++
++        # What has arrived, nil once the connection closed and the buffer
++        # drained. With no length given it never waits for the connection
++        # to close: it answers everything buffered so far.
++        def read(maxlen = nil)
++          raise IOError, 'closed stream' if closed_for_reading?
++          data = hijack_take(maxlen)
++          return data unless data.nil?
++          return nil if @ended
++          raise Errno::EAGAIN, 'Read failed: temporary would block'
++        end
++
++        # The next line up to and including the separator, out of what has
++        # arrived. With no complete line buffered it raises Errno::EAGAIN,
++        # unless the connection closed - then the partial line ends the
++        # read, as IO#gets does.
++        def gets(sep = "\n")
++          raise IOError, 'closed stream' if closed_for_reading?
++          line = hijack_line(sep)
++          return line if line != false
++          return nil if @ended
++          raise Errno::EAGAIN, 'Read failed: temporary would block'
++        end
++
++        # Every line the connection has sent, yielded as they are
++        # available. It stops at the end of the connection and raises
++        # Errno::EAGAIN when the next line has not arrived yet.
++        def each_line(sep = "\n")
++          return to_enum(:each_line, sep) unless block_given?
++          while (line = gets(sep))
++            yield line
++          end
++          self
++        end
++
++        alias each each_line
++
++        def eof?
++          @ended && `self.hijack_queue.length === 0`
++        end
++
++        # -- writing --------------------------------------------------------
++
++        def write(*objects)
++          raise IOError, 'closed stream' if @closed || `#@raw.socket.destroyed`
++          written = 0
++          objects.each do |object|
++            text = object.to_s
++            written += `(() => { var n = Buffer.byteLength(String(#{text}), 'utf8'); #@raw.socket.write(String(#{text})); return n; })()`
++          end
++          written
++        end
++
++        def <<(object)
++          write(object)
++          self
++        end
++
++        # Writes go straight to the socket, so there is nothing to flush;
++        # #pending answers what the socket has not sent yet.
++        def flush
++          raise IOError, 'closed stream' if @closed
++          self
++        end
++
++        # Bytes the socket has not written yet.
++        def pending
++          return 0 if @closed
++          queued = `#@raw.socket.writableLength`
++          queued.nil? ? 0 : queued
++        end
++
++        # -- the connection --------------------------------------------------
++
++        # Ends the connection: a graceful close, the other side keeps
++        # writing until it notices.
++        def close
++          return nil if @closed
++          @closed = true
++          @ended = true
++          %x{
++            var socket = #@raw.socket;
++            socket.removeAllListeners('data');
++            if (!socket.destroyed) socket.end();
++          }
++          nil
++        end
++
++        def closed?
++          @closed
++        end
++
++        def open?
++          !@closed && `!#@raw.socket.destroyed`
++        end
++
++        def fileno
++          fd = `#@raw.fd`
++          fd.nil? ? nil : fd
++        end
++
++        def to_io
++          self
++        end
++
++        # internal use: run the on_data handlers, guarded so an
++        # application error cannot take the event loop down
++        def hijack_arrive
++          @handlers.each do |handler|
++            begin
++              handler.call(self)
++            rescue StandardError => e
++              @backend.hijack_error(e)
++            end
++          end
++          nil
++        end
++
++        # internal use: the peer ended the connection
++        def hijack_eof
++          return nil if @ended
++          @ended = true
++          hijack_arrive
++        end
++
++        private
++
++        def closed_for_reading?
++          @closed || `self.hijack_queue === undefined`
++        end
++
++        # internal use: pull at most length bytes (all of them when nil)
++        # out of the arrival queue; nil when the queue is empty
++        def hijack_take(length)
++          %x{
++            var q = self.hijack_queue;
++            if (q.length === 0) return nil;
++            var data = Buffer.concat(q);
++            var cut = (length === nil || length === undefined) ? data.length : Math.min(data.length, length);
++            self.hijack_queue = cut >= data.length ? [] : [data.subarray(cut)];
++            return data.subarray(0, cut).toString('utf8');
++          }
++        end
++
++        # internal use: the next line out of the queue, or false when its
++        # separator has not arrived yet; at the end of the connection it
++        # answers the whole buffer, the last line without a separator
++        def hijack_line(sep)
++          %x{
++            var q = self.hijack_queue;
++            if (q.length === 0) return false;
++            var data = Buffer.concat(q);
++            var separator = (sep === nil || sep === undefined) ? null : String(sep);
++            var cut = -1;
++            if (separator === null) {
++              if (#@ended) cut = data.length;
++            } else if (separator.length === 1) {
++              // a one character separator is searched in bytes: it is
++              // ASCII, so the character and the byte agree
++              var at = data.indexOf(separator.charCodeAt(0));
++              if (at >= 0) cut = at + 1;
++              else if (#@ended) cut = data.length;
++            } else {
++              var text = data.toString('utf8');
++              var where = text.indexOf(separator);
++              if (where >= 0) cut = Buffer.byteLength(text.slice(0, where + separator.length), 'utf8');
++              else if (#@ended) cut = data.length;
++            }
++            if (cut < 0) return false;
++            self.hijack_queue = cut >= data.length ? [] : [data.subarray(cut)];
++            return data.subarray(0, cut).toString('utf8');
++          }
++        end
++      end
++    end
++  end
++end
+diff --git a/stdlib/net/http/server/response.rb b/stdlib/net/http/server/response.rb
+index 32095c9f901f40b96ce7ad3db1757a6343528b0e..bfb86fd4833f5dd97c9b111380320d561a72fddd 100644
+--- a/stdlib/net/http/server/response.rb
++++ b/stdlib/net/http/server/response.rb
+@@ -17,6 +17,7 @@ module Net
+           @outcome = nil
+           @ws_options = nil
+           @ws_block = nil
++          @hijacked = false
+         end
+ 
+         attr_reader :request, :status
+@@ -73,6 +74,47 @@ module Net
+           @ws_block
+         end
+ 
++        # -- hijack ----------------------------------------------------------
++
++        # Whether the connection can be handed to the application: an
++        # HTTP/1 connection (an HTTP/2 stream shares one) whose response
++        # has not gone out yet, and not a WebSocket handshake - those go
++        # through #upgrade.
++        def hijackable?
++          !@finished && !websocket? && !@upgrade_request && @backend.hijackable?
++        end
++
++        # Take the connection over (Rack's full hijack): the server writes
++        # no HTTP response for this request at all, and the connection -
++        # a Net::HTTP::Server::Hijack IO over the socket - is the caller's
++        # from here on. Answers nil when the connection cannot be
++        # hijacked; then the response still has to be finished normally.
++        def hijack
++          return nil unless hijackable?
++          io = @backend.hijack(@raw)
++          return nil if io.nil?
++          take_over
++          io
++        end
++
++        # The response-header form of hijacking (Rack's partial hijack):
++        # status and headers go out, the buffered body is dropped, and the
++        # block is called with the connection IO. Answers false when the
++        # connection cannot be hijacked.
++        def partial_hijack
++          return false unless hijackable?
++          @backend.write_status(@status, @headers, @raw)
++          io = @backend.hijack(@raw, send_headers: true)
++          return false if io.nil?
++          take_over
++          yield io
++          true
++        end
++
++        def hijacked?
++          @hijacked
++        end
++
+         # internal use: the raw backend handle (node ServerRequest/
+         # ServerResponse, or a socket for rejected upgrades)
+         def raw
+@@ -94,6 +136,16 @@ module Net
+           @backend.end_response(@raw)
+           self
+         end
++
++        private
++
++        # The application owns the connection now: no HTTP response goes
++        # out (finish is already satisfied) and the buffered body drops.
++        def take_over
++          @hijacked = true
++          @finished = true
++          @chunks = []
++        end
+       end
+     end
+   end
+diff --git a/stdlib/rack/handler/up.rb b/stdlib/rack/handler/up.rb
+index fbda1db9caf62260b01794434433d37a51d3ac60..dadd4d12e3ccfbd777c06303ed89a41f659bcd00 100644
+--- a/stdlib/rack/handler/up.rb
++++ b/stdlib/rack/handler/up.rb
+@@ -13,12 +13,16 @@ module Rack
+     # cert_file, key_file, workers, logger. The transport is the
+     # platform seam of the Net::HTTPServer.
+     #
+-    # rack.hijack is not implemented; instead rack.upgrade follows the
+-    # iodine/WebSocket draft spec: on an upgrade request the env gets
+-    # 'rack.upgrade?' set to :websocket and the app answers by putting
+-    # the connection handler object into 'rack.upgrade'. The object
+-    # receives on_open/on_message/on_drained/on_close calls with an
+-    # iodine compatible PubSubClient.
++    # rack.hijack works on an HTTP/1 server (both Rack interfaces: the
++    # env's full hijack and the 'rack.hijack' response header for the
++    # stream form); Net::HTTP::Server::Hijack is the IO handed over. On
++    # HTTP/2 the env offers neither, since a stream shares its connection.
++    # The WebSocket surface is iodine's instead of Rack's hijack-based
++    # upgrade: on an upgrade request the env gets 'rack.upgrade?' set to
++    # :websocket and the app answers by putting the connection handler
++    # object into 'rack.upgrade'. The object receives
++    # on_open/on_message/on_drained/on_close calls with an iodine
++    # compatible PubSubClient.
+     class Up
+       class << self
+         def run(app, options = {})
+@@ -141,7 +145,13 @@ module Rack
+       # -- plain HTTP requests -------------------------------------------
+ 
+       def call(req, res)
+-        status, headers, body = @app.call(rack_env(req))
++        status, headers, body = @app.call(rack_env(req, res))
++        # a full hijack: the application owns the connection, so the
++        # response tuple is dropped - only its body still gets closed
++        if res.hijacked?
++          body.close if body.respond_to?(:close)
++          return nil
++        end
+         write_response(res, status, headers, body)
+       rescue StandardError => e
+         @logger.error { "application error: #{e.message}" }
+@@ -153,7 +163,7 @@ module Rack
+         e
+       end
+ 
+-      def rack_env(req)
++      def rack_env(req, res)
+         env = {
+           'rack.errors' => $stderr,
+           'rack.logger' => @logger,
+@@ -176,15 +186,39 @@ module Rack
+             env['HTTP_' + key] = value
+           end
+         end
+-        env['rack.input'] = req.body if req.body
++        # Rack requires an input stream on every request (Rack 3.0's
++        # Lint insists even on GETs), binary like any HTTP body: an empty
++        # request gets an empty StringIO.
++        env['rack.input'] = req.body || StringIO.new.binmode
++        # Rack's hijack interfaces. The full one (env['rack.hijack'])
++        # hands the whole connection to the application and its response
++        # is dropped; env['rack.hijack?'] answers true to say the
++        # response-header form is supported too - the app sets a
++        # 'rack.hijack' response header to a callable that receives the
++        # connection once the status and headers are out (see
++        # write_response). Neither is offered on an HTTP/2 server: a
++        # stream shares its connection with the others.
++        if res.hijackable?
++          env['rack.hijack?'] = true
++          env['rack.hijack'] = proc { res.hijack }
++        end
+         env
+       end
+ 
+       def write_response(res, status, headers, body)
++        # Rack's partial hijack: the app hands over the response stream
++        # through a 'rack.hijack' response header. The body of the tuple
++        # is dropped (Rack's rule) and the callback gets the connection
++        # once the status and headers are out.
++        hijack_back = headers.delete('rack.hijack')
+         res.status = status
+         headers.each do |name, value|
+           res[name] = value.is_a?(Array) ? value.join("\n") : value
+         end
++        if hijack_back && res.partial_hijack { |io| hijack_back.call(io) }
++          body.close if body.respond_to?(:close)
++          return nil
++        end
+         if body.respond_to?(:each)
+           body.each { |part| res.write(part) }
+         elsif body.respond_to?(:call)
+@@ -198,7 +232,7 @@ module Rack
+       # -- WebSocket upgrade ----------------------------------------------
+ 
+       def call_upgrade(req, res)
+-        env = rack_env(req)
++        env = rack_env(req, res)
+         env['rack.upgrade?'] = :websocket
+         status, headers, body = @app.call(env)
+         handler = env['rack.upgrade']
+diff --git a/test/opal/fixtures/tls/server.crt b/test/opal/fixtures/tls/server.crt
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd10bcb527ebafba47551e0fffe8c874220b1519
+--- /dev/null
++++ b/test/opal/fixtures/tls/server.crt
+@@ -0,0 +1,21 @@
++-----BEGIN CERTIFICATE-----
++MIIDaTCCAlGgAwIBAgIUG3wDSs5etXI7LhN22HhvFmg3n1QwDQYJKoZIhvcNAQEL
++BQAwNTELMAkGA1UEBhMCVVMxEjAQBgNVBAoMCU9wYWwgdGVzdDESMBAGA1UEAwwJ
++bG9jYWxob3N0MCAXDTI2MTEwNjA3MTMxNFoYDzIxMjYxMDEzMDcxMzE0WjA1MQsw
++CQYDVQQGEwJVUzESMBAGA1UECgwJT3BhbCB0ZXN0MRIwEAYDVQQDDAlsb2NhbGhv
++c3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDD2bUwJRdFhe6MOgMX
++tpGoB3f3746EDd6eJ29tHi2d+1AGIcJdRg9Xzov8v/6/6zSxlZFBgta4GYQ3KYAj
++rPyraQoORPr/cz9hkEQlJlx7xkK1Ud7qGAljlMb26GR9LkEoTLBkhFi0KYM3aXS4
++66r13SmoOzv8exUmvlKHk4IxaAdx8AY4D2eXjWwlpsNG7NPYkf38iC3iAnlNlWSj
++qW6A5AgPbdjj1nct4sfHncc0/GOMXojAjI4M8vn6/5i9SRQ+QlKUfDPxFRWJFf7P
++b1psJhvCEaymTB5Waz1AcXr0nU8WtHrupa5Bqzf7tvGfLkKnNpLw+fBsUY/lMn1s
++tj7xAgMBAAGjbzBtMB0GA1UdDgQWBBTCD7NCT57M+cRbtIpa2zReBSlXnTAfBgNV
++HSMEGDAWgBTCD7NCT57M+cRbtIpa2zReBSlXnTAPBgNVHRMBAf8EBTADAQH/MBoG
++A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEAY0Qt
++jv4385fhLcDUImi952DCZvA9xyKyDlqLNi/ltZqPG3yoLsjZb23W4lqoVEXU4PbJ
++aC9bem7jnvLPx5L18ERL0PjZgX/TgGFqYPwl2RC8vYSEjpFVnDUqMKNMaZ8ws/gW
++Ut6Qz2cJ4oK855oRmNv9r6SukYN4elkepMOD72bXHZqBtca2IvTwC8AtJ6FmdGTY
++VRaVyRJ1KQJRxOD7jdxmbmRLqMM2n9AxdXOSflzuHVo1dBd+oRvw+ViF5EkM1Gro
++Yvl4cJ0drwblT/CVxlfFbWVEmmq7gmj4Um8kGdcytQrS13Q7RgLYiV/jQAKT0FY3
++BWIRjVsv0O34ep2Pgg==
++-----END CERTIFICATE-----
+diff --git a/test/opal/fixtures/tls/server.key b/test/opal/fixtures/tls/server.key
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f52c62ccfda9566f794ea79d2330c84c1a09d46
+--- /dev/null
++++ b/test/opal/fixtures/tls/server.key
+@@ -0,0 +1,28 @@
++-----BEGIN PRIVATE KEY-----
++MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDD2bUwJRdFhe6M
++OgMXtpGoB3f3746EDd6eJ29tHi2d+1AGIcJdRg9Xzov8v/6/6zSxlZFBgta4GYQ3
++KYAjrPyraQoORPr/cz9hkEQlJlx7xkK1Ud7qGAljlMb26GR9LkEoTLBkhFi0KYM3
++aXS466r13SmoOzv8exUmvlKHk4IxaAdx8AY4D2eXjWwlpsNG7NPYkf38iC3iAnlN
++lWSjqW6A5AgPbdjj1nct4sfHncc0/GOMXojAjI4M8vn6/5i9SRQ+QlKUfDPxFRWJ
++Ff7Pb1psJhvCEaymTB5Waz1AcXr0nU8WtHrupa5Bqzf7tvGfLkKnNpLw+fBsUY/l
++Mn1stj7xAgMBAAECggEABL6swtSXNn467AdIxWWNLFS3/Zf+bCkY3FyIuMxLHyF0
++TB27w347x20P26j8H0KvxWCiAwQMNywZFawJ+HNLsMxr67IUoaU1YyP3Xq4J/g6s
++1Y889w9rhM/ZLSiurJC3D+ahvGGvc3fw/6Hsq8E75FZ+GJ8Mwj5qIgTo43N5q0A2
++0Q7TdCXZMIivKA1cgL01qqHzm8p3CStm61Bx+BoJsfDHAZXKYaGbzeqDhUgcyeLm
++m4EUDribDC2cOPHg60LGjxJmtXeI1+H7ZErYmB12qIP7CQWoKwvvcZbVgZudc+xl
++9F/P3tU9gf8Sb1Lc3s5HC05F7yo5VgqWu3Yi6srhBQKBgQDzHHZGTFLcjnovQtrO
++Iz/mXHUuZ23yhr8EA8lBhS4Yzefk4wzCdjXQVtbrdOqQ/5Urg5C1Vf2GFPU8FoTS
++231yA/t+0SCtvQXH363nnKvS5oGl6SnGHJuqJCK/mP11+WnAcyjshRtXS63HDQUe
++3VctwL9zAuJLfmiH4Hstx9hHpQKBgQDOO9D5xJajj+MzF9cIl5vuwoM8ia7q/+8o
++lh+cZm54AVlrjKtCx8JcLzsIK+bV86tsDD2XeCgexybpsvbdZlbO37WrwgdE/1Lv
++8LbpiO8uClDkdCTGs5fyo/1Cczvma86vNF8OcwkOKmssGiO+k2F8PPTt9RSe9hCR
++/JhLBR3YXQKBgQDCtZQA35Yp8a7odUobeV3vWTO9E7eaW9NXGtUwtcLiuN82kaah
++hN263CJL+Jr5wMmvTTM0GQfxQI3dL0f4PTTugUQHIOVkYRTlLT/yVafERTunLuR3
++OGhwT3rJK3Ys67KIIXOwYzcvpnwrBUGJo8rz6QEs0y19O2PrF55wXzPYxQKBgQCe
++welC/JTB4HgT0txT3vHIwK/qIEso2FAwvDAlY6zScKd3ZVhJFiGGeU1GIxWVyfhC
++OsIHIhYwazqHWJ81HBzjL89YIwsZkDs2PeVwrVsB5CsVUlslIwdrX9YMG00XOhJn
++STeLlf54iyrpTk4J3MaEryAVNj7jh6SF3R8XUR8CeQKBgBgPhO7teUCuyAa3b3hl
++m7Q6E/XZnDjHrw2cLU4oadGiH/Q8poQTXF/iQppzxLpbR48dqEW9S1u8gjQuBY+b
++z3+q9V2gWsqVYrTtYtvftNO+vNy5SVOAopVgsYy+NiLRV1x/nGm5C768kCzuxQjk
++qXD2TKkuvZIrBb7i9Deaws8k
++-----END PRIVATE KEY-----
+diff --git a/test/opal/rack_compat/RACK_COMPAT.md b/test/opal/rack_compat/RACK_COMPAT.md
+index 07c935186a5003c424f71fd27dd164223f4557bc..4d2136fdc152db76914c2ee7b5eae1cd96e2ecd0 100644
+--- a/test/opal/rack_compat/RACK_COMPAT.md
++++ b/test/opal/rack_compat/RACK_COMPAT.md
+@@ -53,7 +53,7 @@ specific to this tree.
+ ## What works today
+ 
+ With gaps 1-4 and 8 and 10 fixed in the tree, the probe runs 39/45 on
+-rack 3.2.7 and 3.0.9.1 (green: everything Request-dependent - GET/
++rack 3.2.7 (green: everything Request-dependent - GET/
+ POST/url/trusted_proxies, `Rack::Lint pass` on a good app, Lint
+ itself, Deflater's accept_encoding, Events, Mock basics minus the
+ `<<` case). Green throughout (probe plus the hand-checks from the
+@@ -73,10 +73,12 @@ stale-expectation notes:
+ - out-buffer reads (gap 6): RewindableInput, Multipart.parse, and
+   uploaded file temp (its `String#rstrip!` variant of gap 5 too).
+ - `ERB#result` (gap 7): ShowStatus.
+-- rack 3.1.10 scores lower (31/45) purely on gap 9: its mock chain
+-  requires `cgi/cookie` (not in this stdlib - the gap 2 sibling), the
+-  LoadError leaves `rack/mock` half-loaded, and every later
+-  MockRequest use NameErrors far from its cause.
++- gap 9 (`rack/mock_response` requires `cgi/cookie`, not in this
++  stdlib - the gap 2 sibling) rides rack 3.0.9.1 and 3.1.10 alike:
++  the LoadError leaves `rack/mock` half-loaded, and every later
++  MockRequest use NameErrors far from its cause - those trees score
++  31/45. rack 3.2.7 is the version whose mock chain has no
++  `cgi/cookie`.
+ - The probe now expects rack 3.x behavior where rack changed: 200
+   without content-type passes Lint on 3.2 (the check moved to the
+   protocol handler - CRuby agrees), Events fires `on_commit` (not
+diff --git a/test/opal/rack_handler_smoke.rb b/test/opal/rack_handler_smoke.rb
+index 8023caab728e9c120bab356e952398c73df27179..dd6e44e245b4869956b9a6032c4cd8f7fb2ea76c 100644
+--- a/test/opal/rack_handler_smoke.rb
++++ b/test/opal/rack_handler_smoke.rb
+@@ -1,15 +1,17 @@
+ # backtick_javascript: true
+ # End-to-end smoke test for Rack::Handler::Up. The HTTP side runs the
+ # app behind Rack::Lint, so the env the handler builds and the
+-# responses it writes are checked against the rack spec; the
++# responses it writes are checked against the rack spec - including
++# both rack.hijack interfaces, driven over raw sockets; the
+ # WebSocket side exercises the rack.upgrade echo/pubsub API unwrapped
+ # (the upgrade convention answers with status 0, which Lint would
+ # rightly reject).
+ #
+ #   /path/to/opal/exe/ruby /path/to/opal/test/opal/rack_handler_smoke.rb
+ #
+-# The HTTP checks drive the handler with Net::HTTP::Client and the
+-# WebSocket check uses node's own WebSocket client.
++# The HTTP checks drive the handler with Net::HTTP::Client, the
++# hijack checks a raw node:net client, and the WebSocket check uses
++# node's own WebSocket client.
+ 
+ # running as a plain script appends an exit at the end of the program,
+ # which would cut the event loop short; finish with process.exit.
+@@ -21,13 +23,10 @@ end
+ require 'rack/handler/up'
+ require 'net/http'
+ 
+-# Rack::Lint's own regexes (lint.rb HOST_PATTERN/URI_ISH) use Onigmo
+-# constructs with no JavaScript counterpart - named subexpression
+-# calls \g<name>, possessive quantifiers, hyphenated group names -
+-# and this tree has no Onigmo-to-JavaScript regexp translation (see
+-# GEMS.md and the stdlib uri header, which pre-copies around it).
+-# Until that lands (RACK_COMPAT gap 10) or rack rewrites them, Lint
+-# cannot load, so the spec checks are optional and clearly reported.
++# Rack::Lint loaded once its Onigmo regexes translate (gap 10 is
++# closed in the tree), so the spec checks normally run wrapped; the
++# guard stays because an older or newer rack could still bring regexes
++# this tree rejects, and the checks are then reported unwrapped.
+ LINT_OK = begin
+   require 'rack/lint'
+   true
+@@ -74,6 +73,33 @@ class HttpApp
+       io = env['rack.input']
+       io.rewind if io.respond_to?(:rewind)
+       return text(200, io ? io.read : '')
++    elsif env['PATH_INFO'] == '/hijack'
++      # rack.hijack: the app takes the whole connection, and its response
++      # tuple is dropped by the server
++      return text(500, 'no rack.hijack in env') unless env['rack.hijack']
++      stream = env['rack.hijack'].call
++      return text(500, 'rack.hijack answered no IO') unless stream.is_a?(IO)
++      stream.write "RAW-PONG\n"
++      stream.on_data do |raw|
++        begin
++          while (line = raw.gets)
++            raw.write("RACK-ECHO:#{line}")
++          end
++        rescue Errno::EAGAIN
++          nil # the next arrival runs this again
++        end
++        raw.close if raw.eof?
++        nil
++      end
++      return [200, { 'content-length' => '0' }, []]
++    elsif env['PATH_INFO'] == '/partial_hijack'
++      # the response-header form: the server sends status and headers,
++      # drops the tuple's body, and hands the stream to this callback
++      return text(500, 'no rack.hijack? in env') unless env['rack.hijack?']
++      return [200,
++              { 'content-type' => 'text/plain',
++                'rack.hijack' => proc { |raw| raw.write "STREAM-BODY\n" } },
++              ['ignored body']]
+     else
+       return text(404, 'nope')
+     end
+@@ -155,7 +181,8 @@ def on_http(index, status, body)
+   if index + 1 < $http_steps.length
+     http_req(index + 1)
+   else
+-    after_http
++    # the hijack visits run against the same still-running server
++    hijack_check(0)
+   end
+ end
+ 
+@@ -203,6 +230,41 @@ def ws_check
+   }
+ end
+ 
++# -- hijack checks ------------------------------------------------------
++
++# A hijacked connection answers no HTTP response for the full form, so
++# the fetch stack cannot drive these steps: the client speaks on a raw
++# socket. Each step: [path, pieces that must be there, pieces that must
++# not, what is being checked].
++$raw_steps = [
++  ['/hijack', ['RAW-PONG', 'RACK-ECHO:raw-line'], ['HTTP/1.1'],
++   'rack.hijack takes the connection over'],
++  ['/partial_hijack', ['HTTP/1.1 200', 'content-type: text/plain', 'STREAM-BODY'], ['ignored body'],
++   'rack.hijack response header (partial hijack)']
++]
++
++def raw_visit(port, path, &after)
++  callback = proc { |data| after.call(data) }
++  %x{
++    (() => { var p = #{port}, url = String(#{path}); return new Promise((resolve) => { const net = require('node:net'); const CRLF = String.fromCharCode(13, 10); const sock = net.connect(p, '127.0.0.1', () => { sock.write('GET ' + url + ' HTTP/1.1' + CRLF + 'Host: x' + CRLF + CRLF); }); let data = ''; sock.on('data', (d) => { data += d; }); sock.on('error', () => resolve(data)); sock.on('close', () => resolve(data)); setTimeout(() => { if (sock.writable) sock.write('raw-line' + String.fromCharCode(10)); }, 250); setTimeout(() => { sock.destroy(); resolve(data); }, 900); }); })()
++      .then((data) => { #{callback}.$call(data); });
++  }
++end
++
++def hijack_check(index)
++  path, must, must_not, name = $raw_steps[index]
++  raw_visit(HTTP_PORT, path) do |data|
++    ok = must.all? { |piece| data.include?(piece) } &&
++      must_not.none? { |piece| data.include?(piece) }
++    check("#{name} #{LINT_TAG}", ok)
++    if index + 1 < $raw_steps.length
++      hijack_check(index + 1)
++    else
++      after_hijack
++    end
++  end
++end
++
+ # -- phases -------------------------------------------------------------
+ 
+ # When Lint can load it turns any spec violation into a LintError,
+@@ -215,9 +277,9 @@ Rack::Handler::Up.run(
+ )
+ http_req(0)
+ 
+-def after_http
++def after_hijack
+   Rack::Handler::Up.shutdown
+-  # phase 2: the upgrade API, unwrapped
++  # phase 3: the upgrade API, unwrapped
+   Rack::Handler::Up.run(WSApp, Host: '127.0.0.1', Port: WS_PORT)
+   ws_check
+ end
+diff --git a/test/opal/test_net_http_server.rb b/test/opal/test_net_http_server.rb
+index 81f1db6060c7e2fddf4b48d59d4dd18c0bc3d3c4..393b4c0a98268665e1bdab079f9785ca77dbcfbb 100644
+--- a/test/opal/test_net_http_server.rb
++++ b/test/opal/test_net_http_server.rb
+@@ -19,6 +19,7 @@ class TestNetHttpServer < Test::Unit::TestCase
+   def setup
+     skip "this platform has no HTTP server" unless Net::HTTP::Server.supported?
+     @log = StringIO.new
++    @hijack_events = []
+     @server = Net::HTTPServer.new(host: "127.0.0.1", port: 0, logger: Logger.new(@log))
+     wire(@server)
+     start_listening(@server).await
+@@ -67,6 +68,37 @@ class TestNetHttpServer < Test::Unit::TestCase
+         PromiseV2.reject("promise boom")
+       when "/late_boom"
+         sleep(0.02).then { raise "late boom" }
++      when "/hijack"
++        io = res.hijack
++        @hijack_events << "io=#{io.is_a?(IO)} open=#{io.open?} closed=#{io.closed?} " \
++          "hijacked=#{res.hijacked?} finished=#{res.finished?}"
++        begin
++          io.readpartial(1)
++          @hijack_events << "readpartial-answer"
++        rescue Errno::EAGAIN => e
++          @hijack_events << "eagain=#{e.is_a?(IO::WaitReadable)}"
++        end
++        io.write "RAW-PROTOCOL hi\r\n"
++        io.on_data do |stream|
++          begin
++            while (line = stream.gets)
++              @hijack_events << "gets=#{line.inspect}"
++              stream.write("ECHO:#{line}")
++            end
++          rescue Errno::EAGAIN
++            nil # nothing complete buffered: the next arrival runs this again
++          end
++          stream.close if stream.eof?
++          nil
++        end
++      when "/partial"
++        res.status = 200
++        res["x-hijacked"] = "yes"
++        answered = res.partial_hijack do |io|
++          @hijack_events << "partial_io=#{io.is_a?(IO)} hijacked=#{res.hijacked?}"
++          io.write "AFTER-HEADERS\n"
++        end
++        @hijack_events << "partial_answered=#{answered}"
+       else
+         res.status = 404
+         res.write "not found"
+@@ -257,4 +289,48 @@ class TestNetHttpServer < Test::Unit::TestCase
+     assert_match(/unknown WebSocket event/, error.message)
+     assert_equal ws, ws.on(:drain) {}
+   end
++
++  # -- hijack: the application takes the HTTP/1 connection over -------------
++
++  # a raw socket visit (the client the fetch stack could never be): the
++  # request goes out, then +extra+ as raw bytes, and the answer is every
++  # byte the client saw. The JavaScript locals must not be named like the
++  # Ruby ones - var hoisting would shadow them inside the IIFE.
++  def raw_visit(path, extra = "hello-raw\n")
++    promise = `(() => { var p = #{port}, url = String(#{path}), payload = String(#{extra}); return new Promise((resolve) => { const net = require("node:net"); const CRLF = String.fromCharCode(13, 10); const sock = net.connect(p, "127.0.0.1", () => { sock.write("GET " + url + " HTTP/1.1" + CRLF + "Host: x" + CRLF + CRLF); }); let data = ""; sock.on("data", (d) => { data += d; }); sock.on("close", () => resolve(data)); sock.on("end", () => resolve(data)); sock.on("error", () => resolve("client-error")); setTimeout(() => { if (sock.writable) sock.write(payload); }, 300); setTimeout(() => { sock.destroy(); resolve(data); }, 1200); }); })()`
++    promise.await
++  end
++
++  def test_hijack_takes_the_connection_over
++    seen = raw_visit("/hijack").await
++    # the server spoke nothing but what the application wrote
++    assert_equal "RAW-PROTOCOL hi\r\nECHO:hello-raw\n", seen
++    refute_includes seen, "HTTP/1.1"
++    assert_equal [
++      "io=true open=true closed=false hijacked=true finished=true",
++      "eagain=true",
++      'gets="hello-raw\n"'
++    ], @hijack_events
++    refute_match(/ERROR/, @log.string)
++  end
++
++  def test_partial_hijack_sends_the_headers_first
++    seen = raw_visit("/partial", "done\n").await
++    assert_match(/HTTP\/1\.1 200/, seen)
++    assert_match(/x-hijacked: yes/, seen)
++    assert_match(/AFTER-HEADERS/, seen)
++    assert_equal ["partial_io=true hijacked=true", "partial_answered=true"], @hijack_events
++  end
++
++  def test_hijack_is_offered_only_for_http1_connections
++    skip "https needs a certificate" unless File.exist?("test/opal/fixtures/tls/server.crt")
++    tls = { key_file: "test/opal/fixtures/tls/server.key", cert_file: "test/opal/fixtures/tls/server.crt" }
++    plain = Net::HTTPServer.new(host: "127.0.0.1", port: 0, logger: Logger.new(StringIO.new))
++    secure = Net::HTTPServer.new(host: "127.0.0.1", port: 0, scheme: "http2", tls: tls,
++                                 logger: Logger.new(StringIO.new))
++    assert_equal true, plain.backend.hijackable?
++    # an HTTP/2 response is a stream over a shared connection: taking one
++    # over would take the others' connection too
++    assert_equal false, secure.backend.hijackable?
++  end
+ end

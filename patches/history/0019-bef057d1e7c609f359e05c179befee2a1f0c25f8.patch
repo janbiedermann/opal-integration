@@ -1,0 +1,318 @@
+From bef057d1e7c609f359e05c179befee2a1f0c25f8 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 01:46:26 +0000
+Subject: [PATCH] compiler: top-level return, BEGIN and END
+
+All three were compile errors (kept from the Ruby compiler).
+
+- A top-level `return` ends the file: a plain JS return in the file body,
+  or a throw to a catcher around the body when it is inside a nested
+  function (e.g. a begin/rescue used as a value). Its value is ignored,
+  as in Ruby.
+- BEGIN { } bodies move to the start of the file, in order, in the
+  top-level scope.
+- END { } registers `at_exit { ... }` the first time it runs (also when
+  it runs several times, or in a method).
+
+The compile-time error spec used `BEGIN {}` as its example; it uses a
+dynamic require with severity error now. Removes the filters of 6
+ruby/spec BEGIN examples that pass now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/lib/opal/compiler/closure.mjs b/lib/opal/compiler/closure.mjs
+index e59609451fb958043db614a3906813bb627f0731..92317484e7dc34aab2b69b58cbf0f763f9937d97 100644
+--- a/lib/opal/compiler/closure.mjs
++++ b/lib/opal/compiler/closure.mjs
+@@ -115,6 +115,16 @@ export const ClosureSupport = {
+             this.generateThrowerWithoutCatcher("return", iterClosure, value);
+           } else if (this.compiler.isEval) {
+             this.push("Opal.t_eval_return.$throw(", this.exprOrNil(value), ", false)");
++          } else if (this.selectClosure(TOP, MODULE)) {
++            // a top-level return ends the file (its value is ignored)
++            const topClosure = this.selectClosure(TOP, MODULE);
++            if (topClosure === lastClosure) {
++              this.push("return nil");
++            } else {
++              const id = topClosure.registerCatcher("return");
++              topClosure.registerThrower("return", id);
++              this.push(id, ".$throw(nil, false)");
++            }
+           } else {
+             this.error("Invalid return");
+           }
+diff --git a/lib/opal/compiler/nodes/logic.mjs b/lib/opal/compiler/nodes/logic.mjs
+index 6f04676781779f82341deefe4e3b7403914bd12e..c68bb2007e4fcce5f607a3aca900058773a1e2dc 100644
+--- a/lib/opal/compiler/nodes/logic.mjs
++++ b/lib/opal/compiler/nodes/logic.mjs
+@@ -67,3 +67,18 @@ export class ReturnNode extends Base {
+     this.thrower("return", keywordValue(this.node, this.node) || this.s("NilNode"));
+   }
+ }
++
++// END { } (see transforms/pre_post_execution.mjs): registers its at_exit
++// block once, even when it runs several times; the value is nil.
++export class EndOnceNode extends Base {
++  static {
++    this.handle("OpalEndOnce");
++  }
++
++  compile() {
++    const flag = this.compiler.uniqueTemp("end_registered");
++    this.topScope.addScopeTemp(`${flag} = false`);
++    this.push(`(${flag} ? nil : (${flag} = true, `, this.expr(this.node.call), ", nil))");
++  }
++}
++
+diff --git a/lib/opal/compiler/nodes/top.mjs b/lib/opal/compiler/nodes/top.mjs
+index c74f743cc5ad2fb71ec111e6936edb08dc65691b..f6092a2752078f433e84b6284b80ebe3331de636 100644
+--- a/lib/opal/compiler/nodes/top.mjs
++++ b/lib/opal/compiler/nodes/top.mjs
+@@ -47,7 +47,14 @@ export class TopNode extends ScopeNode {
+         if (compiler.isEval) for (const v of compiler.scopeVariables) this.known.add(v);
+         if (compiler.isUseStrict) this.line('"use strict";');
+ 
+-        const bodyCode = this.inClosure(JS_FUNCTION | TOP, () => this.stmt(compiler.returns(body)));
++        // (a catcher of the top closure, for a top-level return inside a
++        // nested function, wraps the body, not this node's fragments)
++        this.pushClosure(JS_FUNCTION | TOP);
++        const ownFragments = this.fragments;
++        this.fragments = [this.stmt(compiler.returns(body))];
++        this.popClosure();
++        const bodyCode = this.fragments;
++        this.fragments = ownFragments;
+ 
+         if (compiler.isEval) {
+           if (this.defineNesting) this.addTemp("$nesting = self.$$is_a_module ? [self] : [self.$$class]");
+diff --git a/lib/opal/compiler/transforms/index.mjs b/lib/opal/compiler/transforms/index.mjs
+index 5097653e74ba070b7bb12240ddbdca4e964b6784..707874e6408f2b637f5998f1337f1d5336d9d7b5 100644
+--- a/lib/opal/compiler/transforms/index.mjs
++++ b/lib/opal/compiler/transforms/index.mjs
+@@ -1,5 +1,6 @@
+ // AST passes that run between parsing and code generation, in the order
+ // of the Ruby compiler's rewriters (lib/opal/rewriter.rb).
++import { prePostExecution } from "./pre_post_execution.mjs";
+ import { normalize } from "./normalize.mjs";
+ import { opalEngineCheck, returnableLogic } from "./conditionals.mjs";
+ import { forRewriter } from "./for_rewriter.mjs";
+@@ -11,6 +12,7 @@ import { throwerFinder } from "./thrower_finder.mjs";
+ import { rubyspecFilters } from "./rubyspec_filters.mjs";
+ 
+ const PASSES = [
++  prePostExecution,
+   normalize,
+   opalEngineCheck,
+   forRewriter,
+diff --git a/lib/opal/compiler/transforms/pre_post_execution.mjs b/lib/opal/compiler/transforms/pre_post_execution.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8519c192d72c0f4024dc863ce41b729f9260dbba
+--- /dev/null
++++ b/lib/opal/compiler/transforms/pre_post_execution.mjs
+@@ -0,0 +1,41 @@
++// BEGIN { } and END { }.
++//
++// BEGIN blocks (only allowed at the top level) run before the rest of the
++// file, in the top-level scope: their bodies move to the start of the file.
++// END { body } registers `at_exit { body }` the first time it runs
++// (OpalEndOnce adds the "once").
++import { mapChildren } from "./walk.mjs";
++
++export function prePostExecution(compiler, root) {
++  const s = (origin, type, props) => ({ type, location: origin.location, ...props });
++
++  function process(node) {
++    if (!node || typeof node !== "object") return node;
++    if (node.type === "PostExecutionNode") {
++      const call = s(node, "CallNode", {
++        receiver: null,
++        name: "at_exit",
++        arguments: null,
++        flags: [],
++        block: s(node, "BlockNode", { locals: [], parameters: null, body: process(node.statements) }),
++      });
++      return s(node, "OpalEndOnce", { call });
++    }
++    return mapChildren(node, process);
++  }
++
++  const body = root.body;
++  if (body && body.body && body.body.some((n) => n.type === "PreExecutionNode")) {
++    const begins = [];
++    const rest = [];
++    for (const n of body.body) {
++      if (n.type === "PreExecutionNode") {
++        if (n.statements) begins.push(...n.statements.body);
++      } else {
++        rest.push(n);
++      }
++    }
++    root = { ...root, body: { ...body, body: [...begins, ...rest] } };
++  }
++  return process(root);
++}
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index 9550c3af0792a544275e5e0f9036895771c2bdb2..122029ed8db195c7a1c0f1cfa20a5e31bf4a6c4b 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -47,7 +47,6 @@ opal_filter "Kernel" do
+   fails "Kernel#eval evaluates string with given filename and negative linenumber" # Expected "unexpected token $end" =~ /speccing.rb:-100:.+/ to be truthy but was nil
+   fails "Kernel#eval includes file and line information in syntax error" # Expected "unexpected token $end" =~ /speccing.rb:1:.+/ to be truthy but was nil
+   fails "Kernel#eval raises a LocalJumpError if there is no lambda-style closure in the chain" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x4be5a>
+-  fails "Kernel#eval returns from the method calling #eval when evaluating 'return' in BEGIN" # SyntaxError: Unsupported sexp: preexe
+   fails "Kernel#eval unwinds through a Proc-style closure and returns from a lambda-style closure in the closure chain" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x4be5a>
+   fails "Kernel#eval updates a local in a scope above when modified in a nested block scope" # NoMethodError: undefined method `es' for #<MSpecEnv:0x4be5a>
+   fails "Kernel#eval uses the same scope for local variables when given the same binding" # NoMethodError: undefined method `a' for #<MSpecEnv:0x4be5a>
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index b8342304b1af34d6cedde29c3eda59e7658cbb52..45bc70dcf54f72c3ff78237c50acaea2227f4873 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -237,11 +237,6 @@ opal_filter "language" do
+   fails "Ruby String interpolation returns a string with the source encoding by default" # Expected #<Encoding:UTF-8> == #<Encoding:ASCII-8BIT> to be truthy but was false
+   fails "Ruby String interpolation returns a string with the source encoding, even if the components have another encoding" # ArgumentError: unknown encoding name - euc-jp
+   fails "Source files encoded in UTF-16 LE without a BOM are parsed as empty because they contain a NUL byte before the encoding comment" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x9a8a0>
+-  fails "The BEGIN keyword accesses variables outside the eval scope" # SyntaxError: Unsupported sexp: preexe
+-  fails "The BEGIN keyword runs first in a given code unit" # SyntaxError: Unsupported sexp: preexe
+-  fails "The BEGIN keyword runs in a shared scope" # SyntaxError: Unsupported sexp: preexe
+-  fails "The BEGIN keyword runs multiple begins in FIFO order" # SyntaxError: Unsupported sexp: preexe
+-  fails "The BEGIN keyword uses top-level for self" # SyntaxError: Unsupported sexp: preexe
+   fails "The END keyword END blocks and at_exit callbacks are mixed runs them all in reverse order of registration" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+   fails "The END keyword allows calling exit inside a handler" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+   fails "The END keyword both exceptions in a handler and in the main script are printed" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+diff --git a/spec/lib/compiler/compiler.test.mjs b/spec/lib/compiler/compiler.test.mjs
+index d16933ebc4ac1364b13cbfe583ed05c22cc3319c..d6fe0cee27c3a18dfe2bb8166859c1d276472989 100644
+--- a/spec/lib/compiler/compiler.test.mjs
++++ b/spec/lib/compiler/compiler.test.mjs
+@@ -329,13 +329,13 @@ describe("a compilation error", () => {
+   test("at compile time carries the file, line and source line", () => {
+     let error = null;
+     try {
+-      compiled("BEGIN {}", { file: "compiler_spec.rb/foobar.js.rb" });
++      compiled("require self", { file: "compiler_spec.rb/foobar.js.rb", dynamic_require_severity: "error" });
+     } catch (e) {
+       error = e;
+     }
+     assert.ok(error instanceof OpalSyntaxError);
+     assert.equal(error.file, "compiler_spec.rb/foobar.js.rb");
+-    assert.equal(error.location, "compiler_spec.rb/foobar.js.rb:1:in `BEGIN {}'");
++    assert.equal(error.location, "compiler_spec.rb/foobar.js.rb:1:in `require self'");
+   });
+ 
+   test("at parse time carries the file, line and source line", () => {
+diff --git a/spec/lib/compiler/top_level.test.mjs b/spec/lib/compiler/top_level.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..246108e336c676898afc77dcf31c76079b372258
+--- /dev/null
++++ b/spec/lib/compiler/top_level.test.mjs
+@@ -0,0 +1,42 @@
++// A top-level return, BEGIN { } and END { }, run with exe/opal.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++// Writes the files to a temporary directory and runs the first one.
++function run(files, args = []) {
++  const dir = mkdtempSync(join(tmpdir(), "opal-top-level-"));
++  try {
++    for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source);
++    const result = spawnSync(process.execPath, [join(OPAL_ROOT, "exe", "opal"), "--no-source-map", "-I", dir, ...args, join(dir, Object.keys(files)[0])], { encoding: "utf8", env: { ...process.env, OPAL_CACHE_DISABLE: "1" } });
++    assert.equal(result.stderr.replace(/^warning: .*\n/gm, ""), "");
++    return result.stdout;
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++}
++
++test("a top-level return ends the file", () => {
++  assert.equal(run({
++    "main.rb": 'require "lib"\nputs "main"\nx = 0\nwhile true\n  x += 1\n  begin\n    return if x == 3\n  ensure\n    puts "ensure #{x}"\n  end\nend\nputs "unreachable"\n',
++    "lib.rb": 'puts "lib"\nreturn if true\nputs "lib after return"\n',
++  }), "lib\nmain\nensure 1\nensure 2\nensure 3\n");
++});
++
++test("a top-level return inside an expression ends the file", () => {
++  assert.equal(run({ "main.rb": 'puts "a"\ny = begin\n  return if true\n  1\nrescue\n  2\nend\nputs "b"\n' }), "a\n");
++});
++
++test("BEGIN runs first, in FIFO order, in the top-level scope", () => {
++  assert.equal(run({ "main.rb": 'puts "main #{defined?(a).inspect}"\nBEGIN { a = 1; puts "begin1" }\nBEGIN { puts "begin2" }\np a\n' }), "begin1\nbegin2\nmain nil\n1\n");
++});
++
++test("END registers its block once, run at exit like at_exit", () => {
++  assert.equal(run({
++    "main.rb": 'x = 1\n3.times { |i| END { puts "end #{i} #{x}" } }\nEND { puts "end2" }\nat_exit { puts "at_exit" }\ndef m; END { puts "in m" }; end\nm; m\nx = 2\nputs "main"\n',
++  }, ["-rnodejs"]), "main\nin m\nat_exit\nend2\nend 0 2\n");
++});
+diff --git a/spec/lib/fixtures/compiler/top/begin_end.js b/spec/lib/fixtures/compiler/top/begin_end.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..dedf0798f256804178d32e6b4ae7822829723146
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/top/begin_end.js
+@@ -0,0 +1,13 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $send = Opal.send, $end_registered$2 = false, self = Opal.top, nil = Opal.nil, a = nil;
++
++  Opal.add_stubs('puts,a,times,at_exit');
++  
++  a = 1;
++  self.$puts(self.$a());
++  return $send((3), 'times', [], function $$1(){var self = $$1.$$s == null ? this : $$1.$$s;
++
++    return ($end_registered$2 ? nil : ($end_registered$2 = true, $send(self, 'at_exit', [], function $$3(){var self = $$3.$$s == null ? this : $$3.$$s;
++
++      return self.$puts(2)}, {$$s: self}), nil))}, {$$s: self});
++});
+diff --git a/spec/lib/fixtures/compiler/top/begin_end.rb b/spec/lib/fixtures/compiler/top/begin_end.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..8006f193aa8aa0d4805c66cb876f31c37d0d7bae
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/top/begin_end.rb
+@@ -0,0 +1,3 @@
++puts a
++BEGIN { a = 1 }
++3.times { END { puts 2 } }
+diff --git a/spec/lib/fixtures/compiler/top/top_level_return.js b/spec/lib/fixtures/compiler/top/top_level_return.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..680cb92489263073c35dcac90bfe67b6520bd65f
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/top/top_level_return.js
+@@ -0,0 +1,22 @@
++Opal.queue(function(Opal) {/* Generated by Opal 2.0.0dev */
++  var $truthy = Opal.truthy, $rescue = Opal.rescue, $pop_exception = Opal.pop_exception, $thrower = Opal.thrower, self = Opal.top, $nesting = [], $$ = Opal.$r($nesting), nil = Opal.nil, y = nil;
++
++  Opal.add_stubs('puts,done?');
++  try { var $t_return = $thrower('return'); 
++  self.$puts(1);
++  if ($truthy(self['$done?']())) {
++    return nil
++  };
++  return (y = (function() { try {
++    $t_return.$throw(nil, false)
++  } catch ($err) {
++    if ($rescue($err, [$$('StandardError')])) {
++      try {
++        return 2
++      } finally { $pop_exception($err); }
++    } else { throw $err; }
++  }})());} catch($e) {
++    if ($e === $t_return) return $e.$v;
++    throw $e;
++  } finally {$t_return.is_orphan = true;}
++});
+diff --git a/spec/lib/fixtures/compiler/top/top_level_return.rb b/spec/lib/fixtures/compiler/top/top_level_return.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..6caf2a18cc6c4acccc922b462a737b36a2620e44
+--- /dev/null
++++ b/spec/lib/fixtures/compiler/top/top_level_return.rb
+@@ -0,0 +1,7 @@
++puts 1
++return if done?
++y = begin
++  return
++rescue
++  2
++end

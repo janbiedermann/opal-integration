@@ -2,7 +2,8 @@
 
 These are reproducible findings, not claims that a patch is ready to merge.
 The base is `abf15821c36dbc0fbc04ad53226deeb156c669d8`; patch IDs refer to
-the current staging series. Recheck findings when either changes.
+the archived topical series in `archive/consolidated/patches/`. Recheck findings
+when the base or the reviewed changes change.
 
 ## `00492`: Comparable#clamp open bounds
 

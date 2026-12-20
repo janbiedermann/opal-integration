@@ -1,0 +1,1049 @@
+From f950e0ed86f9b27667c660208e6b840de99e2b17 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 21 Oct 2026 08:09:55 +0000
+Subject: [PATCH] compiler: assign operator assignments on their branch;
+ parenthesize the case switch subject
+
+Two codegen bugs, both now covered by specs:
+
+- Variable-target ||= and &&= compiled to 'read-or-rhs, then always
+  write': @x ||= v wrote (raising FrozenError on a frozen object) even
+  when the read was truthy, and @unset &&= v defined @unset even when
+  the write branch was never reached. The write now sits in the branch
+  of the truthy(read) ternary that reaches it; if.mjs renders operator
+  assignment as a ternary in every position, with begin.mjs and
+  conditionals.mjs keeping statement-shaped rhs values (the xstrings
+  fixture covers a %x{}-ended begin).
+
+- The case switch spliced the subject into 'switch (<subj>.valueOf())'
+  unparenthesized: 'case 16' emitted 'switch (16.valueOf())', a
+  SyntaxError at bundle load, and 'case a || b' mis-precedenced into
+  'a || b.valueOf()'. The subject is now parenthesized.
+
+Fixture cases added to operators.rb, case.rb and xstrings.rb; new
+mspec coverage under spec/opal for memoization and case switch.
+
+diff --git a/lib/opal/compiler/nodes/begin.mjs b/lib/opal/compiler/nodes/begin.mjs
+index e0e575b02af15fcfb6b1dca00c9ad4f1d882a68e..e0a23efad1a3ef0940cc2d13fc9439ce100a3bd6 100644
+--- a/lib/opal/compiler/nodes/begin.mjs
++++ b/lib/opal/compiler/nodes/begin.mjs
+@@ -5,9 +5,17 @@
+ // Prism these are StatementsNode, ParenthesesNode, EmbeddedStatementsNode
+ // and BeginNode (begin/end without rescue or ensure).
+ import { Base, statementsOf } from "./base.mjs";
++import { xstringIsSingleLine } from "./x_string.mjs";
+ 
+ const COMPLEX_CHILDREN = new Set(["WhileNode", "UntilNode", "OpalJsReturn"]);
+ 
++// A multi-line backtick JS block is a sequence of JavaScript statements, so a
++// begin holding one cannot be compiled to the comma expression it uses when it
++// stands for a value; it has to close itself, as with the other complex
++// children. (A single-line one stays an expression, as IfNode#simple? agrees.)
++const isMultiLineXstring = (node, source) =>
++  (node.type === "XStringNode" || node.type === "InterpolatedXStringNode") && !xstringIsSingleLine(node, source);
++
+ export class BeginNode extends Base {
+   static {
+     this.handle("OpalBegin");
+@@ -60,7 +68,12 @@ export class BeginNode extends Base {
+   }
+ 
+   isSimpleChildren() {
+-    return !this.children.some((child) => COMPLEX_CHILDREN.has(child.type));
++    // A multi-line x-string is only a statement sequence when the backticks
++    // mean JavaScript; as a Ruby send (`Kernel#`) it stays an expression.
++    const javascript = this.compiler.isBacktickJavascript !== false;
++    const source = this.compiler.source;
++    return !this.children.some((child) => COMPLEX_CHILDREN.has(child.type) ||
++      (javascript && isMultiLineXstring(child, source)));
+   }
+ 
+   compileInlineChildren(children, level) {
+diff --git a/lib/opal/compiler/nodes/if.mjs b/lib/opal/compiler/nodes/if.mjs
+index 36a07c1f51ae75d64887626810743c244d5d4765..6da38a973ad9366487cd91472b35963674ea0ba3 100644
+--- a/lib/opal/compiler/nodes/if.mjs
++++ b/lib/opal/compiler/nodes/if.mjs
+@@ -65,14 +65,18 @@ export class IfNode extends Base {
+   get falseBody() { return this.node.falseBody; }
+ 
+   compile() {
+-    if (this.shouldCompileAsSimpleExpression()) {
+-      if (this.trueBody && this.trueBody.type === "TrueNode") {
+-        this.compileWithBinaryOr();
+-      } else if (this.falseBody && this.falseBody.type === "FalseNode") {
+-        this.compileWithBinaryAnd();
++    const ternary = this.ternaryBranches();
++    if (ternary) {
++      const [truthy, falsy] = ternary;
++      if (truthy && truthy.type === "TrueNode") {
++        this.compileWithBinaryOr(falsy);
++      } else if (falsy && falsy.type === "FalseNode") {
++        this.compileWithBinaryAnd(truthy);
+       } else {
+-        this.compileWithTernary();
++        this.compileWithTernary(truthy, falsy);
+       }
++      // Nothing is left to return per branch, so return the whole expression.
++      if (this.node.returning) this.unshift("return ");
+     } else if (this.couldBecomeSwitch()) {
+       this.compileWithSwitch();
+     } else {
+@@ -144,20 +148,31 @@ export class IfNode extends Base {
+     return this.isExpr() || this.isRecv();
+   }
+ 
+-  // There was a particular case in the past, that when we
+-  // expected an expression from if, we always had to closure
+-  // it. This produced an ugly code that was hard to minify.
+-  // This addition tries to make a few cases compiled with
+-  // a ternary operator instead and possibly a binary operator
+-  // even?
+-  shouldCompileAsSimpleExpression() {
++  //
++  // A `&&`/`||`, and so an operator assignment, is a value with no statements
++  // of its own, so it keeps that form even where JavaScript would accept a
++  // statement: `if ($truthy(($ret_or_1 = self.x))) { $ret_or_1 } else { self.x
++  // = 2 }` costs more than the ternary. A Ruby `if` keeps its statement form.
++  //
++  // Returns the branches to compile, or null when they're not simple enough.
++  ternaryBranches() {
++    // A returned if in an expression keeps the branch-by-branch rendering it
++    // has always had there: its branches arrive wrapped in `return`.
++    if (this.node.returning && this.expectsExpression()) return null;
++    // In statement position only an if that stands for a value goes by as an
++    // expression (see transforms/conditionals.mjs); a Ruby `if` stays a
++    // statement.
++    if (!this.expectsExpression() && !this.node.valueIf) return null;
+     const source = this.compiler.source;
+-    return this.expectsExpression() && isSimple(this.trueBody, source) && isSimple(this.falseBody, source);
++    // A returned if has its branches wrapped in `return` before codegen; the
++    // ternary returns the whole expression instead, so take them back.
++    const truthy = unreturned(this.trueBody);
++    const falsy = unreturned(this.falseBody);
++    if (!isSimple(truthy, source) || !isSimple(falsy, source)) return null;
++    return [truthy, falsy];
+   }
+ 
+-  compileWithTernary() {
+-    const truthy = this.trueBody;
+-    const falsy = this.falseBody;
++  compileWithTernary(truthy, falsy) {
+     const nil = this.s("NilNode");
+ 
+     this.push("(");
+@@ -171,23 +186,23 @@ export class IfNode extends Base {
+     this.push(")");
+   }
+ 
+-  compileWithBinaryAnd() {
+-    const body = this.trueBody || this.s("NilNode");
+-    const truthy = this.node.doJsTruthyOnTrueBody ? this.jsTruthy(body) : this.expr(body);
++  compileWithBinaryAnd(truthy) {
++    const body = truthy || this.s("NilNode");
++    const bodyValue = this.node.doJsTruthyOnTrueBody ? this.jsTruthy(body) : this.expr(body);
+ 
+     this.push("(");
+     this.push(this.jsTruthy(this.test), " && ");
+-    this.push("(", truthy, ")");
++    this.push("(", bodyValue, ")");
+     this.push(")");
+   }
+ 
+-  compileWithBinaryOr() {
+-    const body = this.falseBody || this.s("NilNode");
+-    const falsy = this.node.doJsTruthyOnFalseBody ? this.jsTruthy(body) : this.expr(body);
++  compileWithBinaryOr(falsy) {
++    const body = falsy || this.s("NilNode");
++    const bodyValue = this.node.doJsTruthyOnFalseBody ? this.jsTruthy(body) : this.expr(body);
+ 
+     this.push("(");
+     this.push(this.jsTruthy(this.test), " || ");
+-    this.push("(", falsy, ")");
++    this.push("(", bodyValue, ")");
+     this.push(")");
+   }
+ 
+@@ -302,7 +317,10 @@ export class IfNode extends Base {
+       this.switchAdditionalRules = this.node.switchAdditionalRules;
+       this.compileSwitchCase(this.node.switchTest);
+     } else {
+-      this.line("switch (", this.expr(this.switchFirstTest), ".valueOf()) {");
++      // The subject goes in parentheses: the `.valueOf()` that follows it has
++      // to apply to the whole subject, and JavaScript cannot take a property
++      // off an integer literal at all (`1.valueOf()` is a syntax error).
++      this.line("switch ((", this.expr(this.switchFirstTest), ").valueOf()) {");
+       this.indent(() => this.compileSwitchCase(this.switchTestNode));
+       this.line("}");
+     }
+@@ -370,6 +388,33 @@ export function isSimple(body, source) {
+   return simple;
+ }
+ 
++// Compiler#returns() wraps the branches of a returned if in `return` before
++// codegen; the ternary form returns the whole expression, so it takes them
++// back. A nested returned if goes back too, so a chain like `a ||= b ||= 2`
++// stays the single expression it was, and so does a begin block: its last
++// statement is the one that got the `return`.
++function unreturned(node) {
++  if (!isNode(node)) return node;
++  if (node.type === "OpalJsReturn") return unreturned(node.value);
++  if (node.type === "OpalReturnableYield") return unreturned(node.yield);
++  if (node.type === "XStringNode" || node.type === "InterpolatedXStringNode") {
++    // `returning` also hides how many lines the block spans, so the check that
++    // follows needs the node back the way it was written.
++    return node.returning ? { ...node, returning: false } : node;
++  }
++  if (node.type === "OpalIf" && node.returning) {
++    return { ...node, returning: false, trueBody: unreturned(node.trueBody), falseBody: unreturned(node.falseBody) };
++  }
++  if ((node.type === "OpalBegin" || node.type === "OpalKwbegin" || node.type === "StatementsNode") &&
++    Array.isArray(node.body) && node.body.length > 0) {
++    const last = node.body[node.body.length - 1];
++    const plain = unreturned(last);
++    if (plain === last) return node;
++    return { ...node, body: [...node.body.slice(0, -1), plain] };
++  }
++  return node;
++}
++
+ // Flip-flops: `if (a)..(b)` keeps its state in a function property.
+ export class FlipFlopNode extends Base {
+   static {
+diff --git a/lib/opal/compiler/transforms/conditionals.mjs b/lib/opal/compiler/transforms/conditionals.mjs
+index cc310b75650b96d4fdd2c221878ebfdb7316d747..df5b50d5ff6a3da2a7e1d6e1baf76c4981b4d8a0 100644
+--- a/lib/opal/compiler/transforms/conditionals.mjs
++++ b/lib/opal/compiler/transforms/conditionals.mjs
+@@ -7,6 +7,13 @@ function opalIf(origin, test, trueBody, falseBody) {
+   return { type: "OpalIf", location: origin.location, test, trueBody, falseBody };
+ }
+ 
++// An if built out of `&&`/`||` (and so out of an operator assignment) is a
++// value rather than a statement; IfNode keeps those a ternary even where
++// JavaScript would also accept a statement. See IfNode#ternaryBranches.
++function logicIf(origin, test, trueBody, falseBody) {
++  return { ...opalIf(origin, test, trueBody, falseBody), valueIf: true };
++}
++
+ // Engine check must look like: RUBY_ENGINE/RUBY_PLATFORM ==/!= "string"
+ function engineCheck(test) {
+   if (!test || test.type !== "CallNode" || test.block) return null;
+@@ -78,10 +85,10 @@ export function returnableLogic(compiler, root) {
+           // Let's forward the ifTest to the lhs and rhs - since we don't care about the exact return
+           // value of our or, we neither do care about a return value of our lhs or rhs.
+           lhs.ifTest = rhs.ifTest = true;
+-          return process(opalIf(node, lhs, s(node, "TrueNode", {}), rhs));
++          return process(logicIf(node, lhs, s(node, "TrueNode", {}), rhs));
+         }
+         const lhsTmp = nextTmp();
+-        const out = process(opalIf(node, s(node, "OpalLvasgn", { name: lhsTmp, value: lhs }), s(node, "OpalJsTmp", { value: lhsTmp }), rhs));
++        const out = process(logicIf(node, s(node, "OpalLvasgn", { name: lhsTmp, value: lhs }), s(node, "OpalJsTmp", { value: lhsTmp }), rhs));
+         freeTmp();
+         return out;
+       }
+@@ -93,10 +100,10 @@ export function returnableLogic(compiler, root) {
+ 
+         if (node.ifTest) {
+           lhs.ifTest = rhs.ifTest = true;
+-          return process(opalIf(node, lhs, rhs, s(node, "FalseNode", {})));
++          return process(logicIf(node, lhs, rhs, s(node, "FalseNode", {})));
+         }
+         const lhsTmp = nextTmp();
+-        const out = process(opalIf(node, s(node, "OpalLvasgn", { name: lhsTmp, value: lhs }), rhs, s(node, "OpalJsTmp", { value: lhsTmp })));
++        const out = process(logicIf(node, s(node, "OpalLvasgn", { name: lhsTmp, value: lhs }), rhs, s(node, "OpalJsTmp", { value: lhsTmp })));
+         freeTmp();
+         return out;
+       }
+diff --git a/lib/opal/compiler/transforms/operator_assignment.mjs b/lib/opal/compiler/transforms/operator_assignment.mjs
+index 86403fd95db0350fe173b4c1dd2235b7791a2d0c..8e19f3b433f621e830a1da5fde4332e4b312af4f 100644
+--- a/lib/opal/compiler/transforms/operator_assignment.mjs
++++ b/lib/opal/compiler/transforms/operator_assignment.mjs
+@@ -102,15 +102,20 @@ export function operatorAssignment(compiler, root) {
+       return cache ? s(node, "OpalBegin", { body: [cache, getOrSet] }) : getOrSet;
+     }
+ 
++    // MRI assigns only once the short circuit reaches the right-hand side, so
++    // the write belongs inside the Or/And node, as it already is for the
++    // call/index targets above: `LHS || (LHS = rhs)`. Wrapping the whole
++    // short circuit in the write (`LHS = (LHS || rhs)`) would assign in both
++    // branches and raise on a frozen object that already holds a value.
+     const [getNode, setNode] = variableNodes(node, kind);
+-    let condition = s(node, rootType, { left: getNode, right: rhs });
++    let condition = s(node, rootType, { left: getNode, right: setNode(rhs) });
+ 
+     if ((kind === "const" || kind === "const_path" || kind === "cvar") && op === "or") {
+-      // LHS = defined?(LHS) ? (LHS || rhs) : rhs
++      // defined?(LHS) ? (LHS || (LHS = rhs)) : (LHS = rhs)
+       const defined = s(node, "DefinedNode", { value: getNode });
+-      condition = s(node, "OpalIf", { test: defined, trueBody: s(node, "OpalBegin", { body: [condition] }), falseBody: copy(rhs) });
++      condition = s(node, "OpalIf", { test: defined, trueBody: s(node, "OpalBegin", { body: [condition] }), falseBody: setNode(copy(rhs)) });
+     }
+-    return setNode(condition);
++    return condition;
+   }
+ 
+   // lhs op= rhs
+diff --git a/spec/lib/compiler/compiler.test.mjs b/spec/lib/compiler/compiler.test.mjs
+index 451218477d01d37ae3b20a27acf7187b8c88a6a6..e613844160cc5fef009eead34c053c0f2f36b138 100644
+--- a/spec/lib/compiler/compiler.test.mjs
++++ b/spec/lib/compiler/compiler.test.mjs
+@@ -390,6 +390,85 @@ describe("a compilation error", () => {
+   });
+ });
+ 
++describe("logical operator assignment", () => {
++  // The write belongs to the branch that reaches it, as in MRI: `@x ||= rhs`
++  // is `@x || (@x = rhs)`, never `@x = (@x || rhs)`.
++  test("assigns a variable only on the branch that needs it", () => {
++    includes("def m; @x ||= 2; end",
++      "return ($truthy(($ret_or_1 = self.x)) ? ($ret_or_1) : ((self.x = 2)))");
++    includes("def m; @x &&= 2; end",
++      "return ($truthy(($ret_or_1 = self.x)) ? ((self.x = 2)) : ($ret_or_1))");
++    includes("@x ||= 2\nx = 1",
++      "($truthy(($ret_or_1 = self.x)) ? ($ret_or_1) : ((self.x = 2)));");
++    includes("x = (@a ||= 1)", "x = ($truthy(($ret_or_1 = self.a)) ? ($ret_or_1) : ((self.a = 1)))");
++    excludes("def m; @x ||= 2; end", "self.x = ($truthy");
++  });
++
++  test("keeps the defined? guard of a constant or class variable read", () => {
++    includes("A ||= 1", "? 'constant' : nil", "$const_set($nesting[0], 'A', 1)");
++    includes("@@a ||= 1", "? 'class variable' : nil", "$class_variable_set($nesting[0], '@@a', 1)");
++    excludes("A ||= 1", "$const_set($nesting[0], 'A', ($truthy");
++  });
++
++  // The right hand side of a memoized assignment can be statement-shaped (a
++  // guard clause, a rescue, a multi-line %x{}); it closes itself over.
++  test("closes a statement-shaped right hand side over", () => {
++    includes("@r ||= begin; a; rescue; b; end", "self.r = (function() { try {");
++    includes("# backtick_javascript: true\n@m ||= begin\n  a\n  %x{\n    var v = 1;\n    return v;\n  }\nend",
++      "self.m = (function() {");
++  });
++
++  // An `&&`/`||` is a value, so it keeps the ternary form even where a
++  // statement would do; only a Ruby `if` compiles to an if statement.
++  test("keeps the ternary of a logical operator statement", () => {
++    includes("def m; a || b; end", "return ($truthy(($ret_or_1 = self.$a())) ? ($ret_or_1) : (self.$b()))");
++    includes("a && b\nx = 1", "($truthy(($ret_or_1 = self.$a())) ? (self.$b()) : ($ret_or_1));");
++    includes("if a; 1; else; 2; end", "if ($truthy(self.$a())) {");
++    // a parenthesized chain comes back as a begin whose last statement was
++    // wrapped in `return`, and goes back to being one expression
++    includes("def m; a || (b && c); end",
++      "return ($truthy(($ret_or_1 = self.$a())) ? ($ret_or_1) : (($truthy(($ret_or_2 = self.$b())) ? (self.$c()) : ($ret_or_2))))");
++  });
++
++  // The branches of a returned if are wrapped in `return` before codegen; the
++  // ternary takes them back, so a branch that returns its own way (a JS
++  // x-string, a yield) stays an operand of the ternary rather than a `return`
++  // inside it.
++  test("returns the ternary once, not each branch", () => {
++    includes("# backtick_javascript: true\nclass C\n  def m\n    @x ||= `foo()`\n  end\nend",
++      "return ($truthy(($ret_or_1 = self.x)) ? ($ret_or_1) : ((self.x = foo())))");
++    includes("def m; @x ||= yield; end",
++      "return ($truthy(($ret_or_1 = self.x)) ? ($ret_or_1) : ((self.x = $yieldX($yield, []))))");
++    for (const src of ["# backtick_javascript: true\nclass C\n  def m\n    @x ||= `foo()`\n  end\nend",
++      "def m; @x ||= yield; end"]) {
++      excludes(src, " : (return ");
++      excludes(src, " ? (return ");
++    }
++  });
++});
++
++describe("case / switch", () => {
++  // The subject of a `case` is spliced into a JS switch and the `.valueOf()`
++  // that follows it has to apply to that whole subject: `switch (1.valueOf())`
++  // is not JavaScript at all, and `switch (str[i] || nil.valueOf())` is not
++  // the Ruby it came from.
++  test("parenthesizes the subject of a switch", () => {
++    includes("case 1; when 2; a; else; b; end", "switch ((1).valueOf()) {");
++    includes("case -1; when -1; a; end", "switch ((-1).valueOf()) {");
++    includes("case 0x10; when 16; a; end", "switch ((16).valueOf()) {");
++    includes("case x; when 1; a; end", "switch ((self.$x()).valueOf()) {");
++    includes("# backtick_javascript: true\ndef m(str, i)\n  case `str[i] || nil`\n  when \"a\" then a\n  end\nend",
++      "switch ((str[i] || nil).valueOf()) {");
++  });
++
++  // The value of a `case` is compared with `===` and no switch is built, so
++  // there is no `.valueOf()` on the subject there either.
++  test("compiles a `case` whose value is used without a switch", () => {
++    includes("y = case 1; when 1; a; end", "($eqeqeq(1, ($ret_or_1 = 1)) ? (self.$a()) : (nil))");
++    excludes("y = case 1; when 1; a; end", "switch (");
++  });
++});
++
+ describe("[regressions]", () => {
+   test("accepts empty rescue within while loop", () => {
+     compiled("while foo\n  begin\n  rescue\n  end\nend");
+diff --git a/spec/lib/compiler/fixtures.test.mjs b/spec/lib/compiler/fixtures.test.mjs
+index 111cba4b1bb062086b3f9875e48752e8c3000cfb..64927761f6657b9e5ed205052e9877d0a62c2d1f 100644
+--- a/spec/lib/compiler/fixtures.test.mjs
++++ b/spec/lib/compiler/fixtures.test.mjs
+@@ -4,9 +4,11 @@
+ // them were generated by the Ruby compiler, which the JS compiler matched.
+ import { test } from "node:test";
+ import assert from "node:assert/strict";
++import { execFileSync } from "node:child_process";
+ import { readFileSync, readdirSync, statSync } from "node:fs";
+ import { join, relative } from "node:path";
+ import { fileURLToPath } from "node:url";
++import vm from "node:vm";
+ import { Compiler } from "../../../lib/opal/compiler/index.mjs";
+ import { decodeSource } from "../../../lib/opal/compiler/builder/path_reader.mjs";
+ 
+@@ -26,6 +28,19 @@ function fixtureOptions(source) {
+   return m ? JSON.parse(m[1]) : {};
+ }
+ 
++// The fixtures are matched as text, so nothing else shows that the generated
++// code is JavaScript. Parsing them catches a splice that makes the output
++// invalid, like an operator expression in front of `.valueOf()`.
++function parseExpected(path, esm) {
++  if (esm) {
++    // vm.Script reads scripts only; node's own parser reads both, and it is
++    // the parser a runner would use.
++    execFileSync(process.execPath, ["--check", path], { stdio: "pipe" });
++  } else {
++    new vm.Script(readFileSync(path, "utf8"), { filename: path });
++  }
++}
++
+ for (const file of walk(FIXTURES)) {
+   const name = relative(FIXTURES, file);
+   const expectedPath = file.replace(/\.rb$/, ".js");
+@@ -39,6 +54,7 @@ for (const file of walk(FIXTURES)) {
+       assert.throws(() => new Compiler(source, options).compile());
+     } else {
+       assert.equal(new Compiler(source, options).compile(), expected);
++      parseExpected(expectedPath, Boolean(options.esm));
+     }
+   });
+ }
+diff --git a/spec/lib/fixtures/compiler/assignment/operators.js b/spec/lib/fixtures/compiler/assignment/operators.js
+index 1f0310dd135e622e4b3804a3257b500c85e05674..478ad7c8ce7c81fa181fe06d6baf36b50ca2a89f 100644
+--- a/spec/lib/fixtures/compiler/assignment/operators.js
++++ b/spec/lib/fixtures/compiler/assignment/operators.js
+@@ -1,26 +1,37 @@
+ Opal.queue(function(Opal) {/* Generated by Opal 3.0.0dev */
+-  var $truthy = Opal.truthy, $rb_plus = Opal.rb_plus, $gvars = Opal.gvars, $rb_minus = Opal.rb_minus, $class_variable_set = Opal.class_variable_set, $class_variable_get = Opal.class_variable_get, $const_set = Opal.const_set, $send = Opal.send, $a, $b, $c, $d, $e, self = Opal.top, $nesting = [], $$ = Opal.$r($nesting), nil = Opal.nil, $$$ = Opal.$$$, a = nil, $ret_or_1 = nil, $binary_op_recvr_tmp_1 = nil, $logical_op_recvr_tmp_1 = nil, $binary_op_recvr_tmp_2 = nil, $logical_op_recvr_tmp_2 = nil, x = nil, $binary_op_recvr_tmp_3 = nil;
++  var $truthy = Opal.truthy, $rb_plus = Opal.rb_plus, $gvars = Opal.gvars, $rb_minus = Opal.rb_minus, $class_variable_get = Opal.class_variable_get, $class_variable_set = Opal.class_variable_set, $const_set = Opal.const_set, $send = Opal.send, $def = Opal.def, $rescue = Opal.rescue, $pop_exception = Opal.pop_exception, $a, $b, $c, $d, $e, self = Opal.top, $nesting = [], $$ = Opal.$r($nesting), nil = Opal.nil, $$$ = Opal.$$$, $ret_or_1 = nil, a = nil, $binary_op_recvr_tmp_1 = nil, $logical_op_recvr_tmp_1 = nil, $binary_op_recvr_tmp_2 = nil, $logical_op_recvr_tmp_2 = nil, x = nil, $binary_op_recvr_tmp_3 = nil;
+   self.a ??= nil;
+   $gvars.b ??= nil;
+ 
+-  Opal.add_stubs('+,-,b,b=,x,[]=,[],nil?,y,z=,z,bar,foo,baz,baz=');
++  Opal.add_stubs('+,-,b,b=,x,[]=,[],nil?,y,z=,z,bar,foo,baz,baz=,a');
+   
+-  a = ($truthy(($ret_or_1 = a)) ? ($ret_or_1) : (1));
+-  a = ($truthy(($ret_or_1 = a)) ? (2) : ($ret_or_1));
++  ($truthy(($ret_or_1 = a)) ? ($ret_or_1) : ((a = 1)));
++  ($truthy(($ret_or_1 = a)) ? ((a = 2)) : ($ret_or_1));
+   a = $rb_plus(a, 3);
+-  self.a = ($truthy(($ret_or_1 = self.a)) ? ($ret_or_1) : (1));
++  ($truthy(($ret_or_1 = self.a)) ? ($ret_or_1) : ((self.a = 1)));
+   $gvars.b = $rb_minus($gvars.b, 2);
+-  $class_variable_set($nesting[0], '@@c', ($truthy((($a = $nesting[0].$$cvars['@@c'], $a != null) ? 'class variable' : nil)) ? (($truthy(($ret_or_1 = $class_variable_get($nesting[0], '@@c', false))) ? ($ret_or_1) : (3))) : (3)));
++  if ($truthy((($a = $nesting[0].$$cvars['@@c'], $a != null) ? 'class variable' : nil))) {
++    
++    ($truthy(($ret_or_1 = $class_variable_get($nesting[0], '@@c', false))) ? ($ret_or_1) : ($class_variable_set($nesting[0], '@@c', 3)));
++  } else {
++    $class_variable_set($nesting[0], '@@c', 3)
++  };
+   $class_variable_set($nesting[0], '@@d', $rb_plus($class_variable_get($nesting[0], '@@d', false), 4));
+-  $const_set($nesting[0], 'A', ($truthy(((($b = $$('A', 'skip_raise'))) != null ? 'constant' : nil)) ? (($truthy(($ret_or_1 = $$('A'))) ? ($ret_or_1) : (1))) : (1)));
+-  $const_set($$('A'), 'B', ($truthy(((($d = $$('A', 'skip_raise')) && ($c = $$$($d, 'B', 'skip_raise'))) != null ? 'constant' : nil)) ? (($truthy(($ret_or_1 = $$$($$('A'), 'B'))) ? ($ret_or_1) : (2))) : (2)));
+-  $const_set($nesting[0], 'A', ($truthy(($ret_or_1 = $$('A'))) ? (3) : ($ret_or_1)));
+-  $const_set($nesting[0], 'C', $rb_plus($$('C'), 1));
+-  if ($truthy(($ret_or_1 = a.$b()))) {
+-    $ret_or_1
++  if ($truthy(((($b = $$('A', 'skip_raise'))) != null ? 'constant' : nil))) {
++    
++    ($truthy(($ret_or_1 = $$('A'))) ? ($ret_or_1) : ($const_set($nesting[0], 'A', 1)));
+   } else {
+-    a['$b='](1)
++    $const_set($nesting[0], 'A', 1)
+   };
++  if ($truthy(((($d = $$('A', 'skip_raise')) && ($c = $$$($d, 'B', 'skip_raise'))) != null ? 'constant' : nil))) {
++    
++    ($truthy(($ret_or_1 = $$$($$('A'), 'B'))) ? ($ret_or_1) : ($const_set($$('A'), 'B', 2)));
++  } else {
++    $const_set($$('A'), 'B', 2)
++  };
++  ($truthy(($ret_or_1 = $$('A'))) ? ($const_set($nesting[0], 'A', 3)) : ($ret_or_1));
++  $const_set($nesting[0], 'C', $rb_plus($$('C'), 1));
++  ($truthy(($ret_or_1 = a.$b())) ? ($ret_or_1) : (($e = [1], $send(a, 'b=', $e), $e[$e.length - 1])));
+   
+   $binary_op_recvr_tmp_1 = self.$x();
+   $binary_op_recvr_tmp_1['$[]='](1, $rb_plus($binary_op_recvr_tmp_1['$[]'](1), 2));;
+@@ -28,22 +39,37 @@ Opal.queue(function(Opal) {/* Generated by Opal 3.0.0dev */
+   $logical_op_recvr_tmp_1 = a;
+   if ($truthy($logical_op_recvr_tmp_1['$nil?']())) {
+     nil
+-  } else if ($truthy(($ret_or_1 = $logical_op_recvr_tmp_1.$b()))) {
+-    $ret_or_1
+-  } else {
+-    $logical_op_recvr_tmp_1['$b='](3)
+-  };;
++  } else ($truthy(($ret_or_1 = $logical_op_recvr_tmp_1.$b())) ? ($ret_or_1) : (($e = [3], $send($logical_op_recvr_tmp_1, 'b=', $e), $e[$e.length - 1])));;
+   
+   $binary_op_recvr_tmp_2 = self.$y();
+   $binary_op_recvr_tmp_2['$z=']($rb_minus($binary_op_recvr_tmp_2.$z(), 1));;
+   
+   $logical_op_recvr_tmp_2 = self.$foo().$bar();
+-  if ($truthy(($ret_or_1 = $logical_op_recvr_tmp_2.$baz()))) {
+-    $ret_or_1
+-  } else {
+-    $logical_op_recvr_tmp_2['$baz='](2)
+-  };;
+-  x = (a = ($truthy(($ret_or_1 = a)) ? ($ret_or_1) : (1)));
++  ($truthy(($ret_or_1 = $logical_op_recvr_tmp_2.$baz())) ? ($ret_or_1) : (($e = [2], $send($logical_op_recvr_tmp_2, 'baz=', $e), $e[$e.length - 1])));;
++  x = ($truthy(($ret_or_1 = a)) ? ($ret_or_1) : ((a = 1)));
++  
++  $def(self, '$f', function () {
++    var self = this, $ret_or_1 = nil, $ret_or_2 = nil, x = nil;
++    self.m ??= nil;
++    self.n ??= nil;
++
++    return ($truthy(($ret_or_1 = self.m)) ? ($ret_or_1) : ((self.m = (($truthy(($ret_or_2 = self.n)) ? ($ret_or_2) : ((self.n = 2))), (x = 1), $rb_plus(x, 1)))))
++  });
++  
++  $def(self, '$g', function () {
++    var self = this, $ret_or_1 = nil;
++    self.r ??= nil;
++
++    return ($truthy(($ret_or_1 = self.r)) ? ($ret_or_1) : ((self.r = (function() { try {
++      return self.$a()
++    } catch ($err) {
++      if ($rescue($err, [$$('StandardError')])) {
++        try {
++          return self.$b()
++        } finally { $pop_exception($err); }
++      } else { throw $err; }
++    }})())))
++  });
+   
+   $binary_op_recvr_tmp_3 = a;
+   if ($truthy($binary_op_recvr_tmp_3['$nil?']())) {
+diff --git a/spec/lib/fixtures/compiler/assignment/operators.rb b/spec/lib/fixtures/compiler/assignment/operators.rb
+index a725db0123984547aaef5eac8eb5ada9e1f17312..666c5f722691d2709273dc39644d255eed190bb3 100644
+--- a/spec/lib/fixtures/compiler/assignment/operators.rb
++++ b/spec/lib/fixtures/compiler/assignment/operators.rb
+@@ -3,4 +3,6 @@ a ||= 1; a &&= 2; a += 3
+ A ||= 1; A::B ||= 2; A &&= 3; C += 1
+ a.b ||= 1; x[1] += 2; a&.b ||= 3; y.z -= 1; foo.bar.baz ||= 2
+ x = (a ||= 1)
++def f; @m ||= begin; @n ||= 2; x = 1; x + 1; end; end
++def g; @r ||= begin; a; rescue; b; end; end
+ a&.b += 1
+diff --git a/spec/lib/fixtures/compiler/control/case.js b/spec/lib/fixtures/compiler/control/case.js
+index 1840eb1bb9cd92d93e112ac8dc56995361ee8aca..9e01a80fbaa4889378c4b524afc2871566369398 100644
+--- a/spec/lib/fixtures/compiler/control/case.js
++++ b/spec/lib/fixtures/compiler/control/case.js
+@@ -4,7 +4,7 @@ Opal.queue(function(Opal) {/* Generated by Opal 3.0.0dev */
+   Opal.add_stubs('x,a,b,c,===,any?,bar');
+   
+   
+-  switch (self.$x().valueOf()) {
++  switch ((self.$x()).valueOf()) {
+     case 1:
+       self.$a()
+       break;
+@@ -26,10 +26,11 @@ Opal.queue(function(Opal) {/* Generated by Opal 3.0.0dev */
+     nil
+   };
+   y = ($truthy(self.$a()) ? (1) : (nil));
+-  return $def(self, '$m', function (x) {
++  
++  $def(self, '$m', function (x) {
+     
+     
+-    switch (x.valueOf()) {
++    switch ((x).valueOf()) {
+       case "a":
+         return 1
+       case "b":
+@@ -38,4 +39,60 @@ Opal.queue(function(Opal) {/* Generated by Opal 3.0.0dev */
+         return 3
+     }
+   });
++  
++  switch ((1).valueOf()) {
++    case 2:
++      self.$a()
++      break;
++    case 1:
++      self.$b()
++      break;
++    default:
++      self.$c()
++  };
++  
++  switch ((-1).valueOf()) {
++    case -1:
++      self.$a()
++      break;
++    default:
++      nil
++  };
++  
++  switch ((16).valueOf()) {
++    case 16:
++      self.$a()
++      break;
++    default:
++      nil
++  };
++  
++  switch ((1.5).valueOf()) {
++    case 1.5:
++      self.$a()
++      break;
++    default:
++      nil
++  };
++  
++  switch (("sym").valueOf()) {
++    case "sym":
++      self.$a()
++      break;
++    default:
++      nil
++  };
++  return $def(self, '$n', function (str, i) {
++    var self = this;
++
++    
++    switch ((str[i] || nil).valueOf()) {
++      case "a":
++        return self.$a()
++      case "b":
++        return self.$b()
++      default:
++        return nil
++    }
++  });
+ });
+diff --git a/spec/lib/fixtures/compiler/control/case.rb b/spec/lib/fixtures/compiler/control/case.rb
+index 10fdc6d97d2fd333ae007d4b693569e3cb868729..2e357299e51a76cd5c980833f35b7df76456e199 100644
+--- a/spec/lib/fixtures/compiler/control/case.rb
++++ b/spec/lib/fixtures/compiler/control/case.rb
+@@ -1,3 +1,4 @@
++# backtick_javascript: true
+ case x; when 1; a; when 2, 3; b; else; c; end
+ case x; when Foo; a; when *bar; b; end
+ y = case; when a; 1; end
+@@ -8,3 +9,16 @@ def m(x)
+   else 3
+   end
+ end
++# a literal subject: JavaScript cannot take a property off `1`, and the
++# `.valueOf()` has to apply to the whole subject
++case 1; when 2; a; when 1; b; else; c; end
++case -1; when -1; a; end
++case 0x10; when 16; a; end
++case 1.5; when 1.5; a; end
++case :sym; when :sym; a; end
++def n(str, i)
++  case `str[i] || nil`
++  when "a" then a
++  when "b" then b
++  end
++end
+diff --git a/spec/lib/fixtures/compiler/control/logic.js b/spec/lib/fixtures/compiler/control/logic.js
+index 74626d54a52b61d515540ce0fb41899df5f78e70..f97ac14c204ffed2da90dac2723b113474c87936 100644
+--- a/spec/lib/fixtures/compiler/control/logic.js
++++ b/spec/lib/fixtures/compiler/control/logic.js
+@@ -3,22 +3,10 @@ Opal.queue(function(Opal) {/* Generated by Opal 3.0.0dev */
+ 
+   Opal.add_stubs('a,b,c,!');
+   
+-  if ($truthy(($ret_or_1 = self.$a()))) {
+-    self.$b()
+-  } else {
+-    $ret_or_1
+-  };
+-  if ($truthy(($ret_or_1 = self.$a()))) {
+-    $ret_or_1
+-  } else {
+-    self.$b()
+-  };
++  ($truthy(($ret_or_1 = self.$a())) ? (self.$b()) : ($ret_or_1));
++  ($truthy(($ret_or_1 = self.$a())) ? ($ret_or_1) : (self.$b()));
+   x = ($truthy(($ret_or_1 = self.$a())) ? ($ret_or_1) : (self.$b()));
+-  if ($truthy(($ret_or_1 = (y = self.$a())))) {
+-    self.$b()
+-  } else {
+-    $ret_or_1
+-  };
++  ($truthy(($ret_or_1 = (y = self.$a()))) ? (self.$b()) : ($ret_or_1));
+   z = ($truthy(($ret_or_1 = ($truthy(($ret_or_2 = self.$a())) ? ($ret_or_2) : (self.$b())))) ? (self.$c()) : ($ret_or_1));
+   return self.$a()['$!']();
+ });
+diff --git a/spec/lib/fixtures/compiler/misc/xstrings.js b/spec/lib/fixtures/compiler/misc/xstrings.js
+index 64b1f7ec0dab264149d71c879ca76e3278e9fafb..90d45ccceae659da2dbfcbe81fea3490aeaddd41 100644
+--- a/spec/lib/fixtures/compiler/misc/xstrings.js
++++ b/spec/lib/fixtures/compiler/misc/xstrings.js
+@@ -1,14 +1,25 @@
+ Opal.queue(function(Opal) {/* Generated by Opal 3.0.0dev */
+-  var $def = Opal.def, self = Opal.top, nil = Opal.nil, x = nil;
++  var $truthy = Opal.truthy, $def = Opal.def, self = Opal.top, nil = Opal.nil, x = nil, $ret_or_1 = nil;
+   self.a ??= nil;
++  self.memo ??= nil;
+ 
+-  Opal.add_stubs('b');
++  Opal.add_stubs('a,b');
+   
+   foo;
+   x = bar;
+   
+   baz(self.a);
+ ;
++  if ($truthy(($ret_or_1 = self.memo))) {
++    $ret_or_1
++  } else {
++    self.memo = (function() {
++    self.$a();
++    
++    var v = 1;
++    return v;
++  ;})()
++  };
+   
+   $def(self, '$m', function () {
+     
+diff --git a/spec/lib/fixtures/compiler/misc/xstrings.rb b/spec/lib/fixtures/compiler/misc/xstrings.rb
+index a225903c7644b810aed638a9c198a1c62940a5cf..44e2912ee69eecdf6485f61f69243006f2c91127 100644
+--- a/spec/lib/fixtures/compiler/misc/xstrings.rb
++++ b/spec/lib/fixtures/compiler/misc/xstrings.rb
+@@ -4,5 +4,12 @@ x = `bar`
+ %x{
+   baz(#@a);
+ }
++@memo ||= begin
++  a
++  %x{
++    var v = 1;
++    return v;
++  }
++end
+ def m; `return 1;`; end
+ def n; `a + #{b}`; end
+diff --git a/spec/lib/fixtures/compiler_rewrites.json b/spec/lib/fixtures/compiler_rewrites.json
+index 82034c0c1d2da17b7d3654b7d79a9f41416a5515..97ce1362e90f3460f1f1d72831ad53a21813879d 100644
+--- a/spec/lib/fixtures/compiler_rewrites.json
++++ b/spec/lib/fixtures/compiler_rewrites.json
+@@ -47,52 +47,62 @@
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "a = local; a ||= 1",
+-    "to": "a = local; a = a || 1"
++    "to": "a = local; a || a = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "a = local; a &&= 1",
+-    "to": "a = local; a = a && 1"
++    "to": "a = local; a && a = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "@a ||= 1",
+-    "to": "@a = @a || 1"
++    "to": "@a || @a = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "@a &&= 1",
+-    "to": "@a = @a && 1"
++    "to": "@a && @a = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "CONST ||= 1",
+-    "to": "CONST = defined?(CONST) ? (CONST || 1) : 1"
++    "to": "defined?(CONST) ? (CONST || CONST = 1) : CONST = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "CONST &&= 1",
+-    "to": "CONST = CONST && 1"
++    "to": "CONST && CONST = 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "A::B ||= 1",
++    "to": "defined?(A::B) ? (A::B || A::B = 1) : A::B = 1"
++  },
++  {
++    "file": "logical_operator_assignment_spec.rb",
++    "from": "A::B &&= 1",
++    "to": "A::B && A::B = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "$g ||= 1",
+-    "to": "$g = $g || 1"
++    "to": "$g || $g = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "$g &&= 1",
+-    "to": "$g = $g && 1"
++    "to": "$g && $g = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "@@a ||= 1",
+-    "to": "@@a = defined?(@@a) ? (@@a || 1) : 1"
++    "to": "defined?(@@a) ? (@@a || @@a = 1) : @@a = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+     "from": "@@a &&= 1",
+-    "to": "@@a = @@a && 1"
++    "to": "@@a && @@a = 1"
+   },
+   {
+     "file": "logical_operator_assignment_spec.rb",
+diff --git a/spec/opal/core/language/case_spec.rb b/spec/opal/core/language/case_spec.rb
+index 71b3e4215f4dfac3ebfd096fca7590e0f67ff6b5..72f353fe8bdc7a49e747fda891adae0fe7bfe2e8 100644
+--- a/spec/opal/core/language/case_spec.rb
++++ b/spec/opal/core/language/case_spec.rb
+@@ -12,4 +12,95 @@ describe "Case statement" do
+ 
+     a.should == true
+   end
++
++  # A `case` whose value is discarded becomes a JS switch whose subject is
++  # followed by `.valueOf()`. Emitting that subject bare was a syntax error for
++  # an Integer literal (`switch (1.valueOf())`) and it silently changed an
++  # operator expression (`switch (a || nil.valueOf())`).
++  it "compiles a discarded case whose subject is an Integer literal" do
++    chosen = nil
++
++    case 1
++    when 2 then chosen = :two
++    when 1 then chosen = :one
++    else chosen = :other
++    end
++
++    chosen.should == :one
++  end
++
++  it "compares a subject written in any of the integer notations" do
++    out = []
++
++    case -1
++    when 1 then out << :one
++    when -1 then out << :minus_one
++    end
++
++    case 0x10
++    when 16 then out << :hex
++    end
++
++    case 0o17
++    when 15 then out << :octal
++    end
++
++    case 1_000
++    when 1000 then out << :underscored
++    end
++
++    case 2
++    when 1, 2 then out << :several_values
++    end
++
++    out.should == [:minus_one, :hex, :octal, :underscored, :several_values]
++  end
++
++  it "compares float, Symbol and String subjects and takes the else branch" do
++    out = []
++
++    case 1.5
++    when 1.5 then out << :float
++    end
++
++    case :sym
++    when :sym then out << :symbol
++    end
++
++    case "str"
++    when "str" then out << :string
++    end
++
++    case 5
++    when 1 then out << :one
++    else out << :else_branch
++    end
++
++    out.should == [:float, :symbol, :string, :else_branch]
++  end
++
++  # The shape at opal/corelib/kernel/format.rb: the subject is a JS expression,
++  # which CRuby writes as `str[i] || nil`, and it has to keep its meaning when
++  # the `.valueOf()` is appended.
++  it "applies valueOf to a whole operator expression subject" do
++    out = []
++    str = "a#"
++    i = 0
++
++    case `str[i] || nil`
++    when "#" then out << :hash
++    when "a" then out << :letter_a
++    else out << :no_match
++    end
++
++    i = 1
++
++    case `str[i] || nil`
++    when "#" then out << :hash
++    when "a" then out << :letter_a
++    else out << :no_match
++    end
++
++    out.should == [:letter_a, :hash]
++  end
+ end
+diff --git a/spec/opal/core/language/memoization_spec.rb b/spec/opal/core/language/memoization_spec.rb
+index f8fc923353c406bfa4eb1539bee7bd53fbe7a392..8fd1094bbf729ae7dec3b7983ad587a2aad6056b 100644
+--- a/spec/opal/core/language/memoization_spec.rb
++++ b/spec/opal/core/language/memoization_spec.rb
+@@ -1,3 +1,66 @@
++class MemoizedTarget
++  def initialize(value = nil)
++    @value = value
++  end
++
++  attr_reader :value
++
++  def or_assign(other)
++    @value ||= other
++  end
++
++  def and_assign(other)
++    @value &&= other
++  end
++
++  def and_assign_unset(other)
++    @unset &&= other
++  end
++
++  def unset_defined
++    defined?(@unset)
++  end
++
++  def unset_written
++    instance_variable_defined?(:@unset)
++  end
++
++  def declared_local(taken)
++    if taken
++      local ||= 1
++    end
++    defined?(local)
++  end
++
++  def or_assign_global(other)
++    $memoization_global ||= other
++  end
++end
++
++class MemoizedClassVariable
++  def self.or_assign(other)
++    @@unset ||= other
++  end
++
++  def self.and_assign_unset(other)
++    @@other_unset &&= other
++  end
++
++  def self.defined_unset
++    defined?(@@unset)
++  end
++end
++
++class MemoizedConstant
++  def self.or_assign(other)
++    self::UNSET ||= other
++  end
++
++  def self.defined_unset
++    defined?(self::UNSET)
++  end
++end
++
+ describe "memoization" do
+   it "memoizes a value with complex internal logic" do
+     klass = Class.new do
+@@ -13,4 +76,74 @@ describe "memoization" do
+     expect(klass.new.memoized_value(dependency: proc { :value })).to eq :value
+     expect(klass.new.memoized_value).to eq nil
+   end
++
++  it "keeps a truthy target without assigning it" do
++    obj = MemoizedTarget.new(:kept)
++    expect(obj.or_assign(:other)).to eq :kept
++    expect(obj.value).to eq :kept
++  end
++
++  it "assigns a falsey target" do
++    obj = MemoizedTarget.new(nil)
++    expect(obj.or_assign(:set)).to eq :set
++    expect(obj.value).to eq :set
++  end
++
++  it "raises when a falsey target has to be assigned on a frozen object" do
++    -> { MemoizedTarget.new(nil).freeze.or_assign(:set) }.should raise_error(FrozenError)
++  end
++
++  it "never assigns a truthy target of a frozen object" do
++    obj = MemoizedTarget.new(:kept).freeze
++    expect(obj.or_assign(:other)).to eq :kept
++    expect(obj.value).to eq :kept
++
++    # the short circuit stops before the right hand side, so nothing is written
++    expect(obj.and_assign_unset(5)).to eq nil
++    expect(obj.unset_written).to eq false
++  end
++
++  it "leaves an unassigned target undefined for &&=" do
++    obj = MemoizedTarget.new
++    expect(obj.and_assign_unset(5)).to eq nil
++    expect(obj.unset_written).to eq false
++    expect(obj.unset_defined).to eq nil
++  end
++
++  it "assigns a truthy target for &&=" do
++    obj = MemoizedTarget.new(:kept)
++    expect(obj.and_assign(:other)).to eq :other
++    expect(obj.value).to eq :other
++    -> { obj.freeze.and_assign(:more) }.should raise_error(FrozenError)
++  end
++
++  it "declares a local variable even when the branch is not taken" do
++    obj = MemoizedTarget.new
++    expect(obj.declared_local(true)).to eq "local-variable"
++    expect(obj.declared_local(false)).to eq "local-variable"
++  end
++
++  it "assigns a global variable only when the short circuit reaches it" do
++    obj = MemoizedTarget.new
++    $memoization_global = nil
++    expect(obj.or_assign_global(:first)).to eq :first
++    expect(obj.or_assign_global(:other)).to eq :first
++    expect($memoization_global).to eq :first
++  end
++
++  it "assigns a class variable only when the short circuit reaches it" do
++    expect(MemoizedClassVariable.or_assign(:first)).to eq :first
++    expect(MemoizedClassVariable.or_assign(:other)).to eq :first
++    expect(MemoizedClassVariable.defined_unset).to eq "class variable"
++  end
++
++  it "raises for &&= on an unassigned class variable, as the read is not guarded" do
++    -> { MemoizedClassVariable.and_assign_unset(:other) }.should raise_error(NameError)
++  end
++
++  it "assigns a constant path only when the short circuit reaches it" do
++    expect(MemoizedConstant.or_assign(:first)).to eq :first
++    expect(MemoizedConstant.or_assign(:other)).to eq :first
++    expect(MemoizedConstant.defined_unset).to eq "constant"
++  end
+ end

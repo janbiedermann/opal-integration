@@ -1,0 +1,613 @@
+From 4aed9eb6d3fabcc73a2509f5a1eaec91a1a95749 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Wed, 14 Oct 2026 12:12:46 +0000
+Subject: [PATCH] corelib: String and Encoding fixes
+
+
+diff --git a/lib/opal/compiler/helpers.mjs b/lib/opal/compiler/helpers.mjs
+index 2be47ee84ef6473af8f53d5eb7ad7e760a544a54..1c33fe2b66d6d55bb58731bb1f11d9abfbf70773 100644
+--- a/lib/opal/compiler/helpers.mjs
++++ b/lib/opal/compiler/helpers.mjs
+@@ -61,9 +61,11 @@ export function jsStringLiteral(str) {
+ // The same for an already inspected string.
+ export function jsifyInspected(inspected) {
+   return inspected
+-    .replace(/\\u\{([0-9a-f]+)\}/g, (match, digits) => {
++    .replace(/(\\+)u\{([0-9a-f]+)\}/g, (match, slashes, digits) => {
++      if (slashes.length % 2 === 0) return match;
+       const cp = parseInt(digits, 16);
+-      return cp <= 0xffff ? "\\u" + cp.toString(16).toUpperCase() : match;
++      if (cp > 0xffff) return match;
++      return slashes.slice(0, -1) + "\\u" + cp.toString(16).toUpperCase().padStart(4, "0");
+     })
+     .replace(/(\\+)([ae])/g, (match, slashes, letter) => {
+       if (slashes.length % 2 === 0) return match;
+diff --git a/lib/opal/compiler/nodes/literal.mjs b/lib/opal/compiler/nodes/literal.mjs
+index f9b32a6acd36b3a40dec66bea7da3213db8a789e..98fba60d487e7e23a4336efe748f182492600677 100644
+--- a/lib/opal/compiler/nodes/literal.mjs
++++ b/lib/opal/compiler/nodes/literal.mjs
+@@ -322,6 +322,7 @@ export class DynamicStringNode extends Base {
+       this.helper("str");
+       this.wrap("$str(", `,"${encoding}")`);
+     }
++    if (this.type === "InterpolatedSymbolNode") this.push(".$intern()");
+     if (this.isRecv()) this.wrap("(", ")");
+   }
+ 
+diff --git a/opal/corelib/number.rb b/opal/corelib/number.rb
+index e979f2f19ea9b08c8c8c0a6cfad5d60ee99b895e..0e47cda324cfd35140a2145111da8fa5fad6b991 100644
+--- a/opal/corelib/number.rb
++++ b/opal/corelib/number.rb
+@@ -390,7 +390,16 @@ class ::Number < ::Numeric
+   end
+ 
+   def chr(encoding = undefined)
+-    `Opal.str(String.fromCodePoint(self), encoding || "BINARY")`
++    %x{
++      var value = self.valueOf();
++      if (typeof value === 'bigint' || !Number.isInteger(value) || value < 0)
++        #{::Kernel.raise ::RangeError, `String(value) + ' out of char range'`};
++
++      if (encoding !== undefined && encoding !== nil) {
++        return #{::Encoding.find(`encoding`).chr(`value`)};
++      }
++      return #{::Encoding.chr(`value`)};
++    }
+   end
+ 
+   def denominator
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index 03c25c24b498096e4d56399dd0b2f26bcb6a58a1..50ba3be690a88d34363e527969ba621e74b3ced5 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -1365,6 +1365,19 @@ class ::String < `String`
+ 
+   def dump
+     %x{
++      const encoding = self.encoding;
++      if (!encoding['$ascii_compatible?']()) {
++        // A String that is not ASCII-compatible is dumped as its bytes, and a
++        // suffix says which encoding they are bytes of.
++        let escaped = '';
++        for (const byte of encoding['$bytes'](self)) {
++          const chr = String.fromCharCode(byte);
++          if (dump_meta[chr]) escaped += dump_meta[chr];
++          else if (byte < 0x20 || byte > 0x7e) escaped += '\\x' + ('00' + byte.toString(16).toUpperCase()).slice(-2);
++          else escaped += chr;
++        }
++        return box_string('"' + escaped.replace(dump_interpolation, '\\$&') + '".dup.force_encoding("' + encoding.name + '")', #{::Encoding::ASCII_8BIT});
++      }
+       const string = self.valueOf();
+       // The printable ASCII characters that need no escaping and are not the
+       // # of a Ruby interpolation, the common case.
+@@ -1380,7 +1393,6 @@ class ::String < `String`
+       if (plain) return box_string('"' + string + '"', self.encoding);
+ 
+       let prev_chr = '',
+-          encoding = self.encoding,
+           escaped = string.replace(dump_escapable, function (chr) {
+             if (dump_meta[chr]) return dump_meta[chr];
+             const char_code = chr.charCodeAt(0);
+@@ -1801,12 +1813,15 @@ class ::String < `String`
+             '\\': '\\\\'
+           },
+           char_code,
+-          is_binary = self.encoding == Opal.Encoding?.ASCII_8BIT || self.binary_encoding == Opal.Encoding?.ASCII_8BIT,
++          encoding = self.encoding,
++          name = encoding.name,
++          is_binary = encoding == Opal.Encoding?.ASCII_8BIT || self.binary_encoding == Opal.Encoding?.ASCII_8BIT,
++          byte_escape = is_binary || (encoding["$ascii_compatible?"]() && name !== "UTF-8"),
+           external_is_utf8 = Opal.Encoding.default_external == Opal.Encoding.UTF_8,
+           escaped = self.replace(escapable, function (chr) {
+             if (meta[chr]) return meta[chr];
+             char_code = chr.charCodeAt(0);
+-            if (is_binary && char_code <= 0xff) {
++            if (byte_escape && char_code <= 0xff) {
+               return '\\x' + ('00' + char_code.toString(16).toUpperCase()).slice(-2);
+             } else if (external_is_utf8 && char_code >= 0xA0 && char_code <= 0xff) {
+               return chr;
+@@ -1817,7 +1832,6 @@ class ::String < `String`
+       // A string in an encoding other than UTF-8 (the result's encoding)
+       // shows its other non-ASCII characters escaped, as in CRuby: \\u00E9
+       // (\\u{1F600}) in UTF-16/UTF-32, else \\x{93FA} (its bytes).
+-      let encoding = self.encoding, name = encoding.name;
+       if (!is_binary && name !== "UTF-8" && !encoding["$dummy?"]()) {
+         let unicode = name.startsWith("UTF-16") || name.startsWith("UTF-32");
+         escaped = escaped.replace(/[^\x00-\x7F]/gu, function (chr) {
+@@ -2905,9 +2919,124 @@ class ::String < `String`
+ 
+   # tr_s! - not supported, mutates string
+ 
+-  # def undump
+-  #  # TODO
+-  # end
++  def undump
++    invalid = "invalid dumped string; not wrapped with '\"' nor '\"...\".force_encoding(\"...\")' form"
++    %x{
++      const string = self.valueOf(), length = string.length;
++      if (length === 1 || string.charCodeAt(0) !== 0x22) #{raise RuntimeError, invalid};
++      if (string.indexOf('\0') !== -1) #{raise RuntimeError, 'string contains null byte'};
++      if (!self.encoding['$ascii_compatible?']()) #{raise CompatibilityError, 'ASCII incompatible encoding: ' + self.encoding.name};
++
++      function hex_digit(code) {
++        if (code >= 0x30 && code <= 0x39) return code - 0x30;
++        if (code >= 0x61 && code <= 0x66) return code - 0x57;
++        if (code >= 0x41 && code <= 0x46) return code - 0x37;
++        return -1;
++      }
++
++      function codepoint(value) {
++        if (value > 0x10FFFF) #{raise RuntimeError, 'invalid Unicode codepoint (too large)'};
++        if (value >= 0xD800 && value <= 0xDFFF) #{raise RuntimeError, 'invalid Unicode codepoint'};
++        return String.fromCodePoint(value);
++      }
++
++      // The dump of a String that is not ASCII-compatible ends with a
++      // .force_encoding("...") suffix, which a .dup may precede.
++      let encoding = self.encoding, end = length - 1;
++      if (string.charCodeAt(end) !== 0x22) {
++        const quote = string.indexOf('"', 1);
++        if (quote < 0) #{raise RuntimeError, 'unterminated dumped string'};
++        end = quote;
++        let suffix = string.slice(quote + 1);
++        if (suffix.slice(0, 4) === '.dup') suffix = suffix.slice(4);
++        const name = /^\.force_encoding\("([^"]*)"\)$/.exec(suffix);
++        if (!name) #{raise RuntimeError, invalid};
++        encoding = Opal.encodings[name[1]] || Opal.encodings[name[1].toUpperCase()];
++        if (!encoding) #{raise RuntimeError, 'dumped string has unknown encoding name'};
++      }
++
++      let result = '', i = 1;
++      while (i < end) {
++        const code = string.charCodeAt(i);
++        if (code === 0x22) #{raise RuntimeError, invalid};
++        if (code > 0x7f) #{raise RuntimeError, 'non-ASCII character detected'};
++        if (code !== 0x5c) { result += string[i++]; continue; }
++        if (i + 1 >= end) #{raise RuntimeError, 'unterminated dumped string'};
++        const next = string.charCodeAt(i + 1);
++        if (next === 0x61) result += '\x07';
++        else if (next === 0x62) result += '\x08';
++        else if (next === 0x74) result += '\x09';
++        else if (next === 0x6e) result += '\x0a';
++        else if (next === 0x76) result += '\x0b';
++        else if (next === 0x66) result += '\x0c';
++        else if (next === 0x72) result += '\x0d';
++        else if (next === 0x65) result += '\x1b';
++        else if (next === 0x5c) result += '\\';
++        else if (next === 0x22) result += '"';
++        else if (next === 0x23) {
++          // The dump escapes the # of an interpolation, undump drops the slash.
++          result += '#';
++        } else if (next === 0x78) {
++          const high = hex_digit(string.charCodeAt(i + 2)), low = hex_digit(string.charCodeAt(i + 3));
++          if (i + 3 >= end || high < 0 || low < 0) #{raise RuntimeError, 'invalid hex escape'};
++          result += String.fromCharCode(high * 16 + low);
++          i += 2;
++        } else if (next === 0x75) {
++          if (string.charCodeAt(i + 2) === 0x7b) {
++            // The brace form holds code points separated by spaces.
++            let j = i + 3, value = 0, digits = 0;
++            while (j < end) {
++              const digit = hex_digit(string.charCodeAt(j));
++              if (digit >= 0) { value = value * 16 + digit; digits++; j++; continue; }
++              if (string.charCodeAt(j) !== 0x20) break;
++              if (digits) { result += codepoint(value); value = 0; digits = 0; }
++              j++;
++            }
++            if (j >= end || string.charCodeAt(j) !== 0x7d) #{raise RuntimeError, 'invalid Unicode escape'};
++            if (digits) result += codepoint(value);
++            i = j - 1;
++          } else {
++            let value = 0;
++            for (let k = 0; k < 4; k++) {
++              const digit = hex_digit(string.charCodeAt(i + 2 + k));
++              if (i + 2 + k >= end || digit < 0) #{raise RuntimeError, 'invalid Unicode escape'};
++              value = value * 16 + digit;
++            }
++            result += codepoint(value);
++            i += 4;
++          }
++        } else {
++          // An escape that a dump never writes is left as it is.
++          result += '\\' + string[i + 1];
++        }
++        i += 2;
++      }
++      if (!encoding['$ascii_compatible?']()) {
++        const bytes = new Uint8Array(result.length);
++        for (let i = 0; i < result.length; i++) bytes[i] = result.charCodeAt(i);
++        const name = encoding.name;
++        if (name === 'UTF-32BE' || name === 'UTF-32LE') {
++          let decoded = '';
++          for (let i = 0; i + 3 < bytes.length; i += 4) {
++            const value = name === 'UTF-32LE'
++              ? bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)
++              : (bytes[i] << 24) | (bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3];
++            decoded += String.fromCodePoint(value);
++          }
++          result = decoded;
++        } else {
++          let label = name.toLowerCase();
++          if (label === 'utf-16') label = 'utf-16le';
++          try {
++            result = new TextDecoder(label).decode(bytes);
++          } catch {
++            // Leave the bytes as they are when the engine has no decoder for it.
++          }
++        }
++      }
++      return box_string(result, encoding);
++    }
++  end
+ 
+   def unicode_normalize(form = :nfc)
+     ::Kernel.raise ::ArgumentError, "Invalid normalization form #{form}" unless %i[nfc nfd nfkc nfkd].include?(form)
+diff --git a/opal/corelib/string/encoding.rb b/opal/corelib/string/encoding.rb
+index 298aa54345d3b47fb0494e2789ead459892ec02e..fc7d7d36bf750d83b843b8f9f861cb12dac0687d 100644
+--- a/opal/corelib/string/encoding.rb
++++ b/opal/corelib/string/encoding.rb
+@@ -91,6 +91,18 @@ class ::Encoding
+       `Opal.find_encoding(name)`
+     end
+ 
++    def chr(value)
++      if value <= 127
++        ::Encoding::US_ASCII.chr(value)
++      elsif value <= 255
++        ::Encoding::ASCII_8BIT.chr(value)
++      elsif default_internal
++        default_internal.chr(value)
++      else
++        raise RangeError, "#{value} out of char range"
++      end
++    end
++
+     def list
+       constants.map! { |e| const_get(e) }.uniq!.select! { |e| e.is_a?(::Encoding) }
+     end
+@@ -130,6 +142,10 @@ class ::Encoding
+   end
+ 
+   # methods to implement per encoding
++  def chr(value)
++    __not_implemented__
++  end
++
+   def bytes(str)
+     __not_implemented__
+   end
+@@ -214,6 +230,16 @@ end
+   function validating_decoder(enc, label) {
+     return enc.validating_decoder ??= new TextDecoder(label, { fatal: true });
+   }
++
++  function encoding_chr_invalid(enc, value) {
++    Opal.raise(Opal.RangeError, 'invalid codepoint 0x' + value.toString(16) + ' in ' + enc.name);
++  };
++
++  function encoding_chr_codepoint(enc, value) {
++    if (value > 0x10ffff) Opal.raise(Opal.RangeError, value + ' out of char range');
++    if (value >= 0xd800 && value <= 0xdfff) encoding_chr_invalid(enc, value);
++    return $str(String.fromCodePoint(value), enc);
++  };
+ }
+ 
+ ::Encoding.register 'UTF-8', aliases: ['CP65001'], ascii: true do
+@@ -631,6 +657,10 @@ end
+       return true;
+     }
+   end
++
++  def chr(value)
++    `encoding_chr_codepoint(self, value)`
++  end
+ end
+ 
+ ::Encoding.register 'UTF-16LE', aliases: ['UTF-16'] do
+@@ -810,6 +840,10 @@ end
+       return true;
+     }
+   end
++
++  def chr(value)
++    `encoding_chr_codepoint(self, value)`
++  end
+ end
+ 
+ ::Encoding.register 'UTF-16BE', inherits: ::Encoding::UTF_16LE do
+@@ -1097,6 +1131,10 @@ end
+   def valid_encoding?(str)
+     true
+   end
++
++  def chr(value)
++    `encoding_chr_codepoint(self, value)`
++  end
+ end
+ 
+ ::Encoding.register 'UTF-32BE', inherits: ::Encoding::UTF_32LE do
+@@ -1402,6 +1440,13 @@ end
+     # Every byte of a binary string is valid.
+     true
+   end
++
++  def chr(value)
++    %x{
++      if (value > 0xff) Opal.raise(Opal.RangeError, value + ' out of char range');
++      return $str(String.fromCharCode(value), self);
++    }
++  end
+ end
+ 
+ ::Encoding.register 'ISO-8859-1', aliases: ['ISO8859-1'], ascii: true, inherits: ::Encoding::ASCII_8BIT
+@@ -1435,6 +1480,14 @@ end
+       return true;
+     }
+   end
++
++  def chr(value)
++    %x{
++      if (value > 0xff) Opal.raise(Opal.RangeError, value + ' out of char range');
++      if (value > 0x7f) encoding_chr_invalid(self, value);
++      return $str(String.fromCharCode(value), self);
++    }
++  end
+ end
+ 
+ ::Encoding.default_external = __ENCODING__
+diff --git a/opal/corelib/string/encoding/dummy.rb b/opal/corelib/string/encoding/dummy.rb
+index 3cd5dd170954a3d9039f4c0f0d5fcefba8c10dbc..0ca7ed978114455055edf6c772c2011e23645cc8 100644
+--- a/opal/corelib/string/encoding/dummy.rb
++++ b/opal/corelib/string/encoding/dummy.rb
+@@ -6,17 +6,19 @@ require 'corelib/string/encoding/sjis'
+ # These encodings are required for some ruby specs, make them dummy for now.
+ # Their existence is often enough, like specs checking if a method returns
+ # a new string in the same encoding it was orginally encoded in.
+-::Encoding.register 'CP932', inherits: ::Encoding::Shift_JIS, dummy: true
+-::Encoding.register 'EUC_KR', inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'IBM437', aliases: ['CP437'], inherits: ::Encoding::ASCII_8BIT, dummy: true
+-::Encoding.register 'IBM720', inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'IBM866', inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'ISO-8859-15', inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'ISO-8859-16', inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'ISO-8859-2', inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'ISO-8859-5', inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'KOI8_U', inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'UTF-7', inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'Windows-1250', aliases: ['WINDOWS-1250'], inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'Windows-1251', aliases: %w[WINDOWS-1251 CP1251], inherits: ::Encoding::UTF_16LE, dummy: true
+-::Encoding.register 'Windows-1252', aliases: ['WINDOWS-1252'], inherits: ::Encoding::UTF_16LE, dummy: true
++::Encoding.register 'CP932', inherits: ::Encoding::Shift_JIS, ascii: true, dummy: true
++::Encoding.register 'EUC_KR', inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'IBM437', aliases: ['CP437'], inherits: ::Encoding::ASCII_8BIT, ascii: true, dummy: true
++::Encoding.register 'IBM720', inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'IBM866', inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'ISO-8859-15', inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'ISO-8859-16', inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'ISO-8859-2', inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'ISO-8859-5', inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'ISO-8859-9', aliases: ['ISO8859-9'], inherits: ::Encoding::ASCII_8BIT, ascii: true, dummy: true
++::Encoding.register 'KOI8_U', inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'TIS-620', aliases: ['TIS620'], inherits: ::Encoding::ASCII_8BIT, ascii: true, dummy: true
++::Encoding.register 'UTF-7', inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'Windows-1250', aliases: ['WINDOWS-1250'], inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'Windows-1251', aliases: %w[WINDOWS-1251 CP1251], inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
++::Encoding.register 'Windows-1252', aliases: ['WINDOWS-1252'], inherits: ::Encoding::UTF_16LE, ascii: true, dummy: true
+diff --git a/opal/corelib/string/encoding/eucjp.rb b/opal/corelib/string/encoding/eucjp.rb
+index 55ad9a8ef26e8dda871964b205b67537885c6dbe..16bddfcaef15c119ebe0a52bad3917d260fac480 100644
+--- a/opal/corelib/string/encoding/eucjp.rb
++++ b/opal/corelib/string/encoding/eucjp.rb
+@@ -30,6 +30,27 @@ require 'corelib/string/encoding/tables/jis_ext_inverted'
+     if (!enc.validating_decoder) enc.validating_decoder = new TextDecoder(label, { fatal: true });
+     return enc.validating_decoder;
+   }
++
++  function encoding_chr_invalid(enc, value) {
++    Opal.raise(Opal.RangeError, 'invalid codepoint 0x' + value.toString(16) + ' in ' + enc.name);
++  };
++
++  function chr_bytes(enc, value) {
++    const bytes = [];
++    for (let rest = value; ; rest = Math.floor(rest / 256)) {
++      bytes.unshift(rest % 256);
++      if (rest < 256) break;
++    }
++    let result;
++    try {
++      result = validating_decoder(enc, enc.name.toLowerCase()).decode(new Uint8Array(bytes));
++    }
++    catch {
++      encoding_chr_invalid(enc, value);
++    }
++    if (Array.from(result).length !== 1) encoding_chr_invalid(enc, value);
++    return $str(result, enc);
++  }
+ }
+ 
+ ::Encoding.register 'EUC-JP', ascii: true do
+@@ -298,4 +319,12 @@ require 'corelib/string/encoding/tables/jis_ext_inverted'
+     # The characters String#dump escapes as \xNN, the others as \uXXXX.
+     code_point <= 0xff
+   end
++
++  def chr(value)
++    %x{
++      // The ASCII bytes are not remapped by the WHATWG decoder.
++      if (value <= 0x7f) return $str(String.fromCharCode(value), self);
++      return chr_bytes(self, value);
++    }
++  end
+ end
+diff --git a/opal/corelib/string/encoding/jis.rb b/opal/corelib/string/encoding/jis.rb
+index 42cdf05ff90a07ed8eeb6f659b0f3022d7bf75c7..53232eb79acd71b7458a46479f57480829b45e9a 100644
+--- a/opal/corelib/string/encoding/jis.rb
++++ b/opal/corelib/string/encoding/jis.rb
+@@ -30,6 +30,27 @@ require 'corelib/string/encoding/tables/jis_ext_inverted'
+     if (!enc.validating_decoder) enc.validating_decoder = new TextDecoder(label, { fatal: true });
+     return enc.validating_decoder;
+   }
++
++  function encoding_chr_invalid(enc, value) {
++    Opal.raise(Opal.RangeError, 'invalid codepoint 0x' + value.toString(16) + ' in ' + enc.name);
++  };
++
++  function chr_bytes(enc, value) {
++    const bytes = [];
++    for (let rest = value; ; rest = Math.floor(rest / 256)) {
++      bytes.unshift(rest % 256);
++      if (rest < 256) break;
++    }
++    let result;
++    try {
++      result = validating_decoder(enc, enc.name.toLowerCase()).decode(new Uint8Array(bytes));
++    }
++    catch {
++      encoding_chr_invalid(enc, value);
++    }
++    if (Array.from(result).length !== 1) encoding_chr_invalid(enc, value);
++    return $str(result, enc);
++  }
+ }
+ 
+ ::Encoding.register 'ISO-2022-JP', aliases: ['JIS'], ascii: true do
+@@ -439,4 +460,12 @@ require 'corelib/string/encoding/tables/jis_ext_inverted'
+     # The characters String#dump escapes as \xNN, the others as \uXXXX.
+     code_point <= 0xff
+   end
++
++  def chr(value)
++    %x{
++      // The ASCII bytes are not remapped by the WHATWG decoder.
++      if (value <= 0x7f) return $str(String.fromCharCode(value), self);
++      return chr_bytes(self, value);
++    }
++  end
+ end
+diff --git a/opal/corelib/string/encoding/sjis.rb b/opal/corelib/string/encoding/sjis.rb
+index 697aaf4066e48f8f6c56726cff3594dc5966c133..ccb07b9454a4ad505b8d45a3ea5bca4c218c8c8c 100644
+--- a/opal/corelib/string/encoding/sjis.rb
++++ b/opal/corelib/string/encoding/sjis.rb
+@@ -28,6 +28,27 @@ require 'corelib/string/encoding/tables/sjis_inverted'
+     if (!enc.validating_decoder) enc.validating_decoder = new TextDecoder(label, { fatal: true });
+     return enc.validating_decoder;
+   }
++
++  function encoding_chr_invalid(enc, value) {
++    Opal.raise(Opal.RangeError, 'invalid codepoint 0x' + value.toString(16) + ' in ' + enc.name);
++  };
++
++  function chr_bytes(enc, value) {
++    const bytes = [];
++    for (let rest = value; ; rest = Math.floor(rest / 256)) {
++      bytes.unshift(rest % 256);
++      if (rest < 256) break;
++    }
++    let result;
++    try {
++      result = validating_decoder(enc, enc.name.toLowerCase()).decode(new Uint8Array(bytes));
++    }
++    catch {
++      encoding_chr_invalid(enc, value);
++    }
++    if (Array.from(result).length !== 1) encoding_chr_invalid(enc, value);
++    return $str(result, enc);
++  }
+ }
+ 
+ ::Encoding.register 'Shift_JIS', aliases: %w[SHIFT_JIS SJIS], ascii: true do
+@@ -235,4 +256,12 @@ require 'corelib/string/encoding/tables/sjis_inverted'
+     # The characters String#dump escapes as \xNN, the others as \uXXXX.
+     code_point <= 0xff
+   end
++
++  def chr(value)
++    %x{
++      // The ASCII bytes are not remapped by the WHATWG decoder.
++      if (value <= 0x7f) return $str(String.fromCharCode(value), self);
++      return chr_bytes(self, value);
++    }
++  end
+ end
+diff --git a/spec/filters/bugs/integer.rb b/spec/filters/bugs/integer.rb
+index 5e7c9be3ae9b3c73448fe812f62bb86d2780b165..7ea4525568dbceb2a68f5b58e74cf21980bac575 100644
+--- a/spec/filters/bugs/integer.rb
++++ b/spec/filters/bugs/integer.rb
+@@ -40,21 +40,9 @@ opal_filter "Integer" do
+   fails "Integer#^ fixnum returns self bitwise EXCLUSIVE OR other" # Expected 5 == 18446744078004520000 to be truthy but was false
+   fails "Integer#^ fixnum returns self bitwise XOR other when one operand is negative" # Expected -3 == -8589934593 to be truthy but was false
+   fails "Integer#ceildiv returns a quotient of division which is rounded up to the nearest integer" # NoMethodError: undefined method `ceildiv' for 0
+-  fails "Integer#chr with an encoding argument raises RangeError if self is invalid as a codepoint in the specified encoding" # Expected RangeError but no exception was raised ("\x80" was returned)
+-  fails "Integer#chr with an encoding argument raises a RangeError if self is too large" # Expected RangeError but no exception was raised ("膀" was returned)
+-  fails "Integer#chr with an encoding argument raises a RangeError is self is less than 0" # Expected RangeError but no exception was raised ("\uFFFF" was returned)
+   fails "Integer#chr with an encoding argument returns a String encoding self interpreted as a codepoint in the CESU-8 encoding" # NameError: uninitialized constant Encoding::CESU_8
+-  fails "Integer#chr with an encoding argument returns a String encoding self interpreted as a codepoint in the specified encoding" # NameError: uninitialized constant Encoding::SHIFT_JIS
+   fails "Integer#chr with an encoding argument returns a new String for each call" # Expected " " not to be identical to " "
+-  fails "Integer#chr without argument raises a RangeError if self is too large" # Expected RangeError but no exception was raised ("膀" was returned)
+-  fails "Integer#chr without argument raises a RangeError is self is less than 0" # Expected RangeError but no exception was raised ("\uFFFF" was returned)
+   fails "Integer#chr without argument returns a new String for each call" # Expected "R" not to be identical to "R"
+-  fails "Integer#chr without argument when Encoding.default_internal is nil and self is between 0 and 127 (inclusive) returns a US-ASCII String" # Expected #<Encoding:ASCII-8BIT> == #<Encoding:US-ASCII> to be truthy but was false
+-  fails "Integer#chr without argument when Encoding.default_internal is nil raises a RangeError is self is greater than 255" # Expected RangeError but no exception was raised ("Ā" was returned)
+-  fails "Integer#chr without argument when Encoding.default_internal is not nil and self is between 0 and 127 (inclusive) returns a US-ASCII String" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "Integer#chr without argument when Encoding.default_internal is not nil and self is greater than 255 raises RangeError if self is invalid as a codepoint in the default internal encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "Integer#chr without argument when Encoding.default_internal is not nil and self is greater than 255 returns a String encoding self interpreted as a codepoint in the default internal encoding" # NoMethodError: undefined method `default_internal' for Encoding
+-  fails "Integer#chr without argument when Encoding.default_internal is not nil and self is greater than 255 returns a String with the default internal encoding" # NoMethodError: undefined method `default_internal' for Encoding
+   fails "Integer#coerce bigdecimal produces Floats" # Expected Number == Float to be truthy but was false
+   fails "Integer#coerce fixnum raises a TypeError when given an Object that does not respond to #to_f" # Expected TypeError but got: ArgumentError (invalid value for Float(): "test")
+   fails "Integer#coerce fixnum when given a Fixnum returns an array containing two Fixnums" # Expected [Number, Number] == [Integer, Integer] to be truthy but was false
+diff --git a/spec/filters/bugs/string.rb b/spec/filters/bugs/string.rb
+index ddb96bb530ffe73759ab93774761fc8fe027af15..81f30f7a23ba2911895eda4fe7f519f33a458d0f 100644
+--- a/spec/filters/bugs/string.rb
++++ b/spec/filters/bugs/string.rb
+@@ -85,8 +85,6 @@ opal_filter "String" do
+   fails "String#delete_prefix! raises a FrozenError when self is frozen" # Expected FrozenError but got: NoMethodError (undefined method `delete_prefix!' for "hello")
+   fails "String#delete_suffix! raises a FrozenError when self is frozen" # Expected FrozenError but got: NoMethodError (undefined method `delete_suffix!' for "hello")
+   fails "String#downcase! raises a FrozenError when self is frozen" # Expected FrozenError but got: NotImplementedError (String#downcase! not supported. Mutable String methods are not supported in Opal.)
+-  fails "String#dump includes .force_encoding(name) if the encoding isn't ASCII compatible" # NoMethodError: undefined method `dump' for "ࡶ"
+-  fails "String#dump returns a String in the same encoding as self" # NoMethodError: undefined method `dump' for "foo"
+   fails "String#dup calls #initialize_copy on the new instance" # Expected nil == "string" to be truthy but was false
+   fails "String#dup does not modify the original setbyte-mutated string when changing dupped string" # NoMethodError: undefined method `setbyte' for "a"
+   fails "String#each_byte keeps iterating from the old position (to new string end) when self changes" # NotImplementedError: String#<< not supported. Mutable String methods are not supported in Opal.
+@@ -216,30 +214,6 @@ opal_filter "String" do
+   fails "String#to_sym returns a binary Symbol for a binary String containing non US-ASCII characters" # Expected #<Encoding:UTF-8> == #<Encoding:ASCII-8BIT> to be truthy but was false
+   fails "String#tr! raises a FrozenError if self is frozen" # Expected FrozenError but got: NotImplementedError (String#tr! not supported. Mutable String methods are not supported in Opal.)
+   fails "String#tr_s! raises a FrozenError if self is frozen" # Expected FrozenError but got: NotImplementedError (String#tr_s! not supported. Mutable String methods are not supported in Opal.)
+-  fails "String#undump Limitations cannot undump non ASCII-compatible string" # Expected CompatibilityError but got: NoMethodError (undefined method `undump' for "\"foo\"")
+-  fails "String#undump always returns String instance" # NoMethodError: undefined method `undump' for "\"foo\""
+-  fails "String#undump does not take into account if a string is frozen" # NoMethodError: undefined method `undump' for "\"foo\""
+-  fails "String#undump invalid dump raises RuntimeError exception if wrapping \" are missing" # Expected RuntimeError (/invalid dumped string/) but got: NoMethodError (undefined method `undump' for "foo")
+-  fails "String#undump invalid dump raises RuntimeError if string contains \u0000 character" # Expected RuntimeError (/string contains null byte/) but got: NoMethodError (undefined method `undump' for "\"foo\u0000\"")
+-  fails "String#undump invalid dump raises RuntimeError if string contains non ASCII character" # Expected RuntimeError (/non-ASCII character detected/) but got: NoMethodError (undefined method `undump' for "\"あ\"")
+-  fails "String#undump invalid dump raises RuntimeError if there are some excessive \"" # Expected RuntimeError (/invalid dumped string/) but got: NoMethodError (undefined method `undump' for "\" \"\" \"")
+-  fails "String#undump invalid dump raises RuntimeError if there is incorrect \\x sequence" # Expected RuntimeError (/invalid hex escape/) but got: NoMethodError (undefined method `undump' for "\"\\x\"")
+-  fails "String#undump invalid dump raises RuntimeError if there is malformed dump of non ASCII-compatible string" # Expected RuntimeError (/invalid dumped string/) but got: NoMethodError (undefined method `undump' for "\"\".force_encoding(\"BINARY\"")
+-  fails "String#undump invalid dump raises RuntimeError in there is incorrect \\u sequence" # Expected RuntimeError (/invalid Unicode escape/) but got: NoMethodError (undefined method `undump' for "\"\\u\"")
+-  fails "String#undump returns a String in the same encoding as self" # NoMethodError: undefined method `undump' for "\"foo\""
+-  fails "String#undump returns a string with # not escaped when followed by any other character" # NoMethodError: undefined method `undump' for "\"#\""
+-  fails "String#undump returns a string with \\uXXXX notation replaced with multi-byte UTF-8 characters" # NoMethodError: undefined method `undump' for "\"\\u0080\""
+-  fails "String#undump returns a string with \\u{} notation replaced with multi-byte UTF-8 characters" # NoMethodError: undefined method `undump' for "\"\\u80\""
+-  fails "String#undump returns a string with \\x notation replaced with non-printing ASCII character" # NoMethodError: undefined method `undump' for "\"\\x00\""
+-  fails "String#undump returns a string with lower-case alpha characters unescaped" # NoMethodError: undefined method `undump' for "\"a\""
+-  fails "String#undump returns a string with numeric characters unescaped" # NoMethodError: undefined method `undump' for "\"0\""
+-  fails "String#undump returns a string with printable non-alphanumeric characters" # NoMethodError: undefined method `undump' for "\" \""
+-  fails "String#undump returns a string with special characters in \\<char> notation replaced with the characters" # NoMethodError: undefined method `undump' for "\"\\a\""
+-  fails "String#undump returns a string with unescaped sequences \" and \\" # NoMethodError: undefined method `undump' for "\"\\\"\""
+-  fails "String#undump returns a string with unescaped sequences \\#<char> when # is followed by $, @, {" # NoMethodError: undefined method `undump' for "\"\\\#$PATH\""
+-  fails "String#undump returns a string with upper-case alpha characters unescaped" # NoMethodError: undefined method `undump' for "\"A\""
+-  fails "String#undump strips outer \"" # NoMethodError: undefined method `undump' for "\"foo\""
+-  fails "String#undump undumps correctly string produced from non ASCII-compatible one" # NoMethodError: undefined method `dump' for "ࡶ"
+   fails "String#unicode_normalize raises an Encoding::CompatibilityError if string is not in an unicode encoding" # Expected CompatibilityError but no exception was raised ("à" was returned)
+   fails "String#unicode_normalized? raises an Encoding::CompatibilityError if the string is not in an unicode encoding" # Expected CompatibilityError but no exception was raised (true was returned)
+   fails "String#unicode_normalized? returns true if str is in Unicode normalization form (nfc)" # NotImplementedError: String#unicode_normalize! not supported. Mutable String methods are not supported in Opal.
+diff --git a/spec/lib/fixtures/compiler/literals/strings.js b/spec/lib/fixtures/compiler/literals/strings.js
+index a4512d46a419a147b349a4374eaff09775f0e8be..919fefe7ba8ac524b8f44dc71e6203e07ad0365b 100644
+--- a/spec/lib/fixtures/compiler/literals/strings.js
++++ b/spec/lib/fixtures/compiler/literals/strings.js
+@@ -11,7 +11,7 @@ Opal.queue(function(Opal) {/* Generated by Opal 3.0.0dev */
+   "​ and \u2028 and é and 😀";
+   "sym";
+   "with space";
+-  $dstr("a=",1);
++  $dstr("a=",1).$intern();
+   $dstr("a",self.$b(),"c");
+   $dstr(self.a," ",$gvars.b," ",$class_variable_get($nesting[0], '@@c', false));
+   ["x", "y"];

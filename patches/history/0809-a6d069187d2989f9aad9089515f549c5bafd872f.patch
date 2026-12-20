@@ -1,0 +1,422 @@
+From a6d069187d2989f9aad9089515f549c5bafd872f Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 7 Dec 2026 18:27:36 +0000
+Subject: [PATCH] vscode: M-A.2 Debug File / Debug Again, opal.debug.*
+ settings, snippets
+
+Opal: Debug File builds the dir-mode artifact headlessly (vendored
+opal-build.mjs behind a progress notification, failures in the Opal Debug
+channel) and launches the inline js-debug config; Opal: Debug Again
+rebuilds and relaunches the last entry. configurationSnippets contribute
+the same shape for hand-written launch.json; opal.debug.{stopOnEntry,
+xstringSourceMaps,skipCorelib,outputDir} gate the argv and the config.
+debugOutPath puts each entry in <ws>/.opal-debug/<basename>/. Also fixes
+the saved-file check: TextDocument#isUntitled is a property, not a
+method (features.js unsavedDocument, pinned by the features tests).
+
+diff --git a/vscode/client/debug.js b/vscode/client/debug.js
+index 998a4b4ddf733579a929ad4ce20cd3a8ef86fc25..3425c03bca59b9034c3e4890860e9594ad97b53c 100644
+--- a/vscode/client/debug.js
++++ b/vscode/client/debug.js
+@@ -2,10 +2,12 @@
+ // dir-mode debug build through the vendored opal-build.mjs, the dir-mode
+ // artifact layout, and the inline js-debug launch config. The §6 traps are
+ // avoided by construction here: the artifact lives inside the workspace (so
+-// js-debug's default resolveSourceMapLocations covers it), the maps'
+-// sourceRoot already resolves the copied source tree, and neither
+-// resolveSourceMapLocations nor sourceMapPathOverrides is ever emitted
+-// (traps 3 and 5 never fire).
++// js-debug's default resolveSourceMapLocations covers it), and the dir-mode
++// map of an absolute entry bridges both languages by itself - the Ruby
++// source is the editor file's own path (clicks bind, frames name the real
++// file) and the x-string mirrors resolve through sourceRoot onto the copied
++// tree (builder.mjs writeDirectory). Neither resolveSourceMapLocations nor
++// sourceMapPathOverrides is ever emitted (traps 3 and 5 never fire).
+ "use strict";
+ 
+ const path = require("node:path");
+@@ -41,6 +43,15 @@ function debugArtifactLayout({ out, opalEntries = [] }) {
+   };
+ }
+ 
++// The artifact directory for one entry file: <workspaceFolder>/<outputDir>/
++// <entry-basename>/ (outputDir is opal.debug.outputDir, absolute paths used
++// as given). Disposable output; each entry gets its own directory so
++// debugging a second file never disturbs the first.
++function debugOutPath({ workspaceFolder, outputDir = ".opal-debug", file }) {
++  const name = path.basename(file).replace(/\.rb$/, "");
++  return path.join(path.isAbsolute(outputDir) ? outputDir : path.join(workspaceFolder, outputDir), name);
++}
++
+ // js-debug skipFiles: corelib and runtime are the runtime's own machinery -
+ // stepped over by default, clickable through in the UI. The `*` slot matches
+ // both halves of the tree at once: opal/<version>/ (the compiled modules)
+@@ -65,4 +76,4 @@ function launchConfig({ name, out, stopOnEntry = true, skipCorelib = true }) {
+   };
+ }
+ 
+-module.exports = { debugBuildArgv, debugArtifactLayout, launchConfig, SKIP_FILES };
++module.exports = { debugBuildArgv, debugOutPath, debugArtifactLayout, launchConfig, SKIP_FILES };
+diff --git a/vscode/client/extension.js b/vscode/client/extension.js
+index 799c5f04024a71fe8ec75aa96a66b7b132940f39..11f0a0aadad19ff9acbf889199a309b4930b9e3b 100644
+--- a/vscode/client/extension.js
++++ b/vscode/client/extension.js
+@@ -18,7 +18,7 @@ const {
+   effectiveChoice, shouldAskFirstRun, NOTICE_ACTIONS, COMPATIBILITY_TEXT, detectOpalHome, statusText, statusTooltip,
+ } = require("./state.js");
+ const {
+-  syntaxTreeDocument, compileToJsDocument, lintCheckArgs, parseLintPayload, lintEntries, lintSummaryText,
++  syntaxTreeDocument, compileToJsDocument, lintCheckArgs, parseLintPayload, lintEntries, lintSummaryText, unsavedDocument,
+ } = require("./features.js");
+ const {
+   runArgv, compileArgv, sexpArgv, compiledPath, browserFound, BROWSER_ENV,
+@@ -33,6 +33,7 @@ const {
+   scanTestFile, minitestArgv, mspecArgv, coverageArgv,
+   parseMinitestReport, parseMspecReport, mergeCoverage, coverageTotals, coverageSummaryHtml,
+ } = require("./tests.js");
++const { debugBuildArgv, debugOutPath, launchConfig } = require("./debug.js");
+ 
+ const ENABLED_KEY = "opal.server.enabled";
+ const ASKED_KEY = "opal.firstRunAsked";
+@@ -45,6 +46,8 @@ let restartCount = 0; // restarts since activation (S4: settings bursts)
+ let lastNotice = null; // { text, detail, items } of the first-run notice
+ let lintCollection = null; // the `Opal: Lint Workspace` findings
+ let lastRun = null; // the last Run command's spawn, for Run Again
++let lastDebug = null; // the last debug entry { file }, for `Opal: Debug Again`
++let debugOutput = null; // the "Opal Debug" output channel, created on first failure
+ let watchTerminal = null; // one watch at a time
+ let extensionContext = null; // activate()'s context, for the vendored bundles
+ let serveTerminal = null; // one `Opal: Serve` at a time
+@@ -457,7 +460,7 @@ function activeRubyDocument() {
+   const editor = rubyEditor();
+   if (!editor) { vscode.window.showInformationMessage("Opal: open a Ruby file first."); return null; }
+   const doc = editor.document;
+-  if (doc.isUntitled() || doc.uri.scheme !== "file") {
++  if (unsavedDocument(doc)) {
+     vscode.window.showInformationMessage("Opal: save the file before running or compiling it.");
+     return null;
+   }
+@@ -514,6 +517,88 @@ function runAgain() {
+   lastRun = spawnToolTerminal(lastRun.label, lastRun.argv, lastRun.cwd);
+ }
+ 
++// The opal.debug.* settings for the debug flow (the argv/config decisions
++// are pure and unit-tested in client/debug.js, VSDEBUG.md §10).
++function debugSettings() {
++  const get = (key) => config().get(key);
++  return {
++    stopOnEntry: get("opal.debug.stopOnEntry") !== false,
++    xstringSourceMaps: get("opal.debug.xstringSourceMaps") !== false,
++    skipCorelib: get("opal.debug.skipCorelib") !== false,
++    outputDir: get("opal.debug.outputDir") || ".opal-debug",
++  };
++}
++
++// The build is headless - unlike the Compile commands, a typed terminal
++// would race the debugger launch against the build. On failure the previous
++// artifact stays and the CLI's own output lands in the Opal Debug channel.
++async function buildDebugArtifact({ file, out }) {
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return false;
++  const server = serverSettings();
++  const host = resolveHost(server);
++  if (!host) return false;
++  const debug = debugSettings();
++  const argv = debugBuildArgv({
++    bundle, file, out,
++    settings: { ...toolchainSettings(), debugXstringSourceMaps: debug.xstringSourceMaps },
++  });
++  try {
++    await vscode.window.withProgress(
++      { location: vscode.ProgressLocation.Notification, title: `Opal: building ${path.basename(file)} for debugging` },
++      () => execFileP(host.command, argv, {
++        cwd: workspaceCwd(file), env: toolchainEnvFor(server, host), maxBuffer: 32 * 1024 * 1024,
++      }),
++    );
++    return true;
++  } catch (e) {
++    const channel = debugOutput || (debugOutput = vscode.window.createOutputChannel("Opal Debug"));
++    channel.clear();
++    channel.appendLine([host.command, ...argv].join(" "));
++    channel.appendLine(String(e.stdout || "").trim());
++    channel.appendLine(String(e.stderr || "").trim());
++    channel.show(true);
++    vscode.window.showWarningMessage("Opal: the debug build failed - the Opal Debug output shows why. The previous artifact stays.");
++    return false;
++  }
++}
++
++async function debugFileAt(file) {
++  if (!fs.existsSync(file)) {
++    vscode.window.showInformationMessage(`Opal: ${path.basename(file)} is gone - open a Ruby file to debug instead.`);
++    return;
++  }
++  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
++  const out = debugOutPath({
++    workspaceFolder: folder ? folder.uri.fsPath : path.dirname(file),
++    outputDir: debugSettings().outputDir,
++    file,
++  });
++  if (!(await buildDebugArtifact({ file, out }))) return;
++  lastDebug = { file }; // recorded even when the launch itself fails: Debug Again retries
++  const debug = debugSettings();
++  const started = await vscode.debug.startDebugging(folder, launchConfig({
++    name: `Opal: debug ${path.basename(file)}`,
++    out,
++    stopOnEntry: debug.stopOnEntry,
++    skipCorelib: debug.skipCorelib,
++  }));
++  if (!started) {
++    vscode.window.showWarningMessage("Opal: the debugger did not start - js-debug reports the reason (it needs a node on PATH for the debug session).");
++  }
++}
++
++function debugFile() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  return debugFileAt(doc.uri.fsPath);
++}
++
++function debugAgain() {
++  if (!lastDebug) { vscode.window.showInformationMessage("Opal: nothing to debug again yet."); return; }
++  return debugFileAt(lastDebug.file);
++}
++
+ function compileFile() {
+   const doc = activeRubyDocument();
+   if (!doc) return;
+@@ -1064,6 +1149,8 @@ function activate(context) {
+     vscode.commands.registerCommand("opal.runAgain", runAgain),
+     vscode.commands.registerCommand("opal.runChrome", () => runFile("chrome")),
+     vscode.commands.registerCommand("opal.runFirefox", () => runFile("firefox")),
++    vscode.commands.registerCommand("opal.debugFile", () => debugFile()),
++    vscode.commands.registerCommand("opal.debugAgain", () => debugAgain()),
+     vscode.commands.registerCommand("opal.compileFile", compileFile),
+     vscode.commands.registerCommand("opal.compileApp", compileApp),
+     vscode.commands.registerCommand("opal.watchFile", watchFile),
+diff --git a/vscode/client/features.js b/vscode/client/features.js
+index a20006b853150e0a696f4d083ef48f44fa3ef4d5..5cec8e7d5deb0a26c4a172a7918a74e0aad96800 100644
+--- a/vscode/client/features.js
++++ b/vscode/client/features.js
+@@ -64,4 +64,12 @@ function lintSummaryText(summary) {
+   return `Opal lint: ${summary.files} files, ${summary.errors} errors, ${summary.warnings} warnings`;
+ }
+ 
+-module.exports = { syntaxTreeDocument, compileToJsDocument, lintCheckArgs, parseLintPayload, lintEntries, lintSummaryText };
++// The Run/Compile/Debug commands hand the toolchain a PATH, so the active
++// document must be a saved file. `isUntitled` is a TextDocument PROPERTY, not
++// a method (calling it as one throws a TypeError inside the command - the
++// shape this pins), and an untitled/non-file uri has no path to build.
++function unsavedDocument(doc) {
++  return Boolean(doc && (doc.isUntitled || (doc.uri && doc.uri.scheme) !== "file"));
++}
++
++module.exports = { syntaxTreeDocument, compileToJsDocument, lintCheckArgs, parseLintPayload, lintEntries, lintSummaryText, unsavedDocument };
+diff --git a/vscode/package.json b/vscode/package.json
+index 1fbb4566f3ed06d68c1e72a01a902405a56cca93..ddce2e34a7566dcf79eb8a6e82f83f8dd87a4e0b 100644
+--- a/vscode/package.json
++++ b/vscode/package.json
+@@ -105,6 +105,16 @@
+         "command": "opal.runFirefox",
+         "title": "Opal: Run in Firefox"
+       },
++      {
++        "command": "opal.debugFile",
++        "title": "Opal: Debug File",
++        "icon": "$(debug-alt)"
++      },
++      {
++        "command": "opal.debugAgain",
++        "title": "Opal: Debug Again",
++        "icon": "$(debug-restart)"
++      },
+       {
+         "command": "opal.compileFile",
+         "title": "Opal: Compile File"
+@@ -176,6 +186,13 @@
+           "command": "opal.runFirefox",
+           "when": "editorLangId == ruby"
+         },
++        {
++          "command": "opal.debugFile",
++          "when": "editorLangId == ruby"
++        },
++        {
++          "command": "opal.debugAgain"
++        },
+         {
+           "command": "opal.compileFile",
+           "when": "editorLangId == ruby"
+@@ -213,15 +230,20 @@
+           "when": "editorLangId == ruby",
+           "group": "opal@3"
+         },
++        {
++          "command": "opal.debugFile",
++          "when": "editorLangId == ruby",
++          "group": "opal@4"
++        },
+         {
+           "command": "opal.runSelection",
+           "when": "editorLangId == ruby && editorHasSelection",
+-          "group": "opal@4"
++          "group": "opal@5"
+         },
+         {
+           "command": "opal.buildExe",
+           "when": "editorLangId == ruby",
+-          "group": "opal@5"
++          "group": "opal@6"
+         }
+       ]
+     },
+@@ -415,9 +437,54 @@
+           "type": "string",
+           "default": "",
+           "description": "Firefox binary for Opal: Run in Firefox (MOZILLA_FIREFOX_BINARY). Empty searches firefox and firefox-esr."
++        },
++        "opal.debug.stopOnEntry": {
++          "type": "boolean",
++          "default": true,
++          "description": "Pause at the artifact entry line when a debug session starts, so breakpoints bind while the source maps parse. Turn it off for programs you only resume and inspect."
++        },
++        "opal.debug.xstringSourceMaps": {
++          "type": "boolean",
++          "default": true,
++          "description": "Build debug artifacts with x-string mirror sources: the JavaScript inside `x-strings` breaks and steps at its own lines, in the same session as the Ruby. Costs map size on big builds."
++        },
++        "opal.debug.skipCorelib": {
++          "type": "boolean",
++          "default": true,
++          "description": "Step over corelib/runtime frames by default; the call stack can still click into them."
++        },
++        "opal.debug.outputDir": {
++          "type": "string",
++          "default": ".opal-debug",
++          "description": "Where Opal: Debug File writes its artifacts (relative to the file's workspace folder, or absolute). Disposable output - gitignore it."
+         }
+       }
+-    }
++    },
++    "debuggers": [
++      {
++        "type": "node",
++        "configurationSnippets": [
++          {
++            "label": "Opal: Debug directory build",
++            "description": "Debug the .opal-debug directory build of an Opal program: Ruby sources and x-string mirror sources, via the artifact's source maps.",
++            "body": {
++              "type": "node",
++              "request": "launch",
++              "name": "Opal: ${1:app}",
++              "program": "^\"\\${workspaceFolder}/.opal-debug/${1:app}/index.js\"",
++              "cwd": "^\"\\${workspaceFolder}/.opal-debug/${1:app}\"",
++              "console": "integratedTerminal",
++              "stopOnEntry": true,
++              "skipFiles": [
++                "**/opal/*/corelib/**",
++                "**/opal/*/runtime/**",
++                "**/opal/*/opal.js"
++              ]
++            }
++          }
++        ]
++      }
++    ]
+   },
+   "dependencies": {
+     "vscode-languageclient": "^9.0.1"
+diff --git a/vscode/test/debug.test.mjs b/vscode/test/debug.test.mjs
+index 2f4753419362458107af9ec548ed982d51262260..ab6fd5fe3257ab3ac45e9e62d12c7e908073059c 100644
+--- a/vscode/test/debug.test.mjs
++++ b/vscode/test/debug.test.mjs
+@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
+ import { join } from "node:path";
+ 
+ const require = createRequire(import.meta.url);
+-const { debugBuildArgv, debugArtifactLayout, launchConfig, SKIP_FILES } = require("../client/debug.js");
++const { debugBuildArgv, debugOutPath, debugArtifactLayout, launchConfig, SKIP_FILES } = require("../client/debug.js");
+ 
+ describe("the debug build argv", () => {
+   test("dir mode + mirror sources, the compiler options, then -o and the file", () => {
+@@ -41,6 +41,17 @@ describe("the debug build argv", () => {
+   });
+ });
+ 
++describe("the artifact directory", () => {
++  test("one directory per entry under the output dir", () => {
++    assert.equal(debugOutPath({ workspaceFolder: "/ws", outputDir: ".opal-debug", file: "/ws/app.rb" }), join("/ws", ".opal-debug", "app"));
++    assert.equal(debugOutPath({ workspaceFolder: "/ws", file: "/outside/deep/entry.rb" }), join("/ws", ".opal-debug", "entry"));
++  });
++
++  test("an absolute outputDir is used as given", () => {
++    assert.equal(debugOutPath({ workspaceFolder: "/ws", outputDir: "/tmp/opal-dbg", file: "/ws/app.rb" }), join("/tmp/opal-dbg", "app"));
++  });
++});
++
+ describe("the artifact layout", () => {
+   test("entry, version dir and copied-source tree come from the listing", () => {
+     const layout = debugArtifactLayout({ out: "/ws/.opal-debug/app", opalEntries: ["3.2", "src"] });
+diff --git a/vscode/test/features.test.mjs b/vscode/test/features.test.mjs
+index 39f3544fc4f10aaed5d64aa19ffc422a7f4c2663..bfe937236b85f0c318964ac86803d73ec9d0b058 100644
+--- a/vscode/test/features.test.mjs
++++ b/vscode/test/features.test.mjs
+@@ -9,7 +9,7 @@ import { join } from "node:path";
+ 
+ const require = createRequire(import.meta.url);
+ const {
+-  syntaxTreeDocument, compileToJsDocument, lintCheckArgs, parseLintPayload, lintEntries, lintSummaryText,
++  syntaxTreeDocument, compileToJsDocument, lintCheckArgs, parseLintPayload, lintEntries, lintSummaryText, unsavedDocument,
+ } = require("../client/features.js");
+ const { detectOpalHome } = require("../client/state.js");
+ 
+@@ -82,3 +82,16 @@ describe("opalHome auto-detection", () => {
+     assert.equal(detectOpalHome(["/ws"], (p) => p === join("/ws", "opal", "corelib")), "");
+   });
+ });
++
++describe("the saved-file gate of the Run/Compile/Debug commands", () => {
++  // isUntitled is a TextDocument PROPERTY: read as a method it throws inside
++  // the command, which is why the decision lives here.
++  test("a saved file document passes", () => {
++    assert.equal(unsavedDocument({ isUntitled: false, uri: { scheme: "file" } }), false);
++  });
++  test("an untitled buffer or a non-file uri is unusable", () => {
++    assert.equal(unsavedDocument({ isUntitled: true, uri: { scheme: "file" } }), true);
++    assert.equal(unsavedDocument({ isUntitled: false, uri: { scheme: "untitled" } }), true);
++    assert.equal(unsavedDocument({ isUntitled: false, uri: { scheme: "vscode-remote" } }), true);
++  });
++});
+diff --git a/vscode/test/manifest.test.mjs b/vscode/test/manifest.test.mjs
+index 488ca5fcb8b6edce2b796bbd9dfeaaf19c911d77..2e10897d1d8493274f02e52364ec28390fb18401 100644
+--- a/vscode/test/manifest.test.mjs
++++ b/vscode/test/manifest.test.mjs
+@@ -33,7 +33,7 @@ describe("the manifest", () => {
+ 
+   test("every opal.* key the client reads is declared", () => {
+     const declared = Object.keys(manifest.contributes.configuration.properties).sort();
+-    const read = new Set([...extensionSource.matchAll(/"(opal\.(?:server|node|compiler|compile|run|browser|serve|test)\.[a-zA-Z]+|opal\.gemPaths)"/g)].map((m) => m[1]));
++    const read = new Set([...extensionSource.matchAll(/"(opal\.(?:server|node|compiler|compile|run|browser|serve|test|debug)\.[a-zA-Z]+|opal\.gemPaths)"/g)].map((m) => m[1]));
+     // ENABLED_KEY is read through a constant: include what it names
+     read.add("opal.server.enabled");
+     assert.deepEqual([...read].sort(), declared);
+@@ -45,6 +45,19 @@ describe("the manifest", () => {
+     assert.match(manifest.engines.vscode, /^\^1\.(9[0-9]|[1-9][0-9]{2,})\./);
+   });
+ 
++  test("the launch.json snippets point at the debug artifact (M-A)", () => {
++    const contributed = manifest.contributes.debuggers.find((d) => d.type === "node");
++    const snippet = contributed.configurationSnippets.find((s) => s.label.startsWith("Opal:"));
++    assert.match(snippet.body.program, /\$\{workspaceFolder\}\/\.opal-debug\/.*\/index\.js/);
++    assert.equal(snippet.body.stopOnEntry, true);
++    assert.deepEqual(snippet.body.skipFiles, ["**/opal/*/corelib/**", "**/opal/*/runtime/**", "**/opal/*/opal.js"]);
++    // the context menu keeps its order: Debug File sits right after Run File
++    const context = manifest.contributes.menus["editor/context"];
++    const order = context.filter((m) => m.group && m.group.startsWith("opal@")).map((m) => m.command);
++    const at = order.indexOf("opal.runFile");
++    assert.ok(at >= 0 && order[at + 1] === "opal.debugFile", order.join(", "));
++  });
++
+   test("the Marketplace presentation carries the Opal logo, not new artwork", () => {
+     // vsce: the icon is a relative PNG of at least 128x128 (and never an SVG).
+     assert.equal(manifest.icon, "images/icon.png");

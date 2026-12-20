@@ -1,0 +1,248 @@
+From 67770f5c7c165685b643e2cf3d100f81573aa982 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 12 Nov 2026 11:52:45 +0000
+Subject: [PATCH] corelib: NoMethodError#message follows CRuby's lazy receiver
+ model
+
+method_missing built the message eagerly with Opal.inspect(self), so the
+receiver's own #inspect ran during formatting and shapes like "class
+MyClass" / "an instance of X" / "class #<Class:#<Object:0x..>>" were
+wrong. NoMethodError now stores the receiver (receiver: kwarg) and a
+super_method: flag and formats lazily in #message: nil/true/false
+literals, classes and modules named by Module#name (anonymous ones by
+their default representation), instances by "an instance of <Class>",
+and an object carrying singleton methods as #<RealClass:0x...> (Opal's
+#<#<Class:0x10>:0x14> repr rewritten onto the real class). #receiver
+answers ArgumentError "no receiver is available" when the slot was
+never filled, as CRuby does.
+
+Opal.find_super's super-without-superclass-method raise now answers
+CRuby's exact "super: no superclass method `zap' for an instance of
+SupB" from the same formatter. Two runtime seams that family exposed:
+Opal.raise passed an undefined message through for a one-arg
+$raise(exc), so Kernel#raise ran the #exception protocol and threw away
+the prepared message by CLONING the exception with a nil one; and the
+constructor kwargs must ride $raise in its 3+ args shape (a plain JS
+object is not a Ruby Hash for $extract_kwargs).
+
+Deleted the stale spec/filters/bugs/language.rb line "calls
+receiver.inspect only when calling Exception#message" - a dead rename
+of the exception-spec example this fix closes. All 18
+exception/no_method_error and 125 basicobject examples pass;
+"uses a literal name when receiver is false" stays failing for the
+pre-existing full-suite contamination reason (no behavior expectation,
+same at HEAD). Full matrix name inventory at seed 67537: 712 vs the 868
+baseline, 0 new, 156 gone.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index c0516e9a4fd6674bc04fae528fa7eb6ff35742d0..86ecf27bdbc848625d3b229dedcd99cdee2f380e 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -668,6 +668,28 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   `raise exc, msg, bt` passes msg+bt through it); `def raise(*args)` must
+   not take `**kwargs` - the bridge's `$ensure_kwargs` rejects exception
+   objects that respond to `to_hash`.
++- `NoMethodError` follows CRuby's lazy-message model (`opal/corelib/error.rb`):
++  `method_missing` and `Opal.find_super` raise it with a NIL message plus
++  `receiver:`/`super_method:` kwargs, and `NoMethodError#message` formats
++  "undefined method" (or CRuby's "super: no superclass method" when
++  `super_method` is exactly `true` - the ivar default is Opal nil, truthy
++  in JS) from `@name`/`@receiver` WITHOUT ever sending `#inspect` to the
++  receiver (the ruby/spec pin); `#receiver` answers ArgumentError 'no
++  receiver is available' when the slot was never filled. Traps found
++  building it: `Opal.raise` (opal/runtime/exception.rb) is compiled as
++  `function (klass, message)`, so a one-arg `$raise(exc)` calls
++  `$Kernel.$raise(exc, undefined)` and CRuby's `#exception` protocol then
++  clones the exception with a NIL message (`exc.exception(nil)` returns a
++  `#{clone}` whose `message = nil` - only `raise exc, nil` may do that);
++  3+ args reach `klass.$new(...slice(1))` whole, kwargs included, through
++  `Opal.hash({...})` - a plain JS object is not a Ruby Hash and
++  `$extract_kwargs` drops it. Inside a class-body `%x{}` the Opal.inspect
++  helper binds as `Opal.$inspect` (`Opal.inspect` is not a function), and
++  a JS regexp literal `/0x[0-9a-f]+/` in an x-string body is fine but
++  colon-cuts like `.replace(/^#<Class:/...)` end the body at `{` - read
++  ivars in x-strings as their plain JS properties (`self.message`), not
++  `self["@message"]`. A stale `~/.cache/opal-js` entry served an old
++  corelib through a drill rebuild once: wipe it before chasing ghosts.
+ - An rvm-exported shell pollutes suites: GEM_HOME/GEM_PATH send the
+   `Gem paths` specs at /usr/local/rvm and IRBRC makes every exe/irb run
+   print an RC-file error. Run suites with
+diff --git a/opal/corelib/basic_object.rb b/opal/corelib/basic_object.rb
+index d18f3941f329a2508326a1ba3cca3c4bb66c4632..175c36d512f7e29dd63438d2c479418c63ea97cd 100644
+--- a/opal/corelib/basic_object.rb
++++ b/opal/corelib/basic_object.rb
+@@ -146,9 +146,8 @@ class ::BasicObject
+   end
+ 
+   def method_missing(symbol, *args, &block)
+-    inspect_result = ::Opal.inspect(self)
+     ::Kernel.raise ::NoMethodError.new(
+-      "undefined method `#{symbol}' for #{inspect_result}", symbol, args
++      nil, symbol, args, receiver: self
+     ), nil, ::Kernel.caller(1)
+   end
+ 
+diff --git a/opal/corelib/error.rb b/opal/corelib/error.rb
+index 8ed61ead355b08119394a867da148fb313db8266..5a38f3763637f621539a625130630f8f976d291c 100644
+--- a/opal/corelib/error.rb
++++ b/opal/corelib/error.rb
+@@ -423,9 +423,111 @@ end
+ class ::NoMethodError
+   attr_reader :args
+ 
+-  def initialize(message = nil, name = nil, args = [])
++  %x{
++    // CRuby's receiver description for NoMethodError messages: named
++    // classes/modules by #name, anonymous ones by their default
++    // representation; instances by "an instance of" plus their class,
++    // and an object that has singleton methods keeps the default-object
++    // shape, named by its real class. #inspect is never sent to the
++    // receiver itself while formatting, so a custom receiver #inspect
++    // stays uncalled (the ruby/spec pin).
++    function nme_default_of(obj) {
++      // the default representation of an object, for the singleton and
++      // anonymous shapes; Opal primitives (nil/true/false/numbers) have
++      // no #inspect method, so guard the send
++      if (obj == null || obj.$$is_boolean || obj.$$is_number)
++        return String(obj);
++      return String(Opal.$inspect(obj));
++    }
++
++    function nme_receiver_desc(recv) {
++      if (recv === nil)
++        return 'nil';
++      if (recv === true)
++        return 'true';
++      if (recv === false)
++        return 'false';
++      if (recv.$$is_a_module) {
++        if (recv.$$is_singleton) {
++          var attached = recv.$$singleton_of;
++          if (attached != null && attached !== nil)
++            return 'class #<Class:' + nme_default_of(attached) + '>';
++          return 'class #<Class:0x...>';
++        }
++        // Module#name answers nil for an anonymous class/module (and
++        // whatever a `def self.name` override answers - CRuby's message
++        // reads #name too)
++        var nm = recv.$name();
++        if (nm === nil || typeof nm !== 'string')
++          return (recv.$$is_class ? 'class ' : 'module ') + nme_default_of(recv);
++        return (recv.$$is_class ? 'class ' : 'module ') + nm;
++      }
++      var klass = recv.$$class;
++      // an object with singleton methods keeps CRuby's default-object
++      // shape: #<RealClass:0x...>, named by the real class, not the meta
++      if (recv.$$meta) {
++        var rnm = klass != null && klass.$$is_class ? klass.$name() : nil;
++        var repr = nme_default_of(recv);
++        // Opal renders such an object #<#<Class:0x10>:0x14>; keep the id
++        // and name it with the real class (a custom #inspect answer is
++        // kept as it stands)
++        if (typeof rnm === 'string' && repr.indexOf('#<#<') === 0) {
++          var tail = repr.match(/:0x[0-9a-f]+>$/);
++          return '#<' + rnm + (tail ? tail[0].slice(1) : '') + '>';
++        }
++        return repr;
++      }
++      if (klass != null && klass.$$is_class) {
++        var knm = klass.$name();
++        if (typeof knm === 'string')
++          return 'an instance of ' + knm;
++        return 'an instance of ' + nme_default_of(klass);
++      }
++      return 'an instance of ' + nme_default_of(recv);
++    }
++  }
++
++  def initialize(message = nil, name = nil, args = [], receiver: nil, super_method: nil)
+     super message, name
+     @args = args
++    @receiver = receiver
++    # set by Opal.find_super for a super with no superclass method: the
++    # message reads "no superclass method" instead of "undefined method"
++    @super_method = super_method
++  end
++
++  # CRuby raises when the receiver slot was never filled; a receiver
++  # that really is nil (or the receiver: nil default) answers nil.
++  # (Opal stores ivars as plain JS properties and nil-ivars are not
++  # distinguishable from absent ones, so the nil receiver kwarg doubles
++  # as "no receiver given" - CRuby's ArgumentError answer survives.)
++  def receiver
++    return @receiver if @receiver != nil
++    ::Kernel.raise ::ArgumentError, 'no receiver is available'
++  end
++
++  # The message is built lazily here (not at raise time), and it calls
++  # neither #inspect on the receiver nor on its class: CRuby formats
++  # named classes with #name and anonymous shapes with the class's
++  # default representation. (Opal ivars are plain JS properties, and a
++  # message-less exception leaves the JS Error's own message undefined.)
++  def message
++    %x{
++      var msg = self.message;
++      if (msg != null && msg !== undefined && msg !== nil)
++        return msg;
++      var mid = self.name;
++      if (mid == null || mid === undefined)
++        return '';
++      mid = String(mid);
++      var recv = self.receiver;
++      if (recv === undefined)
++        recv = nil;
++      // CRuby's super-without-superclass-method message (the only case
++      // that spells it this way, and it keeps the call form as prefix)
++      var lead = self.super_method === true ? 'super: no superclass method' : 'undefined method';
++      return lead + " `" + mid + "' for " + nme_receiver_desc(recv);
++    }
+   end
+ end
+ 
+diff --git a/opal/runtime/exception.rb b/opal/runtime/exception.rb
+index d020f1d424ae4c528865a74d2a9ef9f5a796d85b..c8d46b9202244d81329372b29d516053bd39e841 100644
+--- a/opal/runtime/exception.rb
++++ b/opal/runtime/exception.rb
+@@ -15,6 +15,12 @@ module ::Opal
+         if (arguments.length > 2) {
+           $Kernel.$raise(klass.$new(...$slice(arguments, 1)));
+         }
++        else if (message === undefined) {
++          // a prepared exception raised by itself: passing the (undefined)
++          // message slot through would make Kernel#raise run the
++          // #exception protocol and clone it with a nil message
++          $Kernel.$raise(klass);
++        }
+         else {
+           $Kernel.$raise(klass, message);
+         }
+diff --git a/opal/runtime/method.rb b/opal/runtime/method.rb
+index b428931f5de965a38502d2f7030197b9201f9bcb..72f24e2559142cc6559d983d2f63b537188e0dd5 100644
+--- a/opal/runtime/method.rb
++++ b/opal/runtime/method.rb
+@@ -416,7 +416,12 @@ module ::Opal
+ 
+       if (!defcheck && super_method && super_method.$$stub && obj.$method_missing.$$pristine) {
+         // method_missing hasn't been explicitly defined
+-        $raise(Opal.NoMethodError, 'super: no superclass method `'+mid+"' for "+obj, mid);
++        // the message stays lazy (nil): NoMethodError#message formats
++        // "no superclass method" from the name and receiver. NB: pass the
++        // constructor args through $raise (it builds klass.$new with all
++        // but the first), never a prebuilt exception with $raise(exc, x) -
++        // the two-arg form builds klass.$new(x) and throws the message away
++        $raise(Opal.NoMethodError, nil, mid, [], Opal.hash({receiver: obj, super_method: true}));
+       }
+ 
+       return (super_method.$$stub && !allow_stubs) ? null : super_method;
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index c1331e4fc351134080e815e49f2d4385f9c4e44c..7cff8ce425fdb44b0ead4a8559d6db150e0e70c6 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -181,7 +181,6 @@ opal_filter "language" do
+   fails "Magic comments in the main file do not cause bytes to be mangled by passing them through the wrong encoding" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x7f626 @method="UTF8" @object=#<Proc:0x7f6de> @default=#<Encoding:UTF-8>>
+   fails "Magic comments in the main file must be at the first line" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x7f626 @method="UTF8" @object=#<Proc:0x7f6de> @default=#<Encoding:UTF-8>>
+   fails "Magic comments in the main file must be the first token of the line" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x7f626 @method="UTF8" @object=#<Proc:0x7f6de> @default=#<Encoding:UTF-8>>
+-  fails "NoMethodError#message calls receiver.inspect only when calling Exception#message" # Expected ["inspect_called"] == [] to be truthy but was false
+   fails "Numbered parameters does not support more than 9 parameters" # Expected NameError (/undefined local variable or method `_10'/) but got: NoMethodError (undefined method `_10' for #<MSpecEnv:0x91b82>)
+   fails "Operators * / % are left-associative" # Expected 1 == 1 to be falsy but was true
+   fails "Operators <=> == === != =~ !~ have higher precedence than &&" # Expected false == false to be falsy but was true

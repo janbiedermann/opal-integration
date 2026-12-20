@@ -1,0 +1,161 @@
+From 624e280bf2b6fb567834571fdbffaf5d9683f3c0 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 18 Nov 2026 16:12:45 +0000
+Subject: [PATCH] compiler+runtime: complete the defined? method protocol
+
+defined?(recv.name) now consults the receiver's respond_to?/
+respond_to_missing? protocol exactly when the method slot is missing
+(CRuby's check_method_entry): Opal.defined_respond_to_p asks
+respond_to?(:respond_to_missing?, true) - one argument when respond_to?
+has the deprecated one-parameter signature, warning then, gated on the
+:deprecated category - and respond_to_missing?(name, false).
+CallWriteNode/IndexWriteNode compile as b= / []= sends; argument
+conditions are $truthy-wrapped (raw JS 0 made defined?(a[0]) nil); and
+the extracted slot is called with .call(recv) - compiled modules are
+strict, so the bare call lost the receiver and every evaluated
+defined? receiver-call died in the rescue as 'not defined'.
+
+diff --git a/lib/opal/compiler/nodes/defined.mjs b/lib/opal/compiler/nodes/defined.mjs
+index 2ce5245c3ea30359658e0779c24cd14c81175ad8..2a6b8ed57219eaa54b6eb0bd3e7c9f6f8b2c3ac8 100644
+--- a/lib/opal/compiler/nodes/defined.mjs
++++ b/lib/opal/compiler/nodes/defined.mjs
+@@ -33,6 +33,14 @@ export class DefinedNode extends Base {
+       case "CallNode":
+         this.compileDefinedSend(value);
+         return this.wrap("(", " ? 'method' : nil)");
++      case "CallWriteNode":
++        // defined?(a.b = 1): the b= method's existence
++        this.compileDefinedSend({ receiver: value.receiver, name: `${value.name}=`, arguments: null, location: value.location });
++        return this.wrap("(", " ? 'method' : nil)");
++      case "IndexWriteNode":
++        // defined?(a[0] = 1): the []= method's existence
++        this.compileDefinedSend({ receiver: value.receiver, name: "[]=", arguments: null, location: value.location });
++        return this.wrap("(", " ? 'method' : nil)");
+       case "InstanceVariableReadNode":
+         this.compileDefinedIvar(value);
+         return this.wrap("(", " ? 'instance-variable' : nil)");
+@@ -137,17 +145,30 @@ export class DefinedNode extends Base {
+     this.push(`(${recvValueTmp} = ${recvTmp}) && `);
+ 
+     const methTmp = this.scope.newTemp();
+-    this.push(`(((${methTmp} = ${recvValueTmp}${mid}) && !${methTmp}.$$stub)`);
+-
+-    this.push(` || ${recvValueTmp}['$respond_to_missing?']('${methodName}'))`);
++    // CRuby's check_method_entry general-to-specific: the respond_to?/
++    // respond_to_missing? protocol is consulted ONLY when no method entry
++    // exists at all. A stub slot (undef'd parent) must answer falsy without
++    // any protocol, and a live slot must not be re-tested through `||`,
++    // which would run the protocol (and its :deprecated warning) beside a
++    // truthy slot and let the helper's falsy answer poison the chain.
++    this.push(`((${methTmp} = ${recvValueTmp}${mid}) ? !${methTmp}.$$stub : Opal.defined_respond_to_p(${recvValueTmp}, '${methodName}'))`);
+ 
+     for (const arg of callArguments(node)) {
+-      this.push(" && ");
++      // The argument conditions must answer a JS boolean: ANDing the raw
++      // value makes defined?(a[0]) nil, since JS 0 is falsy. ($truthy also
++      // matches CRuby's nil-is-undefined collapse on Opal nil defaults.)
++      this.helper("truthy");
++      this.push(" && $truthy(");
+       this.compileDefined(arg);
++      this.push(")");
+     }
+ 
+     this.wrap("(", ")");
+-    return `${methTmp}()`;
++    // The extracted slot must be called *with* its receiver: the compiled
++    // modules are "use strict", so a bare `methTmp()` call arrives with
++    // this === undefined and the send dies (defined?(recv_call.other)
++    // caught that TypeError as "not defined" and answered nil).
++    return `${methTmp}.call(${recvValueTmp})`;
+   }
+ 
+   compileDefinedIvar(node) {
+diff --git a/opal/runtime/method.rb b/opal/runtime/method.rb
+index 0950934120a10e97e65da004cfedb8f6a7d4f848..e8845b52678cacf879a82e997abdfdffe6543983 100644
+--- a/opal/runtime/method.rb
++++ b/opal/runtime/method.rb
+@@ -482,6 +482,72 @@ module ::Opal
+     }
+   end
+ 
++  # The method protocol of defined?(recv.name) when the slot is missing
++  # (CRuby's eval.c): ask the receiver's respond_to? whether it answers
++  # respond_to_missing?, then ask respond_to_missing?(name, false) itself.
++  # A respond_to? that takes exactly one positional parameter is the
++  # deprecated signature: CRuby warns (only when the :deprecated category
++  # is on) and then calls it with the single argument it declares - its C
++  # dispatch never over-sends, so under our -A arity checks the argument
++  # count must follow the signature.
++  def self.defined_respond_to_p(recv, name)
++    %x{
++      var rt = recv['$respond_to?'];
++      if (!rt || rt.$$stub) return false;
++
++      // (takes_one, takes_two): what the signature can receive.
++      function rt_arity(fn) {
++        var p = fn.$$parameters;
++        if (p) {
++          var req = 0, others = 0, rest = false;
++          for (var i = 0; i < p.length; i++) {
++            switch (p[i][0]) {
++              case 'req': req++; break;
++              case 'block': break;
++              case 'rest': case 'kwrest': rest = true; break;
++              default: others++;
++            }
++          }
++          return { one: req === 1 && !others && !rest,
++                   two: rest || req + others >= 2 };
++        }
++        // compiled without -A: no parameter metadata, declared positionals only
++        return { one: fn.length === 1, two: fn.length >= 2 };
++      }
++
++      var arity = rt_arity(rt);
++
++      // The category gate comes first: CRuby never builds the message (no
++      // #to_s, no class label) while :deprecated is off.
++      if (arity.one && Opal.Warning && Opal.Warning['$[]']('deprecated') === true) {
++        // CRuby labels a plain receiver by class ("Klass#") and one with a
++        // singleton class by its inspect shape ("#<Object:0x...>."), never
++        // through the receiver's own #to_s. CRuby's second line names the
++        // respond_to? definition site ("respond_to? is defined here") with a
++        // file:line stamp; our defs carry stamps only under
++        // --enable-source-location, so the line goes out without a location -
++        // mspec's complain matcher matches the signature text, not the site.
++        var label;
++        if (recv.$$meta) {
++          label = '#<' + recv.$$class.$to_s() + ':0x' + Opal.id(recv).toString(16) + '>.';
++        } else {
++          label = recv.$$class.$to_s() + '#';
++        }
++        Opal.Kernel.$warn(label + 'respond_to?(:respond_to_missing?) uses the deprecated ' +
++          'method signature, which takes one parameter\nrespond_to? is defined here');
++      }
++
++      var rtm = recv['$respond_to_missing?'];
++      if (!rtm || rtm.$$stub) return false;
++
++      var has_hook = arity.one ?
++        recv['$respond_to?']('respond_to_missing?') :
++        recv['$respond_to?']('respond_to_missing?', true);
++      if (!has_hook) return false;
++      return !!recv['$respond_to_missing?'](name, false);
++    }
++  end
++
+   def self.apply_blockopts(block, blockopts)
+     %x{
+       if (typeof(blockopts) === 'number') {
+diff --git a/spec/filters/unsupported/language.rb b/spec/filters/unsupported/language.rb
+index 678b203c8a4e180fda71cc87352e9befb67cc3a3..08082b8f969196df0b544ee42e705e51c75a4bc0 100644
+--- a/spec/filters/unsupported/language.rb
++++ b/spec/filters/unsupported/language.rb
+@@ -7,6 +7,7 @@ opal_unsupported_filter "language" do
+   fails "Ruby String literals with a magic frozen comment produce the same object for literals with the same content" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x14b20 @ip="xxx" @my_ip="xxx">
+   fails "The defined? keyword for pseudo-variables returns 'expression' for __ENCODING__" # Expected "constant" == "expression" to be truthy but was false
+   fails "The defined? keyword when called with a method name having a module as receiver returns nil if the method is private" # Expected "method" to be nil
++  fails "The defined? keyword when called with a method name having a module as receiver returns nil if the method is protected" # Expected "method" == nil to be truthy but was false; same visibility-model gap as the private line above (Opal has no method-visibility model, so defined? answers "method" for protected methods too)
+   fails "The private keyword changes the visibility of the existing method in the subclass" # Expected NoMethodError but no exception was raised ("foo" was returned)
+   fails "The private keyword changes visibility of previously called method" # Expected NoMethodError but no exception was raised ("foo" was returned)
+   fails "The private keyword changes visibility of previously called methods with same send/call site" # Expected NoMethodError but no exception was raised (2 was returned)

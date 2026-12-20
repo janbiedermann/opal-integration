@@ -1,0 +1,267 @@
+From a539ecc3ee006991e77bb925ca3ce025bf3760bb Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 19 Nov 2026 14:50:30 +0000
+Subject: [PATCH] compiler: positional arity for signatures with keyword
+ parameters
+
+CRuby counts positional slots only when it checks the arity of a def,
+lambda or block that also declares keyword parameters: the keyword call
+rides in on a tail Hash. The arity checks therefore compare against
+args+optargs+postargs and take the tail Hash out of the count - lambdas
+and blocks only when it carries the $$is_kwargs flag (a positional Hash
+tail is an extra argument there), plain defs whenever it is a Hash,
+because corelib's own JS bridges hand their **opts Hash over
+positionally. The iter blockopts gain $$expand_pos, the positional slot
+count, so a yielded Array is never expanded across keyword parameters,
+and a yield k: 1 kwmarks its trailing KeywordHashNode the same way a
+call does (yield compiles through callArguments, not expandArguments).
+OpalCheckRequiredKwargs raises 'missing keyword: :a' /
+'missing keywords: :a, :b' at block entry.
+
+12 ruby/spec filter lines retire; the two 'empty kwargs treated as if
+they were not passed' lines stay for the kwsplat-empty-tail model gap.
+
+diff --git a/lib/opal/compiler/nodes/args.mjs b/lib/opal/compiler/nodes/args.mjs
+index f7ccdf1e59fe5b53002f1657b9b037603166b44a..cc4a25ed82e7f63adfb20f3c91f97ce5b00760f5 100644
+--- a/lib/opal/compiler/nodes/args.mjs
++++ b/lib/opal/compiler/nodes/args.mjs
+@@ -275,10 +275,20 @@ export function planArgs(origin, originalArgs, type) {
+     if (a.canInlineKwargs()) {
+       inline.push(s(origin, "OpalArgNode", { name: "$kwargs", argName: "$kwargs" }));
+     } else {
+-      initialization.push(s(origin, "OpalExtractKwargs"));
++      initialization.push(s(origin, "OpalExtractKwargs", { soft: type === "iter" }));
+       inline.push(s(origin, "OpalFakeArg"));
+     }
+-    initialization.push(s(origin, "OpalEnsureKwargsAreKwargs"));
++    // Blocks (iter) must tolerate a positional argument landing in the kwargs
++    // slot: CRuby never treats plain positional values as keywords, and the
++    // block dispatch helpers apply argument lists positionally, so the slot
++    // can receive junk the body must ignore rather than reject.
++    initialization.push(s(origin, "OpalEnsureKwargsAreKwargs", { soft: type === "iter" }));
++    // Required keywords raise one CRuby-shaped error for ALL missing names
++    // before any individual kwarg is read ('missing keyword: :a' for one,
++    // 'missing keywords: :a, :b' for more, in definition order).
++    if (a.kwargs.length > 0) {
++      initialization.push(s(origin, "OpalCheckRequiredKwargs", { names: a.kwargs.map((arg) => arg.argName) }));
++    }
+   }
+ 
+   const hasPostArgs = a.hasPostArgs();
+@@ -462,8 +472,13 @@ export class ExtractKwargs extends Base {
+ 
+   compile() {
+     this.addTemp("$kwargs");
+-    this.helper("extract_kwargs");
+-    this.push("$kwargs = $extract_kwargs($post_args)");
++    if (this.node.soft) {
++      this.helper("extract_kwargs_soft");
++      this.push("$kwargs = $extract_kwargs_soft($post_args)");
++    } else {
++      this.helper("extract_kwargs");
++      this.push("$kwargs = $extract_kwargs($post_args)");
++    }
+   }
+ }
+ 
+@@ -473,8 +488,26 @@ export class EnsureKwargsAreKwargs extends Base {
+   }
+ 
+   compile() {
+-    this.helper("ensure_kwargs");
+-    this.push("$kwargs = $ensure_kwargs($kwargs)");
++    if (this.node.soft) {
++      this.helper("ensure_kwargs_soft");
++      this.push("$kwargs = $ensure_kwargs_soft($kwargs)");
++    } else {
++      this.helper("ensure_kwargs");
++      this.push("$kwargs = $ensure_kwargs($kwargs)");
++    }
++  }
++}
++
++// The required-keyword presence check (CRuby names every missing keyword,
++// singular or plural, with the colon-prefixed spelling).
++export class CheckRequiredKwargs extends Base {
++  static {
++    this.handle("OpalCheckRequiredKwargs");
++  }
++
++  compile() {
++    this.helper("check_kwargs");
++    this.push("$check_kwargs($kwargs, [", this.node.names.map(rubyInspect).join(", "), "])");
+   }
+ }
+ 
+diff --git a/lib/opal/compiler/nodes/call.mjs b/lib/opal/compiler/nodes/call.mjs
+index 6a204ee024f5396fa939444554a0f1cf1d62ae40..6381f740fbc12691d70ff904e330bea47b63b50c 100644
+--- a/lib/opal/compiler/nodes/call.mjs
++++ b/lib/opal/compiler/nodes/call.mjs
+@@ -51,7 +51,7 @@ export function expandArguments(node) {
+   return out;
+ }
+ 
+-const isNilKwsplat = (e) => e.type === "AssocSplatNode" && e.value?.type === "NilNode";
++export const isNilKwsplat = (e) => e.type === "AssocSplatNode" && e.value?.type === "NilNode";
+ 
+ // A hash without its `**nil` elements.
+ export function withoutNilKwsplat(hash) {
+diff --git a/lib/opal/compiler/nodes/def.mjs b/lib/opal/compiler/nodes/def.mjs
+index 9221671a28d665cba4fe975406c176cf2c69210f..0c3c643925773807c1ed6de78f7f5f0eb8568a7c 100644
+--- a/lib/opal/compiler/nodes/def.mjs
++++ b/lib/opal/compiler/nodes/def.mjs
+@@ -368,6 +368,18 @@ export class IterNode extends NodeWithArgs {
+     // which means that we have to expand passed array explicitly in runtime.
+     if (this.originalArgs.some((arg) => arg.argType === "mlhs")) blockopts.$$has_top_level_mlhs_arg = "true";
+     if (this.hasTrailingCommaInArgs()) blockopts.$$has_trailing_comma_in_args = "true";
++    // CRuby keeps keyword parameters out of the autosplat arity: the JS
++    // function's formal count is not the block's positional arity when a
++    // kwargs slot (the inlined $kwargs formal) or FakeArg dummies inflate it.
++    // Blocks that declare any keyword parameter therefore stamp their real
++    // positional slot count, which the yield helpers use to decide whether a
++    // yielded Array expands across the parameters.
++    {
++      const a = Arguments.of(this.originalArgs);
++      if (a.hasAnyKwargs()) {
++        blockopts.$$expand_pos = String(a.args.length + a.optargs.length + a.postargs.length + (a.restarg ? 1 : 0));
++      }
++    }
+     // Opal.yield1 calls a block that takes one argument and needs none of the
+     // expansions above directly; the blocks that do are marked so it can tell
+     // them apart without reading the flags on every yield.
+@@ -533,9 +545,18 @@ export class ArityCheckNode extends Base {
+     if (arity < 0) {
+       // splat or opt args
+       const minArity = -(arity + 1);
+-      const maxArity = this.allArgs.length;
++      // CRuby's positional arity ignores keyword parameters: the max is the
++      // non-keyword slot count. A keyword call rides in on a tail Hash,
++      // taken out of the count. Lambdas count only the flagged keyword form
++      // (CRuby rejects a positional tail Hash for them outright); plain defs
++      // also accept an unflagged Hash tail - corelib's JS bridges hand their
++      // own **opts tail over positionally, the ruby2_keywords model gap.
++      const maxArity = a.args.length + a.optargs.length + a.postargs.length;
+       if (minArity > 0) checks.push(`$arity < ${minArity}`);
+-      if (!a.restarg) checks.push(`$arity > ${maxArity}`);
++      if (!a.restarg && this.a.hasAnyKwargs()) {
++        const tailFlag = this.node.iter ? "$$is_kwargs" : "$$is_hash";
++        checks.push(`$arity - ($arity && arguments[$arity - 1] != null && arguments[$arity - 1].${tailFlag} ? 1 : 0) > ${maxArity}`);
++      } else if (!a.restarg) checks.push(`$arity > ${maxArity}`);
+     } else {
+       checks.push(`$arity !== ${arity}`);
+     }
+diff --git a/lib/opal/compiler/nodes/yield.mjs b/lib/opal/compiler/nodes/yield.mjs
+index 8e0b654b4dfeca988326b0899bf982da35cf7702..0d09c2ae2e7ac9f84693bd12de2ed01b890ad420 100644
+--- a/lib/opal/compiler/nodes/yield.mjs
++++ b/lib/opal/compiler/nodes/yield.mjs
+@@ -1,5 +1,6 @@
+ // yield. Port of the former Ruby lib/opal/nodes/yield.rb.
+ import { Base, callArguments } from "./base.mjs";
++import { isNilKwsplat } from "./call.mjs";
+ 
+ export class YieldNode extends Base {
+   static {
+@@ -12,7 +13,12 @@ export class YieldNode extends Base {
+   }
+ 
+   compile() {
+-    const children = callArguments(this.yieldNode);
++    // Keyword-form arguments yield as keywords (CRuby): mark the trailing
++    // KeywordHashNode so the flagged factory runs and the block's kwargs
++    // slot can tell `yield k: 1` from a positional `yield({k: 1})`.
++    const children = callArguments(this.yieldNode).map(
++      (arg) => (arg.type === "KeywordHashNode" && !arg.elements.every(isNilKwsplat)) ? { ...arg, kwmarked: true } : arg
++    );
+     const yieldingScope = this.findYieldingScope();
+ 
+     yieldingScope.usesBlock();
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index 229699cefdc1836110c1a97f1469b57bb5fd733c..185e96a6f4b39e549a9eebea85cca1f4f34aa3ff 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -5,17 +5,8 @@ opal_filter "language" do
+   fails "$LOAD_PATH.resolve_feature_path returns what will be loaded without actual loading, .so file" # NoMethodError: undefined method `resolve_feature_path' for []
+   fails "A Proc taking |*a, **kw| arguments does not autosplat keyword arguments" # Expected [[1], {"a"=>1}] == [[[1, {"a"=>1}]], {}] to be truthy but was false
+   fails "A Symbol literal raises an EncodingError at parse time when Symbol with invalid bytes" # Expected EncodingError (invalid symbol in encoding UTF-8 :"\xC3") but no exception was raised ("Ã" was returned)
+-  fails "A block yielded a single Array assigns elements to mixed argument types" # Expected [1, 2, [], 3, 2, {"x"=>9}] == [1, 2, [3], {"x"=>9}, 2, {}] to be truthy but was false
+-  fails "A block yielded a single Array does not call #to_hash on final argument to get keyword arguments and does not autosplat" # ArgumentError: expected kwargs
+-  fails "A block yielded a single Array does not call #to_hash on the argument when optional argument and keyword argument accepted and does not autosplat" # ArgumentError: expected kwargs
+-  fails "A block yielded a single Array does not call #to_hash on the last element if keyword arguments are present" # ArgumentError: expected kwargs
+-  fails "A block yielded a single Array does not call #to_hash on the last element when there are more arguments than parameters" # ArgumentError: expected kwargs
+-  fails "A block yielded a single Array does not treat final Hash as keyword arguments and does not autosplat" # Expected [nil, {"a"=>10}] == [[{"a"=>10}], {}] to be truthy but was false
+-  fails "A block yielded a single Array does not treat hashes with string keys as keyword arguments and does not autosplat" # Expected [nil, {"a"=>10}] == [[{"a"=>10}], {}] to be truthy but was false
+-  fails "A block yielded a single Array when non-symbol keys are in a keyword arguments Hash does not separate non-symbol keys and symbol keys and does not autosplat" # Expected [nil, {"a"=>10, "b"=>2}] == [[{"a"=>10, "b"=>2}], {}] to be truthy but was false
+   fails "A block yielded a single Object receives the object if it does not respond to #respond_to?" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x551e>
+   fails "A class definition extending an object (sclass) can use return to cause the enclosing method to return" # Expected "outer" == "inner" to be truthy but was false
+-  fails "A lambda expression 'lambda { ... }' assigns variables from parameters for definition '@a = lambda { |*, **k| k }'" # ArgumentError: expected kwargs
+   fails "A lambda expression 'lambda { ... }' assigns variables from parameters for definition \n    def m(a) yield a end\n    def m2() yield end\n    @a = lambda { |a, | a }" # ArgumentError: `block in <main>': wrong number of arguments (given 2, expected 1)
+   fails "A lambda expression 'lambda { ... }' requires a block" # Expected ArgumentError but got: Exception (Cannot add property $$is_lambda, object is not extensible)
+   fails "A lambda expression 'lambda { ... }' with an implicit block raises ArgumentError" # Expected ArgumentError (/tried to create Proc object without a block/) but got: Exception (Cannot add property $$is_lambda, object is not extensible)
+@@ -108,8 +99,6 @@ opal_filter "language" do
+   fails "Keyword arguments empty kwargs are treated as if they were not passed when yielding to a block" # Expected [{}] == [] to be truthy but was false
+   fails "Keyword arguments extra keywords are not allowed without **kwrest" # Expected ArgumentError (unknown keyword: :kw2) but no exception was raised ([] was returned)
+   fails "Keyword arguments handle * and ** at the same call site" # Expected [{}] == [] to be truthy but was false
+-  fails "Keyword arguments raises ArgumentError exception when required keyword argument is not passed" # Expected ArgumentError (/missing keyword: :c/) but got: ArgumentError (missing keyword: c)
+-  fails "Keyword arguments raises ArgumentError for missing keyword arguments even if there are extra ones" # Expected ArgumentError (/missing keyword: :a/) but got: ArgumentError (missing keyword: a)
+   fails "Literal (A::X) constant resolution uses the module or class #inspect to craft the error message if they are anonymous" # Expected NameError (/uninitialized constant <unusable info>::DOES_NOT_EXIST/) but got: NameError (uninitialized constant #<Module:0x913b2>::DOES_NOT_EXIST)
+   fails "Literal Ranges creates a simple range as an object literal" # Expected 1..3.equal? 1..3 to be truthy but was false
+   fails "Literal Regexps caches the Regexp object" # Expected /foo/ to be identical to /foo/
+diff --git a/spec/filters/bugs/ruby-32.rb b/spec/filters/bugs/ruby-32.rb
+index 8bdeb63e48d6df5f114bea1dcd225e92273f1a1e..deb63a5a3b58caddef3b9a1b598739bfd4396317 100644
+--- a/spec/filters/bugs/ruby-32.rb
++++ b/spec/filters/bugs/ruby-32.rb
+@@ -1,6 +1,5 @@
+ # NOTE: run npm run format-filters after changing this file
+ opal_filter "Ruby 3.2" do
+-  fails "A block yielded a single Array does not autosplat single argument to required arguments when a keyword rest argument is present" # ArgumentError: expected kwargs
+   fails "Fixnum is no longer defined" # Expected Object.const_defined? "Fixnum" to be falsy but was true
+   fails "Keyword arguments delegation does not work with call(*ruby2_keyword_args) with missing ruby2_keywords in between" # Expected [[], {}] == [[{}], {}] to be truthy but was false
+   fails "Method#owner returns the class on which public was called for a private method in ancestor" # Expected MethodSpecs::InheritedMethods::B == MethodSpecs::InheritedMethods::C to be truthy but was false
+diff --git a/spec/opal/core/block_kwargs_spec.rb b/spec/opal/core/block_kwargs_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..d37c58cac69867260b1214baf9965cc67e1c9dea
+--- /dev/null
++++ b/spec/opal/core/block_kwargs_spec.rb
+@@ -0,0 +1,42 @@
++describe 'Keyword-form arguments yielded to blocks keep their form' do
++  it 'delivers yield kwargs to the block kwargs slot but never a positional Hash' do
++    def opal_bkw_kw; yield k: 1; end
++    result = nil
++    opal_bkw_kw { |**kw| result = kw }
++    result.should == {k: 1}
++
++    def opal_bkw_h(h); yield h; end
++    opal_bkw_h({ 'k' => 1 }) { |**kw| result = kw }
++    result.should == {}
++    opal_bkw_h({ 'k' => 1 }) { |a, **kw| result = [a, kw] }
++    result.should == [{'k' => 1}, {}]
++  end
++
++  it 'does not expand a yielded Array across a block with keyword parameters' do
++    def opal_bkw_y(x); yield x; end
++    opal_bkw_y([1, 2]) { |a, b: :b, c: :c| [a, b, c].should == [[1, 2], :b, :c] }
++    opal_bkw_y([1, 2]) { |a, **k| [a, k].should == [[1, 2], {}] }
++  end
++
++  it 'ignores a positional tail that lands in the kwargs slot' do
++    def opal_bkw_y2(x, y); yield x, y; end
++    opal_bkw_y2(1, 2) { |a, **k| [a, k].should == [1, {}] }
++    opal_bkw_y2(1, 2) { |a, b: 9| [a, b].should == [1, 9] }
++  end
++
++  it 'names every missing required keyword in one ArgumentError' do
++    def opal_bkw_y3(x); yield x; end
++    -> { opal_bkw_y3([1, 2]) { |a, b:, c:| [a, b, c] } }
++      .should raise_error(ArgumentError, 'missing keywords: :b, :c')
++
++    def opal_bkw_needs_one(a:, b: 2); [a, b]; end
++    -> { opal_bkw_needs_one(b: 3) }.should raise_error(ArgumentError, 'missing keyword: :a')
++  end
++
++  it 'rejects an extra positional argument for a lambda with keyword parameters' do
++    l = lambda { |**| }
++    l.call.should == nil
++    l.call(a: 1, b: 2).should == nil
++    -> { l.call(1) }.should raise_error(ArgumentError)
++  end
++end

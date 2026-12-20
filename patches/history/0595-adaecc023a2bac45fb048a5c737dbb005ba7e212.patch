@@ -1,0 +1,437 @@
+From adaecc023a2bac45fb048a5c737dbb005ba7e212 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 18 Nov 2026 08:25:47 +0000
+Subject: [PATCH] runtime+cli: follow CRuby's at_exit shutdown, merged popen
+ streams and a warning-carrying compile cache
+
+Kernel#at_exit / END family (mspec shared/kernel/at_exit.rb,
+language/END_spec.rb, shared/process/exit.rb):
+
+- Opal.run_end_procs_and_exit(system_exit, uncaught): handlers run with
+  $! set to the uncaught exception and the walk precedes its report; a
+  dying handler reports immediately and leaves its exception in $! for
+  the later handlers; a handler raise forces status 1, exit N overrides
+  it; Opal.recorded_exit_status carries the uncaught 1 over the exes'
+  trailing second Kernel#exit walk; $uncaught_exception now reaches
+  the same walk (report-once flag $$at_exit_reported).
+- Opal.io_flush_at_queue_tail and the walk flush the $stderr buffer as
+  well as $stdout (Warning.warn writes through $gvars.stderr, so the
+  buffered loss made the END probe's stderr answer "").
+- IO.popen err: [:child, :out] merges at the fd level (/bin/sh -c
+  "exec 2>&1"): spawnSync's Buffer join loses write order, and mspec's
+  ruby_exe args: "2>&1" turns into exactly that popen option.
+- exe/ruby's compile cache keeps parser warnings: cached_compile records
+  the Warning.warn texts through a temporary singleton swap and replays
+  the <entry>.warn sidecar on hits, so the END-in-method warning answers
+  on warm entries like CRuby's re-parse; a read-only cache dir no
+  longer crashes the loader (JS try around mkdirSync, corelib File for
+  the sidecar reads).
+- exe/ruby's parse failure names the exception class ("file: msg
+  (SyntaxError)") like CRuby's report line.
+- filters: kernel.rb drops 7 dead Kernel.at_exit/exit! override lines;
+  language.rb drops all 13 "The END keyword" lines (the family passes
+  whole); process.rb keeps the fiber/thread exit! lines with fresh
+  rationale (no Fiber constant, Thread raises NotImplementedError) and
+  drops the exit!-override line that now passes.
+
+kernel leg 1671/68 (all names pre-existing visibility ones), process
+115/0, exception 210/2 (pre-existing), io 1377/0, END 14/0.
+full92: 21677 examples / 235 failures / 232 names, 0 new vs full91,
+exactly the END warn name retired.
+
+diff --git a/lib/opal/exe/ruby.rb b/lib/opal/exe/ruby.rb
+index 95cf04b2993741314e9c13f1734478d2786e680f..97085cdc87a1c801c3c967cb91dd56bcc4d3982f 100644
+--- a/lib/opal/exe/ruby.rb
++++ b/lib/opal/exe/ruby.rb
+@@ -198,7 +198,9 @@ module RubyCommand
+         program_options[:coverage] = true if RuntimeLoader.coverage_enabled?
+         js = RuntimeLoader.cached_compile(source, program_options)
+       rescue Opal::SyntaxError => e
+-        $stderr.puts "#{file}: #{e.message}"
++        # CRuby names the exception class in the line so probes can match
++        # the report (the at_exit parse-failure spec looks for SyntaxError).
++        $stderr.puts "#{file}: #{e.message} (#{e.class})"
+         exit 1
+       end
+       `eval(js)`
+diff --git a/lib/opal/exe/runtime_loader.rb b/lib/opal/exe/runtime_loader.rb
+index f38bed9dd52d0f842e68f9717f9385e9747a2c9f..58c7fa611a9f47783acfc059f7e3486f48aec9d4 100644
+--- a/lib/opal/exe/runtime_loader.rb
++++ b/lib/opal/exe/runtime_loader.rb
+@@ -109,18 +109,36 @@ module RuntimeLoader
+         # String(): File.read returns a boxed String object, and JS eval
+         # returns non-primitive arguments without evaluating them
+         cached = `String(#{File.read(entry)})`
+-        return cached unless cached.empty?
++        unless cached.empty?
++          # Parser warnings (the "END in method; use at_exit" family) are
++          # printed at compile time, so a cached program would otherwise
++          # answer no warnings at all once its entry is warm - CRuby re-
++          # parses every run and keeps warning. The warnings ride a sidecar
++          # file beside the entry and replay here.
++          replay_warnings(entry)
++          return cached
++        end
+       rescue ::StandardError
+         # no entry for this source yet
+       end
+-      js = Opal::Compiler.new(source, options).compile
++      warnings = []
++      js = with_captured_warnings(warnings) do
++        Opal::Compiler.new(source, options).compile
++      end
+       begin
+         # String(): Opal strings carry an encoding and can be boxed String
+-        # objects, which node's fs and crypto reject
+-        `require("fs").mkdirSync(String(#{File.dirname(entry)}), { recursive: true })`
++        # objects, which node's fs and crypto reject. The mkdir runs in a JS
++        # try: a raw JS error passes through every Ruby rescue (its class
++        # test fails on a JS Error), so only the JavaScript can bound it.
++        `try { require("fs").mkdirSync(String(#{File.dirname(entry)}), { recursive: true }) } catch {}`
+         tmp = "#{entry}.#{`process.pid`}.tmp"
+         File.write(tmp, js)
+         File.rename(tmp, entry)
++        unless warnings.empty?
++          tmp = "#{entry}.warn.#{`process.pid`}.tmp"
++          File.write(tmp, warnings.join("\n"))
++          File.rename(tmp, "#{entry}.warn")
++        end
+         evict_cache(File.dirname(entry))
+       rescue ::StandardError
+         # a read-only or vanished cache dir: run without caching
+@@ -128,6 +146,61 @@ module RuntimeLoader
+       js
+     end
+ 
++    # Compiles with the block and records every warning the compile sends
++    # to Warning.warn (the single sink every warning - the compiler's parse
++    # warnings through Kernel#warn included - reaches before $stderr). The
++    # messages are written as the compile produces them (CRuby's rb_warning
++    # writes straight to stderr) and $stderr flushes after each one: the
++    # Ruby-level $stderr buffer would otherwise only drain at the queue
++    # tail, after the program's own output and any at_exit report. The
++    # recorded texts fill the "<entry>.warn" sidecar for replay_warnings.
++    def with_captured_warnings(sink)
++      Warning.instance_variable_set(:@__opal_warn_sink__, sink)
++      # the singleton Warning.warn swapped for a recording copy; both the
++      # original Method and the sink ride ivars on Warning itself, since
++      # every one of these calls runs with self == Warning. The override
++      # writes the message first (a broken sink must not lose the
++      # warning), then records it.
++      Warning.singleton_class.send(:alias_method, :__opal_warn_orig__, :warn)
++      def Warning.warn(message, *rest)
++        message = message.to_s
++        __opal_warn_orig__(message)
++        begin
++          @__opal_warn_sink__.push(message.chomp)
++        rescue ::StandardError
++          nil
++        end
++        begin
++          $stderr.flush
++        rescue ::StandardError
++          nil
++        end
++      end
++      begin
++        yield
++      ensure
++        Warning.singleton_class.send(:remove_method, :warn)
++        Warning.singleton_class.send(:remove_method, :__opal_warn_orig__)
++        Warning.remove_instance_variable(:@__opal_warn_sink__)
++      end
++    end
++
++    # Reads the "<entry>.warn" sidecar written by cached_compile and prints
++    # each recorded compiler warning (the parse-time warnings a cache hit
++    # would otherwise lose).
++    def replay_warnings(entry)
++      # corelib File, not the raw node fs: a missing sidecar then raises a
++      # rescuable SystemCallError (a raw JS error from readFileSync passes
++      # through every Ruby rescue, its class test failing on a JS Error)
++      text = File.read("#{entry}.warn")
++      text.split("\n").each do |line|
++        ::Kernel.warn(line)
++        $stderr.flush
++      end
++    rescue ::SystemCallError
++      # no sidecar: this source compiled without warnings
++    end
++
+     def cache_entry(source, options)
+       dir = ENV['OPAL_CACHE_DIR'] ? File.join(ENV['OPAL_CACHE_DIR'], 'opal-ruby') : File.join(ENV['HOME'] || '', '.cache', 'opal-ruby')
+       kind = options[:requirable] ? 'requirable' : 'program'
+@@ -144,9 +217,11 @@ module RuntimeLoader
+ 
+     MAX_CACHE_BYTES = 32 * 1024 * 1024
+ 
+-    # Keeps the cache under MAX_CACHE_BYTES, dropping the oldest entries.
++    # Keeps the cache under MAX_CACHE_BYTES, dropping the oldest entries
++    # (the "<entry>.warn" sidecars of the parser warnings ride along: the
++    # glob covers both shapes, and an orphan sidecar just costs its bytes).
+     def evict_cache(dir)
+-      entries = Dir.glob(File.join(dir, '*.js')).map { |f| [File.mtime(f).to_f, File.size(f), f] }
++      entries = Dir.glob(File.join(dir, '*.{js,warn}')).map { |f| [File.mtime(f).to_f, File.size(f), f] }
+       total = entries.sum { |(_, size, _)| size }
+       return if total <= MAX_CACHE_BYTES
+       entries.sort!
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index 35e98dbc1d8207f4f8e19d05c4432d1ef38e5ac2..88458bf681ba0de3b4a66b7e35ac616017956da4 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -593,11 +593,17 @@
+   // CRuby flushes the stdio buffers at exit, including the plain fall-off-
+   // the-end one. The Ruby-level write buffer (IO#write with sync off) only
+   // reaches the fd through IO#flush, so the queue drain runs this hook.
+-  // (misc.rb's run_end_procs_and_exit covers the Kernel#exit path.)
++  // (misc.rb's run_end_procs_and_exit covers the Kernel#exit path.) The
++  // $stderr buffer rides along: Warning.warn writes through $gvars.stderr,
++  // so a compile-time warning would otherwise never reach the fd on a
++  // clean exit (the mspec END-in-method probe answers "").
+   Opal.io_flush_at_queue_tail = function () {
+-    var out = Opal.gvars && Opal.gvars.stdout;
+-    if (out && out.$flush) {
+-      try { out.$flush(); } catch { /* a broken pipe still exits */ }
++    var gvars = Opal.gvars;
++    if (!gvars) return;
++    for (const stream of [gvars.stdout, gvars.stderr]) {
++      if (stream && stream.$flush) {
++        try { stream.$flush(); } catch { /* a broken pipe still exits */ }
++      }
+     }
+   };
+ 
+@@ -606,7 +612,27 @@
+ 
+   // Uncaught exception handling, shared by the synchronous and the queued
+   // path: SystemExit runs the at_exit blocks, a listener takes over if there
+-  // is one, otherwise the message goes to stderr and execution aborts.
++  // is one, otherwise the at_exit blocks run with $! set to the exception
++  // and its report goes out after the walk (CRuby's shutdown order), which
++  // run_end_procs_and_exit performs. An exception reports once: the uncaught
++  // path and the CLI's trailing Kernel#exit can both reach the walk with
++  // the same exception.
++  Opal.print_uncaught_exception = function (error) {
++    if (error && error.$$at_exit_reported) return;
++    if (error) error.$$at_exit_reported = true;
++    var message = error;
++    if (Opal.respond_to && Opal.respond_to(error, '$full_message')) {
++      message = error.$full_message();
++    }
++    // terser strips console.* from the exe bundles; the human reports go
++    // straight to the fd.
++    if (typeof process !== 'undefined' && process.stderr) {
++      process.stderr.write(String(message) + '\n');
++    } else {
++      console.error(String(message));
++    }
++  };
++
+   function $uncaught_exception(error) {
+     if (error instanceof Opal.SystemExit) {
+       // exit() raises SystemExit; run the at_exit blocks and exit with
+@@ -616,13 +642,15 @@
+     if (Opal.uncaught_exception_listener) {
+       return Opal.uncaught_exception_listener(error);
+     }
+-    if (Opal.respond_to && Opal.respond_to(error, '$full_message')) {
+-      error = error.$full_message();
+-    }
+-    console.error(error.toString());
+-    // Abort further execution
++    // An uncaught exception: CRuby runs the at_exit blocks first (with $!
++    // set to the exception) and prints the report after them, status 1.
++    // The CLI's trailing Kernel#exit reaches the walk again after this one;
++    // the recorded status keeps that second sequence at 1 unless a handler
++    // asks for another status (CRuby's single exit_status through shutdown).
++    Opal.recorded_exit_status = 1;
++    // Abort further execution.
+     Opal.promise_unhandled_exception = true;
+-    Opal.platform.exit(1);
++    return Opal.run_end_procs_and_exit(new Opal.SystemExit(1), error);
+   }
+ 
+   // Run a block of code, but if it returns a Promise, don't run the next
+diff --git a/opal/runtime/misc.rb b/opal/runtime/misc.rb
+index 4a7ab9badbf72c4b8f9cdf84e3bbc1843573f218..ea81f0be2d3bca4d3315496d7e2e0579998136c5 100644
+--- a/opal/runtime/misc.rb
++++ b/opal/runtime/misc.rb
+@@ -30,21 +30,50 @@ module ::Opal
+     };
+   }
+ 
+-  # Exit handler, see #create_builder in lib/opal/cli.rb
+-  def self.run_end_procs_and_exit(system_exit)
+-    status = system_exit.status
++  # Exit handler, see #create_builder in lib/opal/cli.rb. The `uncaught`
++  # argument is the exception that ended the program (nil on a plain exit):
++  # CRuby runs the handlers with $! set to it and prints the report only
++  # after the walk; a handler that dies has its report printed immediately
++  # and leaves its exception in $! for the handlers that still run.
++  def self.run_end_procs_and_exit(system_exit, uncaught = nil)
++    # an uncaught exception exits 1 unless a handler asks for another
++    # status; a previous sequence in this process (the uncaught path of a
++    # queue entry, then the CLI's trailing Kernel#exit) carries its 1 over
++    # through Opal.recorded_exit_status - CRuby has one exit_status through
++    # the whole shutdown, later plain exits cannot downgrade it.
++    recorded = `Opal.recorded_exit_status ?? system_exit.status`
++    status = uncaught.nil? ? recorded : 1
++    # $! is exception-machinery-only at the Ruby level (CRuby's read-only
++    # global), so the uncaught exception is parked in the gvar table here.
++    %x{ $gvars['!'] = #{uncaught.nil? ? nil : uncaught}; }
+ 
+     $__at_exit__ ||= []
+ 
++    # CRuby flushes the stdio buffer before running the handlers, so the
++    # program's prints precede whatever the handlers print; the same flush
++    # runs between handlers when one of them dies and its report goes out.
++    `Opal.io_flush_at_queue_tail()`
++
+     until $__at_exit__.empty?
+       block = $__at_exit__.pop
++      handler_error = nil
+       begin
+         block.call
+       rescue ::SystemExit => e
+         status = e.status
+-      rescue => e
+-        # ignore
++      rescue ::Exception => e
++        `if (Opal.io_flush_at_queue_tail) Opal.io_flush_at_queue_tail()`
++        `Opal.print_uncaught_exception(e)`
++        # CRuby: a dying handler reports 1 (an earlier handler's explicit
++        # exit status is overridden; a later one can still replace it).
++        status = 1
++        handler_error = e
+       end
++      # Opal's rescue epilogue restores the previous $! in its finally, so
++      # the handler-error assignment must land after the begin/rescue block -
++      # that is what makes "$!.message = foo" see the earlier handler's
++      # exception (CRuby keeps the last handler error in $! for the rest).
++      %x{ if (#{handler_error} !== nil) $gvars['!'] = #{handler_error}; }
+     end
+ 
+     # CRuby's shutdown runs the ObjectSpace finalizers after the at_exit
+@@ -54,14 +83,22 @@ module ::Opal
+ 
+     # CRuby's exit flushes the stdio buffers (and a flush raising EPIPE on a
+     # broken pipe still runs the remaining exit cleanup); our write buffer
+-    # only reaches a Ruby-level fd through IO#flush, so do it here.
+-    unless $stdout.nil?
++    # only reaches a Ruby-level fd through IO#flush, so do it here. The
++    # $stderr buffer flushes too (Warning.warn writes through $gvars.stderr).
++    [$stdout, $stderr].compact.each do |stream|
+       begin
+-        $stdout.flush
++        stream.flush
+       rescue
+       end
+     end
+ 
++    # The uncaught exception's report goes out after the handlers ran (the
++    # $uncaught_exception caller passed it in; its own printing moved here).
++    unless uncaught.nil?
++      `Opal.print_uncaught_exception(uncaught)`
++    end
++
++    `delete Opal.recorded_exit_status`
+     `$platform.exit(status)`
+   end
+ 
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index 33ba9f1eb2fdbb47f0f31b75ff40bb41cded3943..1398a30c3ae59877b86f87610e661c8e644face9 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -995,6 +995,22 @@ if (Opal.platform.name == "node") {
+           this.cmd = cmd;
+           this.args = args;
+         }
++        if (this.err == "out") {
++          // err: [:child, :out] merges like a shell's `2>&1`: ONE stream in
++          // write order. spawnSync's separate stdout/stderr Buffers lose
++          // the interleaving (the join is always stdout-then-stderr, which
++          // breaks mspec's at_exit probes that read one merged result), so
++          // do the merge at the fd level: `exec 2>&1` first, then exec the
++          // command. The child then only ever answers on stdout.
++          const sq = function (w) {
++            return "'" + String(w).replace(/'/g, `'\\''`) + "'";
++          };
++          const script = this.args === null || this.args === undefined
++            ? "exec 2>&1\nexec " + String(this.cmd)
++            : "exec 2>&1\nexec " + [this.cmd].concat(this.args.map(sq)).join(" ");
++          this.cmd = "/bin/sh";
++          this.args = ["-c", script];
++        }
+         this.mode = mode;
+         if (mode == "r") {
+           // simply spawnSync and read data afterwards
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index ff7c0e97e5d5119949cba449223b2f3d2fa3a492..f76ef71aaf60bd6850b0b9f8ab371dec7e07175b 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -78,7 +78,6 @@ opal_filter "Kernel" do
+   fails "Kernel#exit! exits when called from a fiber" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:   <internal:corelib/module.rb>:386:31:in `<top (required)>': uninitialized constant Fiber (NameError)       from <internal:runtime/const.rb>:36:1:in `const_get_relative'     from <internal:runtime/const.rb>:172:1:in `const_get_relative_factory'          from <internal:runtime/const.rb>:231:1:in `Fiber'         from __main__:1:1:in `Opal.modules.__main__'    from <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'           from <internal:runtime/boot.js>:513:5:in `require'      from <internal:corelib/kernel.rb>:605:1:in `require'      from (entry):2:3:in `undefined'         from <internal:runtime/boot.js>:529:9:in `undefined'
+   fails "Kernel#exit! exits when called from a thread" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:   <internal:corelib/module.rb>:386:31:in `<top (required)>': uninitialized constant Thread (NameError)     from <internal:runtime/const.rb>:36:1:in `const_get_relative'     from <internal:runtime/const.rb>:172:1:in `const_get_relative_factory'          from <internal:runtime/const.rb>:231:1:in `Thread'        from __main__:1:1:in `Opal.modules.__main__'    from <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'           from <internal:runtime/boot.js>:513:5:in `require'      from <internal:corelib/kernel.rb>:605:1:in `require'      from (entry):2:3:in `undefined'         from <internal:runtime/boot.js>:529:9:in `undefined'
+   fails "Kernel#exit! is a private method" # Expected Kernel to have private instance method 'exit!' but it does not
+-  fails "Kernel#exit! overrides the original exception and exit status when called from #at_exit" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:   <internal:corelib/kernel.rb>:531:37:in `raise': original error (RuntimeError)         from __main__:6:5:in `Opal.modules.__main__'      from <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'         from <internal:runtime/boot.js>:513:5:in `require'        from <internal:corelib/kernel.rb>:605:1:in `require'    from (entry):2:3:in `undefined'         from <internal:runtime/boot.js>:529:9:in `undefined'
+   fails "Kernel#extend does not calls append_features on arguments metaclass" # Expected true == false to be truthy but was false
+   fails "Kernel#fork is a private method" # Expected Kernel to have private instance method 'fork' but it does not
+   fails "Kernel#fork marks threads from the parent as killed" # NotImplementedError: Thread creation not available
+@@ -202,17 +201,11 @@ opal_filter "Kernel" do
+   fails "Kernel.__method__ returns the caller from block inside define_method too" # Expected [nil, nil] == ["dm_block", "dm_block"] to be truthy but was false
+   fails "Kernel.__method__ returns the caller from blocks too" # Expected [nil, nil] == ["in_block", "in_block"] to be truthy but was false
+   fails "Kernel.__method__ returns the caller from define_method too" # Expected nil == "dm" to be truthy but was false
+-  fails "Kernel.at_exit both exceptions in a handler and in the main script are printed" # Expected  "<internal:corelib/kernel.rb>:531:37:in `raise': main_script_error (RuntimeError) \tfrom __main__:1:36:in `Opal.modules.__main__' \tfrom <internal:runtime/boot.js>:478:7:in `Opal.load_normalized' \tfrom <internal:runtime/boot.js>:513:5:in `require' \tfrom <internal:corelib/kernel.rb>:605:1:in `require' \tfrom (entry):2:3:in `undefined' \tfrom <internal:runtime/boot.js>:529:9:in `undefined'  ".include? "at_exit_error (RuntimeError)" to be truthy but was false
+-  fails "Kernel.at_exit gives access to the last raised exception - global variables $! and $@" # Expected ["<internal:corelib/kernel.rb>:531:37:in `raise': foo (RuntimeError)\n",  "\tfrom __main__:6:9:in `Opal.modules.__main__'\n",  "\tfrom <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'\n",  "\tfrom <internal:runtime/boot.js>:513:5:in `require'\n",  "\tfrom <internal:corelib/kernel.rb>:605:1:in `require'\n",  "\tfrom (entry):2:3:in `undefined'\n",  "\tfrom <internal:runtime/boot.js>:529:9:in `undefined'\n",  "\n"].include?  "The exception matches: true (message=foo) " to be truthy but was false
+   fails "Kernel.at_exit is a private method" # Expected Kernel to have private instance method 'at_exit' but it does not
+-  fails "Kernel.at_exit runs handlers even if the main script fails to parse" # Expected  "__main__:2:1: error: unex...
+   fails "Kernel.autoload calls #to_path on non-String filenames" # Mock 'path' expected to receive to_path("any_args") exactly 1 times but received it 0 times
+   fails "Kernel.autoload when called from included module's method setups the autoload on the included module" # Expected nil == "ruby/core/kernel/fixtures/autoload_from_included_module2.rb" to be truthy but was false
+   fails "Kernel.autoload when called from included module's method the autoload relative to the included module works" # NameError: uninitialized constant KernelSpecs::AutoloadMethod2::AutoloadFromIncludedModule2
+   fails "Kernel.exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
+-  fails "Kernel.exit! exits when called from a fiber" # NotImplementedError: NotImplementedError
+-  fails "Kernel.exit! exits when called from a thread" # NotImplementedError: NotImplementedError
+-  fails "Kernel.exit! overrides the original exception and exit status when called from #at_exit" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
+   fails "Kernel.exit! skips ensure clauses" # Expected "" ==  "before " to be truthy but was false
+   fails "Kernel.fork marks threads from the parent as killed" # NotImplementedError: Thread creation not available
+   fails "Kernel.global_variables finds subset starting with std" # NoMethodError: undefined method `global_variables' for #<MSpecEnv:0xb3298 @i=0>
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index 7cff8ce425fdb44b0ead4a8559d6db150e0e70c6..99989bfe33e163a07e4880dba1fe0d907dc97e82 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -227,19 +227,6 @@ opal_filter "language" do
+   fails "Ruby String interpolation returns a string with the source encoding by default" # Expected #<Encoding:UTF-8> == #<Encoding:ASCII-8BIT> to be truthy but was false
+   fails "Ruby String interpolation returns a string with the source encoding, even if the components have another encoding" # ArgumentError: unknown encoding name - euc-jp
+   fails "Source files encoded in UTF-16 LE without a BOM are parsed as empty because they contain a NUL byte before the encoding comment" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x9a8a0>
+-  fails "The END keyword END blocks and at_exit callbacks are mixed runs them all in reverse order of registration" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword allows calling exit inside a handler" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword both exceptions in a handler and in the main script are printed" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword calls the nested handler right after the outer one if a handler is nested into another handler" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword decides the exit status if both at_exit and the main script raise SystemExit" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword gives access to the last raised exception - global variables $! and $@" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword is affected by the toplevel assignment" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword runs after all other code" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword runs all handlers even if some raise exceptions" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword runs handlers even if the main script fails to parse" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword runs in reverse order of registration" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+-  fails "The END keyword runs only once for multiple calls" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x193ae>
+-  fails "The END keyword warns when END is used in a method" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x5bfd0 @method="END" @object=nil>
+   fails "The __ENCODING__ pseudo-variable is the evaluated strings's one inside an eval" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+   fails "The __FILE__ pseudo-variable with load equals the absolute path of a file loaded by a relative path" # LoadError: cannot load such file -- ruby/fixtures/code/file_fixture
+   fails "The __FILE__ pseudo-variable with load equals the absolute path of a file loaded by an absolute path" # LoadError: cannot load such file -- ruby/fixtures/code/file_fixture
+diff --git a/spec/filters/bugs/process.rb b/spec/filters/bugs/process.rb
+index 8ae4274991fd8a998206e82a588ef0b6ddaeec2f..c2f20ab881690f6ade9ef3c074a5fc2788e02373 100644
+--- a/spec/filters/bugs/process.rb
++++ b/spec/filters/bugs/process.rb
+@@ -44,9 +44,8 @@ opal_filter "Process" do
+   fails "Process.detach raises TypeError when pid argument does not have #to_int method" # Expected TypeError (no implicit conversion of Object into Integer) but got: NotImplementedError (NotImplementedError)
+   fails "Process.detach tolerates not existing child process pid" # NameError: uninitialized constant Errno::ESRCH
+   fails "Process.exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
+-  fails "Process.exit! exits when called from a fiber" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
+-  fails "Process.exit! exits when called from a thread" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
+-  fails "Process.exit! overrides the original exception and exit status when called from #at_exit" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
++  fails "Process.exit! exits when called from a fiber" # the probe dies with NameError: uninitialized constant Fiber (Opal has no Fiber), status 1 instead of 21
++  fails "Process.exit! exits when called from a thread" # the probe dies with NotImplementedError: Thread creation not available, status 1 instead of 21
+   fails "Process.getpgid coerces the argument to an Integer" # NoMethodError: undefined method `arguments' for #<MockIntObject:0xc9800 @value=87797 @calls=0>
+   fails "Process.getpgid returns the process group ID for the calling process id when passed 0" # NotImplementedError: NotImplementedError
+   fails "Process.getpgid returns the process group ID for the given process id" # NotImplementedError: NotImplementedError

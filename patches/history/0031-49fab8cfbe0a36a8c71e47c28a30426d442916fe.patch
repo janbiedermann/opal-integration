@@ -1,0 +1,101 @@
+From 49fab8cfbe0a36a8c71e47c28a30426d442916fe Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 13:11:48 +0000
+Subject: [PATCH] dist: mangle minified builds, keeping Opal's function names
+
+tasks/dist.mjs compressed with terser but didn't mangle. It now mangles
+too (terser's API instead of its CLI), keeping the names of Opal's
+functions ($$name: methods and blocks, which backtraces show; plain -c
+dropped 796 of 1,146 of them in opal.js). Compiled code with a direct
+eval keeps its names, as terser leaves such scopes alone.
+
+  opal.min.js         485 -> 355 KB (gzipped 109 -> 101)
+  opal-parser.min.js  960 -> 577 KB (gzipped 174 -> 136)
+
+A mangled ruby/spec subset (7,622 examples) and spec/opal (713) give the
+same results as unmangled, and a mangled opal-parser compiles and evals
+Ruby (eval with locals included). POTCH.md compares opal-parser with
+master's (1,400 KB minified, 205 KB gzipped) and notes the export
+pruning left undone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/POTCH.md b/POTCH.md
+index a060b78a0fd8a8b1acea127686cf53d7ca23f934..edbc0780a007d361e8f0d6b8db6d4c33291b9230 100644
+--- a/POTCH.md
++++ b/POTCH.md
+@@ -686,6 +686,27 @@ implementation.
+   `bignum` stdlib) and never pass a BigInt where a Number is expected.
+ * **Browser bundle size** of `opal-parser`. potch plus the compiler versus
+   today's compiled parser gem is measured in phase 3. The goal is smaller.
++  Measured 2026-10-05 (master built with its Ruby toolchain; KB, gzip -9):
++
++  | `opal-parser` | development | minified (`-c`) | gzipped | minified, mangled | gzipped |
++  |---|---:|---:|---:|---:|---:|
++  | master (parser gem and Ruby compiler, compiled by Opal) | 1,958 | 1,400 | 205 | 1,166 | 193 |
++  | potch and the JS compiler (linked) | 1,714 | 960 | 172 | 577 | 136 |
++
++  The bundle is almost all the linked compiler; potch's parser
++  (`potch.mjs`) is 61 % of it (226 KB minified and mangled), then the
++  generated AST conversion (71 KB, 5 KB gzipped: property names), the
++  diagnostic messages (39 KB) and the constant tables. `tasks/dist.mjs`
++  now mangles (it compressed only), keeping the names of Opal's `$$`
++  functions for backtraces (`-c` alone dropped 796 of 1,146 of them in
++  `opal.js`): `opal.min.js` 485 → 355 KB (gzipped 109 → 101),
++  `opal-parser.min.js` 960 → 577 KB (174 → 136). Compiled code with a
++  direct `eval` keeps its names (terser leaves such scopes alone); a
++  ruby/spec subset (7,622 examples) and spec/opal pass mangled as they do
++  unmangled. Not done: leaving out exports that nothing imports in the
++  ESM linker would let terser drop ~870 unused functions (another 5 %,
++  577 → 546 KB, gzipped 136 → 128), but modules shared through the ESM
++  registry with later scripts would then lack exports those import.
+ * **ESM linker in the builder** (phase 3). It must handle potch's
+   import/export cycles. The fallback is a prebuilt single-file potch made
+   by `potch:assemble`; that is still in-repo, not a dependency.
+diff --git a/tasks/dist.mjs b/tasks/dist.mjs
+index 324e794a6b2e85d96c220a6d991b11fd20b05307..6ba94459384cbc79908afc4bacd3ff2f3569e3d8 100644
+--- a/tasks/dist.mjs
++++ b/tasks/dist.mjs
+@@ -7,7 +7,7 @@
+ // outputs: js, min (terser), gz (gzipped min), map (embedded source map).
+ import { readdirSync, mkdirSync, writeFileSync } from "node:fs";
+ import { dirname, basename, join } from "node:path";
+-import { spawnSync } from "node:child_process";
++import { pathToFileURL } from "node:url";
+ import { gzipSync } from "node:zlib";
+ import { Builder } from "../lib/opal/compiler/builder/builder.mjs";
+ import { OPAL_ROOT } from "../lib/opal/compiler/paths.mjs";
+@@ -21,13 +21,16 @@ const files = process.env.FILES
+ const formats = (process.env.FORMATS || "js,min,gz").split(",");
+ const width = Math.max(...files.map((f) => f.length));
+ 
+-// terser from node_modules (Opal::Util.uglify; needs `bin/yarn install`)
+-const TERSER = join(OPAL_ROOT, "node_modules", "terser", "bin", "terser");
+-
+-function uglify(source) {
+-  const result = spawnSync(process.execPath, [TERSER, "-c"], { cwd: OPAL_ROOT, input: source, maxBuffer: 1 << 30 });
+-  if (result.status !== 0) throw new Error(`terser exited with status ${result.status}: ${result.stderr}`);
+-  return result.stdout.toString();
++// terser from node_modules (needs `bin/yarn install`): compressed and
++// mangled, keeping the names of Opal's functions ($$name: methods and
++// blocks, which backtraces show). Mangling makes opal.min.js 27 % and
++// opal-parser.min.js 40 % smaller; compiled code with a direct eval (Kernel#eval
++// with a binding) keeps its names, as terser leaves such scopes alone.
++const KEEP_FNAMES = /^\$\$/;
++async function uglify(source) {
++  const { minify } = await import(pathToFileURL(join(OPAL_ROOT, "node_modules", "terser", "main.js")).href);
++  const result = await minify(source, { compress: { keep_fnames: KEEP_FNAMES }, mangle: { keep_fnames: KEEP_FNAMES } });
++  return result.code;
+ }
+ 
+ const kb = (s) => (s.length / 1000).toFixed(2).padStart(7);
+@@ -45,7 +48,7 @@ for (const lib of files) {
+ 
+   let src = builder.toString();
+   if (formats.includes("map")) src += ";" + builder.sourceMap.toDataUriComment();
+-  const min = formats.includes("min") || formats.includes("gz") ? uglify(src) : null;
++  const min = formats.includes("min") || formats.includes("gz") ? await uglify(src) : null;
+   const gzp = formats.includes("gz") ? gzipSync(min) : null;
+ 
+   const out = join(buildDir, `${lib}.js`);

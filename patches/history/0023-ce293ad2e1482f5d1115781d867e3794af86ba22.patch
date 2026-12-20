@@ -1,0 +1,181 @@
+From ce293ad2e1482f5d1115781d867e3794af86ba22 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 05:53:13 +0000
+Subject: [PATCH] builder: link each ES module once per build
+
+opal-builder requires opal-parser, so the compiler's module graph was
+linked into both bundles: two copies of the compiler (two Compiler
+classes at runtime).
+
+Linked scripts now keep their modules in Opal.$$esm_registry, with ids
+relative to Opal's root, and the builder remembers the modules it has
+linked: a later .mjs file of the build leaves them out and uses the
+earlier instances. opal-builder went from 3,276 to 1,680 kB.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/POTCH.md b/POTCH.md
+index 6530be8cbfaae5e06d6820dd852f9705bab29197..83fd8f9f546383e6a99d2eba0e89d22c6fc83284 100644
+--- a/POTCH.md
++++ b/POTCH.md
+@@ -509,8 +509,9 @@ Remaining:
+ * The Firefox runner talks CDP, which Firefox removed in version 129 (only
+   WebDriver BiDi remains); it works with Firefox ESR 128. Moving it to
+   BiDi is a separate task (the Ruby runner had the same limitation).
+-* opal-builder bundles the compiler twice (once for opal-parser, once in the
+-  builder's module graph).
++* ~~opal-builder bundles the compiler twice~~ (done: linked modules live in
++  `Opal.$$esm_registry` and each is linked once per build; opal-builder went
++  from 3,276 to 1,680 kB).
+ 
+ ### Phase 4: Self-bootstrap
+ 
+@@ -612,8 +613,8 @@ Later:
+ * ~~fix the Ruby compiler bugs kept for parity~~ (done, see "Phase 2 results")
+ * ~~optimize the transform tree walks~~ (done: 3–9× faster, see BASELINE.md)
+ * move the Firefox runner to WebDriver BiDi (Firefox 129+ has no CDP)
+-* the TODOs of phase 3: the forking builder and opal-builder bundling the
+-  compiler only once (the `.rb.erb`/`.js.erb` processors are done)
++* the TODO of phase 3: the forking builder (the `.rb.erb`/`.js.erb`
++  processors and bundling the compiler once in opal-builder are done)
+ 
+ ---
+ 
+diff --git a/lib/opal/compiler/builder/builder.mjs b/lib/opal/compiler/builder/builder.mjs
+index aa13622dc328b02858777819b7e4e57aa1b8f2c0..ade89de054193d22eeb65622217b32384c85313f 100644
+--- a/lib/opal/compiler/builder/builder.mjs
++++ b/lib/opal/compiler/builder/builder.mjs
+@@ -91,6 +91,8 @@ export class Builder {
+     else this.projects.setupProject(OPAL_ROOT);
+     this.processed = [];
+     this.alreadyProcessed = new Set();
++    // ES modules linked into .mjs files of this build (each only once)
++    this.esmLinked = new Set();
+   }
+ 
+   build(path, options = {}) {
+@@ -244,7 +246,7 @@ export class Builder {
+       if (autoload) return null;
+       throw new ProcessorNotFound(`can't find processor for rel_path: ${JSON.stringify(relPath)}, abs_path: ${JSON.stringify(absPath)}`);
+     }
+-    return new Processor(source, relPath, absPath, { ...this.compilerOptions, ...options, cache: this.cache, erbRunner: this.erbRunner });
++    return new Processor(source, relPath, absPath, { ...this.compilerOptions, ...options, cache: this.cache, erbRunner: this.erbRunner, esmLinked: this.esmLinked });
+   }
+ 
+   read(path, autoload) {
+diff --git a/lib/opal/compiler/builder/esm_linker.mjs b/lib/opal/compiler/builder/esm_linker.mjs
+index de4be2ed75853d0b39f3061e76437f800e0eb1ea..033ee81bc3e73cf2b3528047d1416886fb79fda1 100644
+--- a/lib/opal/compiler/builder/esm_linker.mjs
++++ b/lib/opal/compiler/builder/esm_linker.mjs
+@@ -27,13 +27,23 @@ export function hasModuleSyntax(source) {
+ }
+ 
+ // Returns the script (an expression) for the module graph of entryPath.
+-export function link(entryPath, { root = dirname(entryPath) } = {}) {
++//
++// Options:
++//   root      module ids are paths relative to it (default: the entry's
++//             directory)
++//   registry  a JS expression for an object where the script keeps its
++//             modules ({modules, cache}), shared by scripts that use the
++//             same one (default: private to the script)
++//   linked    a Set of module paths: those in it are not included (an
++//             earlier script with the same registry has them), and the
++//             included ones are added
++export function link(entryPath, { root = dirname(entryPath), registry = null, linked = null } = {}) {
+   const modules = new Map(); // path -> transformed body
+   const order = [];
+   const visiting = [];
+ 
+   const load = (path) => {
+-    if (modules.has(path)) return;
++    if (modules.has(path) || (linked && linked.has(path))) return;
+     if (visiting.includes(path)) {
+       const cycle = visiting.slice(visiting.indexOf(path)).concat(path).map((p) => relative(root, p));
+       throw new LinkError(`import cycle: ${cycle.join(" -> ")}`);
+@@ -46,9 +56,11 @@ export function link(entryPath, { root = dirname(entryPath) } = {}) {
+     order.push(path);
+   };
+   load(resolve(entryPath));
++  if (linked) for (const path of order) linked.add(path);
+ 
+   const id = (path) => moduleId(root, path);
+-  const parts = ["(function() {", '"use strict";', "var __modules = {}, __cache = {};",
++  const store = registry ? `${registry} || (${registry} = { modules: {}, cache: {} })` : "{ modules: {}, cache: {} }";
++  const parts = ["(function() {", '"use strict";', `var __registry = ${store}, __modules = __registry.modules, __cache = __registry.cache;`,
+     "function __require(id) { var m = __cache[id]; if (!m) { m = __cache[id] = {}; __modules[id](m); } return m; }",
+     "function __builtin(name) { return process.getBuiltinModule(name); }"];
+   for (const path of order) {
+diff --git a/lib/opal/compiler/builder/processors.mjs b/lib/opal/compiler/builder/processors.mjs
+index f4382ce1af0de2c4f75af79a990ef96934515c94..5545aacbccff090d70449a85201cf0c20a187e51 100644
+--- a/lib/opal/compiler/builder/processors.mjs
++++ b/lib/opal/compiler/builder/processors.mjs
+@@ -7,6 +7,7 @@ import { prepareErb, renderErb } from "../erb.mjs";
+ import { rubyInspect } from "../helpers.mjs";
+ import { extname } from "node:path";
+ import { link, hasModuleSyntax } from "./esm_linker.mjs";
++import { OPAL_ROOT } from "../paths.mjs";
+ 
+ // A source map from a cached compile result.
+ class CachedSourceMap {
+@@ -41,6 +42,9 @@ export class Processor {
+     // a run(js) function for renderErb, for ERB templates (see builder.mjs)
+     this.erbRunner = this.options.erbRunner;
+     delete this.options.erbRunner;
++    // the ES modules linked so far in this build (see JsProcessor)
++    this.esmLinked = this.options.esmLinked;
++    delete this.options.esmLinked;
+     this.requires = [];
+     this.requiredTrees = [];
+     this.autoloads = [];
+@@ -71,8 +75,13 @@ export class JsProcessor extends Processor {
+     // An ES module is linked with its imports into a script; its exports
+     // end up in Opal.esm["<name without .mjs>"].
+     if (this.absPath && this.absPath.endsWith(".mjs") && hasModuleSyntax(this.sourceValue)) {
++      // The modules are kept in Opal.$$esm_registry (ids relative to
++      // Opal's root), so a module that an earlier .mjs file of the build
++      // has linked (the compiler of opal-parser in opal-builder) is shared,
++      // not included again.
+       const name = this.filename.replace(/^\.\//, "").replace(/\.mjs$/, "");
+-      this.sourceValue = `(Opal.esm || (Opal.esm = {}))[${JSON.stringify(name)}] = ${link(this.absPath)};\n`;
++      const linked = link(this.absPath, { root: OPAL_ROOT, registry: "Opal.$$esm_registry", linked: this.esmLinked || null });
++      this.sourceValue = `(Opal.esm || (Opal.esm = {}))[${JSON.stringify(name)}] = ${linked};\n`;
+     }
+   }
+ 
+diff --git a/spec/lib/compiler/builder.test.mjs b/spec/lib/compiler/builder.test.mjs
+index 675f30de8b8c46e0f402db82e64a46c0dec6d00e..8c8f72c27f2d2db7fc122dd0029845e4a78885dc 100644
+--- a/spec/lib/compiler/builder.test.mjs
++++ b/spec/lib/compiler/builder.test.mjs
+@@ -203,6 +203,30 @@ describe("processors", () => {
+   });
+ });
+ 
++describe("ES modules in a build", () => {
++  test("a module imported by several .mjs files is included once and shared", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-esm-shared-"));
++    try {
++      writeFileSync(join(dir, "shared.mjs"), "export const box = { count: 0 };\nexport function bump() { return ++box.count; }\n");
++      writeFileSync(join(dir, "a.mjs"), 'import { bump } from "./shared.mjs";\nexport const a = bump();\n');
++      writeFileSync(join(dir, "b.mjs"), 'import { bump, box } from "./shared.mjs";\nexport const b = bump();\nexport { box };\n');
++      writeFileSync(join(dir, "main.rb"), 'require "a.mjs"\nrequire "b.mjs"\n');
++      const builder = newBuilder();
++      builder.appendPaths(dir);
++      builder.build("main.rb");
++      const a = builder.processed.find((p) => p.filename.endsWith("a.mjs")).source;
++      const b = builder.processed.find((p) => p.filename.endsWith("b.mjs")).source;
++      assert.equal(a.split("shared.mjs\"] = function").length - 1, 1);
++      assert.equal(b.split("shared.mjs\"] = function").length - 1, 0);
++      const Opal = { loaded() {} };
++      new Function("Opal", a + b)(Opal);
++      assert.deepEqual([Opal.esm.a.a, Opal.esm.b.b, Opal.esm.b.box.count], [1, 2, 2]);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
++
+ describe("ESM linker", () => {
+   test("links the compiler into a working script", () => {
+     const ns = (0, eval)(link(join(OPAL_ROOT, "lib", "opal", "compiler", "index.mjs")));

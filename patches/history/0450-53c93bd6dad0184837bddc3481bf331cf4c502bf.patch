@@ -1,0 +1,131 @@
+From 53c93bd6dad0184837bddc3481bf331cf4c502bf Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 4 Nov 2026 23:41:54 +0000
+Subject: [PATCH] runtime: keep an interpolated regexp part's mode and scope
+
+CRuby splices interpolated regexps through their to_s wrapper,
+(?flags:source). The assembler read that wrapper's two jobs nowhere:
+JavaScript has no x modifier, so an /x part interpolated into a plain
+host left its layout whitespace as literal pattern (ruby/spec's
+URI/regexp scanning builds patterns exactly this way), and without the
+group an alternation or quantifier inside the part leaked into the
+host - /x\#{/a|b|c/}d spliced to xa|b|cd and answered a bare "b".
+
+Assemble the engine pattern separately from the shown source: regexp
+parts are grouped and an x part is spliced already stripped (x-mode
+stripping preserves the language, so the engine reads the same); the
+source keeps bare part text as before. Non-string parts are now
+stringified once instead of at every join - the /o literal
+interpolates one object per evaluation, and joining two arrays asked
+it for to_s twice, which the once spec counts.
+
+mspec_ruby and mspec_opal green.
+
+diff --git a/opal/runtime/regexp.rb b/opal/runtime/regexp.rb
+index 90cfe51d602f0fddebd13d8be6c689bce8134773..0b59474f66289a1f79fc45165b68eb0476cabd19 100644
+--- a/opal/runtime/regexp.rb
++++ b/opal/runtime/regexp.rb
+@@ -58,6 +58,15 @@ module ::Opal
+ 
+       var ignoreCase = flags.includes('i');
+ 
++      // CRuby splices an interpolated regexp through its to_s wrapper,
++      // (?flags:...): the group keeps the part's alternation and quantifier
++      // scope from leaking into the host, and the wrapper carries the part's
++      // x mode, which JavaScript has no modifier for. The engine pattern
++      // here gets both - the parts are grouped, and an x part is spliced
++      // already stripped (the stripping keeps the language, so the answer
++      // reads the same). The shown source stays bare source as it always was.
++      var rawParts = [], engineParts = [];
++
+       for (var i = 0, ii = parts.length; i < ii; i++) {
+         part = parts[i];
+         if (part instanceof RegExp) {
+@@ -67,15 +76,32 @@ module ::Opal
+               new Map([['uplevel',  1]])
+             )
+ 
++          var options = part.$$options != null ? part.$$options : part.flags;
+           part = part.$$source != null ? part.$$source : part.source;
++          if (part === '') part = '(?:)';
++
++          if (options != null && options.includes('x')) {
++            engineParts.push('(?:' + Opal.strip_extended(part) + ')');
++          } else {
++            engineParts.push('(?:' + part + ')');
++          }
++          rawParts.push(part);
++        } else {
++          // Only an empty string stands for "no pattern here": a == would
++          // also take the number 0, turning /#{0}/ into an empty pattern.
++          if (part === '') {
++            part = '(?:)';
++          } else if (typeof part !== 'string') {
++            // Stringify once: joining two arrays would otherwise ask the
++            // object for #to_s twice, and an /o literal interpolates the
++            // same object on a single evaluation.
++            part = Opal.coerce_to(part, Opal.String, 'to_s');
++          }
++          engineParts.push(part);
++          rawParts.push(part);
+         }
+-        // Only an empty string stands for "no pattern here": a == would
+-        // also take the number 0, turning /#{0}/ into an empty pattern.
+-        if (part === '') part = '(?:)';
+-        parts[i] = part;
+       }
+ 
+-      parts = parts.join('');
+       // Ruby shows a pattern with the newlines it was written with, so an
+       // extended pattern keeps its source as given, and the stripper has to
+       // run first: once escape_metacharacters turns a newline into "\n" that
+@@ -84,10 +110,11 @@ module ::Opal
+       // before the annotation, as it always did.
+       var source, engine;
+       if (flags.includes('x')) {
+-        source = parts;
+-        engine = Opal.escape_metacharacters(Opal.strip_extended(parts));
++        source = rawParts.join('');
++        engine = Opal.escape_metacharacters(Opal.strip_extended(engineParts.join('')));
+       } else {
+-        source = engine = Opal.escape_metacharacters(parts);
++        source = Opal.escape_metacharacters(rawParts.join(''));
++        engine = Opal.escape_metacharacters(engineParts.join(''));
+       }
+ 
+       var output = Opal.transform_regexp(engine, flags);
+diff --git a/spec/opal/core/regexp/interpolation_spec.rb b/spec/opal/core/regexp/interpolation_spec.rb
+index 52b38958d1e5fc1b6b1228e13d5ed057a6783901..64d6acc092461f81900942eeb138a70437557fbe 100644
+--- a/spec/opal/core/regexp/interpolation_spec.rb
++++ b/spec/opal/core/regexp/interpolation_spec.rb
+@@ -45,4 +45,30 @@ describe 'Regexp interpolation' do
+     /#{i}/.source.should == '1'
+     /#{i}/.should =~ 'a1b'
+   end
++
++  it 'keeps an interpolated /x part extended inside a host without x' do
++    # CRuby carries the part's mode in its (?x-mi:...) to_s wrapper; the
++    # JavaScript engine can not, so the assembler strips it (ruby/spec
++    # builds its URI scan patterns this way, rack's lint constant too).
++    extended = /foo bar/x
++
++    /#{extended}/.should =~ 'foobar'
++    (/#{extended}/ =~ 'foo bar').should == nil
++  end
++
++  it 'keeps the scope of an interpolated alternation' do
++    # Unwrapped, x#{/a|b|c/}d would splice to xa|b|cd: the bare "b"
++    # alternative alone would answer the match.
++    alt = /a|b|c/
++    leaky = /x#{alt}d/
++
++    leaky.should =~ 'xad'
++    leaky.should =~ 'xbd'
++    leaky.should =~ 'xcd'
++    (leaky =~ 'bad').should == nil
++
++    ab = /ab/
++    /#{ab}{2}/.should =~ 'abab'
++    (/#{ab}{2}/ =~ 'abbb').should == nil
++  end
+ end

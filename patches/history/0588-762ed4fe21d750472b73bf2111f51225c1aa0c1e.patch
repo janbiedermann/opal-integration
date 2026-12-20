@@ -1,0 +1,181 @@
+From 762ed4fe21d750472b73bf2111f51225c1aa0c1e Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Tue, 17 Nov 2026 04:05:20 +0000
+Subject: [PATCH] compiler: bridge JS-reserved kwarg names into the binding
+ eval
+
+def m(if:) compiles the slot as `if$` (JsReservedWords), but
+Binding#local_variable_get js_evals the bare Ruby name and eval("if")
+is a JS SyntaxError the rescue reports as NameError - the 14
+"Ruby's reserved keywords keyword 'X' can be used a keyword parameter
+name" names are exactly the Ruby keywords that are JS reserved words.
+
+ExtractKwarg/ExtractKwoptarg now record the Ruby-name -> JS-slot map on
+the def scope (ScopeNode.kwargRenames) and the `binding` special form
+emits it as Binding.$new's 6th positional argument, merged up the iter
+chain (kwargRenamesChain) so a block inside the def reaches it;
+corelib/binding.rb passes local_variable_get/local_variable_set through
+the $kwarg_slot helper and hides the new ivar like the other binding
+internals.
+
+reserved_keywords leg 287/0, binding core leg 80/0, compiler suite and
+lint green. full84: 21646 examples / 303 failures / 300 names, 0 new
+vs full83 (tmp/fourprobe/full83_names.txt), the 14 names retired.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 6e41450e57a757cbcde86f9ef991ad2ccd670c19..885bade7ccec48762d70c55a90bdf9fe3d79dab8 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -836,6 +836,17 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   dependent: an earlier example's leak makes a later "reads variables
+   added later"-style NameError expectation pass or fail. Judge such names
+   in the matrix order, not in one PATTERN run.
++- Reserved-word keyword arguments and Binding: `def m(if:)` compiles its
++  slot as `if$` (finish()/fixVarName rename only JS-reserved names;
++  argName keeps the Ruby name), but Binding#local_variable_get/
++  local_variable_set js_eval the bare name, and eval("if") is a JS
++  SyntaxError the rescue reports as NameError. The bridge: ExtractKwarg/
++  ExtractKwoptarg record the rename on ScopeNode.kwargRenames, the
++  `binding` special form passes it as Binding.$new's 6th positional arg
++  (merged up the iter chain via kwargRenamesChain, so blocks in the def
++  work), and corelib/binding.rb's $kwarg_slot rewrites the eval name.
++  Eval'd code still cannot see ANY kwarg - kwargs never enter
++  scope_variables (the general eval gap, untouched).
+ - ObjectSpace each_object/_id2ref registries (boot.js): `Opal.all_modules`
+   remembers every allocated class/module/singleton in WeakRefs (fed from
+   $allocate_class/$allocate_module) and `Class#allocate` keeps per-class
+diff --git a/lib/opal/compiler/nodes/args.mjs b/lib/opal/compiler/nodes/args.mjs
+index 41002583ab2fda8adae7f45277ca100a00166529..4505deacd693e1c6d6aaded6e942217b4d154235 100644
+--- a/lib/opal/compiler/nodes/args.mjs
++++ b/lib/opal/compiler/nodes/args.mjs
+@@ -484,6 +484,7 @@ export class ExtractKwarg extends Base {
+   compile() {
+     const { name, argName } = this.node;
+     this.scope.usedKwargs.push(argName);
++    if (name !== argName) (this.scope.kwargRenames ??= {})[argName] = name;
+     this.addTemp(name);
+     this.helper("get_kwarg");
+     this.push(`${name} = $get_kwarg($kwargs, ${rubyInspect(argName)})`);
+@@ -499,6 +500,7 @@ export class ExtractKwoptarg extends Base {
+     const { name, argName } = this.node;
+     this.helper("hash_get");
+     this.scope.usedKwargs.push(argName);
++    if (name !== argName) (this.scope.kwargRenames ??= {})[argName] = name;
+     this.addTemp(name);
+ 
+     this.line(`${name} = $hash_get($kwargs, ${rubyInspect(argName)});`);
+diff --git a/lib/opal/compiler/nodes/call_specials.mjs b/lib/opal/compiler/nodes/call_specials.mjs
+index f06d4fa7b66a141f5954f75caff76218f23bd413..9b5c4b21a01df21fee17ff7b5067e9478eda490d 100644
+--- a/lib/opal/compiler/nodes/call_specials.mjs
++++ b/lib/opal/compiler/nodes/call_specials.mjs
+@@ -137,6 +137,10 @@ addSpecial("binding", function (compileDefault) {
+   // tell them apart at run time
+   this.push("  ", inspectStringArray(
+     [...this.scope.locals, ...this.scope.args].filter((l) => /^(?:it|_[1-9])$/.test(String(l))).map(String)));
++  // a def whose kwargs carry JavaScript-reserved names (def m(if:)) must
++  // tell the binding's eval bridge which JS slot each Ruby name reads
++  const renames = this.scope.kwargRenamesChain();
++  if (renames) this.push(", ", JSON.stringify(renames));
+   this.push(")");
+ });
+ 
+diff --git a/lib/opal/compiler/nodes/scope.mjs b/lib/opal/compiler/nodes/scope.mjs
+index 1cb77f6a3de0ea5207c17d593bf33be4b34007a7..560329ba8a4c6cbd76c0f5b44e7a8d9906d474dd 100644
+--- a/lib/opal/compiler/nodes/scope.mjs
++++ b/lib/opal/compiler/nodes/scope.mjs
+@@ -58,6 +58,10 @@ export class ScopeNode extends Base {
+     this.locals = [];
+     this.temps = [];
+     this.args = [];
++    // Ruby-name -> JS-name map for keyword arguments renamed for
++    // JavaScript (def m(if:) compiles the slot as `if$`); the binding's
++    // string-eval bridge needs it. Lazily created.
++    this.kwargRenames = null;
+     // Sets of the above for fast lookups (a method can have many locals)
+     this.known = new Set();
+     this.ivars = [];
+@@ -253,6 +257,20 @@ export class ScopeNode extends Base {
+     return locals.filter((i) => !String(i).startsWith("$"));
+   }
+ 
++  // The merged kwarg-rename map this scope's eval bridges need: the
++  // def scope's own renames, plus the parents' through an iter chain
++  // (a block inside def m(if:) evaluates the enclosing function scope).
++  kwargRenamesChain() {
++    let map = null;
++    if (this.parent && this.scopeType === "iter") {
++      map = this.parent.kwargRenamesChain();
++    }
++    if (this.kwargRenames) {
++      map = Object.assign({}, map || {}, this.kwargRenames);
++    }
++    return map;
++  }
++
+   addScopeTemp(tmp) {
+     if (this.hasTemp(tmp)) return;
+     this.temps.push(tmp);
+diff --git a/opal/corelib/binding.rb b/opal/corelib/binding.rb
+index be16a89f76eb5bb9a88fde85ebbc5a91abf1f31d..0001db08e37b2183ab46353db141e2198183a72c 100644
+--- a/opal/corelib/binding.rb
++++ b/opal/corelib/binding.rb
+@@ -8,7 +8,7 @@ class ::Binding
+     // way Method/UnboundMethod hide theirs.
+     function binding_ivars(self) {
+       var skip = ['jseval', 'scope_variables', 'receiver', 'source_location',
+-                  'implicit_parameters', 'irb_vars'];
++                  'implicit_parameters', 'kwarg_renames', 'irb_vars'];
+       var result = [];
+       Opal.each_ivar(self, function (name) {
+         if (name[name.length - 1] === '$') { name = name.slice(0, name.length - 1); }
+@@ -16,6 +16,18 @@ class ::Binding
+       });
+       return result;
+     }
++
++    // A keyword argument named a JavaScript reserved word (def m(if:))
++    // compiles its slot as `if$` (JsReservedWords); the compiler hands
++    // such a def's bindings a Ruby-name -> JS-slot map (kwarg_renames,
++    // only when the def has those kwargs). The string-eval bridge reads
++    // through it: plain eval("if") would be a SyntaxError, which the
++    // local_variable_* methods would report as a NameError.
++    function $kwarg_slot(self, name) {
++      var map = self.kwarg_renames;
++      if (map && Object.hasOwn(map, name)) return map[name];
++      return name;
++    }
+   }
+ 
+   def instance_variables
+@@ -23,10 +35,11 @@ class ::Binding
+   end
+ 
+   # @private
+-  def initialize(jseval, scope_variables = [], receiver = undefined, source_location = nil, implicit_parameters = nil, irb_vars: nil)
++  def initialize(jseval, scope_variables = [], receiver = undefined, source_location = nil, implicit_parameters = nil, kwarg_renames = nil, irb_vars: nil)
+     @jseval, @scope_variables, @receiver, @source_location = \
+       jseval, scope_variables, receiver, source_location
+     @implicit_parameters = implicit_parameters
++    @kwarg_renames = kwarg_renames
+     @irb_vars = irb_vars
+ 
+     receiver = js_eval('self') if `typeof receiver === "undefined"`
+@@ -72,7 +85,7 @@ class ::Binding
+       return `Opal.irb_vars[name]`
+     end
+     begin
+-      js_eval(symbol)
++      js_eval(`$kwarg_slot(self, symbol)`)
+     rescue ::Exception
+       ::Kernel.raise ::NameError, "local variable `#{symbol}' is not defined for #{inspect}"
+     end
+@@ -88,7 +101,8 @@ class ::Binding
+       return value
+     end
+     `Opal.Binding.tmp_value = value`
+-    js_eval("#{symbol} = Opal.Binding.tmp_value")
++    slot = `$kwarg_slot(self, symbol)`
++    js_eval("#{slot} = Opal.Binding.tmp_value")
+     `delete Opal.Binding.tmp_value`
+     value
+   end

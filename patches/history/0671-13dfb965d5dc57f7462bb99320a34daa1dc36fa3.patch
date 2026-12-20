@@ -1,0 +1,102 @@
+From 13dfb965d5dc57f7462bb99320a34daa1dc36fa3 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sun, 22 Nov 2026 23:43:36 +0000
+Subject: [PATCH] corelib: make throw a jump that no rescue clause can take
+
+CRuby's throw is control flow, not an exception: while a catch with a
+matching tag is active, no rescue clause - not even 'rescue Exception' -
+sees it, ensure blocks still run, and only the enclosing catch takes it.
+A throw with no matching catch stays the ordinary UncaughtThrowError
+CRuby answers ('uncaught throw :a'), rescuable like any StandardError,
+and a *raised* UncaughtThrowError is never taken by catch.
+
+Kernel#catch now keeps the active tags in Opal.catch_tags and handles
+the jump in a raw JS catch (a Ruby rescue clause could not both skip the
+jump and keep catch's own match), and Kernel#throw flags the error only
+when a matching catch is on the stack. Opal.rescue refuses every
+candidate for a flagged object, which is what makes the compiled rescue
+clauses transparent to it.
+
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index 97cec383be688ae133e6a20b8f829b5a807b8c03..4e92b57d14c19b94c0bae64a7436c4bab9968fb2 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -497,11 +497,31 @@ module ::Kernel
+     # If throw(tag2, val) is called, Ruby searches up its stack for a catch block
+     # whose tag has the same object_id as tag2. When found, the block stops
+     # executing and returns val (or nil if no second argument was given to throw).
++    #
++    # CRuby's throw is a control-flow jump rather than an exception: no rescue
++    # clause sees it (see Kernel#throw and Opal.rescue) and a *raised*
++    # UncaughtThrowError is never taken by catch, so this handler cannot be a
++    # Ruby-level rescue clause - it is a raw JS catch that takes only the
++    # flagged jump for its own tag. The tag stack is what Kernel#throw reads
++    # to know whether a matching catch is active; every frame pops its own tag
++    # in the finally, so an unwinding jump leaves the stack right behind it.
+     tag ||= ::Object.new
+-    yield(tag)
+-  rescue ::UncaughtThrowError => e
+-    return e.value if e.tag == tag
+-    ::Kernel.raise
++    %x{
++      var tags = Opal.catch_tags || (Opal.catch_tags = []);
++      var catch_tag = #{tag};
++      tags.push(catch_tag);
++      try {
++        return #{yield(tag)};
++      } catch (e) {
++        if (e != null && e.$$throw_flow && (catch_tag === e.tag || catch_tag['$=='](e.tag))) {
++          $pop_exception(e);
++          return e.$value();
++        }
++        throw e;
++      } finally {
++        tags.pop();
++      }
++    }
+   end
+ 
+   # chomp - not supported
+@@ -1087,7 +1107,25 @@ module ::Kernel
+ 
+   def throw(tag, obj = nil)
+     # Transfers control to the end of the active catch block waiting for tag.
+-    ::Kernel.raise ::UncaughtThrowError.new(tag, obj)
++    error = ::UncaughtThrowError.new(tag, obj)
++    # While a catch with a matching tag is on the stack this is a jump, not an
++    # exception: Opal.rescue refuses every candidate match for the flagged
++    # object, so no rescue clause - not even `rescue Exception` - can swallow
++    # it, and only the catch handler takes it. With no matching catch active
++    # the object stays the ordinary UncaughtThrowError CRuby answers for an
++    # uncaught throw, rescuable like any other StandardError.
++    %x{
++      var tags = Opal.catch_tags;
++      if (tags) {
++        for (var i = 0; i < tags.length; i++) {
++          if (tags[i] === #{tag} || tags[i]['$=='](#{tag})) {
++            error.$$throw_flow = true;
++            break;
++          }
++        }
++      }
++    }
++    raise error
+   end
+ 
+   # trace_var - not supported
+diff --git a/opal/runtime/exception.rb b/opal/runtime/exception.rb
+index c8d46b9202244d81329372b29d516053bd39e841..01bbe15f73e2ed758d1c2eba2d6bbdefa5a548b1 100644
+--- a/opal/runtime/exception.rb
++++ b/opal/runtime/exception.rb
+@@ -86,6 +86,11 @@ module ::Opal
+   # be a value, or an array of values.  Returns null if not found.
+   def self.rescue(exception, candidates)
+     %x{
++      // A live throw jump (Kernel#throw with a matching catch on the stack)
++      // is control flow, not an exception: CRuby lets it unwind through every
++      // rescue clause, at any class, and only the enclosing catch takes it.
++      if (exception != null && exception.$$throw_flow) return null;
++
+       for (var candidate, i = 0; i < candidates.length; i++) {
+         candidate = candidates[i];
+ 

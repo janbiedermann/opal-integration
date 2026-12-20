@@ -1,0 +1,857 @@
+From c7f9db925c12916c17ad1d1bf009dbc21bc41e8f Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 24 Oct 2026 13:51:54 +0000
+Subject: [PATCH] lsp: P8b - index layer in JS (scoreboard holds at 16/45)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+DeclarationListener/Index/GlobalState/FileResolver under
+js/indexer/, records as plain POJOs - the live and baked stores now
+share one shape, so the Record bridge and ruby_range disappear (LSP.md
+§13). walk() gains enter/leave pairing for the nesting stack; the
+server wires live re-index on open/change plus the
+didChangeWatchedFiles keep-in-step loop. The bake payload loads as a
+plain ESM import.
+
+Scoreboard unchanged (navigation is P8c) but the index is proven:
+live-indexing opal/corelib/set.rb reproduces the baked record key for
+key - names, ranges, includes, method table identical - and
+linearize/resolveMethod/search and live-shadows-bake all answer right
+through the bake (tmp/lsp_probe/p8b_index_probe.mjs).
+
+diff --git a/lib/opal/language-server/js/indexer/declaration_listener.mjs b/lib/opal/language-server/js/indexer/declaration_listener.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1992916dc864fdc3a0ed7a953ff1c2e2cbce428c
+--- /dev/null
++++ b/lib/opal/language-server/js/indexer/declaration_listener.mjs
+@@ -0,0 +1,265 @@
++// The indexer's AST listener: the one-pass walker that turns a document's
++// tree into index records (port of ../../indexer/declaration_listener.rb).
++// Same node events as ruby-lsp's declaration_listener, over this project's
++// POJO nodes; records are plain string-keyed objects - live and baked share
++// one shape now (LSP.md §13), so nothing branches on storage. Constant
++// resolution is nesting-aware for declarations (`class Foo; class Bar`
++// records "Foo::Bar") and deliberately simple for references (raw names -
++// the references request matches on them).
++import { walk } from "../node.mjs";
++
++export class DeclarationListener {
++  // file: the record's file key (a document uri for live documents, a
++  // checkout-relative path for the bake).
++  constructor(file, parseResult) {
++    this.file = file;
++    this.parseResult = parseResult;
++    this.modules = {};             // fqcn => [module record]
++    this.constants = {};           // CONST => [location] (non-module constant writes)
++    this.constantReferences = {};  // NAME => [location]
++    this.methodReferences = {};    // name => [location]; live only - the bake
++                                   // skips it (corelib call sites would triple
++                                   // the payload for a scope the references
++                                   // request does not cover)
++    this.nesting = [];
++    this._commentsByEndLine = null;
++    this._sourceLines = null;
++  }
++
++  index() {
++    walk(this.parseResult.ast, (node) => this.enter(node), (node) => this.leave(node));
++    return this;
++  }
++
++  // ---- declarations ----
++
++  enter(node) {
++    switch (node.type) {
++      case "ClassNode":
++        this.declareModule(node.name ?? constPathName(node.constant_path), node, this.superclassOf(node), "class");
++        break;
++      case "ModuleNode":
++        this.declareModule(constPathName(node.constant_path), node, null, "module");
++        break;
++      case "ConstantWriteNode":
++        this.addEntry(this.constants, node.name, this.parseResult.rangeForNode(node));
++        break;
++      case "ConstantReadNode":
++        this.addEntry(this.constantReferences, node.name, this.parseResult.rangeForNode(node));
++        break;
++      case "ConstantPathNode": {
++        const name = node.name;
++        if (name != null) {
++          this.addEntry(this.constantReferences, name,
++            this.parseResult.rangeForLoc(node.name_loc) ?? this.parseResult.rangeForNode(node));
++        }
++        break;
++      }
++      case "CallNode":
++        this.onCallNode(node);
++        break;
++      case "DefNode":
++        this.onDefNode(node);
++        break;
++      default:
++    }
++  }
++
++  leave(node) {
++    if (node.type === "ClassNode" || node.type === "ModuleNode") this.nesting.pop();
++  }
++
++  // ---- module body calls: includes and attribute methods ----
++
++  onCallNode(node) {
++    this.addEntry(this.methodReferences, node.name,
++      this.parseResult.rangeForLoc(node.message_loc) ?? this.parseResult.rangeForNode(node));
++    if (this.nesting.length === 0) return;
++    if (node.receiver != null) return; // qualified calls never manage a module
++    switch (node.name) {
++      case "include":
++      case "extend":
++      case "prepend": {
++        const args = node.arguments;
++        if (args == null) return;
++        const names = argumentNames(args);
++        const target = this.currentModule();
++        const key = { include: "includes", extend: "extends", prepend: "prepends" }[node.name];
++        for (const name of names) (target[key] ??= []).push(name);
++        break;
++      }
++      case "attr_accessor":
++      case "attr_reader":
++      case "attr_writer":
++        this.addAttributeMethods(node);
++        break;
++      default:
++    }
++  }
++
++  // ---- methods ----
++
++  onDefNode(node) {
++    if (this.nesting.length === 0) return;
++    const singleton = node.receiver != null;
++    const record = this.currentModule();
++    const bucket = singleton ? (record.singleton_methods ??= {}) : (record.methods ??= {});
++    (bucket[node.name] ??= []).push({
++      file: this.file,
++      range: this.parseResult.rangeForLoc(node.name_loc) ?? this.parseResult.rangeForNode(node),
++      full_range: this.parseResult.rangeForNode(node),
++      comments: this.commentsAbove(node),
++      parameters: this.parametersOf(node),
++      module: record.name,
++    });
++  }
++
++  declareModule(rawName, node, superclass, kind) {
++    if (rawName == null) return;
++    const fqcn = this.qualify(rawName);
++    const path = node.constant_path;
++    const record = {
++      name: fqcn,
++      kind,
++      file: this.file,
++      range: this.parseResult.rangeForNode(node),
++      // the name segment alone: definition/rename edits target it,
++      // not the whole class body
++      name_range: path ? this.parseResult.rangeForNode(path) : this.parseResult.rangeForNode(node),
++      comments: this.commentsAbove(node),
++      superclass,
++      includes: [],
++      prepends: [],
++      extends: [],
++      methods: {},
++      singleton_methods: {},
++    };
++    (this.modules[fqcn] ??= []).push(record);
++    this.nesting.push(fqcn);
++  }
++
++  currentModule() {
++    return this.modules[this.nesting[this.nesting.length - 1]].at(-1);
++  }
++
++  // "Bar" under nesting ["Foo"] => "Foo::Bar"; absolute names pass
++  // through, and the common top-level case is just the name.
++  qualify(name) {
++    if (name.startsWith("::")) return name.replace(/^::/, "");
++    if (this.nesting.length === 0) return name;
++    return `${this.nesting[this.nesting.length - 1]}::${name}`;
++  }
++
++  superclassOf(node) {
++    const sup = node.superclass;
++    if (sup == null) return null;
++    const name = sup.name;
++    if (name == null) return null; // a non-constant superclass (Struct.new(...)...)
++    return this.qualify(name);
++  }
++
++  addAttributeMethods(node) {
++    const record = this.currentModule();
++    const args = node.arguments;
++    if (args == null) return;
++    const names = argumentUnescaped(args);
++    switch (node.name) {
++      case "attr_reader":
++        for (const n of names) addGeneratedMethod(record, n, node, this);
++        break;
++      case "attr_writer":
++        for (const n of names) addGeneratedMethod(record, `${n}=`, node, this);
++        break;
++      case "attr_accessor":
++        for (const n of names) {
++          addGeneratedMethod(record, n, node, this);
++          addGeneratedMethod(record, `${n}=`, node, this);
++        }
++        break;
++      default:
++    }
++  }
++
++  addEntry(map, name, range) {
++    if (name == null) return;
++    (map[name] ??= []).push({ file: this.file, range });
++  }
++
++  // RDoc-style doc: the run of comments ending just above the node's
++  // line, joined back into one string (the baked records carry these,
++  // so hover never re-parses corelib comments at run time).
++  commentsAbove(node) {
++    if (!this._commentsByEndLine) this.buildCommentIndex();
++    let [line] = this.parseResult.positionAt(node.location.start);
++    const found = [];
++    for (;;) {
++      const comment = this._commentsByEndLine.get(line - 1);
++      if (comment === undefined) break;
++      found.unshift(comment.text);
++      line = comment.line;
++    }
++    return found.length === 0 ? null : found.join("\n");
++  }
++
++  buildCommentIndex() {
++    this._commentsByEndLine = new Map();
++    const textOf = this.sourceLines();
++    for (const comment of this.parseResult.comments) {
++      const [sLine] = this.parseResult.positionAt(comment.start);
++      const [eLine] = this.parseResult.positionAt(comment.end);
++      const lines = [];
++      for (let l = sLine; l <= eLine; l++) lines.push((textOf[l] ?? "").trimEnd());
++      this._commentsByEndLine.set(eLine, { line: sLine, text: lines.join("\n") });
++    }
++  }
++
++  sourceLines() {
++    this._sourceLines ??= this.parseResult.source.split("\n");
++    return this._sourceLines;
++  }
++
++  // "(a, b = 1, *rest, key:, **opts, &blk)" - enough for signature help
++  // and hover; the details matter less than presence.
++  parametersOf(node) {
++    const params = node.parameters;
++    if (params == null) return "()";
++    const parts = [];
++    parts.push(...namesOf(params.requireds));
++    for (const p of params.optionals ?? []) parts.push(`${p.name} = …`);
++    if (params.rest != null) parts.push(`*${params.rest.name ?? ""}`);
++    parts.push(...namesOf(params.posts));
++    for (const k of params.keywords ?? []) parts.push(`${k.name}:`);
++    if (params.keyword_rest != null) parts.push(`**${params.keyword_rest.name ?? ""}`);
++    if (params.block != null) parts.push(`&${params.block.name ?? "block"}`);
++    return `(${parts.join(", ")})`;
++  }
++}
++
++function constPathName(path) {
++  return path == null ? null : path.name ?? null;
++}
++
++function namesOf(list) {
++  return (list ?? []).map((n) => n.name).filter((n) => n != null);
++}
++
++function argumentNames(args) {
++  return (args.arguments ?? []).map((a) => a.name).filter((n) => n != null);
++}
++
++function argumentUnescaped(args) {
++  return (args.arguments ?? []).map((a) => a.unescaped).filter((n) => n != null);
++}
++
++function addGeneratedMethod(record, name, node, listener) {
++  const range = listener.parseResult.rangeForNode(node);
++  (record.methods[name] ??= []).push({
++    file: listener.file,
++    range,
++    full_range: range,
++    comments: null,
++    parameters: "(*)",
++    module: record.name,
++    generated: true,
++  });
++}
+diff --git a/lib/opal/language-server/js/indexer/file_resolver.mjs b/lib/opal/language-server/js/indexer/file_resolver.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..94b92587af3b9a7e064a82131f58389290cc9410
+--- /dev/null
++++ b/lib/opal/language-server/js/indexer/file_resolver.mjs
+@@ -0,0 +1,35 @@
++// Resolving an index record's file key to a uri the editor can open
++// (LSP.md §5; port of ../../indexer/file_resolver.rb). Baked records carry
++// checkout-relative paths ("opal/corelib/string.rb"), live records carry
++// document uris. With opalHome (the initialization option pointing at an
++// Opal checkout) relative paths resolve into the checkout; without one the
++// file is dumped once from the baked corelib_sources.mjs into
++// ~/.cache/opal-lsp/sources, so a bare exe still has something for F12 to
++// open.
++import fs from "node:fs";
++import corelibSources from "../../corelib_sources.mjs";
++
++export function uriFor(file, opalHome) {
++  if (file.startsWith("file://")) return file;
++  if (opalHome != null) return "file://" + joinPaths(opalHome, file);
++  return "file://" + dump(file);
++}
++
++export function joinPaths(home, rel) {
++  if (home.endsWith("/")) home = home.slice(0, -1);
++  return home + "/" + rel;
++}
++
++// The cached copy of one baked file; writes it on first use.
++// Returns the absolute path, or null when the bake has no such file.
++export function dump(file) {
++  const src = corelibSources[file];
++  if (src == null) return null;
++  const cache = String(process.env.HOME || process.env.USERPROFILE || process.env.TMPDIR || "/tmp");
++  const path = cache + "/.cache/opal-lsp/sources/" + file;
++  if (!fs.existsSync(path)) {
++    fs.mkdirSync(path.slice(0, path.lastIndexOf("/")), { recursive: true });
++    fs.writeFileSync(path, src);
++  }
++  return path;
++}
+diff --git a/lib/opal/language-server/js/indexer/global_state.mjs b/lib/opal/language-server/js/indexer/global_state.mjs
+index b856da45eb918663e15c9e40892925d7b1f637c1..aae670c473ee3fd5421dbb8edb9eba6e6473b6b9 100644
+--- a/lib/opal/language-server/js/indexer/global_state.mjs
++++ b/lib/opal/language-server/js/indexer/global_state.mjs
+@@ -1,21 +1,28 @@
+-// The server's long-lived state (LSP.md §5). P8a stopgap: only the client
+-// info the features read; the Index with the baked corelib/stdlib payload,
+-// the workspace-folder indexing and the stale-corelib re-check land with
+-// P8b (js/indexer/), at which point this file grows into the full port of
+-// ../indexer/global_state.rb.
++// The server's long-lived state (LSP.md §5; full port of
++// ../../indexer/global_state.rb): the Index with the baked corelib/stdlib
++// payload loaded at startup, the live records of open and workspace
++// documents, and the client info the features read (opalHome from
++// initializationOptions decides whether navigation into corelib lands
++// in the checkout or on a dumped copy).
++import fs from "node:fs";
++import bakedIndex from "../../baked_index.mjs";
++import { Index } from "./index.mjs";
++import * as FileResolver from "./file_resolver.mjs";
++
+ export class GlobalState {
++  static WORKSPACE_FILE_LIMIT = 300;
++
+   constructor() {
+-    this.index = null;
+     this.clientCapabilities = {};
+     this.clientName = "";
+     this.opalHome = null;
+     this.formatter = null;
++    this.index = new Index(bakedIndex ?? null);
+   }
+ 
+-  // Answered from initialize: client info, the optional opalHome, and the
+-  // external formatter. Answers a summary string for the logMessage -
+-  // empty until P8b, so no notification is sent (a stray message would
+-  // shift the publish/response sequence for clients and tests).
++  // Answered from initialize: client info, the optional opalHome, and
++  // the workspace index of the client's folders. Answers a summary
++  // string for the logMessage.
+   clientInitialized(params) {
+     this.clientCapabilities = params.capabilities ?? {};
+     this.clientName = params.clientInfo?.name ?? "";
+@@ -25,6 +32,115 @@ export class GlobalState {
+     // advertised. The environment is the fallback for clients that
+     // cannot send initializationOptions.
+     this.formatter = init.formatter ?? process.env.OPAL_LSP_FORMATTER ?? null;
+-    return "";
++
++    const summary = [];
++    const stale = this.opalHome != null ? this.reindexStaleCorelib() : 0;
++    // Only a notable outcome gets a logMessage: an empty or all-quiet
++    // summary sends no notification at all (a stray message would shift
++    // the publish/response sequence for clients and tests).
++    if (stale > 0) summary.push(`${stale} stale corelib files re-indexed`);
++    const [count, skipped] = this.indexWorkspaceFolders(params.workspaceFolders);
++    if (count != null && count > 0) {
++      // The "(limit hit)" flag mirrors the Ruby original, where the
++      // workspace walk stops indexing at the limit but never sets the
++      // flag - parity first, the cosmetic fix is a separate change.
++      summary.push(`${count} workspace files indexed${skipped ? " (limit hit)" : ""}`);
++    }
++    return summary.join("; ");
++  }
++
++  // A checkout beside the exe beats the bake when files moved: the
++  // digest of every baked file is recomputed and changed files are
++  // indexed live under their checkout-relative key (live records
++  // shadow baked ones in every query).
++  reindexStaleCorelib() {
++    const digests = this.index.baked ? this.index.baked.digests : null;
++    if (digests == null) return 0;
++    let count = 0;
++    for (const rel of Object.keys(digests)) {
++      const path = FileResolver.joinPaths(this.opalHome, rel);
++      let source;
++      try {
++        source = fs.readFileSync(path, "utf8");
++      } catch {
++        continue;
++      }
++      if (digest(source) === digests[rel]) continue;
++      this.index.indexSource(rel, source);
++      count++;
++    }
++    return count;
++  }
++
++  // The client's workspaceFolders: every *.rb under them (bounded) joins
++  // the live index keyed by its uri, so references/rename see closed
++  // files too.
++  indexWorkspaceFolders(folders) {
++    if (folders == null || folders.length === 0) return [null, false];
++    let indexed = 0;
++    for (const folder of folders) {
++      const uri = folder.uri;
++      if (typeof uri !== "string" || !uri.startsWith("file://")) continue;
++      const root = decodeURIComponent(uri.slice(7));
++      walkRuby(root, 0, (absPath, fileUri) => {
++        if (indexed >= GlobalState.WORKSPACE_FILE_LIMIT) return;
++        let source;
++        try {
++          source = fs.readFileSync(absPath, "utf8");
++        } catch {
++          return;
++        }
++        this.index.indexSource(fileUri, source);
++        indexed++;
++      });
++    }
++    return [indexed, false];
++  }
++
++  // One workspace file from disk (workspace/didChangeWatchedFiles):
++  // indexSource replaces its live records whole. Answers whether the
++  // file was readable (a Created event can race a file that is already
++  // gone again).
++  indexWorkspaceFile(uri) {
++    if (typeof uri !== "string" || !uri.startsWith("file://")) return false;
++    const path = decodeURIComponent(uri.slice(7));
++    let source;
++    try {
++      source = fs.readFileSync(path, "utf8");
++    } catch {
++      return false;
++    }
++    this.index.indexSource(uri, source);
++    return true;
++  }
++}
++
++// depth-bounded so a workspace never drags in node_modules-scale
++// trees; .rb only, hidden dirs skipped.
++function walkRuby(dir, depth, onFile) {
++  if (depth > 6) return;
++  let list;
++  try {
++    list = fs.readdirSync(dir, { withFileTypes: true });
++  } catch {
++    return;
++  }
++  for (const entry of list) {
++    if (entry.name.startsWith(".")) continue;
++    const full = dir + "/" + entry.name;
++    if (entry.isDirectory()) walkRuby(full, depth + 1, onFile);
++    else if (entry.name.endsWith(".rb")) onFile(full, "file://" + full);
++  }
++}
++
++// Keep digest in sync with indexer/driver.rb's (the bake wrote the
++// other half of these digests).
++function digest(source) {
++  const s = String(source);
++  let h = 2166136261 >>> 0;
++  for (let i = 0; i < s.length; i++) {
++    h ^= s.charCodeAt(i);
++    h = Math.imul(h, 16777619);
+   }
++  return (h >>> 0).toString(16) + "-" + s.length;
+ }
+diff --git a/lib/opal/language-server/js/indexer/index.mjs b/lib/opal/language-server/js/indexer/index.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1dbb2d7b6684eaaef007af50dc80e6310f9ee51
+--- /dev/null
++++ b/lib/opal/language-server/js/indexer/index.mjs
+@@ -0,0 +1,272 @@
++// The Index: the queryable view over the two record stores - the baked
++// corelib/stdlib payload (immutable JS POJO graph from
++// lib/opal/language-server/baked_index.mjs, grabbed at startup, §5) and the
++// live per-file records of workspace/open documents (DeclarationListener).
++// Port of ../../indexer/index.rb; the Record accessor layer that bridged
++// Ruby Hashes to POJOs is gone - both stores answer the same plain shape
++// (LSP.md §13). Method resolution walks Opal's ancestor linearization
++// (prepends, includes, the implicit Object<:BasicObject / Object.include
++// Kernel that the runtime gives every core class).
++import { ParseResult } from "../parse_result.mjs";
++import { DeclarationListener } from "./declaration_listener.mjs";
++
++export class Index {
++  constructor(baked = null) {
++    this.baked = baked;
++    this.bakedModules = baked ? baked.modules : null;
++    this.bakedConstants = baked ? baked.constants : null;
++    this.bakedReferences = baked ? baked.constant_references : null;
++    // uri => DeclarationListener; re-indexing replaces the entry whole,
++    // so stale records never survive a didChange.
++    this.files = new Map();
++  }
++
++  indexDocument(document) {
++    this.files.set(document.uri, new DeclarationListener(document.uri, document.parse()).index());
++  }
++
++  // Index raw source under a file key (a uri for workspace files, a
++  // checkout-relative path when re-indexing a stale baked file).
++  indexSource(file, source) {
++    this.files.set(file, new DeclarationListener(file, new ParseResult(source)).index());
++  }
++
++  removeDocument(uri) {
++    this.files.delete(uri);
++  }
++
++  indexed(uri) {
++    return this.files.has(uri);
++  }
++
++  // ---- modules ----
++
++  moduleRecords(name) {
++    const records = [];
++    for (const listener of this.files.values()) {
++      for (const raw of listener.modules[name] ?? []) records.push(raw);
++    }
++    if (!this.bakedAbsent(this.bakedModules)) {
++      for (const raw of this.bakedModules[name] ?? []) records.push(raw);
++    }
++    return records;
++  }
++
++  moduleNames() {
++    const names = [];
++    for (const listener of this.files.values()) names.push(...Object.keys(listener.modules));
++    if (!this.bakedAbsent(this.bakedModules)) names.push(...Object.keys(this.bakedModules));
++    return [...new Set(names)];
++  }
++
++  module(name) {
++    for (const listener of this.files.values()) {
++      if (Object.hasOwn(listener.modules, name)) return true;
++    }
++    if (this.bakedAbsent(this.bakedModules)) return false;
++    return this.bakedModules[name] != null;
++  }
++
++  // Ruby's lookup order, specialized to Opal's runtime core:
++  // [prepends reversed, self, includes reversed, superclass chain];
++  // Object gains Kernel implicitly and BasicObject is its parent (the
++  // corelib files themselves say `class Object` bare - the runtime adds
++  // this, so the index must know it).
++  linearize(fqcn, seen = []) {
++    if (seen.includes(fqcn)) return [];
++    seen.push(fqcn);
++
++    const records = this.moduleRecords(fqcn);
++    const prepends = [];
++    const includes = [];
++    let superclass = null;
++    for (const record of records) {
++      prepends.push(...(record.prepends ?? []));
++      includes.push(...(record.includes ?? []));
++      superclass ??= record.superclass ?? null;
++    }
++
++    if (fqcn === "Object") {
++      if (!includes.includes("Kernel")) includes.push("Kernel");
++      superclass ??= "BasicObject";
++    } else if (superclass == null && fqcn !== "BasicObject") {
++      superclass = "Object";
++    }
++
++    const order = [...prepends.reverse(), fqcn, ...includes.reverse()];
++    if (superclass != null) order.push(...this.linearize(superclass, seen));
++    return [...new Set(order)];
++  }
++
++  // First definition found in linearization order; live records win
++  // (an edited workspace copy of a corelib file shadows the bake).
++  resolveMethod(name, fqcn, singleton = false) {
++    for (const mod of this.linearize(fqcn)) {
++      const records = this.moduleRecords(mod);
++      if (records.length === 0) continue;
++      for (const record of records) {
++        const defs = methodDefinitions(record, name, singleton);
++        if (defs.length > 0) return defs[0];
++      }
++    }
++    return null;
++  }
++
++  // All method names defined across the linearization (completion and
++  // the API gate's "is this name known" check, §2 gate 3).
++  visibleMethodNames(fqcn, singleton = false) {
++    const names = [];
++    for (const mod of this.linearize(fqcn)) {
++      for (const record of this.moduleRecords(mod)) {
++        names.push(...Object.keys(record[singleton ? "singleton_methods" : "methods"] ?? {}));
++      }
++    }
++    return [...new Set(names)];
++  }
++
++  // ---- constants and references ----
++
++  constantDefinitions(name) {
++    const found = [];
++    for (const listener of this.files.values()) {
++      for (const raw of listener.constants[name] ?? []) found.push(raw);
++    }
++    if (!this.bakedAbsent(this.bakedConstants)) {
++      for (const raw of this.bakedConstants[name] ?? []) found.push(raw);
++    }
++    return found;
++  }
++
++  // Resolve a NavigationTarget constant to its definition records,
++  // nesting-aware: classes/modules win over same-named constants, and
++  // inner scopes win over outer ones (Ruby's lookup).
++  resolveConstant(target) {
++    const name = target.name;
++    const base = target.base_name ?? name;
++    let candidates = [];
++    for (const outer of (target.nesting ?? []).slice().reverse()) {
++      candidates.push(`${outer}::${name}`);
++      if (base !== name) candidates.push(`${outer}::${base}`);
++    }
++    candidates.push(name);
++    candidates.push(base);
++    candidates = [...new Set(candidates)];
++
++    for (const cand of candidates) {
++      const records = this.moduleRecords(cand);
++      if (records.length > 0) return records;
++    }
++    for (const cand of candidates) {
++      const consts = this.constantDefinitions(cand);
++      if (consts.length > 0) return consts;
++    }
++    return [];
++  }
++
++  // Definitions of a bare method name across every indexed module
++  // (instances and singletons) - the references/rename sweep.
++  methodDefinitionsAll(name) {
++    const out = [];
++    for (const mod of this.moduleNames()) {
++      for (const record of this.moduleRecords(mod)) {
++        out.push(...methodDefinitions(record, name, false));
++        out.push(...methodDefinitions(record, name, true));
++      }
++    }
++    return out;
++  }
++
++  // Live method-reference records (the bake skips these).
++  liveMethodReferences(name) {
++    const found = [];
++    for (const listener of this.files.values()) {
++      for (const raw of listener.methodReferences[name] ?? []) found.push(raw);
++    }
++    return found;
++  }
++
++  constantReferences(name) {
++    const found = [];
++    for (const listener of this.files.values()) {
++      for (const raw of listener.constantReferences[name] ?? []) found.push(raw);
++    }
++    if (!this.bakedAbsent(this.bakedReferences)) {
++      for (const raw of this.bakedReferences[name] ?? []) found.push(raw);
++    }
++    return found;
++  }
++
++  // ---- name search (workspaceSymbol) ----
++
++  // Names a bare word can complete to at top level: unqualified
++  // module/class names plus non-module constant writes (live + baked).
++  topLevelConstantNames() {
++    const names = [];
++    for (const listener of this.files.values()) {
++      for (const n of Object.keys(listener.modules)) if (!n.includes("::")) names.push(n);
++      names.push(...Object.keys(listener.constants));
++    }
++    if (!this.bakedAbsent(this.bakedModules)) {
++      for (const n of Object.keys(this.bakedModules)) if (!n.includes("::")) names.push(n);
++    }
++    if (!this.bakedAbsent(this.bakedConstants)) {
++      names.push(...Object.keys(this.bakedConstants));
++    }
++    return [...new Set(names)];
++  }
++
++  // Direct children (last segment) of a scope: `String::` completes
++  // names whose qualified form starts with "String::".
++  constantNamesUnder(scope) {
++    const prefix = `${scope}::`;
++    return this.moduleNames().filter(
++      (n) => n.startsWith(prefix) && !n.slice(prefix.length).includes("::"),
++    );
++  }
++
++  search(query, limit = 100) {
++    const needle = query.toLowerCase();
++    const hits = [];
++    for (const name of this.moduleNames()) {
++      if (name.toLowerCase().includes(needle)) hits.push([name, "module"]);
++    }
++    // method names across both stores, deduplicated
++    const seenMethods = new Map();
++    this.eachMethodName((name, moduleName) => {
++      if (seenMethods.has(name)) return;
++      if (!name.toLowerCase().includes(needle)) return;
++      seenMethods.set(name, moduleName);
++      hits.push([name, "method", moduleName]);
++    });
++    return hits.slice(0, limit);
++  }
++
++  // The baked stores are POJOs that may be absent entirely (a server
++  // without the bake payload answers live records only).
++  bakedAbsent(store) {
++    return store == null;
++  }
++
++  eachMethodName(fn) {
++    for (const listener of this.files.values()) {
++      for (const records of Object.values(listener.modules)) {
++        for (const raw of records) {
++          for (const m of Object.keys(raw.methods ?? {})) fn(m, raw.name);
++        }
++      }
++    }
++    if (!this.bakedAbsent(this.bakedModules)) {
++      for (const mod of Object.keys(this.bakedModules)) {
++        for (const record of this.bakedModules[mod] ?? []) {
++          for (const m of Object.keys(record.methods ?? {})) fn(m, mod);
++        }
++      }
++    }
++  }
++}
++
++// {method_name => [record, ...]} bucket lookup: one list per name,
++// multiple definitions (corelib reopens classes across files) all listed.
++function methodDefinitions(record, name, singleton) {
++  return (record[singleton ? "singleton_methods" : "methods"] ?? {})[name] ?? [];
++}
+diff --git a/lib/opal/language-server/js/node.mjs b/lib/opal/language-server/js/node.mjs
+index 1278489f4d29bcc1753314b06663647f16ea5441..13f362590e25362ed62a537c9f5fc18e6e0bb4aa 100644
+--- a/lib/opal/language-server/js/node.mjs
++++ b/lib/opal/language-server/js/node.mjs
+@@ -25,13 +25,21 @@ export function childNodes(n) {
+ 
+ // Depth-first, children in source order; enter(node) may return false to
+ // skip the node's children. Iterative (the corpus nests deeper than the
+-// JS stack would like).
+-export function walk(root, enter) {
++// JS stack would like). With a leave callback the walk also answers
++// onLeave(node) after a node's subtree, in enter/leave pairs like the
++// Prism Dispatcher - the indexer's nesting needs that.
++export function walk(root, enter, leave) {
+   const stack = [root];
+   while (stack.length > 0) {
+     const node = stack.pop();
+-    if (enter(node) !== false) {
+-      for (const child of childNodes(node)) stack.push(child);
++    if (node === null) {
++      leave(stack.pop());
++      continue;
+     }
++    if (enter(node) === false) continue;
++    if (leave) {
++      stack.push(node, null); // null is the leave marker for the node under it
++    }
++    for (const child of childNodes(node)) stack.push(child);
+   }
+ }
+diff --git a/lib/opal/language-server/js/server.mjs b/lib/opal/language-server/js/server.mjs
+index d90ee94980ffd7f934aaf106b141551b37c513d8..f4eb26c179598c62561db8c81fa248c5325c7b84 100644
+--- a/lib/opal/language-server/js/server.mjs
++++ b/lib/opal/language-server/js/server.mjs
+@@ -73,6 +73,19 @@ export class Server {
+         case "textDocument/didClose":
+           this.store.delete(params?.textDocument?.uri);
+           break;
++        case "workspace/didChangeWatchedFiles":
++          // A watched file moved on disk (a git checkout, another editor):
++          // keep the live index in step. Open documents are skipped - the
++          // editor buffer is authoritative and didChange already re-indexed
++          // it (LSP.md §9 P6).
++          for (const event of params?.changes ?? []) {
++            const uri = event.uri;
++            if (typeof uri !== "string" || !uri.startsWith("file://") || !uri.endsWith(".rb")) continue;
++            if (this.store.get(uri) !== null) continue;
++            if (event.type === 3) this.state.index.removeDocument(uri); // Deleted
++            else this.state.indexWorkspaceFile(uri); // Created (1) or Changed (2)
++          }
++          break;
+         case "textDocument/didSave":
+           // The compile gate (LSP.md §2 gate 2) runs on save, never on a
+           // keystroke: it is a full Compiler pass.
+@@ -217,7 +230,7 @@ export class Server {
+     });
+     this.store.set(document);
+     this.publishParseGate(document);
+-    // Live indexing of open documents joins in P8b.
++    this.indexDocument(document);
+   }
+ 
+   changeDocument(params) {
+@@ -226,7 +239,20 @@ export class Server {
+     if (params.textDocument?.version != null) document.version = params.textDocument.version;
+     document.pushEdits(params.contentChanges ?? []);
+     this.publishParseGate(document);
+-    // Live indexing of open documents joins in P8b.
++    this.indexDocument(document);
++  }
++
++  // The live index entry for an open document (P3): didChange replaces
++  // it whole, so stale records never answer a definition. A closed
++  // document keeps its records - the file on disk still exists, and the
++  // workspace index would re-add them anyway.
++  indexDocument(document) {
++    try {
++      this.state.index.indexDocument(document);
++    } catch (e) {
++      // Navigation must never take the parse gate down with it.
++      this.log(2, `indexing failed for ${document.uri}: ${e.name}: ${e.message}`);
++    }
+   }
+ 
+   // window/logMessage: severity 1=error 2=warning 3=info 4=log.

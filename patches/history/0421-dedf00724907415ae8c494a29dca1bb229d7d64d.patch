@@ -1,0 +1,3399 @@
+From dedf00724907415ae8c494a29dca1bb229d7d64d Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 2 Nov 2026 05:19:22 +0000
+Subject: [PATCH] tests: async minitests for the gem network stack
+
+The seven spec/opal/gems specs that drive the fetcher move to
+test/opal/test_gems_* (MSpec has no await), talking to an in-process
+Net::HTTP::Server fixture (test/gems_http_fixture.rb, ephemeral port,
+IO::Buffer binary bodies). The exe/ruby install integration script reads
+its installer call through an await and moves around it with Dir.chdir
+calls (an async block would leave the block form early).
+
+diff --git a/spec/lib/ruby/ruby_exe.test.mjs b/spec/lib/ruby/ruby_exe.test.mjs
+index 8e48769f7d0f4cdab66ca7dcfc17c8a8e09f39e9..2396a8d8c9870331dbe6e521dd4a4c40ffae91ad 100644
+--- a/spec/lib/ruby/ruby_exe.test.mjs
++++ b/spec/lib/ruby/ruby_exe.test.mjs
+@@ -252,11 +252,21 @@ describe("the ruby command", () => {
+       assert.equal(built.status, 0, built.err);
+ 
+       const at = script("install_helper.rb", `
+-        Dir.chdir ARGV[0] do
++        # await: *await*
++        require "await"
++        # Opal: DependencyInstaller#install awaits the resolver, so the call
++        # is awaited; the awaits cannot sit in the block form of Dir.chdir
++        # (an async block the block form never joins), so the process moves
++        # into the repository and back around them.
++        saved = Dir.pwd
++        Dir.chdir ARGV[0]
++        begin
+           installed = Gem::DependencyInstaller
+             .new(domain: :local, install_dir: ENV["GEM_HOME"])
+-            .install("helper")
++            .install("helper").await
+           puts installed.map {|spec| spec.full_name }.sort.join(" ")
++        ensure
++          Dir.chdir saved
+         end
+       `);
+       install = rubyIn(REPO, { GEM_HOME: HOME }, at, REPO);
+diff --git a/spec/opal/gems/compact_index_client_spec.rb b/spec/opal/gems/compact_index_client_spec.rb
+deleted file mode 100644
+index 57c3e5692567fd27a035d2b81a537a5213c102e2..0000000000000000000000000000000000000000
+--- a/spec/opal/gems/compact_index_client_spec.rb
++++ /dev/null
+@@ -1,294 +0,0 @@
+-require 'spec_helper'
+-require 'rubygems'
+-require 'rubygems/compact_index_client'
+-require 'digest'
+-require 'fileutils'
+-
+-# The compact index client: the files it keeps, the conditional requests that
+-# keep them small, and the parsing of the three index files. The fetcher here is
+-# a stand-in, so the examples say what the client does rather than what a server
+-# answers; the reads over the transport are in remote_source_spec.rb.
+-
+-class FakeFetcher
+-  attr_reader :calls
+-
+-  # the routes are the paths the client asks for, named the way the compact
+-  # index names them; a route that carries an ETag answers 304 to the request
+-  # that comes back with it, as the fixture server of the remote specs does
+-  def initialize(routes)
+-    @routes = routes
+-    @calls = []
+-  end
+-
+-  def call(path, headers = {})
+-    @calls << [path, headers]
+-    route = @routes.fetch(path) { raise "no fixture for #{path}" }
+-    if route[:etag] && headers['If-None-Match'] == route[:etag]
+-      return Gem::Net::HTTP.response_for(304, '', {}, '')
+-    end
+-    response_headers = (route[:headers] || {}).dup
+-    response_headers['ETag'] = route[:etag] if route[:etag]
+-    Gem::Net::HTTP.response_for route[:status] || 200, '', response_headers, route[:body].to_s
+-  end
+-
+-  def paths
+-    @calls.map {|(path, _headers)| path }
+-  end
+-end
+-
+-describe 'Gem::CompactIndexClient' do
+-  before :each do
+-    @dir = tmp 'compact_index'
+-    @fetcher = nil
+-  end
+-
+-  after :each do
+-    rm_r @dir
+-  end
+-
+-  def info_body
+-    "1.0.0 \n1.1.0 helper_dep:~> 1.0\n"
+-  end
+-
+-  def versions_body
+-    helper_checksum = Digest::MD5.hexdigest(info_body)
+-    other_checksum = Digest::MD5.hexdigest("0.1-java\n")
+-    "helper 1.0.0,1.1.0 #{helper_checksum}\nother 0.1-java #{other_checksum}\n"
+-  end
+-
+-  def index_routes
+-    {
+-      'names' => { body: "helper\nother\n", etag: '"names-1"' },
+-      'versions' => { body: versions_body, etag: '"versions-1"' },
+-      'info/helper' => { body: info_body, etag: '"info-1"' },
+-      'info/other' => { body: "0.1-java\n" },
+-    }
+-  end
+-
+-  def client(routes, directory = @dir)
+-    @fetcher = FakeFetcher.new routes
+-    Gem::CompactIndexClient.new directory, @fetcher
+-  end
+-
+-  # the path the cache keeps the ETag of one gem's info file under
+-  def info_etag_path(name)
+-    File.join @dir, 'info-etags', "#{name}-#{Digest::MD5.hexdigest(name).downcase}"
+-  end
+-
+-  def read_info(name)
+-    File.read File.join(@dir, 'info', name)
+-  end
+-
+-  it 'reads the names and the versions of the index' do
+-    gem_client = client index_routes
+-
+-    names = gem_client.names
+-    versions = gem_client.versions
+-
+-    names.should == %w[helper other]
+-    versions['helper'].should == [['helper', '1.0.0'], ['helper', '1.1.0']]
+-    # a platform version is listed with its suffix, and the parser splits it
+-    versions['other'].should == [['other', '0.1', 'java']]
+-    @fetcher.paths.should == %w[names versions]
+-  end
+-
+-  it 'writes the files it read under the cache directory' do
+-    client(index_routes).versions
+-
+-    File.read(File.join(@dir, 'versions')).should == versions_body
+-    File.read(File.join(@dir, 'versions.etag')).should == 'versions-1'
+-  end
+-
+-  it 'parses the info line into a version, a platform, dependencies and requirements' do
+-    gem_client = client index_routes
+-
+-    gem_client.info('helper').should == [
+-      ['helper', '1.0.0', nil, [], []],
+-      ['helper', '1.1.0', nil, [['helper_dep', ['~> 1.0']]], []],
+-    ]
+-    gem_client.info('other').should == [['other', '0.1', 'java', [], []]]
+-  end
+-
+-  it 'asks with the ETag it stored and keeps the cached file on a 304' do
+-    client(index_routes).versions
+-
+-    second = client index_routes
+-    second.versions['helper'].should == [['helper', '1.0.0'], ['helper', '1.1.0']]
+-    @fetcher.calls.first[0].should == 'versions'
+-    @fetcher.calls.first[1]['If-None-Match'].should == '"versions-1"'
+-    File.read(File.join(@dir, 'versions')).should == versions_body
+-  end
+-
+-  it 'reads a cached info file again only when the versions index disagrees with it' do
+-    client(index_routes).info('helper')
+-    @fetcher.paths.should == %w[versions info/helper]
+-
+-    # the cached file hashes to what the versions index says about it, so the
+-    # second client reads the disk
+-    second = client index_routes
+-    second.info('helper').map {|row| row[1] }.should == %w[1.0.0 1.1.0]
+-    @fetcher.paths.should == ['versions']
+-
+-    # an index that disagrees about the checksum sends it back to the server
+-    routes = index_routes.merge('versions' => { body: "helper 1.0.0,1.1.0 deadbeef\n" })
+-    third = client routes
+-    third.info('helper').map {|row| row[1] }.should == %w[1.0.0 1.1.0]
+-    @fetcher.paths.should == %w[versions info/helper]
+-  end
+-
+-  it 'fetches one info file without reading the versions index' do
+-    gem_client = client index_routes
+-
+-    gem_client.fetch_info('helper').first.should == ['helper', '1.0.0', nil, [], []]
+-    @fetcher.paths.should == ['info/helper']
+-  end
+-
+-  it 'appends the range the server sends instead of refetching the whole file' do
+-    original = "1.0.0 \n"
+-    tail = "1.1.0\n"
+-    # the range starts one byte before the end of the cache, so the answer
+-    # repeats that byte and the updater shaves it off again
+-    ranged = original[-1] + tail
+-
+-    FileUtils.mkdir_p File.join(@dir, 'info')
+-    File.write File.join(@dir, 'info', 'helper'), original
+-    FileUtils.mkdir_p File.join(@dir, 'info-etags')
+-    File.write info_etag_path('helper'), 'info-1'
+-
+-    routes = index_routes
+-    routes['info/helper'] = {
+-      body: ranged, status: 206, etag: '"info-2"',
+-      headers: { 'digest' => "sha-256=:#{Digest(:SHA256).base64digest(original + tail)}:" },
+-    }
+-
+-    gem_client = client routes
+-    gem_client.info('helper').map {|row| row[1] }.should == %w[1.0.0 1.1.0]
+-    read_info('helper').should == original + tail
+-    @fetcher.calls.find {|(path, _headers)| path == 'info/helper' }[1]['Range']
+-      .should == "bytes=#{original.bytesize - 1}-"
+-    File.read(info_etag_path('helper')).should == 'info-2'
+-  end
+-
+-  it 'refuses an answer whose digest does not match the body it carried' do
+-    FileUtils.mkdir_p File.join(@dir, 'info')
+-    File.write File.join(@dir, 'info', 'helper'), "1.0.0 \n"
+-    FileUtils.mkdir_p File.join(@dir, 'info-etags')
+-    File.write info_etag_path('helper'), 'info-1'
+-
+-    routes = index_routes
+-    routes['info/helper'] = { body: "1.1.0\n", status: 206, headers: { 'digest' => 'sha-256=:not the digest:' } }
+-
+-    gem_client = client routes
+-    -> { gem_client.info('helper') }
+-      .should raise_error(Gem::CompactIndexClient::Updater::MismatchedChecksumError, /does not match the checksum/)
+-  end
+-
+-  it 'writes the whole file back when the server answers a range with the file' do
+-    routes = index_routes.merge('info/helper' => { body: "1.0.0 \n1.1.0\n", status: 200 })
+-
+-    FileUtils.mkdir_p File.join(@dir, 'info')
+-    File.write File.join(@dir, 'info', 'helper'), 'stale'
+-
+-    gem_client = client routes
+-    gem_client.info('helper').map {|row| row[1] }.should == %w[1.0.0 1.1.0]
+-    read_info('helper').should == "1.0.0 \n1.1.0\n"
+-  end
+-
+-  it 'says it is available only when the versions index lists something' do
+-    client(index_routes.merge('versions' => { body: '' })).available?.should == false
+-    client(index_routes).available?.should == true
+-  end
+-
+-  it 'forgets what it fetched on reset, and fetches it again' do
+-    gem_client = client index_routes
+-    gem_client.names
+-    gem_client.names
+-    @fetcher.paths.should == ['names']
+-
+-    gem_client.reset!
+-    gem_client.names
+-    @fetcher.paths.should == %w[names names]
+-  end
+-end
+-
+-describe 'Gem::CompactIndexClient::HTTPFetcher' do
+-  # the fetcher in front of the client, and a stand-in RemoteFetcher in front of
+-  # that: the stand-in answers in the classes the compact index code reads a
+-  # response through, so the redirects and refusals below are the ported ones
+-  class FakeRemoteFetcher
+-    attr_reader :requests
+-
+-    def initialize(responses)
+-      @responses = responses
+-      @requests = []
+-    end
+-
+-    def request(uri, request_class)
+-      request = request_class.new uri
+-      yield request if block_given?
+-      @requests << [uri.to_s, request.headers]
+-      @responses.shift or raise "no response left for #{uri}"
+-    end
+-  end
+-
+-  def fetcher(responses, base = 'https://example.test/')
+-    @remote = FakeRemoteFetcher.new responses
+-    Gem::CompactIndexClient::HTTPFetcher.new base, @remote
+-  end
+-
+-  def response(status, body = '', headers = {})
+-    Gem::Net::HTTP.response_for status, '', headers, body
+-  end
+-
+-  it 'keeps the base URI of the index and makes the path relative to it' do
+-    fetcher([response(200, 'index')]).call 'versions'
+-
+-    @remote.requests.first[0].should == 'https://example.test/versions'
+-  end
+-
+-  it 'hands the headers it was given to the request' do
+-    fetcher([response(200, 'index')]).call 'versions', 'Range' => 'bytes=4-'
+-
+-    @remote.requests.first[1]['range'].should == 'bytes=4-'
+-  end
+-
+-  it 'follows a redirect, and carries the credentials of the URI across it' do
+-    fetcher([response(301, '', 'location' => 'https://example.test/moved/versions'),
+-             response(200, 'index')], 'https://usr:pass@example.test/').call 'versions'
+-
+-    @remote.requests.map(&:first).should == [
+-      'https://usr:pass@example.test/versions',
+-      'https://usr:pass@example.test/moved/versions',
+-    ]
+-  end
+-
+-  it 'refuses a redirect that leaves https' do
+-    -> { fetcher([response(302, '', 'location' => 'http://example.test/versions')]).call('versions') }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /non-https resource/)
+-  end
+-
+-  it 'stops after ten redirects' do
+-    responses = Array.new(11) { response(302, '', 'location' => '/again') }
+-    -> { fetcher(responses).call('versions') }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /too many redirects/)
+-  end
+-
+-  it 'names what the server said when it answers an error' do
+-    -> { fetcher([response(404, 'gone', 'x-error-message' => 'no such gem')]).call('versions') }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /bad response no such gem 404/)
+-  end
+-
+-  it 'refuses an answer with no body where the cache is written from one' do
+-    -> { fetcher([response(204)]).call('versions') }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /bad response/)
+-  end
+-
+-  it 'asks again without the range when the local cache is longer than the file' do
+-    fetcher([response(416), response(200, 'whole file')])
+-      .call('versions', 'Range' => 'bytes=100-', 'If-None-Match' => '"x"')
+-
+-    @remote.requests.size.should == 2
+-    @remote.requests.last[1]['range'].should be_nil
+-    @remote.requests.last[1]['if-none-match'].should be_nil
+-  end
+-end
+diff --git a/spec/opal/gems/dependency_installer_spec.rb b/spec/opal/gems/dependency_installer_spec.rb
+deleted file mode 100644
+index dfb7755c1b32c3e1a287ec2d63dfdff0e4f5c56a..0000000000000000000000000000000000000000
+--- a/spec/opal/gems/dependency_installer_spec.rb
++++ /dev/null
+@@ -1,203 +0,0 @@
+-require 'spec_helper'
+-require 'rubygems'
+-require 'fileutils'
+-
+-# The driver that turns "install this gem" into a resolution, a download and a
+-# set of installs in the right order: Gem::DependencyInstaller, which builds a
+-# Gem::RequestSet over a Gem::Resolver::InstallerSet. Everything here runs
+-# against a directory of .gem files - the domain is :local - because the
+-# network half of M5 is still the seam raise of Gem::Source.
+-
+-def build_local_gem(dir, name, version, deps: {})
+-  src = File.join dir, "src-#{name}-#{version}"
+-  FileUtils.mkdir_p File.join(src, 'lib')
+-  File.write File.join(src, "lib/#{name}.rb"), "module #{name.capitalize}\nend\n"
+-
+-  spec = Gem::Specification.new(name, version)
+-  spec.summary       = "the #{name} gem"
+-  spec.authors       = ['Opal']
+-  spec.files         = ["lib/#{name}.rb"]
+-  spec.require_paths = ['lib']
+-  deps.each {|dep, req| spec.add_runtime_dependency dep, req }
+-
+-  Dir.chdir src do
+-    FileUtils.mv File.join(src, Gem::Package.build(spec)),
+-                 File.join(dir, "#{name}-#{version}.gem")
+-  end
+-end
+-
+-def isolate_gem_home(dir)
+-  Gem.paths = Gem::PathSupport.new(
+-    "GEM_HOME" => File.join(dir, 'home'), "GEM_PATH" => File.join(dir, 'home'),
+-    "GEM_SPEC_CACHE" => File.join(dir, 'specs')
+-  )
+-  Gem::Specification.reset
+-end
+-
+-describe 'Gem::DependencyInstaller' do
+-  before :each do
+-    @dir  = tmp('gem_dependency_installer')
+-    @repo = File.join @dir, 'repo'
+-    @home = File.join @dir, 'home'
+-    FileUtils.mkdir_p @repo
+-
+-    build_local_gem @repo, 'tiny', '0.1.0'
+-    build_local_gem @repo, 'tiny', '0.2.0'
+-    build_local_gem @repo, 'helper', '1.0.0', deps: { 'tiny' => '~> 0.1' }
+-
+-    @paths = Gem.paths
+-    isolate_gem_home @dir
+-  end
+-
+-  after :each do
+-    Gem.loaded_specs.clear
+-    Gem.paths = @paths
+-    Gem::Specification.reset
+-    rm_r @dir
+-  end
+-
+-  it 'installs a gem of the local repository together with what it needs' do
+-    installed = Dir.chdir(@repo) do
+-      Gem::DependencyInstaller.new(domain: :local, install_dir: @home)
+-        .install('helper')
+-    end
+-
+-    installed.map(&:full_name).should == ['helper-1.0.0', 'tiny-0.2.0']
+-
+-    Gem::Specification.reset
+-    Gem::Specification.to_a.map(&:full_name).sort.should ==
+-      ['helper-1.0.0', 'tiny-0.2.0']
+-
+-    # the newest tiny the requirement allows, and nothing of the older one
+-    File.exist?(File.join(@home, 'gems', 'tiny-0.2.0')).should == true
+-    File.exist?(File.join(@home, 'gems', 'tiny-0.1.0')).should == false
+-  end
+-
+-  it 'installs the .gem named on the command line, dependencies included' do
+-    installed = Dir.chdir(@repo) do
+-      Gem::DependencyInstaller.new(domain: :local, install_dir: @home)
+-        .install('./helper-1.0.0.gem')
+-    end
+-
+-    installed.map(&:full_name).should == ['helper-1.0.0', 'tiny-0.2.0']
+-  end
+-
+-  it 'installs only the named gem when its dependencies are ignored' do
+-    installed = Dir.chdir(@repo) do
+-      Gem::DependencyInstaller.new(
+-        domain: :local, install_dir: @home, ignore_dependencies: true
+-      ).install('helper')
+-    end
+-
+-    installed.map(&:full_name).should == ['helper-1.0.0']
+-
+-    Gem::Specification.reset
+-    Gem::Specification.to_a.map(&:full_name).should == ['helper-1.0.0']
+-  end
+-
+-  it 'reinstalls the named gem on a second run, but not its dependency' do
+-    Dir.chdir(@repo) do
+-      Gem::DependencyInstaller.new(domain: :local, install_dir: @home).install('helper')
+-
+-      # the gem named on the command line is in the set's always_install, which
+-      # is exactly the list Gem::RequestSet#install_into refuses to skip; what
+-      # the resolution added beside it stays as it is
+-      again = Gem::DependencyInstaller.new(domain: :local, install_dir: @home).install('helper')
+-      again.map(&:full_name).should == ['helper-1.0.0']
+-    end
+-
+-    Gem::Specification.reset
+-    Gem::Specification.find_all_by_name('tiny').size.should == 1
+-  end
+-
+-  it 'says which gem nothing in the repository can satisfy' do
+-    error = nil
+-    begin
+-      Dir.chdir(@repo) do
+-        Gem::DependencyInstaller.new(domain: :local, install_dir: @home).install('nope')
+-      end
+-    rescue Gem::UnsatisfiableDependencyError => e
+-      error = e
+-    end
+-
+-    error.should_not == nil
+-    error.message.should.include? "user requested 'nope"
+-  end
+-
+-  it 'refuses a gem no source of the remote domain offers' do
+-    # The M5 transport is in, so a :remote install asks its sources; with none
+-    # configured the request fails on the dependency, not on the seam.
+-    saved = Gem.sources.to_a
+-    error = nil
+-    begin
+-      Gem.sources = []
+-      Dir.chdir(@repo) do
+-        Gem::DependencyInstaller.new(domain: :remote, install_dir: @home).install('helper')
+-      end
+-    rescue Gem::Exception => e
+-      error = e
+-    ensure
+-      Gem.sources = saved
+-    end
+-
+-    error.should_not == nil
+-    error.message.should.include? "user requested 'helper"
+-  end
+-end
+-
+-describe 'Gem::RequestSet' do
+-  before :each do
+-    @dir  = tmp('gem_request_set')
+-    @repo = File.join @dir, 'repo'
+-    FileUtils.mkdir_p @repo
+-
+-    build_local_gem @repo, 'tiny', '0.2.0'
+-    build_local_gem @repo, 'helper', '1.0.0', deps: { 'tiny' => '~> 0.1' }
+-
+-    @paths = Gem.paths
+-    isolate_gem_home @dir
+-  end
+-
+-  after :each do
+-    Gem.loaded_specs.clear
+-    Gem.paths = @paths
+-    Gem::Specification.reset
+-    rm_r @dir
+-  end
+-
+-  it 'sorts the resolved requests so a gem comes after its dependencies' do
+-    Dir.chdir(@repo) do
+-      set = Gem::Resolver::InstallerSet.new :local
+-      request_set = Gem::RequestSet.new Gem::Dependency.new('helper', '>= 0')
+-
+-      # RequestSet#resolve hands the set its #remote=, and InstallerSet widens a
+-      # :local domain to :both under a true remote - which is why Gem's own
+-      # installer passes the set's own domain back, as here
+-      request_set.remote = set.consider_remote?
+-      request_set.resolve set
+-
+-      # the order Gem::Installer accepts: a gem's own dependencies first, while
+-      # #specs keeps the order the resolver answered in
+-      request_set.sorted_requests.map(&:full_name).should ==
+-        ['tiny-0.2.0', 'helper-1.0.0']
+-      request_set.specs.map(&:full_name).sort.should ==
+-        ['helper-1.0.0', 'tiny-0.2.0']
+-    end
+-  end
+-
+-  it 'installs into --install-dir without consulting the installed gems' do
+-    Dir.chdir(@repo) do
+-      set = Gem::Resolver::InstallerSet.new :local
+-      set.ignore_installed = true
+-      request_set = Gem::RequestSet.new Gem::Dependency.new('helper', '>= 0')
+-      request_set.remote = set.consider_remote?
+-      request_set.resolve set
+-
+-      installed = request_set.install install_dir: File.join(@dir, 'elsewhere')
+-
+-      installed.map(&:full_name).sort.should == ['helper-1.0.0', 'tiny-0.2.0']
+-    end
+-
+-    File.exist?(File.join(@dir, 'elsewhere', 'gems', 'helper-1.0.0')).should == true
+-  end
+-end
+diff --git a/spec/opal/gems/pub_grub_spec.rb b/spec/opal/gems/pub_grub_spec.rb
+deleted file mode 100644
+index e4268908464166467cefd72fce628db3ae814d55..0000000000000000000000000000000000000000
+--- a/spec/opal/gems/pub_grub_spec.rb
++++ /dev/null
+@@ -1,93 +0,0 @@
+-require 'spec_helper'
+-require 'rubygems'
+-require 'rubygems/vendored_pub_grub'
+-
+-# The PubGrub solver RubyGems vendors, ported 1:1 into
+-# lib/rubygems/vendor/pub_grub: it is what makes resolution on Opal the same
+-# resolution RubyGems does (GEMS.md, §1). Nothing here needs the filesystem or
+-# the network, and the port needed nothing from corelib that it did not already
+-# have - Hash#compare_by_identity, Range#bsearch, Struct.new with a block and
+-# keyword arguments are all there, so the vendored files stand as they are.
+-
+-def pubgrub_solve(&block)
+-  source = Gem::PubGrub::StaticPackageSource.new(&block)
+-  Gem::PubGrub::VersionSolver.new(source: source).solve
+-end
+-
+-describe 'Gem::PubGrub' do
+-  it 'solves the requirements the root asks for' do
+-    solution = pubgrub_solve do |s|
+-      s.add 'a', '1.0.0', deps: { 'b' => '~> 2.0' }
+-      s.add 'b', '2.0.0'
+-      s.add 'b', '1.0.0'
+-      s.add 'c', '1.0.0', deps: { 'b' => '>= 2.0' }
+-      s.root deps: { 'a' => '>= 0', 'c' => '>= 0' }
+-    end
+-
+-    solution['a'].to_s.should == '1.0.0'
+-    solution['b'].to_s.should == '2.0.0'
+-    solution['c'].to_s.should == '1.0.0'
+-  end
+-
+-  it 'backs up to an older version when the one it chose conflicts' do
+-    solution = pubgrub_solve do |s|
+-      s.add 'a', '1.0.0', deps: { 'b' => '< 2.0' }
+-      s.add 'b', '3.0.0'
+-      s.add 'b', '2.0.0'
+-      s.add 'b', '1.0.0'
+-      s.root deps: { 'a' => '>= 0', 'b' => '>= 0' }
+-    end
+-
+-    # b is tried at its newest first, and a is what sends it down to 1.0.0
+-    solution['b'].to_s.should == '1.0.0'
+-  end
+-
+-  it 'fails with a message that says which requirement could not be met' do
+-    error = nil
+-    begin
+-      pubgrub_solve do |s|
+-        s.add 'a', '1.0.0', deps: { 'b' => '> 5' }
+-        s.add 'b', '1.0.0'
+-        s.root deps: { 'a' => '>= 0' }
+-      end
+-    rescue Gem::PubGrub::SolveFailure => e
+-      error = e
+-    end
+-
+-    error.should_not == nil
+-    error.message.should.include? 'Could not find compatible versions'
+-    error.message.should.include? 'no versions satisfy b > 5'
+-    error.message.should.include? 'version solving has failed'
+-  end
+-
+-  # The bridge the resolver hands its requirements through: Gem::Requirement's
+-  # operators become PubGrub ranges, whose own syntax is the one that shows up
+-  # in the failure messages above.
+-  it 'reads a Gem::Requirement as a version range' do
+-    range = Gem::PubGrub::RubyGems.requirement_to_range(Gem::Requirement.new('~> 2.0'))
+-
+-    range.include?(Gem::Version.new('2.0.0')).should == true
+-    range.include?(Gem::Version.new('2.9.9')).should == true
+-    range.include?(Gem::Version.new('3.0.0')).should == false
+-    range.include?(Gem::Version.new('1.9.9')).should == false
+-
+-    Gem::PubGrub::RubyGems.requirement_to_range(Gem::Requirement.new('!= 2.0.0'))
+-      .include?(Gem::Version.new('2.0.0')).should == false
+-  end
+-
+-  it 'meets a dependency that names a version, an operator and nothing else' do
+-    source = Gem::PubGrub::StaticPackageSource.new do |s|
+-      s.add 'a', '1.0.0'
+-      s.add 'a', '0.1.0'
+-      s.root deps: { 'a' => '>= 0.5' }
+-    end
+-
+-    constraint = source.parse_dependency('a', '>= 0.5')
+-    constraint.to_s.should == 'a >= 0.5'
+-    constraint.range.include?(Gem::Version.new('1.0.0')).should == true
+-    constraint.range.include?(Gem::Version.new('0.1.0')).should == false
+-
+-    # a package the source does not know is not a constraint at all
+-    source.parse_dependency('nope', '>= 0').should == false
+-  end
+-end
+diff --git a/spec/opal/gems/remote_fetcher_spec.rb b/spec/opal/gems/remote_fetcher_spec.rb
+deleted file mode 100644
+index a68f0aa8c2b44adfc06383776498df12064f07f9..0000000000000000000000000000000000000000
+--- a/spec/opal/gems/remote_fetcher_spec.rb
++++ /dev/null
+@@ -1,192 +0,0 @@
+-# backtick_javascript: true
+-require 'spec_helper'
+-require 'rubygems'
+-require 'rubygems/remote_fetcher'
+-require 'fileutils'
+-require_relative 'support/http_fixture'
+-
+-# The half of M5 that reads over the network, and the net/http names the ported
+-# code reads an answer through.
+-#
+-# The fixture server runs on a Node Worker (see support/http_fixture.rb), so the
+-# suite needs the Node runner: an example skips when the platform has no
+-# transport to load (Gem::HTTPTransport.available?).
+-
+-describe 'Gem::RemoteFetcher over the Node transport' do
+-  before :all do
+-    skip 'this runner has no HTTP transport' unless Gem::HTTPTransport.available?
+-    @port = GemsHTTPFixture.start
+-    @base = "http://127.0.0.1:#{@port}"
+-  end
+-
+-  after :all do
+-    GemsHTTPFixture.stop
+-  end
+-
+-  before :each do
+-    @fetcher = Gem::RemoteFetcher.new
+-  end
+-
+-  after :each do
+-    @fetcher.close_all
+-  end
+-
+-  it 'reads a body' do
+-    Gem::HTTPTransport.fetch("http://127.0.0.1:#{@port}/info/rake").body.should == "rake,13.2.1\nrake,13.1.0\n"
+-  end
+-
+-  it 'keeps the bytes of a body and labels it ASCII-8BIT' do
+-    data = @fetcher.fetch_path("#{@base}/bytes")
+-    data.bytes.should == [0x00, 0xff, 0xc3, 0xa9, 0x41]
+-    data.size.should == 5
+-    data.encoding.should == Encoding::BINARY
+-  end
+-
+-  it 'answers the response, not the body, for a head request' do
+-    response = @fetcher.fetch_path("#{@base}/info/rake", nil, true)
+-    response.should be_kind_of(Gem::Net::HTTPOK)
+-    response.code.should == '200'
+-    response.body.should == ''
+-  end
+-
+-  it 'follows a redirect to a relative location' do
+-    @fetcher.fetch_path("#{@base}/redirect-once").should == "rake,13.2.1\nrake,13.1.0\n"
+-  end
+-
+-  it 'stops following a redirect after ten hops' do
+-    -> { @fetcher.fetch_path("#{@base}/redirect-loop") }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /too many redirects/)
+-  end
+-
+-  it 'refuses a redirect with no location to follow' do
+-    -> { @fetcher.fetch_path("#{@base}/redirect-no-location") }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /no redirect location/)
+-  end
+-
+-  it 'raises with the status and the server X-Error-Message header' do
+-    -> { @fetcher.fetch_path("#{@base}/missing") }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /Bad response no such gem 404/)
+-  end
+-
+-  it 'gunzips a body whose URL ends in .gz' do
+-    @fetcher.fetch_path("#{@base}/versions.4.gz").should == 'the index'
+-  end
+-
+-  it 'keeps a cached copy when the server answers 304' do
+-    dir = tmp('gems_remote_fetcher')
+-    path = File.join dir, 'cond.txt'
+-    FileUtils.mkdir_p dir
+-    File.write path, 'kept'
+-
+-    mtime = File.stat(path).mtime
+-    @fetcher.cache_update_path("#{@base}/cond", path).should == 'kept'
+-    File.read(path).should == 'kept'
+-    mtime.should be_kind_of(Time)
+-  end
+-
+-  it 'sends If-Modified-Since for the mtime it was given' do
+-    dir = tmp('gems_remote_fetcher_mtime')
+-    FileUtils.mkdir_p dir
+-    path = File.join dir, 'echo.txt'
+-    File.write path, 'stale'
+-
+-    data = @fetcher.cache_update_path("#{@base}/echo", path)
+-    data.should include('if-modified-since=')
+-  end
+-
+-  it 'sends the RubyGems user agent' do
+-    @fetcher.fetch_path("#{@base}/echo").should include("user-agent=RubyGems/#{Gem::VERSION} ")
+-  end
+-
+-  it 'does not send the keep-alive pair the transport keeps for itself' do
+-    echo = @fetcher.fetch_path("#{@base}/echo")
+-    echo.should_not include('keep-alive=30')
+-  end
+-
+-  it 'sends the credentials of the URI as basic auth' do
+-    @fetcher.fetch_path("http://usr:p%2Fss@127.0.0.1:#{@port}/auth").should == 'authorized'
+-    -> { @fetcher.fetch_path("#{@base}/auth") }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /Bad response Unauthorized 401/)
+-  end
+-
+-  it 'redacts the credentials of a URI in a FetchError' do
+-    error = nil
+-    begin
+-      @fetcher.fetch_path("http://usr:secret@127.0.0.1:#{@port}/missing")
+-    rescue Gem::RemoteFetcher::FetchError => e
+-      error = e
+-    end
+-    error.message.should_not include('secret')
+-    error.uri.should include('REDACTED')
+-    error.original_uri.should include('secret')
+-  end
+-
+-  it 'names what went wrong when the host cannot be found' do
+-    -> { @fetcher.fetch_path('http://no-such-host.invalid/x') }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /ENOTFOUND/)
+-  end
+-
+-  it 'refuses an s3 source' do
+-    -> { Gem::RemoteFetcher.new.fetch_path('s3://bucket/gems/x.gem') }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /s3 sources are not supported/)
+-  end
+-
+-  it 'refuses a scheme it does not know' do
+-    -> { @fetcher.fetch_path('ftp://example/x') }
+-      .should raise_error(ArgumentError, /uri scheme is invalid/)
+-  end
+-
+-  it 'fetches again after close_all stopped the transport' do
+-    @fetcher.close_all
+-    @fetcher.fetch_path("#{@base}/info/rake").should == "rake,13.2.1\nrake,13.1.0\n"
+-  end
+-end
+-
+-describe 'the Gem::Net::HTTP names the ported code reads' do
+-  it 'puts the status classes where Net::HTTP puts them' do
+-    Gem::Net::HTTPOK.ancestors.should include(Gem::Net::HTTPSuccess)
+-    Gem::Net::HTTPFound.ancestors.should include(Gem::Net::HTTPRedirection)
+-    Gem::Net::HTTPNotModified.ancestors.should include(Gem::Net::HTTPRedirection)
+-    Gem::Net::HTTPNotFound.ancestors.should include(Gem::Net::HTTPClientError)
+-  end
+-
+-  it 'builds the class a status names, and the class of its range otherwise' do
+-    Gem::Net::HTTP.response_for(200, 'OK', {}, '').should be_kind_of(Gem::Net::HTTPOK)
+-    Gem::Net::HTTP.response_for(304, 'Not Modified', {}, '').should be_kind_of(Gem::Net::HTTPNotModified)
+-    Gem::Net::HTTP.response_for(299, 'Odd', {}, '').should be_kind_of(Gem::Net::HTTPSuccess)
+-    Gem::Net::HTTP.response_for(418, 'teapot', {}, '').should be_kind_of(Gem::Net::HTTPClientError)
+-  end
+-
+-  it 'answers no body for a status that forbids one' do
+-    Gem::Net::HTTP.response_for(304, 'Not Modified', {}, 'x').body.should be_nil
+-    Gem::Net::HTTP.response_for(204, 'No Content', {}, 'x').body.should be_nil
+-    Gem::Net::HTTPNotModified.body_permitted?.should == false
+-    Gem::Net::HTTPOK.body_permitted?.should == true
+-  end
+-
+-  it 'reads a header by any spelling and joins one given twice' do
+-    response = Gem::Net::HTTP.response_for(200, 'OK', { 'x-one' => 'a' }, '')
+-    response['X-One'].should == 'a'
+-    response['x-one'].should == 'a'
+-
+-    fetched = Gem::Net::HTTP.response_for(200, 'OK', { 'set-cookie' => 'a=1, b=2' }, '')
+-    fetched['set-cookie'].should == 'a=1, b=2'
+-  end
+-
+-  it 'keeps the request classes and their spellings' do
+-    request = Gem::Net::HTTP::Get.new('/info/rake')
+-    request.http_method_name.should == 'GET'
+-    request.add_field 'Accept', 'text/plain'
+-    request['accept'].should == 'text/plain'
+-    request['X-Other'] = 'value'
+-    request.headers['x-other'].should == 'value'
+-    Gem::Net::HTTP::Head.new('/info/rake').http_method_name.should == 'HEAD'
+-  end
+-
+-  it 'turns credentials into an Authorization header' do
+-    request = Gem::Net::HTTP::Get.new('/auth')
+-    request.basic_auth 'usr', 'p/ss'
+-    request['authorization'].should ==
+-      "Basic #{`Buffer.from('usr:p/ss').toString('base64')`}"
+-  end
+-end
+diff --git a/spec/opal/gems/remote_source_spec.rb b/spec/opal/gems/remote_source_spec.rb
+deleted file mode 100644
+index 6c0df8d416cbbb91984ecab4b2c6dcf4cb6f645c..0000000000000000000000000000000000000000
+--- a/spec/opal/gems/remote_source_spec.rb
++++ /dev/null
+@@ -1,237 +0,0 @@
+-# backtick_javascript: true
+-require 'spec_helper'
+-require 'rubygems'
+-require 'rubygems/remote_fetcher'
+-require 'rubygems/resolver'
+-require 'rubygems/source'
+-require 'digest'
+-require 'fileutils'
+-require_relative 'support/http_fixture'
+-
+-# The remote half of Gem::Source: the resolver set it picks for a server, the two
+-# index formats it reads, the marshalled spec dump it fetches for one gem, and the
+-# .gem it downloads. The fixture server is the one in support/http_fixture.rb; the
+-# bodies of the index files are built here, so the example says what a real server
+-# would put on the wire.
+-
+-describe 'Gem::Source over the Node transport' do
+-  before :all do
+-    skip 'this runner has no HTTP transport' unless Gem::HTTPTransport.available?
+-
+-    @info_helper = "1.0.0 \n1.1.0 helper_dep:~> 1.0\n1.2.0.pre.1 \n"
+-    @info_other = "0.1-java\n"
+-    @versions = format(
+-      "helper 1.0.0,1.1.0,1.2.0.pre.1 %s\nother 0.1-java %s\n",
+-      Digest::MD5.hexdigest(@info_helper), Digest::MD5.hexdigest(@info_other)
+-    )
+-
+-    # a marshal index carries the version and the platform as objects, the way
+-    # `gem generate_index` dumps them, not as their strings
+-    @specs_gz = Gem::Util.gzip Marshal.dump([
+-      ['helper', Gem::Version.new('1.0.0'), Gem::Platform::RUBY],
+-      ['helper', Gem::Version.new('1.1.0'), Gem::Platform::RUBY],
+-      ['other', Gem::Version.new('0.1'), Gem::Platform.new('java')],
+-    ])
+-    @latest_gz = Gem::Util.gzip Marshal.dump([
+-      ['helper', Gem::Version.new('1.1.0'), Gem::Platform::RUBY],
+-      ['other', Gem::Version.new('0.1'), Gem::Platform.new('java')],
+-    ])
+-    @prerelease_gz = Gem::Util.gzip Marshal.dump([['helper', Gem::Version.new('1.2.0.pre.1'), Gem::Platform::RUBY]])
+-    # a .gem built here, for the source the install example reads: the installer
+-    # has to unpack a package it downloaded, so the bytes have to be a real gem
+-    @info_tiny = "0.1.0 \n"
+-    build_dir = tmp 'remote_build_dir'
+-    FileUtils.mkdir_p File.join(build_dir, 'lib')
+-    File.write File.join(build_dir, 'lib', 'tiny.rb'), "module Tiny\nend\n"
+-    tiny = Gem::Specification.new 'tiny', '0.1.0'
+-    tiny.summary = 'the tiny gem'
+-    tiny.authors = ['Opal']
+-    tiny.files = ['lib/tiny.rb']
+-    tiny.require_paths = ['lib']
+-    Dir.chdir build_dir do
+-      @tiny_built = Gem::Package.build(tiny)
+-    end
+-    @tiny_bytes = File.binread File.join(build_dir, @tiny_built)
+-
+-    # written by CRuby: Opal dumps an object with its ivars where CRuby writes a
+-    # user-defined body, and the quick index only ever carries the latter
+-    @spec_rz = File.binread File.expand_path('fixtures/helper-1.0.0.gemspec.rz', __dir__)
+-    @gem_bytes = File.binread File.expand_path('fixtures/cruby-tiny-0.1.0.gem', __dir__)
+-
+-    @port = GemsHTTPFixture.start(
+-      '/ci/names' => { body: "helper\nother\n", etag: '"names-1"' },
+-      '/ci/versions' => { body: @versions, etag: '"versions-1"' },
+-      '/ci/info/helper' => { body: @info_helper, etag: '"info-1"' },
+-      '/ci/info/other' => { body: @info_other },
+-      # the marshal index source has no versions file, which is what sends the
+-      # resolver set back to the marshal format
+-      '/marshal/versions' => { body: 'no compact index here', status: 404 },
+-      '/marshal/specs.4.8.gz' => { body: @specs_gz, type: 'application/octet-stream' },
+-      '/marshal/latest_specs.4.8.gz' => { body: @latest_gz, type: 'application/octet-stream' },
+-      '/marshal/prerelease_specs.4.8.gz' => { body: @prerelease_gz, type: 'application/octet-stream' },
+-      '/marshal/quick/Marshal.4.8/helper-1.0.0.gemspec.rz' => {
+-        body: @spec_rz, type: 'application/octet-stream',
+-      },
+-      '/gems/cruby-tiny-0.1.0.gem' => { body: @gem_bytes, type: 'application/octet-stream' },
+-      # the compact index the install example reads: one gem, with the .gem to
+-      # download under the path the source builds from its name tuple
+-      '/ciinstall/names' => { body: "tiny\n" },
+-      '/ciinstall/versions' => { body: "tiny 0.1.0 #{Digest::MD5.hexdigest(@info_tiny)}\n" },
+-      '/ciinstall/info/tiny' => { body: @info_tiny },
+-      '/ciinstall/gems/tiny-0.1.0.gem' => { body: @tiny_bytes, type: 'application/octet-stream' }
+-    )
+-    @base = "http://127.0.0.1:#{@port}"
+-
+-    # the cache of a remote source lives under Gem.spec_cache_dir, which is the
+-    # developer's own until a spec says otherwise
+-    @saved_cache = ENV['GEM_SPEC_CACHE']
+-    ENV['GEM_SPEC_CACHE'] = tmp 'gems_source_spec_cache'
+-    Gem.clear_paths
+-  end
+-
+-  after :all do
+-    GemsHTTPFixture.stop
+-    ENV['GEM_SPEC_CACHE'] = @saved_cache
+-    Gem.clear_paths
+-  end
+-
+-  def tuples(source, type)
+-    source.load_specs(type).map {|tuple| [tuple.name, tuple.version.to_s, tuple.platform.to_s] }
+-  end
+-
+-  it 'reads a server that publishes a compact index through the API set' do
+-    set = Gem::Source.new("#{@base}/ci/").dependency_resolver_set
+-
+-    set.class.should == Gem::Resolver::APISet
+-    set.dep_uri.to_s.should == "#{@base}/ci/info/"
+-    set.uri.to_s.should == "#{@base}/ci/"
+-  end
+-
+-  it 'reads a server that does not through the marshal index set' do
+-    Gem::Source.new("#{@base}/marshal/").dependency_resolver_set.class
+-      .should == Gem::Resolver::IndexSet
+-  end
+-
+-  it 'puts the trailing slash back on a source URI that has none' do
+-    # Gem::Source#enforce_trailing_slash merges "/" onto the path, and a source
+-    # given as host plus one path segment arrives with no trailing slash. The
+-    # merge is what the ported RFC 3986 pattern used to refuse, see
+-    # spec/opal/stdlib/uri/parse_relative_ref_spec.rb.
+-    source = Gem::Source.new "#{@base}/ci"
+-
+-    source.dependency_resolver_set.class.should == Gem::Resolver::APISet
+-    tuples(source, :released).should == [
+-      ['helper', '1.0.0', 'ruby'], ['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java'],
+-    ]
+-  end
+-
+-  it 'lists the gems of the compact index by kind' do
+-    source = Gem::Source.new "#{@base}/ci/"
+-
+-    tuples(source, :released).should == [
+-      ['helper', '1.0.0', 'ruby'], ['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java'],
+-    ]
+-    tuples(source, :prerelease).should == [['helper', '1.2.0.pre.1', 'ruby']]
+-    tuples(source, :latest).should == [['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java']]
+-  end
+-
+-  it 'lists the gems of the marshal index by kind' do
+-    source = Gem::Source.new "#{@base}/marshal/"
+-
+-    tuples(source, :released).should == [
+-      ['helper', '1.0.0', 'ruby'], ['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java'],
+-    ]
+-    tuples(source, :prerelease).should == [['helper', '1.2.0.pre.1', 'ruby']]
+-    tuples(source, :latest).should == [['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java']]
+-  end
+-
+-  it 'fetches the specification of one gem from the marshal quick index' do
+-    spec = Gem::Source.new("#{@base}/marshal/")
+-      .fetch_spec Gem::NameTuple.new('helper', '1.0.0')
+-
+-    spec.class.should == Gem::Specification
+-    spec.name.should == 'helper'
+-    spec.version.to_s.should == '1.0.0'
+-    spec.summary.should == 'the helper gem'
+-    # the CRuby payload carries a created_at Time, which the marshal reader here
+-    # decodes from the two packed words CRuby writes
+-    spec.date.should be_kind_of(Time)
+-  end
+-
+-  it 'answers a specification from the compact index without fetching its gemspec' do
+-    set = Gem::Source.new("#{@base}/ci/").dependency_resolver_set
+-    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new('helper', '~> 1.0'), nil
+-    found = set.find_all request
+-
+-    found.map {|api| [api.class.name, api.version.to_s] }.should == [
+-      ['Gem::Resolver::APISpecification', '1.0.0'],
+-      ['Gem::Resolver::APISpecification', '1.1.0'],
+-    ]
+-
+-    spec = found.last.spec
+-    spec.name.should == 'helper'
+-    spec.version.to_s.should == '1.1.0'
+-    spec.dependencies.map {|d| [d.name, d.requirement.to_s] }.should == [['helper_dep', '~> 1.0']]
+-    found.last.installable_platform?.should == true
+-  end
+-
+-  it 'fetches a name tuple the compact index lists, and its content address' do
+-    set = Gem::Source.new("#{@base}/ci/").dependency_resolver_set
+-    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new('other', '>= 0'), nil
+-    api = set.find_all(request).first
+-
+-    api.version.to_s.should == '0.1'
+-    api.platform.to_s.should == 'java'
+-    api.spec.platform.to_s.should == 'java'
+-  end
+-
+-  it 'downloads the gem a source lists into a directory' do
+-    dir = tmp 'gems_source_download'
+-    FileUtils.mkdir_p dir
+-    spec = Gem::Specification.new 'cruby-tiny', '0.1.0'
+-    spec.summary = 'A tiny gem.'
+-    spec.authors = ['Opal']
+-
+-    Gem::Source.new("#{@base}/").download spec, dir
+-
+-    path = File.join dir, 'cache', 'cruby-tiny-0.1.0.gem'
+-    File.exist?(path).should == true
+-    File.size(path).should == @gem_bytes.bytesize
+-    rm_r dir
+-  end
+-
+-  it 'refuses to list a source that answers nothing' do
+-    -> { Gem::Source.new("#{@base}/nowhere/").load_specs(:released) }
+-      .should raise_error(Gem::RemoteFetcher::FetchError, /Bad response/)
+-  end
+-
+-  it 'installs the gem its index offers, down to the files on disk' do
+-    # the whole M5 path in one go: the compact index answers for the gem, the
+-    # .gem is downloaded into the cache of the gem home, and the install unpacks
+-    # the package there. The compact index is the set that needs no second
+-    # fetch: its information line carries the dependencies and the requirements,
+-    # so no quick index is asked for. Everything stays on the fixture's port.
+-    home = tmp 'remote_install_home'
+-    saved_home, saved_path = ENV['GEM_HOME'], ENV['GEM_PATH']
+-    saved_sources = Gem.sources.to_a
+-    ENV['GEM_HOME'] = home
+-    ENV['GEM_PATH'] = home
+-    Gem.sources = ["#{@base}/ciinstall/"]
+-
+-    begin
+-      installed = Gem::DependencyInstaller.new(domain: :remote, install_dir: home).install 'tiny'
+-      installed.map(&:full_name).should == ['tiny-0.1.0']
+-
+-      File.exist?(File.join(home, 'specifications', 'tiny-0.1.0.gemspec')).should == true
+-      File.exist?(File.join(home, 'gems', 'tiny-0.1.0', 'lib', 'tiny.rb')).should == true
+-      # the downloaded .gem stays in the cache of the home it was installed into
+-      File.exist?(File.join(home, 'cache', 'tiny-0.1.0.gem')).should == true
+-    ensure
+-      Gem.sources = saved_sources
+-      ENV['GEM_HOME'], ENV['GEM_PATH'] = saved_home, saved_path
+-      Gem.clear_paths
+-      Gem::Specification.reset
+-      rm_r home
+-    end
+-  end
+-end
+diff --git a/spec/opal/gems/resolver_spec.rb b/spec/opal/gems/resolver_spec.rb
+deleted file mode 100644
+index 474f680975d04046d6f63e526dea8d10323d2a48..0000000000000000000000000000000000000000
+--- a/spec/opal/gems/resolver_spec.rb
++++ /dev/null
+@@ -1,179 +0,0 @@
+-require 'spec_helper'
+-require 'rubygems'
+-require 'rubygems/resolver'
+-require 'fileutils'
+-
+-# Gem::Resolver, the layer that turns a dependency tree into the list of gems to
+-# activate or install, on top of the PubGrub solver RubyGems vendors. The sets
+-# here are the ones these specs reach without a server: the .gem files of a
+-# directory (Gem::Source::Local) and the gems already installed
+-# (Gem::Source::Installed). The sets that read an index over HTTP live in
+-# remote_source_spec.rb and remote_installer_spec.rb, against the fixture
+-# server; what stays out of both is a source that answers nothing, which the
+-# last example pins down.
+-describe 'Gem::Resolver' do
+-  def build_gem(name, version, deps: {})
+-    src = File.join @repo, "src-#{name}-#{version}"
+-    FileUtils.mkdir_p File.join(src, 'lib')
+-    File.write File.join(src, "lib/#{name}.rb"), "module #{name.capitalize}\nend\n"
+-
+-    spec = Gem::Specification.new(name, version)
+-    spec.summary       = "the #{name} gem"
+-    spec.authors       = ['Opal']
+-    spec.files         = ["lib/#{name}.rb"]
+-    spec.require_paths = ['lib']
+-    deps.each {|dep, req| spec.add_runtime_dependency dep, req }
+-
+-    Dir.chdir src do
+-      FileUtils.mv File.join(src, Gem::Package.build(spec)),
+-                   File.join(@repo, "#{name}-#{version}.gem")
+-    end
+-  end
+-
+-  before :each do
+-    @dir  = tmp('gem_resolver')
+-    @repo = File.join @dir, 'repo'
+-    FileUtils.mkdir_p @repo
+-
+-    build_gem 'tiny', '0.1.0'
+-    build_gem 'tiny', '0.2.0'
+-    build_gem 'helper', '1.0.0', deps: { 'tiny' => '~> 0.1' }
+-    # a gem whose own dependency is out of reach in this repository
+-    build_gem 'farseeker', '1.0.0', deps: { 'tiny' => '> 0.2.0' }
+-
+-    @paths = Gem.paths
+-    Gem.paths = Gem::PathSupport.new(
+-      "GEM_HOME" => File.join(@dir, 'home'), "GEM_PATH" => File.join(@dir, 'home'),
+-      "GEM_SPEC_CACHE" => File.join(@dir, 'specs')
+-    )
+-    Gem::Specification.reset
+-  end
+-
+-  after :each do
+-    Gem.loaded_specs.clear
+-    Gem.paths = @paths
+-    Gem::Specification.reset
+-    rm_r @dir
+-  end
+-
+-  it 'finds a gem of the local repository as a specification of that source' do
+-    set = Gem::Resolver::InstallerSet.new :local
+-    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new('helper', '>= 0'), nil
+-
+-    found = Dir.chdir(@repo) { set.find_all request }
+-
+-    found.map {|s| s.spec.full_name }.should == ['helper-1.0.0']
+-    found.first.class.should == Gem::Resolver::IndexSpecification
+-    found.first.source.class.should == Gem::Source::Local
+-
+-    # only a LocalSpecification - a .gem named on the command line rather than
+-    # found through a source - answers true here
+-    found.first.local?.should == false
+-  end
+-
+-  it 'resolves the dependencies of a local gem into activation requests' do
+-    requests = Dir.chdir(@repo) do
+-      set = Gem::Resolver::InstallerSet.new :local
+-      Gem::Resolver.new([Gem::Dependency.new('helper', '>= 0')], set).resolve
+-    end
+-
+-    requests.map {|r| r.spec.full_name }.sort.should == ['helper-1.0.0', 'tiny-0.2.0']
+-
+-    # the newest tiny the requirement allows is 0.2.0, and nothing is installed
+-    requests.map {|r| r.installed? }.should == [false, false]
+-  end
+-
+-  it 'says which dependency nothing here can satisfy' do
+-    error = nil
+-    begin
+-      Dir.chdir(@repo) do
+-        set = Gem::Resolver::InstallerSet.new :local
+-        Gem::Resolver.new([Gem::Dependency.new('nope', '>= 0')], set).resolve
+-      end
+-    rescue Gem::UnsatisfiableDependencyError => e
+-      error = e
+-    end
+-
+-    error.should_not == nil
+-    error.dependency.dependency.name.should == 'nope'
+-    error.message.should.include? "user requested 'nope"
+-  end
+-
+-  it 'fails the solve when the tree a gem brings in cannot be satisfied' do
+-    error = nil
+-    begin
+-      Dir.chdir(@repo) do
+-        set = Gem::Resolver::InstallerSet.new :local
+-        Gem::Resolver.new([Gem::Dependency.new('farseeker', '>= 0')], set).resolve
+-      end
+-    rescue Gem::DependencyResolutionError => e
+-      error = e
+-    end
+-
+-    error.should_not == nil
+-    error.explanation.should.include? 'every version of farseeker depends on tiny > 0.2.0'
+-    error.explanation.should.include? 'no versions satisfy tiny > 0.2.0'
+-    error.message.should == error.explanation
+-  end
+-
+-  it 'installs what the resolution asks for, dependencies first' do
+-    Dir.chdir(@repo) do
+-      set = Gem::Resolver::InstallerSet.new :local
+-      requests = Gem::Resolver.new([Gem::Dependency.new('helper', '>= 0')], set).resolve
+-
+-      # the installer refuses a gem whose own dependencies are not in place yet,
+-      # so a resolved set has to go in dependency order and not in resolution
+-      # order - what Gem::RequestSet#sorted_requests does for the install driver
+-      list = Gem::DependencyList.new
+-      list.add(*requests.map {|request| request.spec.spec })
+-      order = list.dependency_order.reverse
+-      order.map(&:full_name).should == ['tiny-0.2.0', 'helper-1.0.0']
+-
+-      by_name = requests.to_h {|request| [request.full_name, request] }
+-      order.each do |spec|
+-        gem = by_name[spec.full_name].download File.join(@dir, 'download')
+-        Gem::Installer.at(gem, install_dir: Gem.dir).install
+-      end
+-    end
+-    Gem::Specification.reset
+-
+-    Gem::Specification.find_all_by_name('tiny').map {|s| s.version.to_s }.should == ['0.2.0']
+-    Gem::Specification.find_by_name('helper').runtime_dependencies.map(&:name).should == ['tiny']
+-    File.exist?(File.join(Gem.dir, 'gems', 'helper-1.0.0', 'lib', 'helper.rb')).should == true
+-  end
+-
+-  it 'resolves against the gems that are already installed' do
+-    Dir.chdir(@repo) do
+-      Gem::Installer.at('tiny-0.1.0.gem', install_dir: Gem.dir).install
+-    end
+-    Gem::Specification.reset
+-
+-    requests = Gem::Resolver.for_current_gems([Gem::Dependency.new('tiny', '~> 0.1')]).resolve
+-
+-    requests.map {|r| r.spec.full_name }.should == ['tiny-0.1.0']
+-    requests.map {|r| r.installed? }.should == [true]
+-  end
+-
+-  it 'says a root dependency is unsatisfiable when no source offers it' do
+-    # The seam of M4 is gone: a remote domain now really does ask its sources,
+-    # and with none configured the solve fails on the dependency itself rather
+-    # than on a missing transport.
+-    saved = Gem.sources.to_a
+-    error = nil
+-    begin
+-      Gem.sources = []
+-      Dir.chdir(@repo) do
+-        set = Gem::Resolver::InstallerSet.new :remote
+-        set.add_always_install Gem::Dependency.new('helper', '>= 0')
+-      end
+-    rescue Gem::Exception => e
+-      error = e
+-    ensure
+-      Gem.sources = saved
+-    end
+-
+-    error.should_not == nil
+-    error.class.should == Gem::UnsatisfiableDependencyError
+-    error.message.should.include? "user requested 'helper (>= 0)'"
+-  end
+-end
+diff --git a/spec/opal/gems/source_spec.rb b/spec/opal/gems/source_spec.rb
+deleted file mode 100644
+index 22aafd5192a55e3e0bf2b43a26bbfc34b5f09c1f..0000000000000000000000000000000000000000
+--- a/spec/opal/gems/source_spec.rb
++++ /dev/null
+@@ -1,130 +0,0 @@
+-require 'spec_helper'
+-require 'rubygems'
+-require 'fileutils'
+-require 'rubygems/source'
+-require 'rubygems/source_list'
+-
+-describe 'Gem::Source' do
+-  it 'names itself by the URI it fetches from' do
+-    source = Gem::Source.new 'https://rubygems.org/'
+-
+-    source.uri.host.should == 'rubygems.org'
+-    source.uri.scheme.should == 'https'
+-    (source == Gem::Source.new('https://rubygems.org/')).should == true
+-    (source == Gem::Source.new('https://example.com/')).should == false
+-  end
+-
+-  it 'escapes a source URI that would not parse as it stands' do
+-    source = Gem::Source.new 'https://example.com/a space/'
+-
+-    source.uri.path.should == '/a%20space/'
+-  end
+-
+-  it 'orders a remote source against the ones that need no fetching' do
+-    remote = Gem::Source.new 'https://rubygems.org/'
+-
+-    (remote <=> Gem::Source::Installed.new).should == -1
+-    (Gem::Source::Installed.new <=> remote).should == 1
+-    (remote <=> Gem::Source::Local.new).should == -1
+-    (Gem::Source::Local.new <=> Gem::Source::Installed.new).should == -1
+-
+-    # two remote sources that differ keep the order they were given in
+-    (Gem::Source.new('https://a.example/') <=> Gem::Source.new('https://b.example/')).should == 1
+-  end
+-
+-  it 'finds the gem of a specific file, and its spec' do
+-    dir = tmp 'gem_source_specific_file'
+-    FileUtils.mkdir_p File.join(dir, 'lib')
+-    File.write File.join(dir, 'lib/tiny.rb'), "module Tiny\nend\n"
+-    spec = Gem::Specification.new('tiny', '0.1.0')
+-    spec.summary = 'A tiny gem.'
+-    spec.authors = ['Opal']
+-    spec.files = ['lib/tiny.rb']
+-    path = File.join dir, Dir.chdir(dir) { Gem::Package.build spec }
+-
+-    source = Gem::Source::SpecificFile.new path
+-    source.spec.full_name.should == 'tiny-0.1.0'
+-    source.load_specs(:released).map(&:full_name).should == ['tiny-0.1.0']
+-    source.fetch_spec(source.spec.name_tuple).full_name.should == 'tiny-0.1.0'
+-    source.download(source.spec, nil).should == File.expand_path(path)
+-
+-    rm_r dir
+-  end
+-
+-  it 'lists the gems of the directory it is run in' do
+-    dir = tmp 'gem_source_local'
+-    FileUtils.mkdir_p File.join(dir, 'lib')
+-    File.write File.join(dir, 'lib/tiny.rb'), "module Tiny\nend\n"
+-    spec = Gem::Specification.new('tiny', '0.1.0')
+-    spec.summary = 'A tiny gem.'
+-    spec.authors = ['Opal']
+-    spec.files = ['lib/tiny.rb']
+-    Dir.chdir(dir) { Gem::Package.build spec }
+-
+-    Dir.chdir(dir) do
+-      source = Gem::Source::Local.new
+-      source.load_specs(:released).map(&:full_name).should == ['tiny-0.1.0']
+-      source.find_gem('tiny').full_name.should == 'tiny-0.1.0'
+-      source.download(spec, nil).should == File.expand_path(File.join(dir, 'tiny-0.1.0.gem'))
+-    end
+-
+-    rm_r dir
+-  end
+-end
+-
+-describe 'Gem::SourceList' do
+-  it 'is built from an array of URIs' do
+-    list = Gem::SourceList.from %w[https://a.example/ https://b.example/]
+-
+-    list.to_a.should == %w[https://a.example/ https://b.example/]
+-    # include? answers the source it found, as upstream's does, and nil when
+-    # there is none
+-    list.include?('https://b.example/').nil?.should == false
+-    list.include?('https://c.example/').nil?.should == true
+-    list.empty?.should == false
+-  end
+-
+-  it 'answers true when compared to the array of its URIs' do
+-    list = Gem::SourceList.from %w[https://a.example/ https://b.example/]
+-
+-    (list == list.to_a).should == true
+-  end
+-
+-  it 'keeps a source only once, and prepends on request' do
+-    list = Gem::SourceList.new
+-    list << 'https://a.example/'
+-    list << 'https://a.example/'
+-    list.to_a.should == ['https://a.example/']
+-
+-    list.append 'https://b.example/'
+-    list.prepend 'https://b.example/'
+-    list.to_a.should == %w[https://b.example/ https://a.example/]
+-
+-    list.delete 'https://b.example/'
+-    list.to_a.should == ['https://a.example/']
+-  end
+-
+-  it 'holds the sources that are not remote' do
+-    list = Gem::SourceList.new
+-    list << Gem::Source::Installed.new
+-    list.sources.size.should == 1
+-    list.first.class.should == Gem::Source::Installed
+-  end
+-end
+-
+-describe 'Gem::Uri' do
+-  it 'parses a source URI' do
+-    Gem::Uri.parse!('https://rubygems.org/').host.should == 'rubygems.org'
+-    Gem::Uri.parse('https://example.com:badport/').class.should == String
+-  end
+-
+-  it 'hides the credentials of a source URI' do
+-    uri = Gem::Uri.new 'https://user:secret@example.com/path'
+-
+-    uri.redacted.to_s.should == 'https://user:REDACTED@example.com/path'
+-    Gem::Uri.redact('https://user:secret@example.com/path').to_s
+-      .should == 'https://user:REDACTED@example.com/path'
+-    uri.redact_credentials_from('failed: https://user:secret@example.com/path')
+-      .should == 'failed: https://user:REDACTED@example.com/path'
+-  end
+-end
+diff --git a/spec/opal/gems/support/http_fixture.rb b/spec/opal/gems/support/http_fixture.rb
+deleted file mode 100644
+index 2d260661c5b881e21365404b45fb4be1a07748e3..0000000000000000000000000000000000000000
+--- a/spec/opal/gems/support/http_fixture.rb
++++ /dev/null
+@@ -1,171 +0,0 @@
+-# backtick_javascript: true
+-
+-# The HTTP server the specs of the code that reads a remote source run against.
+-#
+-# It lives on a Node Worker of its own: Gem::HTTPTransport parks the thread that
+-# asked for a fetch in Atomics.wait, and that thread is the event loop the specs
+-# run on, so a server on it could not answer the very request it is waiting for.
+-#
+-# The routes below are the ones the fetcher specs need. A spec that needs a body
+-# it builds itself - a compact index, a marshalled index, the bytes of a .gem -
+-# hands them to #start as a Hash of route => options and the server answers those
+-# too:
+-#
+-#   body:   the response body, as its bytes (one character per byte)
+-#   type:   the content type, text/plain by default
+-#   etag:   an ETag; a request whose If-None-Match matches it is answered 304
+-#   status: the status to answer, 200 by default
+-#
+-# The server runs once for the whole suite: a second #start answers the port of
+-# the one that is already running, and #stop closes it.
+-
+-module GemsHTTPFixture
+-  SERVER_SOURCE = <<~'JS'
+-    const { workerData } = require("node:worker_threads");
+-    const http = require("node:http");
+-    const zlib = require("node:zlib");
+-
+-    const server = http.createServer((req, res) => {
+-      const supplied = workerData.bodies[req.url];
+-      if (supplied !== undefined) {
+-        if (supplied.etag !== undefined && req.headers["if-none-match"] === supplied.etag) {
+-          res.writeHead(304);
+-          res.end();
+-          return;
+-        }
+-        const headers = { "content-type": supplied.type };
+-        if (supplied.etag !== undefined) headers.etag = supplied.etag;
+-        res.writeHead(supplied.status, headers);
+-        res.end(req.method === "HEAD" ? undefined : Buffer.from(supplied.body, "latin1"));
+-        return;
+-      }
+-
+-      if (req.url === "/info/rake") {
+-        res.writeHead(200, { "content-type": "text/plain" });
+-        res.end("rake,13.2.1\nrake,13.1.0\n");
+-      } else if (req.url === "/bytes") {
+-        res.writeHead(200, { "content-type": "application/octet-stream" });
+-        res.end(Buffer.from([0x00, 0xff, 0xc3, 0xa9, 0x41]));
+-      } else if (req.url === "/versions.4.gz") {
+-        // a gzip file served as its bytes: fetch_path gunzips it by the URL
+-        res.writeHead(200, { "content-type": "application/octet-stream" });
+-        res.end(zlib.gzipSync("the index"));
+-      } else if (req.url === "/redirect-once") {
+-        res.writeHead(302, { location: "/info/rake" });
+-        res.end();
+-      } else if (req.url === "/redirect-loop") {
+-        res.writeHead(302, { location: "/redirect-loop" });
+-        res.end();
+-      } else if (req.url === "/redirect-no-location") {
+-        res.writeHead(302);
+-        res.end();
+-      } else if (req.url === "/missing") {
+-        res.writeHead(404, { "x-error-message": "no such gem" });
+-        res.end("not here");
+-      } else if (req.url === "/cond") {
+-        if (req.headers["if-modified-since"]) {
+-          res.writeHead(304);
+-          res.end();
+-        } else {
+-          res.writeHead(200, { "last-modified": "Wed, 01 Jan 2025 00:00:00 GMT" });
+-          res.end("fresh");
+-        }
+-      } else if (req.url === "/auth") {
+-        const wanted = "Basic " + Buffer.from("usr:p/ss").toString("base64");
+-        if (req.headers.authorization === wanted) {
+-          res.writeHead(200);
+-          res.end("authorized");
+-        } else {
+-          res.writeHead(401, { "www-authenticate": "Basic" });
+-          res.end("denied");
+-        }
+-      } else if (req.url === "/echo") {
+-        const lines = [req.method];
+-        for (const [name, value] of Object.entries(req.headers)) lines.push(name + "=" + value);
+-        res.writeHead(200, { "content-type": "text/plain" });
+-        res.end(lines.join("\n"));
+-      } else {
+-        res.writeHead(404, { "x-error-message": "no such route" });
+-        res.end("not here");
+-      }
+-    });
+-
+-    server.listen(0, "127.0.0.1", () => {
+-      workerData.port.postMessage(server.address().port);
+-      Atomics.add(workerData.ready, 0, 1);
+-      Atomics.notify(workerData.ready, 0);
+-    });
+-  JS
+-
+-  class << self
+-    # One server serves the specs of this directory: a #start that only asks for
+-    # routes it already answers returns the port of the server that is running,
+-    # and a #start that brings a new route restarts it with everything gathered
+-    # so far - the files run one after another, so nothing is left holding a
+-    # port across a restart.
+-    def start(bodies = {})
+-      fresh = bodies.reject {|route, options| @bodies[route] == options }
+-      @bodies.update bodies
+-      return @port if @port && fresh.empty?
+-      restart
+-    end
+-
+-    def stop
+-      @port = nil
+-      %x{
+-        if (Opal.__gems_fixture_worker !== undefined) {
+-          Opal.__gems_fixture_worker.terminate();
+-          Opal.__gems_fixture_worker = undefined;
+-        }
+-      }
+-      nil
+-    end
+-
+-    private
+-
+-    def restart
+-      stop
+-      %x{ var supplied = {}; }
+-      @bodies.each do |route, options|
+-        body = options[:body].to_s
+-        type = options.fetch(:type, "text/plain")
+-        status = options.fetch(:status, 200)
+-        if (etag = options[:etag])
+-          %x{ supplied[route] = { body: String(body), type: String(type), status: status, etag: String(etag) } }
+-        else
+-          %x{ supplied[route] = { body: String(body), type: String(type), status: status } }
+-        end
+-      end
+-
+-      # The Worker has to be waited for the way the transport is: this thread is
+-      # the event loop, and it only reaches the answer by polling the port. The
+-      # port is read back with a single-expression x-string, because the boot
+-      # body below is a sequence of statements and cannot stand in an
+-      # assignment.
+-      %x{
+-        const { MessageChannel, Worker, receiveMessageOnPort } = require("node:worker_threads");
+-        const ready = new Int32Array(new SharedArrayBuffer(4));
+-        const { port1, port2 } = new MessageChannel();
+-        const worker = new Worker(String(#{SERVER_SOURCE}), {
+-          eval: true,
+-          workerData: { ready, port: port2, bodies: supplied },
+-          transferList: [port2],
+-        });
+-        worker.unref();
+-        port1.unref();
+-        Atomics.wait(ready, 0, 0, 10000);
+-        const message = receiveMessageOnPort(port1);
+-        if (!message) {
+-          worker.terminate();
+-          throw new Error("the fixture server did not answer");
+-        }
+-        Opal.__gems_fixture_worker = worker;
+-        Opal.__gems_fixture_port = message.message;
+-      }
+-      @port = `Opal.__gems_fixture_port`
+-    end
+-  end
+-
+-  @bodies = {}
+-  @port = nil
+-end
+diff --git a/test/gems_http_fixture.rb b/test/gems_http_fixture.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5031fa0ddb5953820e55eca4b845fde48439c60
+--- /dev/null
++++ b/test/gems_http_fixture.rb
+@@ -0,0 +1,149 @@
++# frozen_string_literal: true
++
++# The HTTP server the async gem minitests run against - the successor of
++# spec/opal/gems/support/http_fixture.rb. That one needed a Node Worker of its
++# own because Gem::HTTPTransport parked the event loop in Atomics.wait while a
++# fetch ran; the async Net::HTTP::Client keeps the loop free, so the fixture is
++# an in-process Net::HTTPServer here, on an ephemeral port.
++#
++# start(routes) answers a Promise of the server (its port comes back from
++# #port / #base); stop closes it. A route value is either
++#
++#   body:    the response body (its bytes, one character per byte for BINARY)
++#   type:    the content type, text/plain by default
++#   etag:    an ETag; a request whose If-None-Match matches it answers 304
++#   status:  the status to answer, 200 by default
++#   headers: extra response headers
++#
++# or a callable answer(req, res) that finishes the response itself. The default
++# routes are the ones the fetcher specs ask for: the bodies a spec builds
++# itself - a compact index, a marshalled index, a .gem - travel in +routes+.
++#
++# The file answers the fixture server as it is called: it runs only on the
++# minitest_cruby gem batch on node (a browser cannot listen).
++
++require "base64"
++require "corelib/array/pack"
++require "io/buffer"
++require "logger"
++require "net/http/server"
++require "promise/v2"
++require "stringio"
++
++module GemsHTTPFixture
++  class << self
++    def start(extra_routes = {})
++      @routes = default_routes.merge(extra_routes)
++      @server = Net::HTTPServer.new(host: "127.0.0.1", port: 0,
++        logger: Logger.new(StringIO.new))
++      @server.on_request {|req, res| handle(req, res) }
++
++      ready = PromiseV2.allocate
++      @server.start { ready.resolve }
++      ready
++    end
++
++    def stop
++      @server&.stop
++      @server = nil
++      nil
++    end
++
++    def port
++      @server.listening_port
++    end
++
++    def base
++      "http://127.0.0.1:#{port}"
++    end
++
++    private
++
++    def default_routes
++      bytes = [0x00, 0xff, 0xc3, 0xa9, 0x41].pack("C*")
++      {
++        "/info/rake" => { body: "rake,13.2.1\nrake,13.1.0\n" },
++        "/bytes" => { body: bytes, type: "application/octet-stream" },
++        "/redirect-once" => lambda {|_req, res| redirect(res, "/info/rake") },
++        "/redirect-loop" => lambda {|_req, res| redirect(res, "/redirect-loop") },
++        "/redirect-no-location" => lambda {|_req, res|
++          res.status = 302
++          res.finish
++        },
++        "/missing" => {
++          status: 404, body: "not here",
++          headers: { "x-error-message" => "no such gem" },
++        },
++        "/cond" => lambda {|req, res|
++          if req.headers["if-modified-since"]
++            res.status = 304
++            res.finish
++          else
++            res["last-modified"] = "Wed, 01 Jan 2025 00:00:00 GMT"
++            write_body(req, res, "fresh")
++            res.finish
++          end
++        },
++        "/auth" => lambda {|req, res|
++          wanted = "Basic #{Base64.strict_encode64('usr:p/ss')}"
++          if req.headers["authorization"] == wanted
++            res.write "authorized"
++            res.finish
++          else
++            res.status = 401
++            res["www-authenticate"] = "Basic"
++            write_body(req, res, "denied")
++            res.finish
++          end
++        },
++        "/echo" => lambda {|req, res|
++          lines = [req.request_method]
++          req.headers.each {|name, value| lines << "#{name}=#{value}" }
++          write_body(req, res, lines.join("\n"))
++          res.finish
++        },
++      }
++    end
++
++    def handle(req, res)
++      route = @routes[req.path]
++
++      if route.nil?
++        res.status = 404
++        res["x-error-message"] = "no such route"
++        write_body(req, res, "not here")
++        res.finish
++        return
++      end
++
++      return route.call(req, res) if route.respond_to?(:call)
++
++      if route[:etag] && req.headers["if-none-match"] == route[:etag]
++        res.status = 304
++        res.finish
++        return
++      end
++
++      res.status = route[:status] || 200
++      res["content-type"] = route[:type] || "text/plain"
++      res["etag"] = route[:etag] if route[:etag]
++      (route[:headers] || {}).each {|name, value| res[name] = value }
++      write_body(req, res, route[:body].to_s)
++      res.finish
++    end
++
++    def redirect(res, location)
++      res.status = 302
++      res["location"] = location
++      res.finish
++    end
++
++    # A BINARY body is written as its bytes: the IO::Buffer keeps one byte per
++    # character through the seam, where a string write would UTF-8 encode the
++    # characters at 0x80 and above. A HEAD answer carries no body.
++    def write_body(req, res, body)
++      return if req.request_method == "HEAD"
++      res.write IO::Buffer.for(body)
++    end
++  end
++end
+diff --git a/test/opal/test_gems_compact_index_client.rb b/test/opal/test_gems_compact_index_client.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..afde1ad9b1ea4db51c98cd3bf269900c3e2919b9
+--- /dev/null
++++ b/test/opal/test_gems_compact_index_client.rb
+@@ -0,0 +1,339 @@
++# frozen_string_literal: true
++# await: *await*
++
++# The compact index client (the successor of
++# spec/opal/gems/compact_index_client_spec.rb): the files it keeps, the
++# conditional requests that keep them small, and the parsing of the three
++# index files. The fetcher here is a stand-in, so the tests say what the
++# client does rather than what a server answers; the client's own fetcher
++# (HTTPFetcher) runs in front of a stand-in RemoteFetcher. Everything is
++# offline: the client methods still answer Promises, so every call is
++# awaited - no server needed.
++
++require "test/unit"
++require "await"
++require "digest"
++require "fileutils"
++require "rubygems"
++require "rubygems/compact_index_client"
++
++class FakeFetcher
++  attr_reader :calls
++
++  # the routes are the paths the client asks for, named the way the compact
++  # index names them; a route that carries an ETag answers 304 to the request
++  # that comes back with it, as the fixture server of the remote tests does.
++  # call stays synchronous: the updater awaits it, and await passes a plain
++  # value straight through.
++  def initialize(routes)
++    @routes = routes
++    @calls = []
++  end
++
++  def call(path, headers = {})
++    @calls << [path, headers]
++    route = @routes.fetch(path) { raise "no fixture for #{path}" }
++    if route[:etag] && headers["If-None-Match"] == route[:etag]
++      return Gem::Net::HTTP.response_for(304, "", {}, "")
++    end
++    response_headers = (route[:headers] || {}).dup
++    response_headers["ETag"] = route[:etag] if route[:etag]
++    Gem::Net::HTTP.response_for route[:status] || 200, "", response_headers, route[:body].to_s
++  end
++
++  def paths
++    @calls.map {|(path, _headers)| path }
++  end
++end
++
++class TestGemsCompactIndexClient < Test::Unit::TestCase
++  def setup
++    @dir = File.join "tmp", "compact_index-#{Process.pid}"
++    @fetcher = nil
++  end
++
++  def teardown
++    FileUtils.rm_rf @dir
++  end
++
++  def info_body
++    "1.0.0 \n1.1.0 helper_dep:~> 1.0\n"
++  end
++
++  def versions_body
++    helper_checksum = Digest::MD5.hexdigest(info_body)
++    other_checksum = Digest::MD5.hexdigest("0.1-java\n")
++    "helper 1.0.0,1.1.0 #{helper_checksum}\nother 0.1-java #{other_checksum}\n"
++  end
++
++  def index_routes
++    {
++      "names" => { body: "helper\nother\n", etag: '"names-1"' },
++      "versions" => { body: versions_body, etag: '"versions-1"' },
++      "info/helper" => { body: info_body, etag: '"info-1"' },
++      "info/other" => { body: "0.1-java\n" },
++    }
++  end
++
++  def client(routes, directory = @dir)
++    @fetcher = FakeFetcher.new routes
++    Gem::CompactIndexClient.new directory, @fetcher
++  end
++
++  # the path the cache keeps the ETag of one gem's info file under
++  def info_etag_path(name)
++    File.join @dir, "info-etags", "#{name}-#{Digest::MD5.hexdigest(name).downcase}"
++  end
++
++  def read_info(name)
++    File.read File.join(@dir, "info", name)
++  end
++
++  def test_reads_the_names_and_the_versions_of_the_index
++    gem_client = client index_routes
++
++    names = gem_client.names.await
++    versions = gem_client.versions.await
++
++    assert_equal %w[helper other], names
++    assert_equal [["helper", "1.0.0"], ["helper", "1.1.0"]], versions["helper"]
++    # a platform version is listed with its suffix, and the parser splits it
++    assert_equal [["other", "0.1", "java"]], versions["other"]
++    assert_equal %w[names versions], @fetcher.paths
++  end
++
++  def test_writes_the_files_it_read_under_the_cache_directory
++    client(index_routes).versions.await
++
++    assert_equal versions_body, File.read(File.join(@dir, "versions"))
++    assert_equal "versions-1", File.read(File.join(@dir, "versions.etag"))
++  end
++
++  def test_parses_the_info_line_into_a_version_a_platform_dependencies_and_requirements
++    gem_client = client index_routes
++
++    assert_equal [
++      ["helper", "1.0.0", nil, [], []],
++      ["helper", "1.1.0", nil, [["helper_dep", ["~> 1.0"]]], []],
++    ], gem_client.info("helper").await
++    assert_equal [["other", "0.1", "java", [], []]], gem_client.info("other").await
++  end
++
++  def test_asks_with_the_etag_it_stored_and_keeps_the_cached_file_on_a_304
++    client(index_routes).versions.await
++
++    second = client index_routes
++    assert_equal [["helper", "1.0.0"], ["helper", "1.1.0"]], second.versions.await["helper"]
++    assert_equal "versions", @fetcher.calls.first[0]
++    assert_equal '"versions-1"', @fetcher.calls.first[1]["If-None-Match"]
++    assert_equal versions_body, File.read(File.join(@dir, "versions"))
++  end
++
++  def test_reads_a_cached_info_file_again_only_when_the_versions_index_disagrees_with_it
++    client(index_routes).info("helper").await
++    assert_equal %w[versions info/helper], @fetcher.paths
++
++    # the cached file hashes to what the versions index says about it, so the
++    # second client reads the disk
++    second = client index_routes
++    assert_equal %w[1.0.0 1.1.0], second.info("helper").await.map {|row| row[1] }
++    assert_equal ["versions"], @fetcher.paths
++
++    # an index that disagrees about the checksum sends it back to the server
++    routes = index_routes.merge("versions" => { body: "helper 1.0.0,1.1.0 deadbeef\n" })
++    third = client routes
++    assert_equal %w[1.0.0 1.1.0], third.info("helper").await.map {|row| row[1] }
++    assert_equal %w[versions info/helper], @fetcher.paths
++  end
++
++  def test_fetches_one_info_file_without_reading_the_versions_index
++    gem_client = client index_routes
++
++    assert_equal ["helper", "1.0.0", nil, [], []], gem_client.fetch_info("helper").await.first
++    assert_equal ["info/helper"], @fetcher.paths
++  end
++
++  def test_appends_the_range_the_server_sends_instead_of_refetching_the_whole_file
++    original = "1.0.0 \n"
++    tail = "1.1.0\n"
++    # the range starts one byte before the end of the cache, so the answer
++    # repeats that byte and the updater shaves it off again
++    ranged = original[-1] + tail
++
++    FileUtils.mkdir_p File.join(@dir, "info")
++    File.write File.join(@dir, "info", "helper"), original
++    FileUtils.mkdir_p File.join(@dir, "info-etags")
++    File.write info_etag_path("helper"), "info-1"
++
++    routes = index_routes
++    routes["info/helper"] = {
++      body: ranged, status: 206, etag: '"info-2"',
++      headers: { "digest" => "sha-256=:#{Digest(:SHA256).base64digest(original + tail)}:" },
++    }
++
++    gem_client = client routes
++    assert_equal %w[1.0.0 1.1.0], gem_client.info("helper").await.map {|row| row[1] }
++    assert_equal original + tail, read_info("helper")
++    assert_equal "bytes=#{original.bytesize - 1}-",
++      @fetcher.calls.find {|(path, _headers)| path == "info/helper" }[1]["Range"]
++    assert_equal "info-2", File.read(info_etag_path("helper"))
++  end
++
++  def test_refuses_an_answer_whose_digest_does_not_match_the_body_it_carried
++    FileUtils.mkdir_p File.join(@dir, "info")
++    File.write File.join(@dir, "info", "helper"), "1.0.0 \n"
++    FileUtils.mkdir_p File.join(@dir, "info-etags")
++    File.write info_etag_path("helper"), "info-1"
++
++    routes = index_routes
++    routes["info/helper"] = { body: "1.1.0\n", status: 206, headers: { "digest" => "sha-256=:not the digest:" } }
++
++    gem_client = client routes
++    error = nil
++    begin
++      gem_client.info("helper").await
++    rescue Gem::CompactIndexClient::Updater::MismatchedChecksumError => e
++      error = e
++    end
++    assert_kind_of Gem::CompactIndexClient::Updater::MismatchedChecksumError, error
++    assert_match(/does not match the checksum/, error.message)
++  end
++
++  def test_writes_the_whole_file_back_when_the_server_answers_a_range_with_the_file
++    routes = index_routes.merge("info/helper" => { body: "1.0.0 \n1.1.0\n", status: 200 })
++
++    FileUtils.mkdir_p File.join(@dir, "info")
++    File.write File.join(@dir, "info", "helper"), "stale"
++
++    gem_client = client routes
++    assert_equal %w[1.0.0 1.1.0], gem_client.info("helper").await.map {|row| row[1] }
++    assert_equal "1.0.0 \n1.1.0\n", read_info("helper")
++  end
++
++  def test_says_it_is_available_only_when_the_versions_index_lists_something
++    assert_equal false, client(index_routes.merge("versions" => { body: "" })).available?.await
++    assert_equal true, client(index_routes).available?.await
++  end
++
++  def test_forgets_what_it_fetched_on_reset_and_fetches_it_again
++    gem_client = client index_routes
++    gem_client.names.await
++    gem_client.names.await
++    assert_equal ["names"], @fetcher.paths
++
++    gem_client.reset!
++    gem_client.names.await
++    assert_equal %w[names names], @fetcher.paths
++  end
++end
++
++class TestGemsCompactIndexHTTPFetcher < Test::Unit::TestCase
++  # the fetcher in front of the client, and a stand-in RemoteFetcher in front of
++  # that: the stand-in answers in the classes the compact index code reads a
++  # response through, so the redirects and refusals below are the ported ones
++
++  class FakeRemoteFetcher
++    attr_reader :requests
++
++    def initialize(responses)
++      @responses = responses
++      @requests = []
++    end
++
++    def request(uri, request_class, last_modified = nil)
++      request = request_class.new uri
++      yield request if block_given?
++      @requests << [uri.to_s, request.headers]
++      @responses.shift or raise "no response left for #{uri}"
++    end
++  end
++
++  def setup
++    @remote = nil
++  end
++
++  def fetcher(responses, base = "https://example.test/")
++    @remote = FakeRemoteFetcher.new responses
++    Gem::CompactIndexClient::HTTPFetcher.new base, @remote
++  end
++
++  def response(status, body = "", headers = {})
++    Gem::Net::HTTP.response_for status, "", headers, body
++  end
++
++  def test_keeps_the_base_uri_of_the_index_and_makes_the_path_relative_to_it
++    fetcher([response(200, "index")]).call("versions").await
++
++    assert_equal "https://example.test/versions", @remote.requests.first[0]
++  end
++
++  def test_hands_the_headers_it_was_given_to_the_request
++    fetcher([response(200, "index")]).call("versions", "Range" => "bytes=4-").await
++
++    assert_equal "bytes=4-", @remote.requests.first[1]["range"]
++  end
++
++  def test_follows_a_redirect_and_carries_the_credentials_of_the_uri_across_it
++    fetcher([response(301, "", "location" => "https://example.test/moved/versions"),
++             response(200, "index")], "https://usr:pass@example.test/").call("versions").await
++
++    assert_equal [
++      "https://usr:pass@example.test/versions",
++      "https://usr:pass@example.test/moved/versions",
++    ], @remote.requests.map(&:first)
++  end
++
++  def test_refuses_a_redirect_that_leaves_https
++    error = nil
++    begin
++      fetcher([response(302, "", "location" => "http://example.test/versions")]).call("versions").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/non-https resource/, error.message)
++  end
++
++  def test_stops_after_ten_redirects
++    responses = Array.new(11) { response(302, "", "location" => "/again") }
++    error = nil
++    begin
++      fetcher(responses).call("versions").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/too many redirects/, error.message)
++  end
++
++  def test_names_what_the_server_said_when_it_answers_an_error
++    error = nil
++    begin
++      fetcher([response(404, "gone", "x-error-message" => "no such gem")]).call("versions").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/bad response no such gem 404/, error.message)
++  end
++
++  def test_refuses_an_answer_with_no_body_where_the_cache_is_written_from_one
++    error = nil
++    begin
++      fetcher([response(204)]).call("versions").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/bad response/, error.message)
++  end
++
++  def test_asks_again_without_the_range_when_the_local_cache_is_longer_than_the_file
++    fetcher([response(416), response(200, "whole file")])
++      .call("versions", "Range" => "bytes=100-", "If-None-Match" => '"x"').await
++
++    assert_equal 2, @remote.requests.size
++    assert_nil @remote.requests.last[1]["range"]
++    assert_nil @remote.requests.last[1]["if-none-match"]
++  end
++end
+diff --git a/test/opal/test_gems_dependency_installer.rb b/test/opal/test_gems_dependency_installer.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..260e6e47f4b451f20f239d14689b518fcc27a50b
+--- /dev/null
++++ b/test/opal/test_gems_dependency_installer.rb
+@@ -0,0 +1,257 @@
++# frozen_string_literal: true
++# await: *await*
++
++# The driver that turns "install this gem" into a resolution, a download and a
++# set of installs in the right order: Gem::DependencyInstaller, which builds a
++# Gem::RequestSet over a Gem::Resolver::InstallerSet (the successor of
++# spec/opal/gems/dependency_installer_spec.rb). Everything here runs against a
++# directory of .gem files - the domain is :local.
++#
++# Note on shape: the awaits cannot sit inside the block form of Dir.chdir - a
++# block that awaits is an async arrow the block form never joins - so the tests
++# go through in_repo, which awaits the block it is given.
++
++require "test/unit"
++require "await"
++require "fileutils"
++require "rubygems"
++
++class TestGemsDependencyInstaller < Test::Unit::TestCase
++  def build_local_gem(dir, name, version, deps: {})
++    src = File.join dir, "src-#{name}-#{version}"
++    FileUtils.mkdir_p File.join(src, "lib")
++    File.write File.join(src, "lib/#{name}.rb"), "module #{name.capitalize}\nend\n"
++
++    spec = Gem::Specification.new(name, version)
++    spec.summary       = "the #{name} gem"
++    spec.authors       = ["Opal"]
++    spec.files         = ["lib/#{name}.rb"]
++    spec.require_paths = ["lib"]
++    deps.each {|dep, req| spec.add_runtime_dependency dep, req }
++
++    Dir.chdir src do
++      FileUtils.mv File.join(src, Gem::Package.build(spec)),
++                   File.join(dir, "#{name}-#{version}.gem")
++    end
++  end
++
++  def isolate_gem_home(dir)
++    Gem.paths = Gem::PathSupport.new(
++      "GEM_HOME" => File.join(dir, "home"), "GEM_PATH" => File.join(dir, "home"),
++      "GEM_SPEC_CACHE" => File.join(dir, "specs")
++    )
++    Gem::Specification.reset
++  end
++
++  def setup
++    # absolute (the builders chdir before moving the built .gem)
++    @dir  = File.expand_path File.join("tmp", "gem_dependency_installer-#{Process.pid}")
++    @repo = File.join @dir, "repo"
++    @home = File.join @dir, "home"
++    FileUtils.mkdir_p @repo
++
++    build_local_gem @repo, "tiny", "0.1.0"
++    build_local_gem @repo, "tiny", "0.2.0"
++    build_local_gem @repo, "helper", "1.0.0", deps: { "tiny" => "~> 0.1" }
++
++    @paths = Gem.paths
++    isolate_gem_home @dir
++  end
++
++  def teardown
++    Gem.loaded_specs.clear
++    Gem.paths = @paths
++    Gem::Specification.reset
++    FileUtils.rm_rf @dir
++  end
++
++  # the awaits cannot live in a Dir.chdir block form: the block form returns
++  # without joining an async block, and cwd goes back too early. This helper
++  # awaits the block it is given, so the block keeps the repository as its cwd
++  # for the whole awaited body; callers end the call with .await.
++  def in_repo(&block)
++    saved = Dir.pwd
++    Dir.chdir @repo
++    begin
++      block.call.__await__
++    ensure
++      Dir.chdir saved
++    end
++  end
++
++  def installer(**options)
++    Gem::DependencyInstaller.new(**{ domain: :local, install_dir: @home }.merge(options))
++  end
++
++  def test_installs_a_gem_of_the_local_repository_together_with_what_it_needs
++    installed = in_repo { installer.install("helper") }.await
++
++    assert_equal ["helper-1.0.0", "tiny-0.2.0"], installed.map(&:full_name)
++
++    Gem::Specification.reset
++    assert_equal ["helper-1.0.0", "tiny-0.2.0"],
++      Gem::Specification.to_a.map(&:full_name).sort
++
++    # the newest tiny the requirement allows, and nothing of the older one
++    assert_equal true, File.exist?(File.join(@home, "gems", "tiny-0.2.0"))
++    assert_equal false, File.exist?(File.join(@home, "gems", "tiny-0.1.0"))
++  end
++
++  def test_installs_the_gem_named_on_the_command_line_dependencies_included
++    installed = in_repo { installer.install("./helper-1.0.0.gem") }.await
++
++    assert_equal ["helper-1.0.0", "tiny-0.2.0"], installed.map(&:full_name)
++  end
++
++  def test_installs_only_the_named_gem_when_its_dependencies_are_ignored
++    installed = in_repo do
++      installer(ignore_dependencies: true).install("helper")
++    end.await
++
++    assert_equal ["helper-1.0.0"], installed.map(&:full_name)
++
++    Gem::Specification.reset
++    assert_equal ["helper-1.0.0"], Gem::Specification.to_a.map(&:full_name)
++  end
++
++  def test_reinstalls_the_named_gem_on_a_second_run_but_not_its_dependency
++    in_repo do
++      installer.install("helper").await
++
++      # the gem named on the command line is in the set's always_install, which
++      # is exactly the list Gem::RequestSet#install_into refuses to skip; what
++      # the resolution added beside it stays as it is
++      again = installer.install("helper")
++      assert_equal ["helper-1.0.0"], again.await.map(&:full_name)
++    end.await
++
++    Gem::Specification.reset
++    assert_equal 1, Gem::Specification.find_all_by_name("tiny").size
++  end
++
++  def test_says_which_gem_nothing_in_the_repository_can_satisfy
++    error = nil
++    begin
++      in_repo { installer.install("nope") }.await
++    rescue Gem::UnsatisfiableDependencyError => e
++      error = e
++    end
++
++    refute_nil error
++    assert_includes error.message, "user requested 'nope"
++  end
++
++  def test_refuses_a_gem_no_source_of_the_remote_domain_offers
++    # The async transport is in, so a :remote install asks its sources; with
++    # none configured the request fails on the dependency, not on a seam.
++    saved = Gem.sources.to_a
++    error = nil
++    begin
++      Gem.sources = []
++      in_repo do
++        Gem::DependencyInstaller.new(domain: :remote, install_dir: @home).install("helper")
++      end.await
++    rescue Gem::Exception => e
++      error = e
++    ensure
++      Gem.sources = saved
++    end
++
++    refute_nil error
++    assert_includes error.message, "user requested 'helper"
++  end
++end
++
++class TestGemsRequestSet < Test::Unit::TestCase
++  def build_local_gem(dir, name, version, deps: {})
++    src = File.join dir, "src-#{name}-#{version}"
++    FileUtils.mkdir_p File.join(src, "lib")
++    File.write File.join(src, "lib/#{name}.rb"), "module #{name.capitalize}\nend\n"
++
++    spec = Gem::Specification.new(name, version)
++    spec.summary       = "the #{name} gem"
++    spec.authors       = ["Opal"]
++    spec.files         = ["lib/#{name}.rb"]
++    spec.require_paths = ["lib"]
++    deps.each {|dep, req| spec.add_runtime_dependency dep, req }
++
++    Dir.chdir src do
++      FileUtils.mv File.join(src, Gem::Package.build(spec)),
++                   File.join(dir, "#{name}-#{version}.gem")
++    end
++  end
++
++  def setup
++    # absolute (the builders chdir before moving the built .gem)
++    @dir  = File.expand_path File.join("tmp", "gem_request_set-#{Process.pid}")
++    @repo = File.join @dir, "repo"
++    FileUtils.mkdir_p @repo
++
++    build_local_gem @repo, "tiny", "0.2.0"
++    build_local_gem @repo, "helper", "1.0.0", deps: { "tiny" => "~> 0.1" }
++
++    @paths = Gem.paths
++    Gem.paths = Gem::PathSupport.new(
++      "GEM_HOME" => File.join(@dir, "home"), "GEM_PATH" => File.join(@dir, "home"),
++      "GEM_SPEC_CACHE" => File.join(@dir, "specs")
++    )
++    Gem::Specification.reset
++  end
++
++  def teardown
++    Gem.loaded_specs.clear
++    Gem.paths = @paths
++    Gem::Specification.reset
++    FileUtils.rm_rf @dir
++  end
++
++  def in_repo(&block)
++    saved = Dir.pwd
++    Dir.chdir @repo
++    begin
++      block.call.__await__
++    ensure
++      Dir.chdir saved
++    end
++  end
++
++  def test_sorts_the_resolved_requests_so_a_gem_comes_after_its_dependencies
++    names = in_repo do
++      set = Gem::Resolver::InstallerSet.new :local
++      request_set = Gem::RequestSet.new Gem::Dependency.new("helper", ">= 0")
++
++      # RequestSet#resolve hands the set its #remote=, and InstallerSet widens a
++      # :local domain to :both under a true remote - which is why Gem's own
++      # installer passes the set's own domain back, as here
++      request_set.remote = set.consider_remote?
++      # Gem::RequestSet#resolve is async (its solve awaits the sets), so
++      # the call is awaited where it stands.
++      request_set.resolve(set).await
++
++      # the order Gem::Installer accepts: a gem's own dependencies first, while
++      # #specs keeps the order the resolver answered in. #specs awaits the
++      # full_spec fetches, so it answers a Promise here.
++      sorted = request_set.sorted_requests.await.map(&:full_name)
++      specs = request_set.specs.await.map(&:full_name).sort
++      [sorted, specs]
++    end.await
++
++    assert_equal ["tiny-0.2.0", "helper-1.0.0"], names[0]
++    assert_equal ["helper-1.0.0", "tiny-0.2.0"], names[1]
++  end
++
++  def test_installs_into_install_dir_without_consulting_the_installed_gems
++    installed = in_repo do
++      set = Gem::Resolver::InstallerSet.new :local
++      set.ignore_installed = true
++      request_set = Gem::RequestSet.new Gem::Dependency.new("helper", ">= 0")
++      request_set.remote = set.consider_remote?
++      request_set.resolve(set).await
++
++      installed = request_set.install(install_dir: File.join(@dir, "elsewhere")).await
++    end.await.map(&:full_name).sort
++
++    assert_equal ["helper-1.0.0", "tiny-0.2.0"], installed
++    assert_equal true, File.exist?(File.join(@dir, "elsewhere", "gems", "helper-1.0.0"))
++  end
++end
+diff --git a/test/opal/test_gems_pub_grub.rb b/test/opal/test_gems_pub_grub.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fbb7c324c3be7326d31c1ea8c3cff1cd58c4bd9
+--- /dev/null
++++ b/test/opal/test_gems_pub_grub.rb
+@@ -0,0 +1,99 @@
++# frozen_string_literal: true
++# await: *await*
++
++# The PubGrub solver RubyGems vendors, ported 1:1 into
++# rubygems/vendored_pub_grub: it is what makes resolution on Opal the same
++# resolution RubyGems does (GEMS.md, §1). Nothing here needs the filesystem or
++# the network; the async pass-through the RubyGems bridge adds is that
++# VersionSolver#solve answers a Promise, so every solve below is awaited - the
++# package blocks are synchronous registrations.
++
++require "test/unit"
++require "await"
++require "rubygems"
++require "rubygems/vendored_pub_grub"
++
++class TestGemsPubGrub < Test::Unit::TestCase
++  # the block registers the packages, the solve returns a Promise of the
++  # solution; callers end the call with .await
++  def pubgrub_solve(&block)
++    source = Gem::PubGrub::StaticPackageSource.new(&block)
++    Gem::PubGrub::VersionSolver.new(source: source).solve
++  end
++
++  def test_solves_the_requirements_the_root_asks_for
++    solution = pubgrub_solve { |s|
++      s.add "a", "1.0.0", deps: { "b" => "~> 2.0" }
++      s.add "b", "2.0.0"
++      s.add "b", "1.0.0"
++      s.add "c", "1.0.0", deps: { "b" => ">= 2.0" }
++      s.root deps: { "a" => ">= 0", "c" => ">= 0" }
++    }.await
++
++    assert_equal "1.0.0", solution["a"].to_s
++    assert_equal "2.0.0", solution["b"].to_s
++    assert_equal "1.0.0", solution["c"].to_s
++  end
++
++  def test_backs_up_to_an_older_version_when_the_one_it_chose_conflicts
++    solution = pubgrub_solve { |s|
++      s.add "a", "1.0.0", deps: { "b" => "< 2.0" }
++      s.add "b", "3.0.0"
++      s.add "b", "2.0.0"
++      s.add "b", "1.0.0"
++      s.root deps: { "a" => ">= 0", "b" => ">= 0" }
++    }.await
++
++    # b is tried at its newest first, and a is what sends it down to 1.0.0
++    assert_equal "1.0.0", solution["b"].to_s
++  end
++
++  def test_fails_with_a_message_that_says_which_requirement_could_not_be_met
++    error = nil
++    begin
++      pubgrub_solve { |s|
++        s.add "a", "1.0.0", deps: { "b" => "> 5" }
++        s.add "b", "1.0.0"
++        s.root deps: { "a" => ">= 0" }
++      }.await
++    rescue Gem::PubGrub::SolveFailure => e
++      error = e
++    end
++
++    refute_nil error
++    assert_includes error.message, "Could not find compatible versions"
++    assert_includes error.message, "no versions satisfy b > 5"
++    assert_includes error.message, "version solving has failed"
++  end
++
++  # The bridge the resolver hands its requirements through: Gem::Requirement's
++  # operators become PubGrub ranges, whose own syntax is the one that shows up
++  # in the failure messages above.
++  def test_reads_a_gem_requirement_as_a_version_range
++    range = Gem::PubGrub::RubyGems.requirement_to_range(Gem::Requirement.new("~> 2.0"))
++
++    assert_equal true, range.include?(Gem::Version.new("2.0.0"))
++    assert_equal true, range.include?(Gem::Version.new("2.9.9"))
++    assert_equal false, range.include?(Gem::Version.new("3.0.0"))
++    assert_equal false, range.include?(Gem::Version.new("1.9.9"))
++
++    assert_equal false, Gem::PubGrub::RubyGems.requirement_to_range(Gem::Requirement.new("!= 2.0.0"))
++      .include?(Gem::Version.new("2.0.0"))
++  end
++
++  def test_meets_a_dependency_that_names_a_version_an_operator_and_nothing_else
++    source = Gem::PubGrub::StaticPackageSource.new { |s|
++      s.add "a", "1.0.0"
++      s.add "a", "0.1.0"
++      s.root deps: { "a" => ">= 0.5" }
++    }
++
++    constraint = source.parse_dependency("a", ">= 0.5")
++    assert_equal "a >= 0.5", constraint.to_s
++    assert_equal true, constraint.range.include?(Gem::Version.new("1.0.0"))
++    assert_equal false, constraint.range.include?(Gem::Version.new("0.1.0"))
++
++    # a package the source does not know is not a constraint at all
++    assert_equal false, source.parse_dependency("nope", ">= 0")
++  end
++end
+diff --git a/test/opal/test_gems_remote_fetcher.rb b/test/opal/test_gems_remote_fetcher.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..46f45de42b0a9bc665017f2cdd44be126dfc62aa
+--- /dev/null
++++ b/test/opal/test_gems_remote_fetcher.rb
+@@ -0,0 +1,258 @@
++# frozen_string_literal: true
++# await: *await*
++
++# The async reader half of Gem::RemoteFetcher, over the in-process fixture
++# server of test/gems_http_fixture.rb (the successor of
++# spec/opal/gems/remote_fetcher_spec.rb, which ran against the Worker fixture
++# every fetch used to block the loop of). The server is a node capability, so
++# every example skips on the browser runners.
++#
++# The Gem::Net names the ported code reads an answer through are pinned here
++# too - they need no server.
++
++require "test/unit"
++require "await"
++require "fileutils"
++require "rubygems"
++require "rubygems/remote_fetcher"
++require "gems_http_fixture"
++
++class TestGemsRemoteFetcher < Test::Unit::TestCase
++  def setup
++    skip "this platform has no HTTP server" unless Net::HTTP::Server.supported?
++    GemsHTTPFixture.start.await
++    @base = GemsHTTPFixture.base
++    @fetcher = Gem::RemoteFetcher.new
++    @dir = scratch("gems_remote_fetcher")
++  end
++
++  def teardown
++    @fetcher.close_all
++    GemsHTTPFixture.stop
++    FileUtils.rm_rf @dir
++  end
++
++  def scratch(name)
++    # absolute: the gem builders chdir into a source directory before moving
++    # the built .gem, and a relative directory would then resolve against the
++    # changed cwd (File.expand_path, like the platform, follows process.cwd)
++    dir = File.expand_path File.join("tmp", "#{name}-#{Process.pid}")
++    FileUtils.mkdir_p dir
++    dir
++  end
++
++  def test_reads_a_body
++    assert_equal "rake,13.2.1\nrake,13.1.0\n",
++      @fetcher.fetch_path("#{@base}/info/rake").await
++  end
++
++  def test_keeps_the_bytes_of_a_body_and_labels_it_binary
++    data = @fetcher.fetch_path("#{@base}/bytes").await
++    assert_equal [0x00, 0xff, 0xc3, 0xa9, 0x41], data.bytes
++    assert_equal 5, data.size
++    assert_equal ::Encoding::BINARY, data.encoding
++  end
++
++  def test_answers_the_response_not_the_body_for_a_head_request
++    response = @fetcher.fetch_path("#{@base}/info/rake", nil, true).await
++    assert_kind_of Gem::Net::HTTPOK, response
++    assert_equal "200", response.code
++    assert_equal "", response.body
++  end
++
++  def test_follows_a_redirect_to_a_relative_location
++    assert_equal "rake,13.2.1\nrake,13.1.0\n",
++      @fetcher.fetch_path("#{@base}/redirect-once").await
++  end
++
++  def test_stops_following_a_redirect_after_ten_hops
++    error = nil
++    begin
++      @fetcher.fetch_path("#{@base}/redirect-loop").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/too many redirects/, error.message)
++  end
++
++  def test_refuses_a_redirect_with_no_location_to_follow
++    error = nil
++    begin
++      @fetcher.fetch_path("#{@base}/redirect-no-location").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/no redirect location/, error.message)
++  end
++
++  def test_raises_with_the_status_and_the_server_x_error_message_header
++    error = nil
++    begin
++      @fetcher.fetch_path("#{@base}/missing").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/Bad response no such gem 404/, error.message)
++  end
++
++  def test_gunzips_a_body_whose_url_ends_in_gz
++    routes = {
++      "/versions.4.gz" => { body: Gem::Util.gzip("the index"), type: "application/octet-stream" },
++    }
++    GemsHTTPFixture.stop
++    GemsHTTPFixture.start(routes).await
++    @base = GemsHTTPFixture.base
++    assert_equal "the index", @fetcher.fetch_path("#{@base}/versions.4.gz").await
++  end
++
++  def test_keeps_a_cached_copy_when_the_server_answers_304
++    path = File.join @dir, "cond.txt"
++    File.write path, "kept"
++
++    mtime = File.stat(path).mtime
++    data = @fetcher.cache_update_path("#{@base}/cond", path)
++    assert_equal "kept", data.await
++    assert_equal "kept", File.read(path)
++    assert_kind_of Time, mtime
++  end
++
++  def test_sends_if_modified_since_for_the_mtime_it_was_given
++    path = File.join @dir, "echo.txt"
++    File.write path, "stale"
++
++    data = @fetcher.cache_update_path("#{@base}/echo", path).await
++    assert_includes data, "if-modified-since="
++  end
++
++  def test_sends_the_rubygems_user_agent
++    echo = @fetcher.fetch_path("#{@base}/echo").await
++    assert_includes echo, "user-agent=RubyGems/#{Gem::VERSION} "
++  end
++
++  def test_does_not_send_the_keep_alive_pair_the_transport_keeps_for_itself
++    echo = @fetcher.fetch_path("#{@base}/echo").await
++    refute_includes echo, "keep-alive=30"
++  end
++
++  def test_sends_the_credentials_of_the_uri_as_basic_auth
++    port = GemsHTTPFixture.port
++    authorized = @fetcher.fetch_path("http://usr:p%2Fss@127.0.0.1:#{port}/auth").await
++    assert_equal "authorized", authorized
++
++    error = nil
++    begin
++      @fetcher.fetch_path("#{@base}/auth").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/Bad response Unauthorized 401/, error.message)
++  end
++
++  def test_redacts_the_credentials_of_a_uri_in_a_fetch_error
++    port = GemsHTTPFixture.port
++    error = nil
++    begin
++      @fetcher.fetch_path("http://usr:secret@127.0.0.1:#{port}/missing").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    refute_includes error.message, "secret"
++    assert_includes error.uri, "REDACTED"
++    assert_includes error.original_uri, "secret"
++  end
++
++  def test_names_what_went_wrong_when_the_host_cannot_be_found
++    error = nil
++    begin
++      @fetcher.fetch_path("http://no-such-host.invalid/x").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/ENOTFOUND/, error.message)
++  end
++
++  def test_refuses_an_s3_source
++    error = nil
++    begin
++      Gem::RemoteFetcher.new.fetch_path("s3://bucket/gems/x.gem").await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/s3 sources are not supported/, error.message)
++  end
++
++  def test_refuses_a_scheme_it_does_not_know
++    error = nil
++    begin
++      @fetcher.fetch_path("ftp://example/x").await
++    rescue ArgumentError => e
++      error = e
++    end
++    assert_kind_of ArgumentError, error
++    assert_match(/uri scheme is invalid/, error.message)
++  end
++
++  def test_fetches_again_after_close_all_stopped_the_transport
++    @fetcher.close_all
++    assert_equal "rake,13.2.1\nrake,13.1.0\n",
++      @fetcher.fetch_path("#{@base}/info/rake").await
++  end
++end
++
++class TestGemNetNames < Test::Unit::TestCase
++  # the classes and spellings the ported rubygems code reads a response
++  # through, without any server in front of them
++
++  def test_puts_the_status_classes_where_net_http_puts_them
++    assert_includes Gem::Net::HTTPOK.ancestors, Gem::Net::HTTPSuccess
++    assert_includes Gem::Net::HTTPFound.ancestors, Gem::Net::HTTPRedirection
++    assert_includes Gem::Net::HTTPNotModified.ancestors, Gem::Net::HTTPRedirection
++    assert_includes Gem::Net::HTTPNotFound.ancestors, Gem::Net::HTTPClientError
++  end
++
++  def test_builds_the_class_a_status_names_and_the_class_of_its_range_otherwise
++    assert_kind_of Gem::Net::HTTPOK, Gem::Net::HTTP.response_for(200, "OK", {}, "")
++    assert_kind_of Gem::Net::HTTPNotModified, Gem::Net::HTTP.response_for(304, "Not Modified", {}, "")
++    assert_kind_of Gem::Net::HTTPSuccess, Gem::Net::HTTP.response_for(299, "Odd", {}, "")
++    assert_kind_of Gem::Net::HTTPClientError, Gem::Net::HTTP.response_for(418, "teapot", {}, "")
++  end
++
++  def test_answers_no_body_for_a_status_that_forbids_one
++    assert_nil Gem::Net::HTTP.response_for(304, "Not Modified", {}, "x").body
++    assert_nil Gem::Net::HTTP.response_for(204, "No Content", {}, "x").body
++    assert_equal false, Gem::Net::HTTPNotModified.body_permitted?
++    assert_equal true, Gem::Net::HTTPOK.body_permitted?
++  end
++
++  def test_reads_a_header_by_any_spelling_and_joins_one_given_twice
++    response = Gem::Net::HTTP.response_for(200, "OK", { "x-one" => "a" }, "")
++    assert_equal "a", response["X-One"]
++    assert_equal "a", response["x-one"]
++
++    fetched = Gem::Net::HTTP.response_for(200, "OK", { "set-cookie" => "a=1, b=2" }, "")
++    assert_equal "a=1, b=2", fetched["set-cookie"]
++  end
++
++  def test_keeps_the_request_classes_and_their_spellings
++    request = Gem::Net::HTTP::Get.new("/info/rake")
++    assert_equal "GET", request.http_method_name
++    request.add_field "Accept", "text/plain"
++    assert_equal "text/plain", request["accept"]
++    request["X-Other"] = "value"
++    assert_equal "value", request.headers["x-other"]
++    assert_equal "HEAD", Gem::Net::HTTP::Head.new("/info/rake").http_method_name
++  end
++
++  def test_turns_credentials_into_an_authorization_header
++    require "base64"
++    request = Gem::Net::HTTP::Get.new("/auth")
++    request.basic_auth "usr", "p/ss"
++    assert_equal "Basic #{Base64.strict_encode64('usr:p/ss')}", request["authorization"]
++  end
++end
+diff --git a/test/opal/test_gems_remote_source.rb b/test/opal/test_gems_remote_source.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb03010ac6246d942338537b34c9aa3da3d91810
+--- /dev/null
++++ b/test/opal/test_gems_remote_source.rb
+@@ -0,0 +1,272 @@
++# frozen_string_literal: true
++# await: *await*
++
++# The remote half of Gem::Source: the resolver set it picks for a server, the
++# two index formats it reads, the marshalled spec dump it fetches for one gem,
++# and the .gem it downloads (the successor of spec/opal/gems/remote_source
++# _spec.rb). The fixture server is the in-process one of
++# test/gems_http_fixture.rb; the bodies of the index files are built here, so
++# the test says what a real server would put on the wire.
++
++require "test/unit"
++require "await"
++require "corelib/marshal"
++require "digest"
++require "fileutils"
++require "rubygems"
++require "rubygems/remote_fetcher"
++require "rubygems/resolver"
++require "rubygems/source"
++require "rubygems/dependency_installer"
++require "gems_http_fixture"
++
++class TestGemsRemoteSource < Test::Unit::TestCase
++  def setup
++    skip "this platform has no HTTP server" unless Net::HTTP::Server.supported?
++
++    @dir = scratch("gems_remote_source")
++
++    info_helper = "1.0.0 \n1.1.0 helper_dep:~> 1.0\n1.2.0.pre.1 \n"
++    info_other = "0.1-java\n"
++    versions = format(
++      "helper 1.0.0,1.1.0,1.2.0.pre.1 %s\nother 0.1-java %s\n",
++      Digest::MD5.hexdigest(info_helper), Digest::MD5.hexdigest(info_other)
++    )
++
++    # a marshal index carries the version and the platform as objects, the way
++    # `gem generate_index` dumps them, not as their strings
++    specs_gz = Gem::Util.gzip Marshal.dump([
++      ["helper", Gem::Version.new("1.0.0"), Gem::Platform::RUBY],
++      ["helper", Gem::Version.new("1.1.0"), Gem::Platform::RUBY],
++      ["other", Gem::Version.new("0.1"), Gem::Platform.new("java")],
++    ])
++    latest_gz = Gem::Util.gzip Marshal.dump([
++      ["helper", Gem::Version.new("1.1.0"), Gem::Platform::RUBY],
++      ["other", Gem::Version.new("0.1"), Gem::Platform.new("java")],
++    ])
++    prerelease_gz = Gem::Util.gzip Marshal.dump([["helper", Gem::Version.new("1.2.0.pre.1"), Gem::Platform::RUBY]])
++
++    # a .gem built here, for the source the install test reads: the installer
++    # has to unpack a package it downloaded, so the bytes have to be a real gem
++    info_tiny = "0.1.0 \n"
++    build_dir = File.join @dir, "remote_build_dir"
++    FileUtils.mkdir_p File.join(build_dir, "lib")
++    File.write File.join(build_dir, "lib", "tiny.rb"), "module Tiny\nend\n"
++    tiny = Gem::Specification.new "tiny", "0.1.0"
++    tiny.summary = "the tiny gem"
++    tiny.authors = ["Opal"]
++    tiny.files = ["lib/tiny.rb"]
++    tiny.require_paths = ["lib"]
++    Dir.chdir build_dir do
++      @tiny_built = Gem::Package.build(tiny)
++    end
++    tiny_bytes = File.binread File.join(build_dir, @tiny_built)
++
++    # written by CRuby: Opal dumps an object with its ivars where CRuby writes a
++    # user-defined body, and the quick index only ever carries the latter
++    spec_rz = File.binread "./spec/opal/gems/fixtures/helper-1.0.0.gemspec.rz"
++    @gem_bytes = File.binread "./spec/opal/gems/fixtures/cruby-tiny-0.1.0.gem"
++
++    routes = {
++      "/ci/names" => { body: "helper\nother\n", etag: '"names-1"' },
++      "/ci/versions" => { body: versions, etag: '"versions-1"' },
++      "/ci/info/helper" => { body: info_helper, etag: '"info-1"' },
++      "/ci/info/other" => { body: info_other },
++      # the marshal index source has no versions file, which is what sends the
++      # resolver set back to the marshal format
++      "/marshal/versions" => { body: "no compact index here", status: 404 },
++      "/marshal/specs.4.8.gz" => { body: specs_gz, type: "application/octet-stream" },
++      "/marshal/latest_specs.4.8.gz" => { body: latest_gz, type: "application/octet-stream" },
++      "/marshal/prerelease_specs.4.8.gz" => { body: prerelease_gz, type: "application/octet-stream" },
++      "/marshal/quick/Marshal.4.8/helper-1.0.0.gemspec.rz" => {
++        body: spec_rz, type: "application/octet-stream",
++      },
++      "/gems/cruby-tiny-0.1.0.gem" => { body: @gem_bytes, type: "application/octet-stream" },
++      # the compact index the install test reads: one gem, with the .gem to
++      # download under the path the source builds from its name tuple
++      "/ciinstall/names" => { body: "tiny\n" },
++      "/ciinstall/versions" => { body: "tiny 0.1.0 #{Digest::MD5.hexdigest(info_tiny)}\n" },
++      "/ciinstall/info/tiny" => { body: info_tiny },
++      "/ciinstall/gems/tiny-0.1.0.gem" => { body: tiny_bytes, type: "application/octet-stream" },
++    }
++
++    GemsHTTPFixture.start(routes).await
++    @base = GemsHTTPFixture.base
++
++    # the cache of a remote source lives under Gem.spec_cache_dir, which is the
++    # developer's own until a test says otherwise
++    @saved_paths = Gem.paths
++    Gem.paths = Gem::PathSupport.new(
++      "GEM_HOME" => File.join(@dir, "home"), "GEM_PATH" => File.join(@dir, "home"),
++      "GEM_SPEC_CACHE" => File.join(@dir, "specs")
++    )
++  end
++
++  def teardown
++    GemsHTTPFixture.stop
++    Gem.loaded_specs.clear
++    Gem.paths = @saved_paths
++    Gem::Specification.reset
++    FileUtils.rm_rf @dir
++  end
++
++  def scratch(name)
++    # absolute: the builders chdir into a source directory before moving the
++    # built .gem, and a relative directory would then resolve against the
++    # changed cwd
++    dir = File.expand_path File.join("tmp", "#{name}-#{Process.pid}")
++    FileUtils.mkdir_p dir
++    dir
++  end
++
++  def tuples(source, type)
++    source.load_specs(type).await.map {|tuple| [tuple.name, tuple.version.to_s, tuple.platform.to_s] }
++  end
++
++  def test_reads_a_server_that_publishes_a_compact_index_through_the_api_set
++    set = Gem::Source.new("#{@base}/ci/").dependency_resolver_set.await
++
++    assert_equal Gem::Resolver::APISet, set.class
++    assert_equal "#{@base}/ci/info/", set.dep_uri.to_s
++    assert_equal "#{@base}/ci/", set.uri.to_s
++  end
++
++  def test_reads_a_server_that_does_not_through_the_marshal_index_set
++    assert_equal Gem::Resolver::IndexSet,
++      Gem::Source.new("#{@base}/marshal/").dependency_resolver_set.await.class
++  end
++
++  def test_puts_the_trailing_slash_back_on_a_source_uri_that_has_none
++    # Gem::Source#enforce_trailing_slash merges "/" onto the path, and a source
++    # given as host plus one path segment arrives with no trailing slash. The
++    # merge is what the ported RFC 3986 pattern used to refuse, see
++    # spec/opal/stdlib/uri/parse_relative_ref_spec.rb.
++    source = Gem::Source.new "#{@base}/ci"
++
++    assert_equal Gem::Resolver::APISet, source.dependency_resolver_set.await.class
++    assert_equal [
++      ["helper", "1.0.0", "ruby"], ["helper", "1.1.0", "ruby"], ["other", "0.1", "java"],
++    ], tuples(source, :released).await
++  end
++
++  def test_lists_the_gems_of_the_compact_index_by_kind
++    source = Gem::Source.new "#{@base}/ci/"
++
++    assert_equal [
++      ["helper", "1.0.0", "ruby"], ["helper", "1.1.0", "ruby"], ["other", "0.1", "java"],
++    ], tuples(source, :released).await
++    assert_equal [["helper", "1.2.0.pre.1", "ruby"]], tuples(source, :prerelease).await
++    assert_equal [["helper", "1.1.0", "ruby"], ["other", "0.1", "java"]], tuples(source, :latest).await
++  end
++
++  def test_lists_the_gems_of_the_marshal_index_by_kind
++    source = Gem::Source.new "#{@base}/marshal/"
++
++    assert_equal [
++      ["helper", "1.0.0", "ruby"], ["helper", "1.1.0", "ruby"], ["other", "0.1", "java"],
++    ], tuples(source, :released).await
++    assert_equal [["helper", "1.2.0.pre.1", "ruby"]], tuples(source, :prerelease).await
++    assert_equal [["helper", "1.1.0", "ruby"], ["other", "0.1", "java"]], tuples(source, :latest).await
++  end
++
++  def test_fetches_the_specification_of_one_gem_from_the_marshal_quick_index
++    spec = Gem::Source.new("#{@base}/marshal/")
++      .fetch_spec(Gem::NameTuple.new("helper", "1.0.0")).await
++
++    assert_equal Gem::Specification, spec.class
++    assert_equal "helper", spec.name
++    assert_equal "1.0.0", spec.version.to_s
++    assert_equal "the helper gem", spec.summary
++    # the CRuby payload carries a created_at Time, which the marshal reader here
++    # decodes from the two packed words CRuby writes
++    assert_kind_of Time, spec.date
++  end
++
++  def test_answers_a_specification_from_the_compact_index_without_fetching_its_gemspec
++    set = Gem::Source.new("#{@base}/ci/").dependency_resolver_set.await
++    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new("helper", "~> 1.0"), nil
++    found = set.find_all(request).await
++
++    pairs = []
++    i = 0
++    while i < found.length
++      pairs << [found[i].class.name, found[i].version.to_s]
++      i += 1
++    end
++    assert_equal [
++      ["Gem::Resolver::APISpecification", "1.0.0"],
++      ["Gem::Resolver::APISpecification", "1.1.0"],
++    ], pairs
++
++    spec = found.last.spec.await
++    assert_equal "helper", spec.name
++    assert_equal "1.1.0", spec.version.to_s
++    assert_equal [["helper_dep", "~> 1.0"]], spec.dependencies.map {|d| [d.name, d.requirement.to_s] }
++    assert_equal true, found.last.installable_platform?.await
++  end
++
++  def test_fetches_a_name_tuple_the_compact_index_lists_and_its_content_address
++    set = Gem::Source.new("#{@base}/ci/").dependency_resolver_set.await
++    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new("other", ">= 0"), nil
++    api = set.find_all(request).await.first
++
++    assert_equal "0.1", api.version.to_s
++    assert_equal "java", api.platform.to_s
++    assert_equal "java", api.spec.await.platform.to_s
++  end
++
++  def test_downloads_the_gem_a_source_lists_into_a_directory
++    dir = File.join @dir, "download"
++    FileUtils.mkdir_p dir
++    spec = Gem::Specification.new "cruby-tiny", "0.1.0"
++    spec.summary = "A tiny gem."
++    spec.authors = ["Opal"]
++
++    Gem::Source.new("#{@base}/").download(spec, dir).await
++
++    path = File.join dir, "cache", "cruby-tiny-0.1.0.gem"
++    assert File.exist?(path)
++    assert_equal @gem_bytes.bytesize, File.size(path)
++  end
++
++  def test_refuses_to_list_a_source_that_answers_nothing
++    error = nil
++    begin
++      Gem::Source.new("#{@base}/nowhere/").load_specs(:released).await
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    assert_kind_of Gem::RemoteFetcher::FetchError, error
++    assert_match(/Bad response/, error.message)
++  end
++
++  def test_installs_the_gem_its_index_offers_down_to_the_files_on_disk
++    # the whole M5 path in one go: the compact index answers for the gem, the
++    # .gem is downloaded into the cache of the gem home, and the install unpacks
++    # the package there. The compact index is the set that needs no second
++    # fetch: its information line carries the dependencies and the requirements,
++    # so no quick index is asked for. Everything stays on the fixture's port.
++    home = File.join @dir, "remote_install_home"
++    saved_home, saved_path = ENV["GEM_HOME"], ENV["GEM_PATH"]
++    saved_sources = Gem.sources.to_a
++    ENV["GEM_HOME"] = home
++    ENV["GEM_PATH"] = home
++    Gem.sources = ["#{@base}/ciinstall/"]
++
++    begin
++      installed = Gem::DependencyInstaller.new(domain: :remote, install_dir: home).install("tiny").await
++      assert_equal ["tiny-0.1.0"], installed.map(&:full_name)
++
++      assert File.exist?(File.join(home, "specifications", "tiny-0.1.0.gemspec"))
++      assert File.exist?(File.join(home, "gems", "tiny-0.1.0", "lib", "tiny.rb"))
++      # the downloaded .gem stays in the cache of the home it was installed into
++      assert File.exist?(File.join(home, "cache", "tiny-0.1.0.gem"))
++    ensure
++      Gem.sources = saved_sources
++      ENV["GEM_HOME"], ENV["GEM_PATH"] = saved_home, saved_path
++      Gem.clear_paths
++      Gem::Specification.reset
++      FileUtils.rm_rf home
++    end
++  end
++end
+diff --git a/test/opal/test_gems_resolver.rb b/test/opal/test_gems_resolver.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae118669372d1a80e3968980e3e498d064ed8ac0
+--- /dev/null
++++ b/test/opal/test_gems_resolver.rb
+@@ -0,0 +1,231 @@
++# frozen_string_literal: true
++# await: *await*
++
++# Gem::Resolver (the successor of spec/opal/gems/resolver_spec.rb), the layer
++# that turns a dependency tree into the list of gems to activate or install,
++# on top of the PubGrub solver RubyGems vendors. The sets here are the ones
++# these tests reach without a server: the .gem files of a directory
++# (Gem::Source::Local) and the gems already installed (Gem::Source::Installed).
++# The sets that read an index over HTTP live in test_gems_remote_source.rb.
++#
++# Note on shape: the awaits cannot sit inside an each/map block or the block
++# form of Dir.chdir - a block that awaits is an async arrow those sync
++# iterators never join - so the walks are index loops and the directory
++# change is a plain Dir.chdir around them.
++
++require "test/unit"
++require "await"
++require "fileutils"
++require "rubygems"
++require "rubygems/resolver"
++
++class TestGemsResolver < Test::Unit::TestCase
++  def build_gem(name, version, deps: {})
++    src = File.join @repo, "src-#{name}-#{version}"
++    FileUtils.mkdir_p File.join(src, "lib")
++    File.write File.join(src, "lib/#{name}.rb"), "module #{name.capitalize}\nend\n"
++
++    spec = Gem::Specification.new(name, version)
++    spec.summary       = "the #{name} gem"
++    spec.authors       = ["Opal"]
++    spec.files         = ["lib/#{name}.rb"]
++    spec.require_paths = ["lib"]
++    deps.each {|dep, req| spec.add_runtime_dependency dep, req }
++
++    Dir.chdir src do
++      FileUtils.mv File.join(src, Gem::Package.build(spec)),
++                   File.join(@repo, "#{name}-#{version}.gem")
++    end
++  end
++
++  def setup
++    # absolute (the builders chdir before moving the built .gem)
++    @dir  = File.expand_path File.join("tmp", "gem_resolver-#{Process.pid}")
++    @repo = File.join @dir, "repo"
++    FileUtils.mkdir_p @repo
++
++    build_gem "tiny", "0.1.0"
++    build_gem "tiny", "0.2.0"
++    build_gem "helper", "1.0.0", deps: { "tiny" => "~> 0.1" }
++    # a gem whose own dependency is out of reach in this repository
++    build_gem "farseeker", "1.0.0", deps: { "tiny" => "> 0.2.0" }
++
++    @paths = Gem.paths
++    Gem.paths = Gem::PathSupport.new(
++      "GEM_HOME" => File.join(@dir, "home"), "GEM_PATH" => File.join(@dir, "home"),
++      "GEM_SPEC_CACHE" => File.join(@dir, "specs")
++    )
++    Gem::Specification.reset
++  end
++
++  def teardown
++    Gem.loaded_specs.clear
++    Gem.paths = @paths
++    Gem::Specification.reset
++    FileUtils.rm_rf @dir
++  end
++
++  # the awaits cannot live in a Dir.chdir block form: the block form returns
++  # without joining an async block, and cwd goes back too early. This helper
++  # awaits the block itself, so the block keeps the repository as its cwd for
++  # the whole awaited body; callers end the call with .await.
++  def in_repo(&block)
++    saved = Dir.pwd
++    Dir.chdir @repo
++    begin
++      block.call.await
++    ensure
++      Dir.chdir saved
++    end
++  end
++
++  def test_finds_a_gem_of_the_local_repository_as_a_specification_of_that_source
++    in_repo {
++      set = Gem::Resolver::InstallerSet.new :local
++      request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new("helper", ">= 0"), nil
++
++      found = set.find_all(request).await
++
++      fulls = []
++      i = 0
++      while i < found.length
++        fulls << found[i].spec.await.full_name
++        i += 1
++      end
++      assert_equal ["helper-1.0.0"], fulls
++      assert_equal Gem::Resolver::IndexSpecification, found.first.class
++      assert_equal Gem::Source::Local, found.first.source.class
++
++      # only a LocalSpecification - a .gem named on the command line rather than
++      # found through a source - answers true here
++      assert_equal false, found.first.local?
++    }.await
++  end
++
++  def test_resolves_the_dependencies_of_a_local_gem_into_activation_requests
++    requests = in_repo {
++      set = Gem::Resolver::InstallerSet.new :local
++      Gem::Resolver.new([Gem::Dependency.new("helper", ">= 0")], set).resolve
++    }.await
++
++    names = []
++    i = 0
++    while i < requests.length
++      names << requests[i].spec.full_name
++      i += 1
++    end
++    assert_equal ["helper-1.0.0", "tiny-0.2.0"], names.sort
++
++    # the newest tiny the requirement allows is 0.2.0, and nothing is installed
++    assert_equal [false, false], requests.map {|r| r.installed? }
++  end
++
++  def test_says_which_dependency_nothing_here_can_satisfy
++    error = nil
++    begin
++      in_repo {
++        set = Gem::Resolver::InstallerSet.new :local
++        Gem::Resolver.new([Gem::Dependency.new("nope", ">= 0")], set).resolve.await
++      }.await
++    rescue Gem::UnsatisfiableDependencyError => e
++      error = e
++    end
++
++    refute_nil error
++    assert_equal "nope", error.dependency.dependency.name
++    assert_includes error.message, "user requested 'nope"
++  end
++
++  def test_fails_the_solve_when_the_tree_a_gem_broughts_in_cannot_be_satisfied
++    error = nil
++    begin
++      in_repo {
++        set = Gem::Resolver::InstallerSet.new :local
++        Gem::Resolver.new([Gem::Dependency.new("farseeker", ">= 0")], set).resolve.await
++      }.await
++    rescue Gem::DependencyResolutionError => e
++      error = e
++    end
++
++    refute_nil error
++    assert_includes error.explanation, "every version of farseeker depends on tiny > 0.2.0"
++    assert_includes error.explanation, "no versions satisfy tiny > 0.2.0"
++    assert_equal error.explanation, error.message
++  end
++
++  def test_installs_what_the_resolution_asks_for_dependencies_first
++    in_repo {
++      set = Gem::Resolver::InstallerSet.new :local
++      requests = Gem::Resolver.new([Gem::Dependency.new("helper", ">= 0")], set).resolve.await
++
++      # the installer refuses a gem whose own dependencies are not in place yet,
++      # so a resolved set has to go in dependency order and not in resolution
++      # order - what Gem::RequestSet#sorted_requests does for the install driver
++      specs = []
++      i = 0
++      while i < requests.length
++        specs << requests[i].spec.spec.await
++        i += 1
++      end
++      list = Gem::DependencyList.new
++      list.add(*specs)
++      order = list.dependency_order.reverse
++      assert_equal ["tiny-0.2.0", "helper-1.0.0"], order.map(&:full_name)
++
++      by_name = requests.to_h {|request| [request.full_name, request] }
++      j = 0
++      while j < order.length
++        spec = order[j]
++        j += 1
++        gem = by_name[spec.full_name].download(File.join(@dir, "download")).await
++        Gem::Installer.at(gem, install_dir: Gem.dir).install
++      end
++    }.await
++    Gem::Specification.reset
++
++    assert_equal ["0.2.0"], Gem::Specification.find_all_by_name("tiny").map {|s| s.version.to_s }
++    assert_equal ["tiny"], Gem::Specification.find_by_name("helper").runtime_dependencies.map(&:name)
++    assert File.exist?(File.join(Gem.dir, "gems", "helper-1.0.0", "lib", "helper.rb"))
++  end
++
++  def test_resolves_against_the_gems_that_are_already_installed
++    in_repo {
++      Gem::Installer.at("tiny-0.1.0.gem", install_dir: Gem.dir).install
++    }.await
++    Gem::Specification.reset
++
++    requests = Gem::Resolver.for_current_gems([Gem::Dependency.new("tiny", "~> 0.1")]).resolve.await
++
++    names = []
++    i = 0
++    while i < requests.length
++      names << requests[i].spec.full_name
++      i += 1
++    end
++    assert_equal ["tiny-0.1.0"], names
++    assert_equal [true], requests.map {|r| r.installed? }
++  end
++
++  def test_says_a_root_dependency_is_unsatisfiable_when_no_source_offers_it
++    # The seam of M4 is gone: a remote domain now really does ask its sources,
++    # and with none configured the solve fails on the dependency itself rather
++    # than on a missing transport.
++    saved = Gem.sources.to_a
++    error = nil
++    begin
++      Gem.sources = []
++      in_repo {
++        set = Gem::Resolver::InstallerSet.new :remote
++        set.add_always_install(Gem::Dependency.new("helper", ">= 0")).await
++      }.await
++    rescue Gem::Exception => e
++      error = e
++    ensure
++      Gem.sources = saved
++    end
++
++    refute_nil error
++    assert_equal Gem::UnsatisfiableDependencyError, error.class
++    assert_includes error.message, "user requested 'helper (>= 0)'"
++  end
++end
+diff --git a/test/opal/test_gems_source.rb b/test/opal/test_gems_source.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..749ddabbf82fd6e9ae5fa34537666330435b094b
+--- /dev/null
++++ b/test/opal/test_gems_source.rb
+@@ -0,0 +1,159 @@
++# frozen_string_literal: true
++# await: *await*
++
++# The offline half of Gem::Source and its friends (the successor of
++# spec/opal/gems/source_spec.rb): a specific .gem file, the current directory,
++# the SourceList, and Gem::Uri's credential redaction. The reads that go over
++# HTTP live in test_gems_remote_source.rb.
++
++require "test/unit"
++require "await"
++require "fileutils"
++require "rubygems"
++require "rubygems/source"
++require "rubygems/source_list"
++
++class TestGemsSource < Test::Unit::TestCase
++  def scratch(name)
++    # absolute (the builders chdir before moving the built .gem, and a
++    # relative directory would resolve against the changed cwd)
++    dir = File.expand_path File.join("tmp", "#{name}-#{Process.pid}")
++    FileUtils.mkdir_p dir
++    dir
++  end
++
++  def build_tiny_gem(dir)
++    FileUtils.mkdir_p File.join(dir, "lib")
++    File.write File.join(dir, "lib", "tiny.rb"), "module Tiny\nend\n"
++    spec = Gem::Specification.new("tiny", "0.1.0")
++    spec.summary = "A tiny gem."
++    spec.authors = ["Opal"]
++    spec.files = ["lib/tiny.rb"]
++    spec.require_paths = ["lib"]
++    Dir.chdir(dir) { Gem::Package.build spec }
++    spec
++  end
++
++  def test_names_itself_by_the_uri_it_fetches_from
++    source = Gem::Source.new "https://rubygems.org/"
++
++    assert_equal "rubygems.org", source.uri.host
++    assert_equal "https", source.uri.scheme
++    assert_equal true, source == Gem::Source.new("https://rubygems.org/")
++    assert_equal false, source == Gem::Source.new("https://example.com/")
++  end
++
++  def test_escapes_a_source_uri_that_would_not_parse_as_it_stands
++    source = Gem::Source.new "https://example.com/a space/"
++
++    assert_equal "/a%20space/", source.uri.path
++  end
++
++  def test_orders_a_remote_source_against_the_ones_that_need_no_fetching
++    remote = Gem::Source.new "https://rubygems.org/"
++
++    assert_equal(-1, remote <=> Gem::Source::Installed.new)
++    assert_equal 1, Gem::Source::Installed.new <=> remote
++    assert_equal(-1, remote <=> Gem::Source::Local.new)
++    assert_equal(-1, Gem::Source::Local.new <=> Gem::Source::Installed.new)
++
++    # two remote sources that differ keep the order they were given in
++    assert_equal 1, Gem::Source.new("https://a.example/") <=> Gem::Source.new("https://b.example/")
++  end
++
++  def test_finds_the_gem_of_a_specific_file_and_its_spec
++    dir = scratch("gem_source_specific_file")
++    begin
++      spec = build_tiny_gem dir
++      path = File.join dir, Dir.chdir(dir) { Gem::Package.build spec }
++
++      source = Gem::Source::SpecificFile.new path
++      assert_equal "tiny-0.1.0", source.spec.full_name
++      assert_equal ["tiny-0.1.0"], source.load_specs(:released).await.map(&:full_name)
++      assert_equal "tiny-0.1.0", source.fetch_spec(source.spec.name_tuple).await.full_name
++      assert_equal File.expand_path(path), source.download(spec, nil).await
++    ensure
++      FileUtils.rm_rf dir
++    end
++  end
++
++  def test_lists_the_gems_of_the_directory_it_is_run_in
++    dir = scratch("gem_source_local")
++    begin
++      build_tiny_gem dir
++
++      # Opal: the awaits below cannot sit in the block form of Dir.chdir - a
++      # block that awaits is an async arrow the block form never joins - so
++      # the process moves into the directory and back around the reads.
++      saved = Dir.pwd
++      Dir.chdir dir
++      begin
++        source = Gem::Source::Local.new
++        assert_equal ["tiny-0.1.0"], source.load_specs(:released).await.map(&:full_name)
++        assert_equal "tiny-0.1.0", source.find_gem("tiny").await.full_name
++        assert_equal File.expand_path(File.join(dir, "tiny-0.1.0.gem")), source.download(Gem::Specification.new("tiny", "0.1.0"), nil).await
++      ensure
++        Dir.chdir saved
++      end
++    ensure
++      FileUtils.rm_rf dir
++    end
++  end
++end
++
++class TestGemsSourceList < Test::Unit::TestCase
++  def test_is_built_from_an_array_of_uris
++    list = Gem::SourceList.from %w[https://a.example/ https://b.example/]
++
++    assert_equal %w[https://a.example/ https://b.example/], list.to_a
++    # include? answers the source it found, as upstream's does, and nil when
++    # there is none
++    refute_nil list.include?("https://b.example/")
++    assert_nil list.include?("https://c.example/")
++    assert_equal false, list.empty?
++  end
++
++  def test_answers_true_when_compared_to_the_array_of_its_uris
++    list = Gem::SourceList.from %w[https://a.example/ https://b.example/]
++
++    assert_equal true, list == list.to_a
++  end
++
++  def test_keeps_a_source_only_once_and_prepends_on_request
++    list = Gem::SourceList.new
++    list << "https://a.example/"
++    list << "https://a.example/"
++    assert_equal ["https://a.example/"], list.to_a
++
++    list.append "https://b.example/"
++    list.prepend "https://b.example/"
++    assert_equal %w[https://b.example/ https://a.example/], list.to_a
++
++    list.delete "https://b.example/"
++    assert_equal ["https://a.example/"], list.to_a
++  end
++
++  def test_holds_the_sources_that_are_not_remote
++    list = Gem::SourceList.new
++    list << Gem::Source::Installed.new
++    assert_equal 1, list.sources.size
++    assert_equal Gem::Source::Installed, list.first.class
++  end
++end
++
++class TestGemsUri < Test::Unit::TestCase
++  def test_parses_a_source_uri
++    assert_equal "rubygems.org", Gem::Uri.parse!("https://rubygems.org/").host
++    assert_equal String, Gem::Uri.parse("https://example.com:badport/").class
++  end
++
++  def test_hides_the_credentials_of_a_source_uri
++    uri = Gem::Uri.new "https://user:secret@example.com/path"
++
++    assert_equal "https://user:REDACTED@example.com/path", uri.redacted.to_s
++    assert_equal "https://user:REDACTED@example.com/path",
++      Gem::Uri.redact("https://user:secret@example.com/path").to_s
++    assert_equal "failed: https://user:REDACTED@example.com/path",
++      uri.redact_credentials_from("failed: https://user:secret@example.com/path")
++  end
++end

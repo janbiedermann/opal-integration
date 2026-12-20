@@ -1,0 +1,900 @@
+From 4693b152ca850b542df215be14df37bf4a1b8866 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 24 Oct 2026 14:02:59 +0000
+Subject: [PATCH] lsp: P8c - navigation features in JS (scoreboard 27/45)
+
+navigation_target, definition, references, rename, workspace_symbol,
+hover, signature_help, type_hierarchy and completion (with resolve)
+port to js/features/ - the NavigationTarget target is a plain object
+now, and index records flow to FileResolver without the ruby_range
+copy. The server dispatch answers every navigation request.
+
+Scoreboard 16 -> 27/45: definition (checkout + dumped-copy pair),
+cross-document method navigation, prepareRename refusal, workspace
+symbol, hover docs, signatureHelp, type hierarchy and the completion
+matrix all match the Ruby server. One port bug fixed on the way: the
+ivar trigger regex had an extra ^ anchor (the Ruby original matches
+anywhere at the slice end, not only from position 0).
+
+diff --git a/lib/opal/language-server/js/features/completion.mjs b/lib/opal/language-server/js/features/completion.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5b415fe25eb69c7318a1d19cf40924717c3d5ab
+--- /dev/null
++++ b/lib/opal/language-server/js/features/completion.mjs
+@@ -0,0 +1,209 @@
++// textDocument/completion + completionItem/resolve (port of
++// ../../features/completion.rb), index-driven: after `.` a receiver types
++// through the same heuristic as definition and answers the linearized
++// method names; after `::` the names under that scope; bare capitalized
++// words the top-level constants; bare lowercase words the implicit-self
++// methods (inside a class) plus keywords; `@` the instance variables of
++// the current document (not indexed - ivars are document-local);
++// `require "` the require names of the real stdlib from the baked digest
++// keys. Items carry a small data tag; resolve fills the doc comment from
++// the record (the bake embedded it).
++import * as NavigationTarget from "./navigation_target.mjs";
++import bakedIndex from "../../baked_index.mjs";
++
++const KIND_METHOD = 2;
++const KIND_VARIABLE = 6;
++const KIND_CLASS = 7;
++const KIND_MODULE = 9;
++const KIND_KEYWORD = 14;
++const KIND_FILE = 17;
++const KIND_CONSTANT = 21;
++const MAX_ITEMS = 100;
++
++const KEYWORDS = [
++  "alias", "and", "begin", "break", "case", "class", "def", "do", "else", "elsif", "end", "ensure",
++  "false", "for", "if", "in", "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return",
++  "self", "super", "then", "true", "undef", "unless", "until", "when", "while", "yield",
++];
++
++const CONSTANT_TYPES = ["ConstantReadNode", "ConstantPathNode"];
++
++export function perform(state, document, position) {
++  const parseResult = document.parse();
++  const offset = parseResult.offsetFor(position.line, position.character);
++  const { ancestors } = document.locateNode(position.line, position.character);
++  const nesting = NavigationTarget.nestingNames(ancestors);
++
++  const items =
++    requireItems(document, ancestors, offset) ??
++    methodItems(state, document, ancestors, offset) ??
++    constantItems(state, document, ancestors, offset) ??
++    ivarItems(document, offset) ??
++    wordItems(state, document, offset, nesting);
++  return (items ?? []).slice(0, MAX_ITEMS);
++}
++
++// completionItem/resolve: the item comes back with our data tag;
++// the documentation is the record's baked comment.
++export function resolve(state, item) {
++  const data = item?.data;
++  if (data == null) return item;
++  let record;
++  if (data.kind === "method") {
++    record = state.index.resolveMethod(data.name, data.module, data.singleton);
++  } else {
++    record = state.index.moduleRecords(data.name)[0] ?? null;
++  }
++  if (record == null) return item;
++  const comments = record.comments ?? null;
++  if (comments != null) item.documentation = { kind: "markdown", value: comments };
++  const params = record.parameters ?? null;
++  if (params != null) {
++    item.detail = `${data.module}${data.singleton ? "." : "#"}${data.name}${params}`;
++  }
++  return item;
++}
++
++// `require "js|` / `require_relative` - the StringNode whose parent
++// call is a require. Features come from the baked file set once.
++function requireItems(document, ancestors, offset) {
++  const index = ancestors.findIndex((n) => n.type === "StringNode");
++  if (index < 0) return null;
++  // an unterminated "jso is wrapped in an InterpolatedStringNode, so
++  // the require call may not be the direct parent: take the nearest
++  // CallNode ancestor.
++  const parent = ancestors.slice(index + 1).find((n) => n.type === "CallNode");
++  if (parent == null || !["require", "require_relative"].includes(parent.name)) return null;
++  const node = ancestors[index];
++  if (offset <= node.location.start) return null;
++  const prefix = document.source.slice(node.location.start + 1, offset);
++  return requireFeatures()
++    .filter((feature) => feature.startsWith(prefix))
++    .map((feature) => ({ label: feature, kind: KIND_FILE }));
++}
++
++// `recv.pr|efix` where the cursor sits in the message span.
++function methodItems(state, document, ancestors, offset) {
++  const call = ancestors.find((n) => {
++    const message = n.message_loc;
++    return n.type === "CallNode" && message != null && covers(n, offset) &&
++      offset >= message.start && offset <= message.end;
++  });
++  if (call == null || call.receiver == null) return null;
++  const [fqcn, singleton] = NavigationTarget.receiverClass(state, call.receiver, NavigationTarget.nestingNames(ancestors)) ?? [];
++  if (fqcn == null) return []; // typed dot but nothing resolved: answer nothing, not constants
++  const prefix = document.source.slice(call.message_loc.start, offset);
++  return state.index.visibleMethodNames(fqcn, singleton)
++    .filter((name) => name.startsWith(prefix))
++    .map((name) => ({
++      label: name, kind: KIND_METHOD,
++      data: { kind: "method", name, module: fqcn, singleton },
++    }));
++}
++
++// A constant read/path node covering the cursor: `Comp|`, `Mod::Pi|`.
++function constantItems(state, document, ancestors, offset) {
++  const node = ancestors.find((n) => CONSTANT_TYPES.includes(n.type) && covers(n, offset));
++  if (node == null) return null;
++  let start;
++  if (node.type === "ConstantPathNode") {
++    start = node.name_loc == null ? node.location.start : node.name_loc.start;
++  } else {
++    start = node.location.start;
++  }
++  const prefix = document.source.slice(start, offset);
++
++  let scope = null;
++  if (node.type === "ConstantPathNode") {
++    const full = NavigationTarget.fullPathComponent(node);
++    scope = full.includes("::") ? full.split("::").slice(0, -1).join("::") : "";
++  }
++  const names = scope === null
++    ? state.index.topLevelConstantNames()
++    : state.index.constantNamesUnder(scope);
++  return names
++    .filter((name) => name.split("::").at(-1).startsWith(prefix))
++    .map((name) => constantItem(state, name));
++}
++
++function constantItem(state, name) {
++  const records = state.index.moduleRecords(name);
++  const kind = records.length === 0
++    ? KIND_CONSTANT
++    : (records[0].kind === "module" ? KIND_MODULE : KIND_CLASS);
++  return { label: name.split("::").at(-1), kind, detail: name, data: { kind: "constant", name } };
++}
++
++// `@cou|`: the instance variables mentioned anywhere in this
++// document (v1 scope: a document-local concern, not indexed).
++function ivarItems(document, offset) {
++  if (!/@([A-Za-z_][A-Za-z0-9_]*)?$/.test(document.source.slice(0, offset))) return null;
++  const seen = new Set();
++  const out = [];
++  for (const m of document.source.matchAll(/@[A-Za-z_][A-Za-z0-9_]*/g)) {
++    if (!seen.has(m[0])) {
++      seen.add(m[0]);
++      out.push({ label: m[0], kind: KIND_VARIABLE });
++      if (out.length >= MAX_ITEMS) break;
++    }
++  }
++  return out;
++}
++
++// A bare word: capitalized -> top-level constants; lowercase ->
++// implicit-self methods inside a class body, plus keywords.
++function wordItems(state, document, offset, nesting) {
++  const match = /[A-Za-z_][A-Za-z0-9_?!]*$/.exec(document.source.slice(0, offset));
++  if (match === null) return [];
++  const prefix = match[0];
++  if (/[A-Z]/.test(prefix[0])) {
++    return state.index.topLevelConstantNames()
++      .filter((n) => n.startsWith(prefix))
++      .map((n) => constantItem(state, n))
++      .slice(0, MAX_ITEMS);
++  }
++  const items = KEYWORDS
++    .filter((k) => k.startsWith(prefix))
++    .map((k) => ({ label: k, kind: KIND_KEYWORD }));
++  if (nesting.length > 0) {
++    const names = state.index.visibleMethodNames(nesting[nesting.length - 1], false);
++    items.push(...names
++      .filter((m) => m.startsWith(prefix) && !m.endsWith("="))
++      .map((m) => ({
++        label: m, kind: KIND_METHOD,
++        data: { kind: "method", name: m, module: nesting[nesting.length - 1], singleton: false },
++      })));
++  }
++  return items.slice(0, MAX_ITEMS);
++}
++
++function covers(node, offset) {
++  return node.location.start <= offset && offset <= node.location.end;
++}
++
++// The requireable names: top-level stdlib files plus the opal
++// entrypoints (derived once from the baked digest keys).
++let cachedRequireFeatures = null;
++function requireFeatures() {
++  cachedRequireFeatures ??= (() => {
++    const digests = bakedDigests();
++    if (digests == null) return [];
++    const features = new Set();
++    for (const key of Object.keys(digests)) {
++      if (key.startsWith("stdlib/")) {
++        const feature = key.slice("stdlib/".length, -3);
++        if (!feature.includes("/")) features.add(feature);
++      } else if (key.startsWith("opal/opal/")) {
++        features.add(key.slice("opal/".length, -3));
++      }
++    }
++    return [...features].sort();
++  })();
++  return cachedRequireFeatures;
++}
++
++// The bake is already a static module, so the only branch left is a
++// server started without the payload.
++function bakedDigests() {
++  return bakedIndex?.digests ?? null;
++}
+diff --git a/lib/opal/language-server/js/features/definition.mjs b/lib/opal/language-server/js/features/definition.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1792a23c97a931ecac2484b46d94d7902396c9ab
+--- /dev/null
++++ b/lib/opal/language-server/js/features/definition.mjs
+@@ -0,0 +1,54 @@
++// The textDocument/definition request (port of
++// ../../features/definition.rb). The name under the cursor comes from
++// navigation_target; resolution is nesting-aware for constants (inner
++// scope first, Ruby lookup order) and receiver-based for methods: a
++// literal receiver types the call (a String literal answers String's
++// ancestor chain - the LSP.md §2 heuristic, no inference engine), a
++// constant receiver looks on the singleton side, `Klass.new.m` looks on
++// the instance side, and a receiverless call inside a class looks in the
++// enclosing module. Locations of baked records resolve through
++// file_resolver: the checkout with opalHome, else a dumped copy.
++import * as NavigationTarget from "./navigation_target.mjs";
++import * as FileResolver from "../indexer/file_resolver.mjs";
++
++export function perform(state, document, position) {
++  const target = NavigationTarget.locate(document, position);
++  if (target === null) return null;
++
++  let locations;
++  switch (target.kind) {
++    case "constant":
++      locations = constantLocations(state, target);
++      break;
++    default:
++      locations = methodLocations(state, target);
++      break;
++  }
++  return locations.length === 0 ? null : locations;
++}
++
++function constantLocations(state, target) {
++  const found = [];
++  for (const record of state.index.resolveConstant(target)) {
++    const range = record.name_range ?? record.range ?? null;
++    if (range == null) continue;
++    const loc = location(record.file, range, state.opalHome);
++    if (loc !== null) found.push(loc);
++  }
++  return found;
++}
++
++function methodLocations(state, target) {
++  if (target.definition) return []; // F12 on a def lands on itself: the editor is there already
++  const [fqcn, singleton] = NavigationTarget.methodOwner(state, target);
++  if (fqcn == null) return [];
++  const definition = state.index.resolveMethod(target.name, fqcn, singleton);
++  if (definition == null) return [];
++  return [location(definition.file, definition.range, state.opalHome)].filter((l) => l !== null);
++}
++
++function location(file, range, opalHome) {
++  const uri = FileResolver.uriFor(file, opalHome);
++  if (uri == null) return null;
++  return { uri, range };
++}
+diff --git a/lib/opal/language-server/js/features/hover.mjs b/lib/opal/language-server/js/features/hover.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0924524a4d2aa0fe9e1a9809fb5c181bbd411dfb
+--- /dev/null
++++ b/lib/opal/language-server/js/features/hover.mjs
+@@ -0,0 +1,58 @@
++// The textDocument/hover request (port of ../../features/hover.rb):
++// constants render their declaration line (kind, name, superclass, the
++// includes recorded by the index) plus the doc comment the bake embedded;
++// methods render `def name(params)` under an `Owner#name` / `Owner.name`
++// heading. Comments come straight from the records - no re-parsing of
++// corelib at run time (LSP.md §5).
++import * as NavigationTarget from "./navigation_target.mjs";
++
++export function perform(state, document, position) {
++  const target = NavigationTarget.locate(document, position);
++  if (target === null) return null;
++
++  const value = target.kind === "constant"
++    ? constantHover(state.index, target)
++    : methodHover(state, target);
++  if (value == null) return null;
++  return { contents: { kind: "markdown", value } };
++}
++
++function constantHover(index, target) {
++  const records = index.resolveConstant(target);
++  if (records.length === 0) return null;
++  const record = records[0];
++  const word = record.kind === "module" ? "module" : "class";
++  let superclass = null;
++  const includes = [];
++  for (const mod of records) {
++    superclass ??= mod.superclass ?? null;
++    for (const [wordKey, list] of [["include", mod.includes ?? []], ["prepend", mod.prepends ?? []], ["extend", mod.extends ?? []]]) {
++      for (const name of list) {
++        const line = `  ${wordKey} ${name}`;
++        if (!includes.includes(line)) includes.push(line);
++      }
++    }
++  }
++  const head = superclass == null ? `${word} ${record.name}` : `${word} ${record.name} < ${superclass}`;
++  return markdown([head, ...includes, "end"].join("\n"), record.comments ?? null);
++}
++
++function methodHover(state, target) {
++  const [fqcn, singleton] = NavigationTarget.methodOwner(state, target);
++  if (fqcn == null) return null;
++  const definition = state.index.resolveMethod(target.name, fqcn, singleton);
++  if (definition == null) return null;
++  let owner = definition.module ?? null;
++  if (owner == null) owner = fqcn;
++  let params = definition.parameters ?? null;
++  if (params == null) params = "()";
++  const sep = singleton ? "." : "#";
++  const body = `${singleton ? "def self." : "def "}${target.name}${params}`;
++  return `### ${owner}${sep}${target.name}\n\n${markdown(body, definition.comments ?? null)}`;
++}
++
++function markdown(body, comments) {
++  let out = "```ruby\n" + body + "\n```";
++  if (comments != null) out += `\n\n${comments}`;
++  return out;
++}
+diff --git a/lib/opal/language-server/js/features/navigation_target.mjs b/lib/opal/language-server/js/features/navigation_target.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a64c83cbe35734eb3c9ae98337d0feffc1c7b5f6
+--- /dev/null
++++ b/lib/opal/language-server/js/features/navigation_target.mjs
+@@ -0,0 +1,150 @@
++// The shared cursor analysis for definition/references/rename (port of
++// ../../features/navigation_target.rb): find the name under the cursor
++// (constant or method), its identifier range, and the module nesting
++// around it. The features then disagree only about what to do with the
++// answer. A target is a plain object {name, base_name, kind, range,
++// nesting, receiver?, definition?}; kind is "constant" or "method".
++
++const LITERAL_CLASSES = {
++  StringNode: "String", StringInterpolationNode: "String",
++  XStringNode: "String", StringHeredocNode: "String",
++  IntegerNode: "Integer", FloatNode: "Float",
++  ArrayNode: "Array", HashNode: "Hash", RangeNode: "Range",
++  RegularExpressionNode: "Regexp", TrueNode: "TrueClass",
++  FalseNode: "FalseClass", NilNode: "NilClass",
++};
++
++// Prism literal node type -> the class its value instantiates (the
++// LSP.md §2 receiver-typing heuristic, shared by definition, hover,
++// signature help and completion).
++
++export function locate(document, position) {
++  const parseResult = document.parse();
++  const offset = parseResult.offsetFor(position.line, position.character);
++  const { ancestors } = document.locateNode(position.line, position.character);
++  const nesting = nestingNames(ancestors);
++
++  for (const node of ancestors) { // innermost first
++    switch (node.type) {
++      case "ConstantReadNode":
++        return { name: node.name, base_name: node.name, kind: "constant",
++                 range: parseResult.rangeForNode(node), nesting };
++      case "ConstantPathNode": {
++        const full = fullPathComponent(node);
++        const range = parseResult.rangeForLoc(node.name_loc) ?? parseResult.rangeForNode(node);
++        return { name: full, base_name: node.name, kind: "constant", range, nesting };
++      }
++      case "ClassNode":
++      case "ModuleNode": {
++        const path = node.constant_path;
++        if (path == null || !covers(path, offset)) continue;
++        return { name: node.name, base_name: node.name, kind: "constant",
++                 range: parseResult.rangeForNode(path), nesting };
++      }
++      case "CallNode": {
++        const message = node.message_loc;
++        if (message == null || !coversLoc(message, offset)) continue;
++        return { name: node.name, base_name: node.name, kind: "method",
++                 range: parseResult.rangeForLoc(message), nesting,
++                 receiver: node.receiver ?? null };
++      }
++      case "DefNode": {
++        const nameLoc = node.name_loc;
++        if (nameLoc == null || !coversLoc(nameLoc, offset)) continue;
++        return { name: node.name, base_name: node.name, kind: "method",
++                 range: parseResult.rangeForLoc(nameLoc), nesting,
++                 receiver: node.receiver ?? null, definition: true };
++      }
++      default:
++    }
++  }
++  return null;
++}
++
++// The classes/modules around the cursor, qualified outer-first:
++// ["Foo", "Foo::Bar"]. Used to resolve bare constant names and
++// implicit self calls the way Ruby nesting does.
++export function nestingNames(ancestors) {
++  const segments = ancestors
++    .filter((n) => n.type === "ClassNode" || n.type === "ModuleNode")
++    .reverse().map((n) => n.name).filter((n) => n != null);
++  const qualified = [];
++  let joined = null;
++  for (const seg of segments) {
++    joined = joined == null ? seg : `${joined}::${seg}`;
++    qualified.push(joined);
++  }
++  return qualified;
++}
++
++// "A::B::C" rebuilt from the target chain (ConstantPathNode#name is
++// only the last segment).
++export function fullPathComponent(node) {
++  const parts = [node.name];
++  let target = node.target ?? null;
++  while (target != null && target.type === "ConstantPathNode") {
++    parts.unshift(target.name);
++    target = target.target ?? null;
++  }
++  if (target != null && target.type === "ConstantReadNode") parts.unshift(target.name);
++  return parts.join("::");
++}
++
++// [fqcn, singleton-lookup] for a method target's owner; [null, false]
++// when unresolvable. Receiverless calls look in the enclosing module
++// (instance side); explicit receivers type through receiverClass.
++export function methodOwner(state, target) {
++  const receiver = target.receiver;
++  const nesting = target.nesting ?? [];
++  if (receiver == null) {
++    if (nesting.length === 0) return [null, false];
++    return [nesting[nesting.length - 1], false];
++  }
++  const rc = receiverClass(state, receiver, nesting);
++  return rc == null ? [null, false] : rc;
++}
++
++// [class name, singleton-lookup], or null when the receiver's type is
++// unknown. Resolution of a constant receiver is nesting-aware.
++export function receiverClass(state, receiver, nesting) {
++  switch (receiver.type) {
++    case "ConstantReadNode":
++    case "ConstantPathNode": {
++      const full = fullPathComponent(receiver);
++      const last = receiver.name;
++      const candidates = [];
++      for (const outer of nesting.slice().reverse()) {
++        candidates.push(`${outer}::${full}`);
++        candidates.push(`${outer}::${last}`);
++      }
++      candidates.push(full, last);
++      for (const cand of [...new Set(candidates)]) {
++        if (state.index.module(cand)) return [cand, true];
++      }
++      return null;
++    }
++    case "CallNode": {
++      // `Klass.new.m` - the instance methods of a known Klass.
++      if (receiver.name === "new") {
++        const inner = receiver.receiver;
++        if (inner != null && (inner.type === "ConstantReadNode" || inner.type === "ConstantPathNode")) {
++          const full = fullPathComponent(inner);
++          if (state.index.module(full)) return [full, false];
++        }
++      }
++      return null;
++    }
++    default: {
++      const literal = LITERAL_CLASSES[receiver.type];
++      return literal == null ? null : [literal, false];
++    }
++  }
++}
++
++function covers(node, offset) {
++  return node.location.start <= offset && offset <= node.location.end;
++}
++
++function coversLoc(loc, offset) {
++  return offset >= loc.start && offset < loc.end;
++}
+diff --git a/lib/opal/language-server/js/features/references.mjs b/lib/opal/language-server/js/features/references.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8df9c7c3bfc4c86c5065ccc3775939081dda438
+--- /dev/null
++++ b/lib/opal/language-server/js/features/references.mjs
+@@ -0,0 +1,37 @@
++// The textDocument/references request (port of
++// ../../features/references.rb). Constants search the reference map
++// (baked + live) and collect their definitions; methods search the live
++// method-reference records (the bake skips call sites - LSP.md §5) and
++// the definition records across the index. Every hit carries a real
++// range from the index, so no re-parse of other files is needed.
++import * as NavigationTarget from "./navigation_target.mjs";
++import * as FileResolver from "../indexer/file_resolver.mjs";
++
++export function perform(state, document, position, includeDeclaration) {
++  const target = NavigationTarget.locate(document, position);
++  if (target === null) return [];
++
++  let records;
++  if (target.kind === "constant") {
++    const refs = state.index.constantReferences(target.base_name);
++    const defs = state.index.resolveConstant(target);
++    records = includeDeclaration ? refs.concat(defs) : refs;
++  } else {
++    const refs = state.index.liveMethodReferences(target.name);
++    const defs = state.index.methodDefinitionsAll(target.name);
++    records = includeDeclaration ? refs.concat(defs) : refs;
++  }
++
++  const locations = [];
++  const seen = new Set();
++  for (const record of records) {
++    const range = record.name_range ?? record.range ?? null;
++    const uri = FileResolver.uriFor(record.file, state.opalHome);
++    if (range == null || uri == null) continue;
++    const key = `${uri}:${JSON.stringify(range)}`;
++    if (seen.has(key)) continue;
++    seen.add(key);
++    locations.push({ uri, range });
++  }
++  return locations;
++}
+diff --git a/lib/opal/language-server/js/features/rename.mjs b/lib/opal/language-server/js/features/rename.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..679ed797612de59c2a047a57199958391a513b3a
+--- /dev/null
++++ b/lib/opal/language-server/js/features/rename.mjs
+@@ -0,0 +1,58 @@
++// textDocument/prepareRename + textDocument/rename (port of
++// ../../features/rename.rb). Renames edit the live scope only - the
++// current document, the open documents and the workspace files (their
++// record files are uris); the baked corelib/stdlib records are reported
++// by references but never edited from the editor, with one exception:
++// records indexed from an opalHome checkout carry checkout-relative keys
++// and do get edits, since the developer asked for that checkout to be
++// authoritative by setting opalHome.
++import * as NavigationTarget from "./navigation_target.mjs";
++import * as FileResolver from "../indexer/file_resolver.mjs";
++
++// prepareRename: null refuses the rename at this position (the
++// editor then says "cannot rename"), otherwise the exact range and
++// the name to prefill.
++export function prepare(state, document, position) {
++  const target = NavigationTarget.locate(document, position);
++  if (target === null) return null;
++  return { range: target.range, placeholder: target.base_name };
++}
++
++export function perform(state, document, position, newName) {
++  const target = NavigationTarget.locate(document, position);
++  if (target === null) return null;
++  if (newName == null || newName === "") return null;
++
++  let records;
++  if (target.kind === "constant") {
++    records = state.index.constantReferences(target.base_name)
++      .concat(state.index.resolveConstant(target));
++  } else {
++    records = state.index.liveMethodReferences(target.name)
++      .concat(state.index.methodDefinitionsAll(target.name));
++  }
++
++  const changes = {};
++  const seen = new Set();
++  for (const record of records) {
++    const file = record.file;
++    if (!editable(file, state)) continue;
++    const range = record.name_range ?? record.range ?? null;
++    const uri = FileResolver.uriFor(file, state.opalHome);
++    if (range == null || uri == null) continue;
++    const key = `${uri}:${JSON.stringify(range)}`;
++    if (seen.has(key)) continue;
++    seen.add(key);
++    (changes[uri] ??= []).push({ range, newText: newName });
++  }
++
++  return Object.keys(changes).length === 0 ? null : { changes };
++}
++
++// Live records key by uri; records re-indexed from an opalHome
++// checkout carry their baked-relative key (a developer editing
++// corelib in a checkout is the LSP.md §5 dev flow).
++function editable(file, state) {
++  if (file.startsWith("file://")) return true;
++  return state.opalHome != null;
++}
+diff --git a/lib/opal/language-server/js/features/signature_help.mjs b/lib/opal/language-server/js/features/signature_help.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..796a93eff924f047c58a42f792fdd671073ed5cc
+--- /dev/null
++++ b/lib/opal/language-server/js/features/signature_help.mjs
+@@ -0,0 +1,78 @@
++// The textDocument/signatureHelp request (port of
++// ../../features/signature_help.rb): find the innermost call whose
++// argument list contains the cursor, type the receiver exactly as the
++// other navigation features do, and answer the definition's recorded
++// parameter list. activeParameter counts the top-level commas already
++// typed (string scan: strings and nested brackets skipped).
++import * as NavigationTarget from "./navigation_target.mjs";
++
++export function perform(state, document, position) {
++  const parseResult = document.parse();
++  const offset = parseResult.offsetFor(position.line, position.character);
++  const { ancestors } = document.locateNode(position.line, position.character);
++
++  const call = ancestors.find((n) => n.type === "CallNode" && insideArguments(n, offset));
++  if (call == null) return null;
++  const name = call.name;
++  if (name == null) return null;
++
++  const target = { name, receiver: call.receiver ?? null, nesting: NavigationTarget.nestingNames(ancestors) };
++  const [fqcn, singleton] = NavigationTarget.methodOwner(state, target);
++  if (fqcn == null) return null;
++  const definition = state.index.resolveMethod(name, fqcn, singleton);
++  if (definition == null) return null;
++
++  let params = definition.parameters ?? null;
++  if (params == null) params = "()";
++  const labels = parameterLabels(params);
++  const open = call.opening_loc;
++  const active = countTopLevelCommas(document.source, open.end, offset);
++
++  return {
++    signatures: [{
++      label: `${name}${params}`,
++      parameters: labels.map((label) => ({ label })),
++    }],
++    activeSignature: 0,
++    activeParameter: active > labels.length ? labels.length : active,
++  };
++}
++
++// The cursor sits in the call's argument span: after the '(' and
++// before its ')' (an unclosed call is still "inside").
++function insideArguments(call, offset) {
++  const open = call.opening_loc;
++  if (open == null) return false;
++  if (offset < open.end) return false;
++  const close = call.closing_loc;
++  if (close == null) return true;
++  return offset <= close.start;
++}
++
++// "(a, b = …, *rest, key:, **opts, &block)" -> the label parts; the
++// recorded string splits on ", " (parametersOf never emits a comma
++// inside a part).
++function parameterLabels(params) {
++  const inner = params.slice(1, -1); // drop the "(" and ")"
++  if (inner.length === 0) return [];
++  return inner.split(", ");
++}
++
++function countTopLevelCommas(source, from, to) {
++  let d = 0;
++  let n = 0;
++  let q = null;
++  for (let i = from; i < to; i++) {
++    const c = source[i];
++    if (q !== null) {
++      if (c === "\\") i++;
++      else if (c === q) q = null;
++      continue;
++    }
++    if (c === "\"" || c === "'" || c.charCodeAt(0) === 96) { q = c; continue; }
++    if (c === "(" || c === "[" || c === "{") d++;
++    else if (c === ")" || c === "]" || c === "}") d--;
++    else if (c === "," && d === 0) n++;
++  }
++  return n;
++}
+diff --git a/lib/opal/language-server/js/features/type_hierarchy.mjs b/lib/opal/language-server/js/features/type_hierarchy.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eccbe491fb8a5ca132ab114b082aa884446cdecb
+--- /dev/null
++++ b/lib/opal/language-server/js/features/type_hierarchy.mjs
+@@ -0,0 +1,77 @@
++// The 3.17 type hierarchy requests (port of
++// ../../features/type_hierarchy.rb). prepareTypeHierarchy anchors on the
++// constant under the cursor; supertypes reads the record's superclass
++// and the recorded include/prepend/extend names, subtypes scans the
++// index for modules declaring that superclass or including that name
++// (matched both fully qualified and bare, since the listener records the
++// name as written).
++import * as NavigationTarget from "./navigation_target.mjs";
++import * as FileResolver from "../indexer/file_resolver.mjs";
++
++const KIND_MODULE = 2;
++const KIND_CLASS = 5;
++
++// TypeHierarchyItem[] - an array even for one hit, per the spec.
++export function prepare(state, document, position) {
++  const target = NavigationTarget.locate(document, position);
++  if (target === null || target.kind !== "constant") return null;
++  const records = state.index.resolveConstant(target);
++  if (records.length === 0) return null;
++  const item = itemFor(state, records[0].name, records[0]);
++  return item === null ? [] : [item];
++}
++
++export function supertypes(state, item) {
++  const fqcn = item == null ? null : item.data;
++  if (fqcn == null) return [];
++  const found = new Map();
++  for (const record of state.index.moduleRecords(fqcn)) {
++    if (record.superclass != null) add(found, state, record.superclass);
++    for (const name of [...(record.includes ?? []), ...(record.prepends ?? []), ...(record.extends ?? [])]) {
++      add(found, state, name);
++    }
++  }
++  return [...found.values()].filter((v) => v !== null);
++}
++
++export function subtypes(state, item) {
++  const fqcn = item == null ? null : item.data;
++  if (fqcn == null) return [];
++  const last = fqcn.split("::").at(-1);
++  const out = [];
++  for (const name of state.index.moduleNames()) {
++    if (name === fqcn) continue;
++    const records = state.index.moduleRecords(name);
++    const matched = records.some((record) => {
++      const sup = record.superclass ?? null;
++      return sup === fqcn || sup === last ||
++        [...(record.includes ?? []), ...(record.prepends ?? []), ...(record.extends ?? [])]
++          .some((n) => n === fqcn || n === last);
++    });
++    if (matched) {
++      const item2 = itemFor(state, name, records[0]);
++      if (item2 !== null) out.push(item2);
++    }
++  }
++  return out;
++}
++
++function add(found, state, name) {
++  if (name == null || found.has(name)) return;
++  const records = state.index.moduleRecords(name);
++  found.set(name, records.length === 0 ? null : itemFor(state, name, records[0]));
++}
++
++function itemFor(state, name, record) {
++  const uri = FileResolver.uriFor(record.file, state.opalHome);
++  if (uri == null) return null;
++  const range = record.name_range ?? record.range;
++  return {
++    name,
++    kind: record.kind === "module" ? KIND_MODULE : KIND_CLASS,
++    uri,
++    range,
++    selectionRange: range,
++    data: name,
++  };
++}
+diff --git a/lib/opal/language-server/js/features/workspace_symbol.mjs b/lib/opal/language-server/js/features/workspace_symbol.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..023e1a6719571e3ad15be02b1da1cdb2189c21a7
+--- /dev/null
++++ b/lib/opal/language-server/js/features/workspace_symbol.mjs
+@@ -0,0 +1,42 @@
++// The workspace/symbol request (port of
++// ../../features/workspace_symbol.rb): fuzzy-ish name search across the
++// index (baked corelib/stdlib + workspace + open documents), capped at
++// 100 by Index#search. Module/class hits point at the name segment of
++// the declaration; method hits point at a definition record.
++import * as FileResolver from "../indexer/file_resolver.mjs";
++
++const KIND_MODULE = 2;
++const KIND_CLASS = 5;
++const KIND_METHOD = 6;
++
++export function perform(state, query) {
++  return state.index.search(query ?? "").map((hit) => toInformation(state, hit)).filter((h) => h !== null);
++}
++
++function toInformation(state, hit) {
++  const [name, kind] = hit;
++  if (kind === "module") {
++    const record = state.index.moduleRecords(name)[0] ?? null;
++    if (record == null) return null;
++    const range = record.name_range ?? record.range ?? null;
++    const uri = FileResolver.uriFor(record.file, state.opalHome);
++    if (range == null || uri == null) return null;
++    const lspKind = record.kind === "module" ? KIND_MODULE : KIND_CLASS;
++    return { name, kind: lspKind, location: { uri, range } };
++  }
++  const moduleName = hit[2];
++  let definition = null;
++  for (const record of state.index.moduleRecords(moduleName)) {
++    const defs = (record.methods ?? {})[name] ?? [];
++    const singles = (record.singleton_methods ?? {})[name] ?? [];
++    if (defs.length > 0 || singles.length > 0) {
++      definition = defs[0] ?? singles[0];
++      break;
++    }
++  }
++  if (definition == null) return null;
++  const uri = FileResolver.uriFor(definition.file, state.opalHome);
++  if (uri == null) return null;
++  const label = moduleName == null ? name : `${moduleName}.${name}`;
++  return { name: label, kind: KIND_METHOD, location: { uri, range: definition.range } };
++}
+diff --git a/lib/opal/language-server/js/server.mjs b/lib/opal/language-server/js/server.mjs
+index f4eb26c179598c62561db8c81fa248c5325c7b84..98a0544ed076aef20a78b490b6538083bf4da3d6 100644
+--- a/lib/opal/language-server/js/server.mjs
++++ b/lib/opal/language-server/js/server.mjs
+@@ -13,6 +13,14 @@ import { Store } from "./store.mjs";
+ import { Document } from "./document.mjs";
+ import { GlobalState } from "./indexer/global_state.mjs";
+ import { perform as documentSymbol } from "./features/document_symbol.mjs";
++import * as DefinitionFeature from "./features/definition.mjs";
++import * as ReferencesFeature from "./features/references.mjs";
++import * as RenameFeature from "./features/rename.mjs";
++import * as WorkspaceSymbolFeature from "./features/workspace_symbol.mjs";
++import * as HoverFeature from "./features/hover.mjs";
++import * as SignatureHelpFeature from "./features/signature_help.mjs";
++import * as TypeHierarchyFeature from "./features/type_hierarchy.mjs";
++import * as CompletionFeature from "./features/completion.mjs";
+ import { OPAL_VERSION } from "../../../../opal/corelib/version.mjs";
+ 
+ // The semantic-tokens legend, the subset this server emits (the token
+@@ -97,6 +105,45 @@ export class Server {
+         case "textDocument/documentSymbol":
+           this.withDocument(id, params, (d) => documentSymbol(d));
+           break;
++        case "textDocument/definition":
++          this.withDocument(id, params, (d) => DefinitionFeature.perform(this.state, d, params.position));
++          break;
++        case "textDocument/references":
++          this.withDocument(id, params, (d) => {
++            const includeDecl = (params.context ?? {}).includeDeclaration;
++            return ReferencesFeature.perform(this.state, d, params.position, includeDecl !== false);
++          });
++          break;
++        case "textDocument/prepareRename":
++          this.withDocument(id, params, (d) => RenameFeature.prepare(this.state, d, params.position));
++          break;
++        case "textDocument/rename":
++          this.withDocument(id, params, (d) => RenameFeature.perform(this.state, d, params.position, params.newName));
++          break;
++        case "workspace/symbol":
++          this.transport.write(result(id, WorkspaceSymbolFeature.perform(this.state, params?.query ?? "")));
++          break;
++        case "textDocument/hover":
++          this.withDocument(id, params, (d) => HoverFeature.perform(this.state, d, params.position));
++          break;
++        case "textDocument/signatureHelp":
++          this.withDocument(id, params, (d) => SignatureHelpFeature.perform(this.state, d, params.position));
++          break;
++        case "textDocument/prepareTypeHierarchy":
++          this.withDocument(id, params, (d) => TypeHierarchyFeature.prepare(this.state, d, params.position));
++          break;
++        case "textDocument/typeHierarchy/supertypes":
++          this.transport.write(result(id, TypeHierarchyFeature.supertypes(this.state, params?.item ?? null)));
++          break;
++        case "textDocument/typeHierarchy/subtypes":
++          this.transport.write(result(id, TypeHierarchyFeature.subtypes(this.state, params?.item ?? null)));
++          break;
++        case "textDocument/completion":
++          this.withDocument(id, params, (d) => CompletionFeature.perform(this.state, d, params.position));
++          break;
++        case "completionItem/resolve":
++          this.transport.write(result(id, CompletionFeature.resolve(this.state, params)));
++          break;
+         case "textDocument/diagnostic":
+           // Pull diagnostics (3.17, LSP.md §9 P6): the same gates as the
+           // push pair, answered on demand; documents the server does not

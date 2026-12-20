@@ -1,0 +1,685 @@
+From 096d9c2fa046b4e38f94d18a2c0c12124eda2371 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Tue, 27 Oct 2026 15:03:01 +0000
+Subject: [PATCH] cli/drill: move the runner seam out of the compiler CLI
+
+exe/opal has one output path since the exe split, and the CLI kept the
+runner machinery of the old single exe: a registry whose lookup could
+only ever pick the compiler runner, the runner protocol around it, and
+the runner_options bag that hid opal's own output options (-P
+--no-source-map --watch, plus minify/mangle/directory second-hand)
+inside it.
+
+- cli/runners/compiler.mjs becomes cli/compile.mjs: one writer that
+  reads the CLI's own mapFile/watch/noSourceMap/minify/mangle/directory
+  fields, no data protocol and no registry shim.
+- options.mjs writes those as plain option keys; -c and
+  --compile-to-exe drop the vestigial runner=compiler, and the
+  -R/--server-port/--runner-options entries move to drill's table,
+  where the runner_choice vocabulary belongs (the runnerOption helper
+  too).
+- drill's cli builds a Program, takes its runner keys from it and
+  dispatches RUNNERS[...] itself, composing the runner data
+  {options, output, argv, builder, err}: the runners' contract is
+  unchanged, it just lives entirely on drill's side now.
+
+The corpus plus probes compile byte-identical to the pre-refactor
+baseline (292 hashes), exe/opal -h differs only in the --plugin line
+(the plugin gets the program assembly, not the CLI), and the exe/drill
+nodejs/directory/ARGV/--runner-options/--server-port probes run.
+
+diff --git a/lib/opal/compiler/cli/cli.mjs b/lib/opal/compiler/cli/cli.mjs
+index b77239012212ec81b7b3108cff5faf143dfea4c4..88077a35c54f173c8e9d0a5c34b6964878e8e213 100644
+--- a/lib/opal/compiler/cli/cli.mjs
++++ b/lib/opal/compiler/cli/cli.mjs
+@@ -8,38 +8,30 @@ import { Compiler } from "../compiler.mjs";
+ import { parseWithMetadata } from "../../parser/index.mjs";
+ import { parseOptions, InvalidOption, movedOption, OPAL_OPTIONS } from "./options.mjs";
+ import { Program } from "./program.mjs";
+-import { compiler } from "./runners/compiler.mjs";
++import { compileProgram } from "./compile.mjs";
+ import { compileExe, seaUnsupported } from "./exe_compiler.mjs";
+ 
+ export class CLI extends Program {
+-  // options: what Program consumes, plus this output side - the runner
+-  // registry, where the compiled JavaScript goes, and the debug views.
++  // options: what Program consumes, plus this output side - where the
++  // compiled JavaScript goes, how it is shaped, and the debug views.
+   constructor(options = {}) {
+     super(options);
+-    // The runner registry is injected: opal compiles (the compiler runner),
+-    // drill passes its own runtime runners.
+-    this.runners = this.take("runners", { compiler });
+-    this.runnerType = this.take("runner", "compiler");
+-    this.runnerOptions = this.take("runner_options", {});
+     this.sexp = this.take("sexp");
+     this.debugSourceMap = this.take("debug_source_map", false);
+     this.output = this.take("output", null);
+     this.exeType = this.take("exe_type");
+     this.minify = this.take("minify", false);
+     this.mangle = this.take("mangle", false);
++    this.mapFile = this.take("map_file");
++    this.watch = this.take("watch", false);
++    this.noSourceMap = this.take("no_source_map", false);
+     // A Node.js executable (--compile-to-exe node) is a program on its own:
+     // it gets Node.js's platform (ARGV, ENV, STDIN, File, Dir, ...) after
+     // the corelib, and no source map (the executable doesn't need one).
+     if (this.exeType === "node") {
+       if (!this.requires.includes("nodejs")) this.requires.splice(this.requires.indexOf("opal") + 1, 0, "nodejs");
+-      this.runnerOptions.no_source_map = true;
++      this.noSourceMap = true;
+     }
+-    // consumed by the compiler runner (minify.mjs)
+-    if (this.minify || this.mangle) {
+-      this.runnerOptions.minify = this.minify;
+-      this.runnerOptions.mangle = this.mangle;
+-    }
+-    this.runnerOptions.directory = this.directory;
+ 
+     this.resolveInput();
+     this.checkOptions();
+@@ -60,21 +52,10 @@ export class CLI extends Program {
+       }
+     }
+ 
+-    const runner = this.runners[this.runnerType];
+-    if (!runner) throw new Error(`unknown runner: ${this.runnerType}`);
+-
+     let output = this.output;
+     if (output == null) output = this.exeType ? `opal_${this.exeType}_exe` : this.stdout;
+ 
+-    // A runner may build the program several times (a server rebuilding
+-    // on every page load, --watch), so it gets a builder factory.
+-    this.exitStatus = await runner({
+-      options: this.runnerOptions,
+-      output,
+-      argv: this.argv,
+-      builder: () => this.createBuilder(),
+-      err: (s) => this.stderr.write(s),
+-    });
++    this.exitStatus = await compileProgram(this, { output, err: (s) => this.stderr.write(s) });
+ 
+     if (this.exeType && this.exitStatus === 0) this.exitStatus = compileExe(this.exeType, output, (s) => this.stdout.write(s));
+     return this.exitStatus;
+@@ -169,9 +150,6 @@ export async function opalMain(args = process.argv.slice(2), io = {}) {
+ 
+   const options = parsed.options;
+   if (!options.lib_only) options.argv = parsed.argv;
+-  // The runner is the compiler, whatever the options picked (-c and
+-  // --compile-to-exe say it themselves; there is no other on opal's
+-  // registry).
+   const cli = new CLI({ ...options, stdout, stderr, stdin: io.stdin });
+   const status = await cli.run();
+   return status || 0;
+diff --git a/lib/opal/compiler/cli/compile.mjs b/lib/opal/compiler/cli/compile.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a5b6cd587378308aadf294108c063ba88312688
+--- /dev/null
++++ b/lib/opal/compiler/cli/compile.mjs
+@@ -0,0 +1,136 @@
++// The compiled program's output: writes the JavaScript (or a directory of
++// files) instead of running it. Port of the former Ruby
++// lib/opal/cli_runners/compiler.rb - one of the CLI's runners back when
++// exe/opal had a runner registry; after the exe/opal / exe/drill split it is
++// simply what the compiler does with a program it built: one writer, no
++// registry. --watch uses fs.watch.
++import { writeFileSync, watch, openSync, ftruncateSync, writeSync, closeSync, fstatSync } from "node:fs";
++import { dirname } from "node:path";
++import { minifyJs } from "./minify.mjs";
++
++// Writes the program the CLI assembles to output: a file path, or a stream
++// such as stdout. createBuilder builds the program; --watch rebuilds it on
++// change, so every compile calls the factory again. The CLI's output-side
++// fields - mapFile, watch, noSourceMap, minify, mangle, directory - answer
++// how. Returns the process exit status.
++export function compileProgram(cli, { output, err = (s) => process.stderr.write(s) } = {}) {
++  return new OutputWriter(cli, output, err).start();
++}
++
++class OutputWriter {
++  constructor(cli, output, err) {
++    this.mapFile = cli.mapFile;
++    this.watch = cli.watch;
++    this.noSourceMap = cli.noSourceMap;
++    this.minify = cli.minify;
++    this.mangle = cli.mangle;
++    this.directory = cli.directory;
++    this.builderFactory = () => cli.createBuilder();
++    this.output = output;
++    this.err = err;
++  }
++
++  async compile() {
++    const builder = this.builderFactory();
++    if (this.directory) {
++      builder.compileToDirectory(this.output, { withSourceMap: !this.noSourceMap });
++    } else {
++      // terser doesn't keep the source map of the bundle
++      const noMap = this.noSourceMap || this.minify || this.mangle;
++      let code = builder.compiledSource({ withSourceMap: !noMap });
++      code = await minifyJs(code, { minify: this.minify, mangle: this.mangle });
++      if (!code.endsWith("\n")) code += "\n"; // like IO#puts
++      if (typeof this.output === "string") {
++        // a file: rewritten on every (re)compile
++        const fd = openSync(this.output, "w");
++        ftruncateSync(fd);
++        writeSync(fd, code);
++        closeSync(fd);
++      } else {
++        if (this.watch) this.failUnrewindable();
++        this.output.write(code);
++      }
++      if (this.mapFile && !noMap) writeFileSync(this.mapFile, JSON.stringify(builder.sourceMap.map()));
++    }
++    return builder;
++  }
++
++  async compileNoraise() {
++    try {
++      return await this.compile();
++    } catch (e) {
++      this.err(`* Compilation failed: ${e.message}\n`);
++      return null;
++    }
++  }
++
++  failUnrewindable() {
++    this.err("You have specified --watch, but for watch to work, you must specify an\n--output file.\n");
++    process.exit(1);
++  }
++
++  async start() {
++    if ((this.minify || this.mangle) && this.directory) {
++      this.err("opal: --minify and --mangle don't apply to --directory output\n");
++      return 64; // EX_USAGE, as in exe/opal
++    }
++    if (!this.watch) {
++      await this.compile();
++      return 0;
++    }
++    if (typeof this.output !== "string" || isTTY(this.output)) this.failUnrewindable();
++    return this.watchCompile();
++  }
++
++  // Recompiles on changes of the files the program depends on; resolves
++  // (never, until interrupted) to an exit status.
++  async watchCompile() {
++    const builder = await this.compile();
++    let watchers = [];
++    const rewatch = async (files) => {
++      for (const w of watchers) w.close();
++      const directories = topmostDirectories(files.map((f) => dirname(f)));
++      let timer = null;
++      watchers = directories.map((dir) => watch(dir, { recursive: true }, (_event, filename) => {
++        if (!filename) return;
++        clearTimeout(timer);
++        timer = setTimeout(async () => {
++          this.err(`* Modified code: ${filename}; rebuilding\n`);
++          const rebuilt = await this.compileNoraise();
++          // Ignore the bad compilation
++          if (rebuilt) await rewatch(rebuilt.dependentFiles);
++        }, 50);
++      }));
++    };
++    await rewatch(builder.dependentFiles);
++    this.err("* Opal successfully compiled your program in --watch mode\n");
++    return new Promise((resolve) => {
++      process.on("SIGINT", () => {
++        this.err("* Stopping watcher...\n");
++        for (const w of watchers) w.close();
++        resolve(0);
++      });
++    });
++  }
++}
++
++function isTTY(path) {
++  try {
++    const fd = openSync(path, "r");
++    const tty = fstatSync(fd).isCharacterDevice();
++    closeSync(fd);
++    return tty;
++  } catch {
++    return false;
++  }
++}
++
++// Only the topmost directories
++function topmostDirectories(dirs) {
++  const out = [];
++  for (const dir of [...new Set(dirs)].sort()) {
++    if (out.length && (dir === out[out.length - 1] || dir.startsWith(out[out.length - 1] + "/"))) continue;
++    out.push(dir);
++  }
++  return out;
++}
+diff --git a/lib/opal/compiler/cli/options.mjs b/lib/opal/compiler/cli/options.mjs
+index 5a89f90ba942cccc1841c68ae3db14fb0d0b7e43..2b3616f5210dc348bb439fa3fd8c7f5231bc9f4b 100644
+--- a/lib/opal/compiler/cli/options.mjs
++++ b/lib/opal/compiler/cli/options.mjs
+@@ -12,7 +12,6 @@ export class InvalidOption extends Error {}
+ 
+ const push = (key) => (o, v) => { (o[key] ||= []).push(v); };
+ const set = (key, value = true) => (o) => { o[key] = value; };
+-const runnerOption = (key) => (o, v) => { (o.runner_options ||= {})[key] = v; };
+ 
+ export function choice(values, name) {
+   return (v) => {
+@@ -33,7 +32,6 @@ export const ENTRY = {
+     (o, v) => {
+       choice(EXE_RUNTIMES, "--compile-to-exe")(v);
+       o.exe_type = v;
+-      o.runner = "compiler";
+       // an executable is shipped, not read: minify and mangle it by default
+       o.minify = true;
+       o.mangle = true;
+@@ -49,21 +47,18 @@ export const ENTRY = {
+   help: ["-h", "--help", null, ["Show this message"], (_o, _v, ctx) => ctx.exit(ctx.helpText())],
+   eval: ["-e", "--eval SOURCE", "required", ["One line of script. Several -e's allowed. Omit [programfile]"], push("evals")],
+   require: ["-r", "--require LIBRARY", "required", ["Require the library before executing your script"], push("requires")],
+-  plugin: ["-q", "--plugin MODULE", "required", ["Import the JavaScript module before compiling (its default export gets the CLI, e.g. to set compiler options)"], push("plugins")],
++  plugin: ["-q", "--plugin MODULE", "required", ["Import the JavaScript module before compiling (its default export gets the program assembly, e.g. to set compiler options)"], push("plugins")],
+   include: ["-I", "--include DIR", "required", ["Append a load path (may be used more than once)"], push("load_paths")],
+   stub: ["-s", "--stub FILE", "required", ["Stubbed files will be compiled as empty files"], push("stubs")],
+   preload: ["-p", "--preload FILE", "required", ["Preloaded files will be prepared for dynamic requires"], push("preload")],
+   gem: ["-g", "--gem GEM_NAME", "required", ["Adds the specified GEM_NAME to Opal's load path.", "Installed gems come from GEM_HOME/GEM_PATH, compiled trees first."], push("gems")],
+-  serverPort: [null, "--server-port PORT", "required", ["Set the port for the server runner (default port: 3000)"], (o, v) => runnerOption("port")(o, parseInt(v, 10))],
+-  runnerOptions: [null, "--runner-options JSON", "required", ["Set options specific to the selected runner as a JSON string (e.g. port for server)"],
+-    (o, v) => { Object.assign((o.runner_options ||= {}), JSON.parse(v)); }],
+-  compile: ["-c", "--compile", null, ["Compile to JavaScript"], set("runner", "compiler")],
++  compile: ["-c", "--compile", null, ["Compile to JavaScript"], set("compile")],
+   minify: [null, "--minify", null, ["Compress the compiled JavaScript with terser (not with --directory; source maps are dropped)"], set("minify")],
+   mangle: [null, "--mangle", null, ["Mangle the names in the compiled JavaScript with terser (not with --directory; source maps are dropped)"], set("mangle")],
+   output: ["-o", "--output FILE", "required", ["Output JavaScript to FILE (or directory if --directory enabled)"], (o, v) => { o.output = v; }],
+-  map: ["-P", "--map FILE", "required", ["Output source map to FILE"], runnerOption("map_file")],
+-  noSourceMap: [null, "--no-source-map", null, ["Don't append source map to a compiled file"], (o) => runnerOption("no_source_map")(o, true)],
+-  watch: [null, "--watch", null, ["Run the compiler in foreground, recompiling every filesystem change"], (o) => runnerOption("watch")(o, true)],
++  map: ["-P", "--map FILE", "required", ["Output source map to FILE"], (o, v) => { o.map_file = v; }],
++  noSourceMap: [null, "--no-source-map", null, ["Don't append source map to a compiled file"], set("no_source_map")],
++  watch: [null, "--watch", null, ["Run the compiler in foreground, recompiling every filesystem change"], set("watch")],
+   noCache: [null, "--no-cache", null, ["Disable filesystem cache"], set("no_cache")],
+   library: ["-L", "--library", null, ["Compile only required libraries. Omit [programfile] and [-e]. Assumed [-cOE]."], (o) => {
+     o.lib_only = true;
+@@ -104,12 +99,6 @@ export const ENTRY = {
+   debugSourceMap: [null, "--debug-source-map", null, ["Debug source map"], set("debug_source_map")],
+ };
+ 
+-// The -R entry of a table, validated and described against that exe's runners.
+-export function runnerEntry(names) {
+-  return ["-R", "--runner RUNNER", "required", ["Choose the runner:", `nodejs (default), ${names.filter((r) => r !== "nodejs" && r !== "compiler").join(", ")}`],
+-    (o, v) => { o.runner = choice(names, "--runner")(v); }];
+-}
+-
+ // The `opal` compiler CLI's table: input in, JavaScript out. The Running
+ // Options and -e left for drill (lib/opal/drill/options.mjs): opal answers
+ // them with the pointer in cli.mjs's moved-options map.
+diff --git a/lib/opal/compiler/cli/runners/compiler.mjs b/lib/opal/compiler/cli/runners/compiler.mjs
+deleted file mode 100644
+index 099b4b003f9d09d1ab55d23f6c7a45af49628661..0000000000000000000000000000000000000000
+--- a/lib/opal/compiler/cli/runners/compiler.mjs
++++ /dev/null
+@@ -1,126 +0,0 @@
+-// The compiler runner: writes the compiled JavaScript (or a directory of
+-// files) instead of running it. Port of the former Ruby
+-// lib/opal/cli_runners/compiler.rb; --watch uses fs.watch.
+-import { writeFileSync, watch, openSync, ftruncateSync, writeSync, closeSync, fstatSync } from "node:fs";
+-import { dirname } from "node:path";
+-import { minifyJs } from "../minify.mjs";
+-
+-export function compiler(data) {
+-  return new CompilerRunner(data).start();
+-}
+-
+-class CompilerRunner {
+-  constructor(data) {
+-    this.options = data.options || {};
+-    this.builderFactory = data.builder;
+-    this.mapFile = this.options.map_file;
+-    this.output = data.output;
+-    this.watch = this.options.watch;
+-    this.directory = this.options.directory;
+-    this.err = data.err || ((s) => process.stderr.write(s));
+-  }
+-
+-  async compile() {
+-    const builder = this.builderFactory();
+-    if (this.directory) {
+-      builder.compileToDirectory(this.output, { withSourceMap: !this.options.no_source_map });
+-    } else {
+-      // terser doesn't keep the source map of the bundle
+-      const noMap = this.options.no_source_map || this.options.minify || this.options.mangle;
+-      let code = builder.compiledSource({ withSourceMap: !noMap });
+-      code = await minifyJs(code, this.options);
+-      if (!code.endsWith("\n")) code += "\n"; // like IO#puts
+-      if (typeof this.output === "string") {
+-        // a file: rewritten on every (re)compile
+-        const fd = openSync(this.output, "w");
+-        ftruncateSync(fd);
+-        writeSync(fd, code);
+-        closeSync(fd);
+-      } else {
+-        if (this.watch) this.failUnrewindable();
+-        this.output.write(code);
+-      }
+-      if (this.mapFile && !noMap) writeFileSync(this.mapFile, JSON.stringify(builder.sourceMap.map()));
+-    }
+-    return builder;
+-  }
+-
+-  async compileNoraise() {
+-    try {
+-      return await this.compile();
+-    } catch (e) {
+-      this.err(`* Compilation failed: ${e.message}\n`);
+-      return null;
+-    }
+-  }
+-
+-  failUnrewindable() {
+-    this.err("You have specified --watch, but for watch to work, you must specify an\n--output file.\n");
+-    process.exit(1);
+-  }
+-
+-  async start() {
+-    if ((this.options.minify || this.options.mangle) && this.directory) {
+-      this.err("opal: --minify and --mangle don't apply to --directory output\n");
+-      return 64; // EX_USAGE, as in exe/opal
+-    }
+-    if (!this.watch) {
+-      await this.compile();
+-      return 0;
+-    }
+-    if (typeof this.output !== "string" || isTTY(this.output)) this.failUnrewindable();
+-    return this.watchCompile();
+-  }
+-
+-  // Recompiles on changes of the files the program depends on; resolves
+-  // (never, until interrupted) to an exit status.
+-  async watchCompile() {
+-    const builder = await this.compile();
+-    let watchers = [];
+-    const rewatch = async (files) => {
+-      for (const w of watchers) w.close();
+-      const directories = topmostDirectories(files.map((f) => dirname(f)));
+-      let timer = null;
+-      watchers = directories.map((dir) => watch(dir, { recursive: true }, (_event, filename) => {
+-        if (!filename) return;
+-        clearTimeout(timer);
+-        timer = setTimeout(async () => {
+-          this.err(`* Modified code: ${filename}; rebuilding\n`);
+-          const rebuilt = await this.compileNoraise();
+-          // Ignore the bad compilation
+-          if (rebuilt) await rewatch(rebuilt.dependentFiles);
+-        }, 50);
+-      }));
+-    };
+-    await rewatch(builder.dependentFiles);
+-    this.err("* Opal successfully compiled your program in --watch mode\n");
+-    return new Promise((resolve) => {
+-      process.on("SIGINT", () => {
+-        this.err("* Stopping watcher...\n");
+-        for (const w of watchers) w.close();
+-        resolve(0);
+-      });
+-    });
+-  }
+-}
+-
+-function isTTY(path) {
+-  try {
+-    const fd = openSync(path, "r");
+-    const tty = fstatSync(fd).isCharacterDevice();
+-    closeSync(fd);
+-    return tty;
+-  } catch {
+-    return false;
+-  }
+-}
+-
+-// Only the topmost directories
+-function topmostDirectories(dirs) {
+-  const out = [];
+-  for (const dir of [...new Set(dirs)].sort()) {
+-    if (out.length && (dir === out[out.length - 1] || dir.startsWith(out[out.length - 1] + "/"))) continue;
+-    out.push(dir);
+-  }
+-  return out;
+-}
+diff --git a/lib/opal/drill/cli.mjs b/lib/opal/drill/cli.mjs
+index b5f101b02b3e34174cac63fe5aff020768c9f430..db4307e3928a330f5aac89546f69aceb347a4207 100644
+--- a/lib/opal/drill/cli.mjs
++++ b/lib/opal/drill/cli.mjs
+@@ -1,12 +1,13 @@
+ // The `drill` runner core (exe/drill's JavaScript side; the command entry is
+ // the Ruby program lib/opal/exe/drill.rb). drill builds the program through
+-// the compiler's CLI class and runs it on one of drill's runners, so the
+-// flag spellings, clusters and prefix abbreviations are shared with `opal`
+-// by parsing through the same machinery - over drill's own table
+-// (DRILL_OPTIONS), which keeps what changes the program and drops what
+-// shapes output.
+-import { CLI } from "../compiler/cli/cli.mjs";
++// the compiler's Program class and runs it on one of drill's runners - the
++// runner registry, the runner data and the runner options are all drill's
++// own, on this side of the split. The flag spellings, clusters and prefix
++// abbreviations are shared with `opal` by parsing through the same machinery
++// - over drill's own table (DRILL_OPTIONS), which keeps what changes the
++// program and drops what shapes output.
+ import { parseOptions, InvalidOption, movedOption } from "../compiler/cli/options.mjs";
++import { Program } from "../compiler/cli/program.mjs";
+ import { DRILL_OPTIONS } from "./options.mjs";
+ import { RUNNERS } from "./runners/index.mjs";
+ import { RunnerError } from "./runners/system.mjs";
+@@ -71,18 +72,37 @@ export async function main(args = process.argv.slice(2), io = {}) {
+     // The load paths and the cache key answer where the *running* drill is
+     // (tree next to the exe, embedded sources, or the tree it was imported
+     // from) - a bundle bakes no checkout path.
+-    const cli = new CLI({
++    const program = new Program({
+       ...options,
+-      // The class defaults to the compiler runner (opal's); drill runs.
+-      runner: options.runner || "nodejs",
+-      runners: RUNNERS,
+       stdout,
+       stderr,
+       stdin: io.stdin,
+       builder_paths: builderPaths(),
+       compiler_key: compilerKey(),
+     });
+-    const status = await cli.run();
++    // drill's own keys: which runner runs the program, and the bag its
++    // options arrive in. The runners read the map/directory answers from
++    // this data (the Builder decides the directory shape, the runner keeps
++    // or drops the map); everything else the table produced belongs to
++    // Program, which answers the typos.
++    const runnerName = program.take("runner", "nodejs");
++    const runner = RUNNERS[runnerName];
++    if (!runner) throw new Error(`unknown runner: ${runnerName}`);
++    const runnerOptions = {
++      ...program.take("runner_options", {}),
++      no_source_map: !!program.take("no_source_map", false),
++      directory: !!program.directory,
++    };
++    program.resolveInput();
++    program.checkOptions();
++    await program.loadPlugins();
++    const status = await runner({
++      options: runnerOptions,
++      output: stdout,
++      argv: program.argv,
++      builder: () => program.createBuilder(),
++      err: (s) => stderr.write(s),
++    });
+     return status || 0;
+   } catch (e) {
+     if (e instanceof RunnerError) {
+diff --git a/lib/opal/drill/options.mjs b/lib/opal/drill/options.mjs
+index 6a609104db78b57575f9943d46f9b8b9dbc26cb1..f4e903704fe96ed3907841f575af0444e9fc71f0 100644
+--- a/lib/opal/drill/options.mjs
++++ b/lib/opal/drill/options.mjs
+@@ -6,12 +6,27 @@
+ // compile-time debug views (`--sexp --debug-source-map`) — those are
+ // `opal`'s, and drill rejects them with a pointer. Parsing is the compiler's
+ // machinery (clusters, attached arguments, prefix abbreviations), over this
+-// table.
+-import { ENTRY, runnerEntry } from "../compiler/cli/options.mjs";
++// table. The runner choice below is drill's alone, so it is built here, not
++// in the shared ENTRY table; drill's CLI composes its bag (and the shared
++// --no-source-map, and directory mode) into the runner data.
++import { ENTRY, choice } from "../compiler/cli/options.mjs";
+ import { RUNNERS } from "./runners/index.mjs";
+ 
+ const RUNNER_NAMES = Object.keys(RUNNERS);
+ 
++// -R picks the runner; its own options arrive in a JSON bag
++// (--runner-options) or through the one shortcut (--server-port).
++const runnerOption = (key) => (o, v) => { (o.runner_options ||= {})[key] = v; };
++
++const RUNNER = ["-R", "--runner RUNNER", "required", ["Choose the runner:", `nodejs (default), ${RUNNER_NAMES.filter((r) => r !== "nodejs").join(", ")}`],
++  (o, v) => { o.runner = choice(RUNNER_NAMES, "--runner")(v); }];
++
++const SERVER_PORT = [null, "--server-port PORT", "required", ["Set the port for the server runner (default port: 3000)"],
++  (o, v) => runnerOption("port")(o, parseInt(v, 10))];
++
++const RUNNER_OPTIONS = [null, "--runner-options JSON", "required", ["Set options specific to the selected runner as a JSON string (e.g. port for server)"],
++  (o, v) => { Object.assign((o.runner_options ||= {}), JSON.parse(v)); }];
++
+ export const DRILL_OPTIONS = [
+   ["section", "Basic Options:"],
+   ENTRY.verbose,
+@@ -27,9 +42,9 @@ export const DRILL_OPTIONS = [
+   ENTRY.preload,
+   ENTRY.gem,
+   ["section", "Running Options:"],
+-  runnerEntry(RUNNER_NAMES),
+-  ENTRY.serverPort,
+-  ENTRY.runnerOptions,
++  RUNNER,
++  SERVER_PORT,
++  RUNNER_OPTIONS,
+   ["section", "Builder Options:"],
+   ENTRY.noSourceMap,
+   ENTRY.noCache,
+diff --git a/spec/lib/compiler/cli.test.mjs b/spec/lib/compiler/cli.test.mjs
+index ddddce37b265c356e2279d869ceeaea2dad011bb..5581e2b8650c85fa518e2220e5c0d5271c9c38ad 100644
+--- a/spec/lib/compiler/cli.test.mjs
++++ b/spec/lib/compiler/cli.test.mjs
+@@ -35,7 +35,7 @@ async function outputOf(options) {
+   return { output: stdout.text, errors: stderr.text, status, cli };
+ }
+ 
+-const compile = (options) => outputOf({ runner: "compiler", skip_opal_require: true, no_exit: true, ...options });
++const compile = (options) => outputOf({ skip_opal_require: true, no_exit: true, ...options });
+ 
+ describe("CLI", () => {
+   test("compiles a file given as the argument", async () => {
+@@ -44,9 +44,9 @@ describe("CLI", () => {
+   });
+ 
+   test("a Node.js executable gets Node.js's platform and no source map", () => {
+-    const cli = new CLI({ exe_type: "node", runner: "compiler", evals: ["puts 1"], requires: ["set"] });
++    const cli = new CLI({ exe_type: "node", evals: ["puts 1"], requires: ["set"] });
+     assert.deepEqual(cli.requires, ["opal", "nodejs", "set"]);
+-    assert.equal(cli.runnerOptions.no_source_map, true);
++    assert.equal(cli.noSourceMap, true);
+     assert.deepEqual(new CLI({ evals: ["puts 1"] }).requires, ["opal"]);
+     // (a startup snapshot, else the code cache, goes into the executable;
+     // no warning on every start)
+@@ -68,7 +68,7 @@ describe("CLI", () => {
+       assert.match(seaUnsupported(join(dir, "missing"), "22.0.0"), /can't be read/);
+       // the CLI checks before compiling (with the Node.js running it)
+       if (seaUnsupported()) {
+-        const { status, errors } = await outputOf({ exe_type: "node", runner: "compiler", evals: ["puts 1"], output: join(dir, "app") });
++        const { status, errors } = await outputOf({ exe_type: "node", evals: ["puts 1"], output: join(dir, "app") });
+         assert.equal(status, 69);
+         assert.match(errors, /--compile-to-exe node needs a Node\.js that supports single executable applications/);
+         assert.equal(existsSync(join(dir, "app")), false);
+@@ -152,9 +152,9 @@ describe("CLI", () => {
+   });
+ 
+   test("compiles only the libraries with lib_only", async () => {
+-    const { output } = await outputOf({ lib_only: true, runner: "compiler", no_exit: true });
++    const { output } = await outputOf({ lib_only: true, no_exit: true });
+     assert.ok(output.length > 1000);
+-    assert.throws(() => new CLI({ lib_only: true, runner: "compiler", skip_opal_require: true, no_exit: true }), /no libraries to compile/);
++    assert.throws(() => new CLI({ lib_only: true, skip_opal_require: true, no_exit: true }), /no libraries to compile/);
+   });
+ 
+   test("compiles one or many evals, in order", async () => {
+@@ -191,11 +191,11 @@ describe("CLI", () => {
+     assert.ok(errors.includes("--gem ast"));
+   });
+ 
+-  test("outputs the compiled javascript with the compiler runner, and a map file", async () => {
++  test("outputs the compiled javascript, and a map file", async () => {
+     const dir = mkdtempSync(join(tmpdir(), "opal-map-"));
+     try {
+       const mapFile = join(dir, "file.map");
+-      const { output } = await outputOf({ runner: "compiler", evals: ["puts 2342"], skip_opal_require: true, runner_options: { map_file: mapFile } });
++      const { output } = await outputOf({ evals: ["puts 2342"], skip_opal_require: true, map_file: mapFile });
+       assert.ok(output.includes(".$puts(2342)"));
+       assert.ok(!output.includes("2342\n"));
+       assert.ok(readFileSync(mapFile, "utf8").includes('"version":3'));
+@@ -228,7 +228,7 @@ describe("CLI", () => {
+     const dir = mkdtempSync(join(tmpdir(), "opal-min-"));
+     try {
+       const out = join(dir, "out.js");
+-      await outputOf({ runner: "compiler", evals: ["puts 42"], minify: true, mangle: true, output: out });
++      await outputOf({ evals: ["puts 42"], minify: true, mangle: true, output: out });
+       const run = spawnSync(process.execPath, [out], { encoding: "utf8" });
+       assert.equal(run.stdout, "42\n");
+       assert.equal(run.status, 0);
+@@ -240,7 +240,7 @@ describe("CLI", () => {
+   test("--minify with --directory fails", async () => {
+     const dir = mkdtempSync(join(tmpdir(), "opal-dir-min-"));
+     try {
+-      const { status, errors } = await outputOf({ runner: "compiler", evals: ["puts 1"], directory: true, output: dir, minify: true, skip_opal_require: true });
++      const { status, errors } = await outputOf({ evals: ["puts 1"], directory: true, output: dir, minify: true, skip_opal_require: true });
+       assert.equal(status, 64);
+       assert.match(errors, /--minify and --mangle don't apply/);
+     } finally {
+@@ -251,7 +251,7 @@ describe("CLI", () => {
+   test("builds a directory", async () => {
+     const dir = mkdtempSync(join(tmpdir(), "opal-dir-"));
+     try {
+-      await outputOf({ runner: "compiler", evals: ["puts 1"], directory: true, output: dir, skip_opal_require: true });
++      await outputOf({ evals: ["puts 1"], directory: true, output: dir, skip_opal_require: true });
+       assert.ok(existsSync(join(dir, "index.js")));
+       assert.ok(existsSync(join(dir, "opal", VERSION_MAJOR_MINOR, "-e.js")));
+     } finally {
+@@ -283,7 +283,7 @@ describe("CLI", () => {
+   });
+ 
+   test("applies DCE and enables fragment caching", async () => {
+-    const cli = new CLI({ dce: ["const"], runner: "compiler", evals: ["puts :hi"], no_exit: true, skip_opal_require: true });
++    const cli = new CLI({ dce: ["const"], evals: ["puts :hi"], no_exit: true, skip_opal_require: true });
+     const builder = cli.createBuilder();
+     assert.deepEqual(builder.dce, ["const"]);
+     assert.equal(builder.compilerOptions.cache_fragments, true);
+@@ -303,6 +303,9 @@ describe("CLI", () => {
+ 
+   test("rejects unknown options", () => {
+     assert.throws(() => new CLI({ evals: [""], bogus: 1 }), /unknown options: bogus/);
++    // the runner choice and the registry left the compiler with the exe
++    // split (exe/drill owns both) - opal's CLI knows neither key
++    assert.throws(() => new CLI({ evals: [""], runner: "nodejs", runners: {} }), /unknown options: runner/);
+   });
+ });
+ 
+@@ -358,7 +361,7 @@ describe("options", () => {
+ 
+   test("parses clustered short flags and attached arguments", () => {
+     const { options, argv } = parse(["-cOE", "-Ilib", "-I", "spec", "-rjson", "file.rb", "arg"]);
+-    assert.equal(options.runner, "compiler");
++    assert.equal(options.compile, true);
+     assert.equal(options.skip_opal_require, true);
+     assert.equal(options.no_exit, true);
+     assert.deepEqual(options.load_paths, ["lib", "spec"]);
+@@ -369,7 +372,7 @@ describe("options", () => {
+   test("parses long options with = or a separate argument, and abbreviations", () => {
+     const { options } = parse(["--output=x.js", "--no-source", "--missing-require", "warning"]);
+     assert.equal(options.output, "x.js");
+-    assert.equal(options.runner_options.no_source_map, true);
++    assert.equal(options.no_source_map, true);
+     assert.equal(options.missing_require_severity, "warning");
+   });
+ 

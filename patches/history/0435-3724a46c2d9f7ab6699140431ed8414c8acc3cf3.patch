@@ -1,0 +1,1117 @@
+From 3724a46c2d9f7ab6699140431ed8414c8acc3cf3 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 2 Nov 2026 23:20:20 +0000
+Subject: [PATCH] compiler: link the whole JS dependency graph of required
+ .js/.mjs/.cjs files
+
+js_linker.mjs replaces esm_linker.mjs: one walker, per-kind wrappers.
+A .mjs with module syntax links as before (byte-identical ESM output);
+a .cjs, or a .js/.mjs exporting through module.exports/exports, links
+as CommonJS: a string/comment-aware scan rewrites the literal require()
+call sites, node's resolution probes (.js/.cjs/.mjs/.json, index
+forms) answer extensionless edges, builtins (bare or node:) become
+process.getBuiltinModule, an unresolved optional native stays a
+dynamic require() against a __nativeRequire seam, and CJS cycles keep
+node's partial-exports semantics (a pure-ESM import cycle stays a
+LinkError). The entry's exports publish as
+Opal.esm["<name as required>"] (extension kept); marker-free .js files
+(Opal's runtime files, compiled gem trees) still splice verbatim. The
+Builder shares one jsLinked set across a build, prunes ESM exports
+over the graphs, and dependentFiles now covers the graph files for
+watch mode.
+
+diff --git a/lib/opal/compiler/builder/builder.mjs b/lib/opal/compiler/builder/builder.mjs
+index 94c8aedcd02ab948a22b269a2689c2e6e2e1c1c9..54abc6708dc3104a71e525cb3c03ba0635172321 100644
+--- a/lib/opal/compiler/builder/builder.mjs
++++ b/lib/opal/compiler/builder/builder.mjs
+@@ -10,7 +10,7 @@ import { ProjectCollection } from "./project.mjs";
+ import { FileCache, NullCache } from "./cache.mjs";
+ import { SourceMapIndex } from "../source_map/index.mjs";
+ import { DCE } from "./dce.mjs";
+-import { usedExports } from "./esm_linker.mjs";
++import { usedExports } from "./js_linker.mjs";
+ import { nodeErbRunner } from "./erb_runner.mjs";
+ import { opalErbRunner } from "../erb.mjs";
+ import { Compiler, cleanpath } from "../compiler.mjs";
+@@ -99,8 +99,8 @@ export class Builder {
+     this.projects.appendPaths(...(paths ?? defaultPaths()));
+     this.processed = [];
+     this.alreadyProcessed = new Set();
+-    // ES modules linked into .mjs files of this build (each only once)
+-    this.esmLinked = new Set();
++    // JS modules linked into .mjs/.js/.cjs files of this build (each only once)
++    this.jsLinked = new Set();
+   }
+ 
+   build(path, options = {}) {
+@@ -171,17 +171,18 @@ export class Builder {
+   }
+ 
+   // The ES modules linked into the build export only the names the
+-  // build's modules import (so that a minifier can drop the unused code).
+-  // Their ids in Opal.$$esm_registry get a suffix from what they keep,
+-  // so other scripts on the page share them only if they keep the same.
++  // build's modules import (so that a minifier can drop the unused code);
++  // CJS graph modules never prune (their exports are dynamic). Their ids
++  // in Opal.$$esm_registry get a suffix from what they keep, so other
++  // scripts on the page share them only if they keep the same.
+   pruneEsmExports(processed) {
+-    const linked = processed.filter((p) => p.esmGraph);
++    const linked = processed.filter((p) => p.jsGraph);
+     if (linked.length === 0) return;
+-    const used = usedExports(linked.map((p) => p.esmGraph));
++    const used = usedExports(linked.map((p) => p.jsGraph));
+     const key = JSON.stringify([...used].sort().map(([id, names]) => [id, names === "*" ? "*" : [...names].sort()]));
+     let hash = 0x811c9dc5; // FNV-1a
+     for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 0x01000193) >>> 0;
+-    for (const p of linked) p.assembleEsm(used, `#${hash.toString(16)}`);
++    for (const p of linked) p.assembleJs(used, `#${hash.toString(16)}`);
+   }
+ 
+   // EXPERIMENTAL dead code elimination; `dce` is a list of types
+@@ -219,9 +220,13 @@ export class Builder {
+     return this.isEsm ? "mjs" : "js";
+   }
+ 
+-  // A list of dependent files, for watching purposes
++  // A list of dependent files, for watching purposes. Linked JS graphs
++  // pull in their whole graph (a .mjs/.js/.cjs entry plus every module it
++  // imports or requires).
+   get dependentFiles() {
+-    return this.processed.map((p) => p.absPath).filter((f) => f && existsSync(f));
++    return this.processed
++      .flatMap((p) => (p.jsGraph?.paths.length ? p.jsGraph.paths : [p.absPath]))
++      .filter((f) => f && existsSync(f));
+   }
+ 
+   expandExt(path) {
+@@ -269,7 +274,7 @@ export class Builder {
+       if (autoload) return null;
+       throw new ProcessorNotFound(`can't find processor for rel_path: ${JSON.stringify(relPath)}, abs_path: ${JSON.stringify(absPath)}`);
+     }
+-    return new Processor(source, relPath, absPath, { ...this.compilerOptions, ...options, cache: this.cache, erbRunner: this.erbRunner, esmLinked: this.esmLinked });
++    return new Processor(source, relPath, absPath, { ...this.compilerOptions, ...options, cache: this.cache, erbRunner: this.erbRunner, jsLinked: this.jsLinked });
+   }
+ 
+   read(path, autoload) {
+diff --git a/lib/opal/compiler/builder/esm_linker.mjs b/lib/opal/compiler/builder/esm_linker.mjs
+deleted file mode 100644
+index 18e74596fcd3be386e9393bbedb909103a93509c..0000000000000000000000000000000000000000
+--- a/lib/opal/compiler/builder/esm_linker.mjs
++++ /dev/null
+@@ -1,234 +0,0 @@
+-// A small ES module linker: inlines a graph of .mjs modules into one
+-// classic script expression that evaluates to the entry module's exports.
+-// The builder uses it for .mjs files with import/export statements (e.g.
+-// the JS compiler in opal-parser).
+-//
+-// It reads import/export statements at the start of a line (top level in
+-// formatted code) and handles the forms Opal's own modules use:
+-//   import { a, b as c } from "./x.mjs";   import * as ns from "./x.mjs";
+-//   import d from "./x.mjs";               import "./x.mjs";
+-//   export function/class/const/let/var name ...
+-//   export { a, b as c };                  export { a } from "./x.mjs";
+-//   export * from "./x.mjs";               export default expression;
+-// `node:` modules come from process.getBuiltinModule (Node.js only) and
+-// import.meta.url becomes the module file's URL. Exports are copied when a
+-// module has finished evaluating, so a module graph must not have import
+-// cycles and exported bindings must not be reassigned later.
+-import { readFileSync } from "node:fs";
+-import { dirname, resolve, relative } from "node:path";
+-import { pathToFileURL } from "node:url";
+-
+-export class LinkError extends Error {}
+-
+-const IDENT = String.raw`[A-Za-z_$][\w$]*`;
+-
+-export function hasModuleSyntax(source) {
+-  return /^(?:import|export)\b/m.test(source);
+-}
+-
+-// Returns the script (an expression) for the module graph of entryPath.
+-//
+-// Options:
+-//   root      module ids are paths relative to it (default: the entry's
+-//             directory)
+-//   registry  a JS expression for an object where the script keeps its
+-//             modules ({modules, cache}), shared by scripts that use the
+-//             same one (default: private to the script)
+-//   linked    a Set of module paths: those in it are not included (an
+-//             earlier script with the same registry has them), and the
+-//             included ones are added
+-export function link(entryPath, options = {}) {
+-  return assembleLinked(linkModules(entryPath, options));
+-}
+-
+-// The module graph of entryPath (options as for link): { entry, registry,
+-// modules: [{ id, body, exports, stars, imports }] } in evaluation order,
+-// for assembleLinked. `exports` are [name, expression] pairs, `stars` the
+-// ids of `export *` sources (or { expr } for node: modules), `imports` a Map of the ids a module requires
+-// to the Set of names it uses from each ("*" for all of them).
+-export function linkModules(entryPath, { root = dirname(entryPath), registry = null, linked = null } = {}) {
+-  const modules = new Map(); // path -> transformed module
+-  const order = [];
+-  const visiting = [];
+-
+-  const load = (path) => {
+-    if (modules.has(path) || (linked && linked.has(path))) return;
+-    if (visiting.includes(path)) {
+-      const cycle = [...visiting.slice(visiting.indexOf(path)), path].map((p) => relative(root, p));
+-      throw new LinkError(`import cycle: ${cycle.join(" -> ")}`);
+-    }
+-    visiting.push(path);
+-    const module = transform(readFileSync(path, "utf8"), path, root);
+-    for (const dep of module.deps) load(dep);
+-    visiting.pop();
+-    modules.set(path, module);
+-    order.push(path);
+-  };
+-  load(resolve(entryPath));
+-  if (linked) for (const path of order) linked.add(path);
+-
+-  return {
+-    entry: moduleId(root, resolve(entryPath)),
+-    registry,
+-    modules: order.map((path) => {
+-      const { body, exports, stars, imports } = modules.get(path);
+-      return { id: moduleId(root, path), body, exports, stars, imports };
+-    }),
+-  };
+-}
+-
+-// The names of the modules' exports that some module uses, over linked
+-// graphs (linkModules results) that share their modules: a Map of module
+-// id to a Set of names, or "*" for all of them (entry modules, modules
+-// imported as namespaces and `export *` sources).
+-export function usedExports(graphs) {
+-  const used = new Map();
+-  const use = (id, names) => {
+-    if (used.get(id) === "*") return;
+-    if (names === "*") return used.set(id, "*");
+-    if (!used.has(id)) used.set(id, new Set());
+-    for (const name of names) used.get(id).add(name);
+-  };
+-  for (const graph of graphs) {
+-    use(graph.entry, "*");
+-    for (const module of graph.modules) {
+-      for (const [id, names] of module.imports) use(id, names);
+-      for (const id of module.stars) if (typeof id === "string") use(id, "*");
+-    }
+-  }
+-  return used;
+-}
+-
+-// The script of a linked graph. With `used` (see usedExports) a module
+-// only exports what is used, and the module ids in the registry get
+-// `idSuffix` (so that modules with left-out exports aren't shared with
+-// scripts that use other exports).
+-export function assembleLinked(graph, { used = null, idSuffix = "" } = {}) {
+-  const id = (moduleIdString) => JSON.stringify(JSON.parse(moduleIdString) + idSuffix);
+-  const store = graph.registry ? `${graph.registry} || (${graph.registry} = { modules: {}, cache: {} })` : "{ modules: {}, cache: {} }";
+-  const parts = ["(function() {", '"use strict";', `var __registry = ${store}, __modules = __registry.modules, __cache = __registry.cache;`,
+-    "function __require(id) { var m = __cache[id]; if (!m) { m = __cache[id] = {}; __modules[id](m); } return m; }",
+-    "function __builtin(name) { return process.getBuiltinModule(name); }"];
+-  for (const module of graph.modules) {
+-    const keep = used ? used.get(module.id) : "*";
+-    const assigns = [];
+-    for (const star of module.stars) {
+-      const source = typeof star === "string" ? `__require(${id(star)})` : star.expr;
+-      assigns.push(`(function(m) { for (var k in m) if (k !== "default" && !(k in __exports)) __exports[k] = m[k]; })(${source});`);
+-    }
+-    for (const [name, expr] of module.exports) {
+-      if (keep === "*" || (keep && keep.has(name))) assigns.push(`__exports[${JSON.stringify(name)}] = ${expr};`);
+-    }
+-    const body = idSuffix ? module.body.replace(/__require\(("[^"]*")\)/g, (_, m) => `__require(${id(m)})`) : module.body;
+-    parts.push(`__modules[${id(module.id)}] = function(__exports) {`, body + "\n" + assigns.join("\n"), "};");
+-  }
+-  parts.push(`return __require(${id(graph.entry)});`, "})()");
+-  return parts.join("\n");
+-}
+-
+-function moduleId(root, path) {
+-  return JSON.stringify(relative(root, path));
+-}
+-
+-function parseSpecifiers(list) {
+-  return list.split(",").map((s) => s.trim()).filter(Boolean).map((s) => {
+-    const m = new RegExp(`^(${IDENT}|default)(?:\\s+as\\s+(${IDENT}|default))?$`).exec(s);
+-    if (!m) throw new LinkError(`unsupported import/export specifier: ${s}`);
+-    return { imported: m[1], local: m[2] || m[1] };
+-  });
+-}
+-
+-function transform(source, path, root) {
+-  const deps = [];
+-  const exports = []; // [name, expression]
+-  const stars = [];
+-  const dir = dirname(path);
+-  let counter = 0;
+-
+-  const imports = new Map(); // module id -> Set of names, or "*"
+-  const moduleRef = (spec, names = []) => {
+-    if (spec.startsWith("node:")) return `__builtin(${JSON.stringify(spec)})`;
+-    if (!spec.startsWith(".")) throw new LinkError(`${path}: can't link the package import "${spec}"`);
+-    const target = resolve(dir, spec);
+-    deps.push(target);
+-    const id = moduleId(root, target);
+-    if (names === "*" || imports.get(id) === "*") imports.set(id, "*");
+-    else {
+-      if (!imports.has(id)) imports.set(id, new Set());
+-      for (const name of names) imports.get(id).add(name);
+-    }
+-    return `__require(${id})`;
+-  };
+-
+-  const lines = source.split("\n");
+-  const out = [];
+-  for (let i = 0; i < lines.length; i++) {
+-    const line = lines[i];
+-    if (!/^(?:import|export)\b/.test(line)) {
+-      out.push(line);
+-      continue;
+-    }
+-    // a statement may span lines: join until it is complete
+-    let stmt = line;
+-    const complete = (s) => /^import\s*["']/.test(s) ? /;\s*$/.test(s)
+-      : /^(?:import|export)\s*(?:\{|\*)/.test(s) || /^import\s/.test(s) ? /(?:from\s*["'][^"']+["']|\})\s*;\s*$/.test(s)
+-      : true;
+-    let consumed = 0;
+-    while (!complete(stmt) && i + consumed + 1 < lines.length) {
+-      consumed++;
+-      stmt += "\n" + lines[i + consumed];
+-    }
+-    const flat = stmt.replace(/\s+/g, " ").trim();
+-    let m;
+-    let replacement;
+-    if ((m = /^import ["']([^"']+)["'];?$/.exec(flat))) {
+-      replacement = `${moduleRef(m[1])};`;
+-    } else if ((m = new RegExp(`^import \\* as (${IDENT}) from ["']([^"']+)["'];?$`).exec(flat))) {
+-      replacement = `const ${m[1]} = ${moduleRef(m[2], "*")};`;
+-    } else if ((m = new RegExp(`^import (?:(${IDENT})\\s*,?\\s*)?(?:\\{([^}]*)\\})? ?from ["']([^"']+)["'];?$`).exec(flat))) {
+-      const names = [...(m[1] ? ["default"] : []), ...(m[2] ? parseSpecifiers(m[2]).map((sp) => sp.imported) : [])];
+-      const ref = moduleRef(m[3], names);
+-      const tmp = `__m${counter++}`;
+-      const decls = [`const ${tmp} = ${ref};`];
+-      if (m[1]) decls.push(`const ${m[1]} = ${tmp}.default;`);
+-      if (m[2]) {
+-        const specs = parseSpecifiers(m[2]);
+-        if (specs.length) decls.push(`const { ${specs.map((s) => (s.imported === s.local ? s.local : `${s.imported}: ${s.local}`)).join(", ")} } = ${tmp};`);
+-      }
+-      replacement = decls.join(" ");
+-    } else if ((m = /^export \* from ["']([^"']+)["'];?$/.exec(flat))) {
+-      // (a module id, or the expression of a node: module)
+-      const ref = moduleRef(m[1], "*");
+-      stars.push(m[1].startsWith("node:") ? { expr: ref } : ref.slice("__require(".length, -1));
+-      replacement = "";
+-    } else if ((m = /^export \{([^}]*)\} from ["']([^"']+)["'];?$/.exec(flat))) {
+-      const tmp = `__m${counter++}`;
+-      replacement = `const ${tmp} = ${moduleRef(m[2], parseSpecifiers(m[1]).map((sp) => sp.imported))};`;
+-      for (const s of parseSpecifiers(m[1])) exports.push([s.local, `${tmp}.${s.imported}`]);
+-    } else if ((m = /^export \{([^}]*)\};?$/.exec(flat))) {
+-      for (const s of parseSpecifiers(m[1])) exports.push([s.local, s.imported]);
+-      replacement = "";
+-    } else if ((m = /^export default /.exec(line))) {
+-      exports.push(["default", "__default"]);
+-      out.push(line.replace(/^export default /, "const __default = "));
+-      continue;
+-    } else if ((m = new RegExp(`^export ((?:async )?function\\*? ?(${IDENT})|class (${IDENT})|(?:const|let|var) (${IDENT}))`).exec(line))) {
+-      const name = m[2] || m[3] || m[4];
+-      exports.push([name, name]);
+-      out.push(line.slice("export ".length));
+-      continue;
+-    } else {
+-      throw new LinkError(`${path}: unsupported statement: ${flat.slice(0, 80)}`);
+-    }
+-    out.push(replacement);
+-    // keep the line count (for stack traces)
+-    for (let k = 0; k < consumed; k++) out.push("");
+-    i += consumed;
+-  }
+-
+-  const body = out.join("\n").replace(/\bimport\.meta\.url\b/g, JSON.stringify(pathToFileURL(path).href));
+-  if (/\bimport\s*\(/.test(body.replace(/\/\/.*$/gm, ""))) {
+-    // dynamic import() stays as it is (works in ES module output only)
+-  }
+-  return { body, deps, exports, stars, imports };
+-}
+diff --git a/lib/opal/compiler/builder/js_linker.mjs b/lib/opal/compiler/builder/js_linker.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a0d2b14c27f54ee573c75fe001b69bbb486f6ec
+--- /dev/null
++++ b/lib/opal/compiler/builder/js_linker.mjs
+@@ -0,0 +1,444 @@
++// A module linker: inlines a graph of JavaScript modules - ES modules
++// (.mjs files with import/export statements) and CommonJS modules (.cjs
++// files, .json files, and .js/.mjs files whose body uses module.exports/
++// exports or sits inside a CJS graph) - into one classic script expression
++// that evaluates to the entry module's exports. The builder uses it for
++// literal `require "x.mjs" / "x.js" / "x.cjs"` asks (the JS compiler in
++// opal-parser, the vendored npm packages under stdlib/dependencies).
++//
++// ES modules: the linker reads import/export statements at the start of a
++// line (top level in formatted code) and handles the forms Opal's own
++// modules use:
++//   import { a, b as c } from "./x.mjs";   import * as ns from "./x.mjs";
++//   import d from "./x.mjs";               import "./x.mjs";
++//   export function/class/const/let/var name ...
++//   export { a, b as c };                  export { a } from "./x.mjs";
++//   export * from "./x.mjs";               export default expression;
++// `node:` modules come from process.getBuiltinModule (Node.js only) and
++// import.meta.url becomes the module file's URL. Exports are copied when a
++// module has finished evaluating, so a graph of pure ESM imports must not
++// have cycles and exported bindings must not be reassigned later.
++//
++// CommonJS modules: the linker scans require("literal") call sites with a
++// string/comment-aware scan (template interpolations and dynamic
++// require(expr) calls stay out of the graph; so does a regex literal
++// containing unescaped quotes). A relative specifier resolves with node's
++// extension probes (exact, .js, .cjs, .mjs, .json, /index.*) and joins the
++// graph; a node builtin (bare or node:) becomes __builtin; anything else
++// (an optional native like bufferutil) stays a plain require() against the
++// build's __nativeRequire seam. CJS modules get node's wrapper shape
++// (module, exports, require) with the module object cached before the body
++// runs, so a CJS cycle carries node's partial-exports semantics instead of
++// an error.
++//
++// Mixed graphs: an ESM import of a CJS module binds node's interop - the
++// namespace is module.exports, with `default` added at the wrapper tail.
++import { readFileSync, statSync } from "node:fs";
++import { builtinModules } from "node:module";
++import { dirname, resolve, relative } from "node:path";
++import { pathToFileURL } from "node:url";
++
++export class LinkError extends Error {}
++
++const IDENT = String.raw`[A-Za-z_$][\w$]*`;
++
++export function hasModuleSyntax(source) {
++  return /^(?:import|export)\b/m.test(source);
++}
++
++// A CJS entry marker: the file exports through node's module shape. A JS
++// file without it (Opal's own runtime files, compiled gem .js trees) is a
++// side-effect script and stays spliced verbatim.
++export function hasCommonJsExports(source) {
++  return /\bmodule\.exports\b/.test(source) || /^[ \t]*exports\.[A-Za-z_$]/m.test(source);
++}
++
++// Returns the script (an expression) for the module graph of entryPath.
++//
++// Options:
++//   root      module ids are paths relative to it (default: the entry's
++//             directory)
++//   registry  a JS expression for an object where the script keeps its
++//             modules ({modules, cache, cjs}), shared by scripts that use
++//             the same one (default: private to the script)
++//   linked    a Set of module paths: those in it are not included (an
++//             earlier script with the same registry has them), and the
++//             included ones are added
++export function link(entryPath, options = {}) {
++  return assembleLinked(linkModules(entryPath, options));
++}
++
++// The module graph of entryPath (options as for link): { entry, registry,
++// paths, modules: [{ id, kind, body, exports, stars, imports }] } in
++// evaluation order, for assembleLinked. `kind` is "esm", "cjs" or "json";
++// `exports` are [name, expression] pairs (ESM only), `stars` the ids of
++// `export *` sources (or { expr } for node: modules), `imports` a Map of
++// the ids a module requires to the Set of names it uses from each ("*" for
++// all of them, the only form CJS edges can have).
++export function linkModules(entryPath, { root = dirname(entryPath), registry = null, linked = null } = {}) {
++  const modules = new Map(); // path -> transformed module
++  const order = [];
++  const visiting = [];
++  const edgeCjs = []; // the kind of the edge that pulled visiting[j] in
++
++  const classify = (path, source) => {
++    if (path.endsWith(".json")) return "json";
++    if (path.endsWith(".cjs")) return "cjs";
++    if (hasModuleSyntax(source)) return "esm";
++    return "cjs"; // inside a graph, an unmarked .js/.mjs is still a CJS module
++  };
++
++  const load = (path, incomingCjs) => {
++    if (modules.has(path) || (linked && linked.has(path))) return;
++    const at = visiting.indexOf(path);
++    if (at >= 0) {
++      const cycleKinds = edgeCjs.slice(at + 1).concat(incomingCjs);
++      if (!cycleKinds.includes(true)) {
++        const cycle = [...visiting.slice(at), path].map((p) => relative(root, p));
++        throw new LinkError(`import cycle: ${cycle.join(" -> ")}`);
++      }
++      return; // a CJS edge in the cycle: node's partial-exports semantics
++    }
++    visiting.push(path);
++    edgeCjs.push(incomingCjs);
++    const source = readFileSync(path, "utf8");
++    const kind = classify(path, source);
++    let module;
++    if (kind === "json") {
++      // a .json module keeps node's shape: the parsed value, embedded as a
++      // literal (JSON text is a valid JavaScript expression).
++      module = { kind, body: `module.exports = ${JSON.stringify(JSON.parse(source))};`, exports: [], stars: [], imports: new Map(), deps: [] };
++    } else if (kind === "esm") {
++      module = { kind, ...transform(source, path, root) };
++    } else {
++      module = { kind, ...transformCjs(source, path, root) };
++    }
++    for (const dep of module.deps) load(dep, kind === "cjs");
++    visiting.pop();
++    edgeCjs.pop();
++    modules.set(path, module);
++    order.push(path);
++  };
++  load(resolve(entryPath), false);
++  if (linked) for (const path of order) linked.add(path);
++
++  // node's interop for an ESM body importing a CJS module: mark those
++  // targets so their wrapper tail adds `default`. (A CJS module shared
++  // through the `linked` set gets the mark only in the graph that included
++  // it, like the export-pruning id suffix already implies.)
++  const byId = new Map(order.map((p) => [moduleId(root, p), modules.get(p)]));
++  for (const module of modules.values()) {
++    if (module.kind !== "esm") continue;
++    for (const id of module.imports.keys()) {
++      const target = byId.get(id);
++      if (target && target.kind !== "esm") target.esmImported = true;
++    }
++  }
++
++  return {
++    entry: moduleId(root, resolve(entryPath)),
++    registry,
++    paths: order.slice(),
++    modules: order.map((path) => {
++      const { kind, body, exports, stars, imports, esmImported } = modules.get(path);
++      return { id: moduleId(root, path), kind, body, exports, stars, imports, esmImported };
++    }),
++  };
++}
++
++// The names of the modules' exports that some module uses, over linked
++// graphs (linkModules results) that share their modules: a Map of module
++// id to a Set of names, or "*" for all of them (entry modules, modules
++// imported as namespaces, `export *` sources, and all CJS edges - a CJS
++// module's exports are not statically analyzable, so it never prunes).
++export function usedExports(graphs) {
++  const used = new Map();
++  const use = (id, names) => {
++    if (used.get(id) === "*") return;
++    if (names === "*") return used.set(id, "*");
++    if (!used.has(id)) used.set(id, new Set());
++    for (const name of names) used.get(id).add(name);
++  };
++  for (const graph of graphs) {
++    use(graph.entry, "*");
++    for (const module of graph.modules) {
++      for (const [id, names] of module.imports) use(id, names);
++      for (const id of module.stars) if (typeof id === "string") use(id, "*");
++    }
++  }
++  return used;
++}
++
++// The script of a linked graph. With `used` (see usedExports) an ES module
++// only exports what is used, and the module ids in the registry get
++// `idSuffix` (so that modules with left-out exports aren't shared with
++// scripts that use other exports). A graph with no CJS modules assembles
++// byte-for-byte as before: the __require dispatcher and the wrappers of
++// its modules are the ES-module forms.
++export function assembleLinked(graph, { used = null, idSuffix = "" } = {}) {
++  const id = (moduleIdString) => JSON.stringify(JSON.parse(moduleIdString) + idSuffix);
++  const hasCjs = graph.modules.some((m) => m.kind !== "esm");
++  const store = graph.registry ? `${graph.registry} || (${graph.registry} = { modules: {}, cache: {} })` : "{ modules: {}, cache: {} }";
++  const parts = ["(function() {", '"use strict";', `var __registry = ${store}, __modules = __registry.modules, __cache = __registry.cache;`];
++  if (hasCjs) {
++    parts.push("var __cjs = __registry.cjs || (__registry.cjs = {});",
++      "function __require(id) { var w = __cjs[id]; if (w) { var m = __cache[id]; if (!m) { m = __cache[id] = { exports: {} }; w(m, m.exports, __nativeRequire); } return m.exports; } var e = __cache[id]; if (!e) { e = __cache[id] = {}; __modules[id](e); } return e; }",
++      "function __builtin(name) { return process.getBuiltinModule(name); }",
++      'var __nativeRequire = (typeof require === "function") ? require : function (name) { throw new Error("js_linker: no require for " + name); };');
++  } else {
++    parts.push("function __require(id) { var m = __cache[id]; if (!m) { m = __cache[id] = {}; __modules[id](m); } return m; }",
++      "function __builtin(name) { return process.getBuiltinModule(name); }");
++  }
++  for (const module of graph.modules) {
++    const body = idSuffix ? module.body.replace(/__require\(("[^"]*")\)/g, (_, m) => `__require(${id(m)})`) : module.body;
++    if (module.kind === "cjs" || module.kind === "json") {
++      const params = module.kind === "json" ? "(module)" : "(module, exports, require)";
++      const interop = module.esmImported ? "\nmodule.exports.default = module.exports;" : "";
++      parts.push(`__cjs[${id(module.id)}] = function ${params} {`, body + interop, "};");
++      continue;
++    }
++    const keep = used ? used.get(module.id) : "*";
++    const assigns = [];
++    for (const star of module.stars) {
++      const source = typeof star === "string" ? `__require(${id(star)})` : star.expr;
++      assigns.push(`(function(m) { for (var k in m) if (k !== "default" && !(k in __exports)) __exports[k] = m[k]; })(${source});`);
++    }
++    for (const [name, expr] of module.exports) {
++      if (keep === "*" || (keep && keep.has(name))) assigns.push(`__exports[${JSON.stringify(name)}] = ${expr};`);
++    }
++    parts.push(`__modules[${id(module.id)}] = function(__exports) {`, body + "\n" + assigns.join("\n"), "};");
++  }
++  parts.push(`return __require(${id(graph.entry)});`, "})()");
++  return parts.join("\n");
++}
++
++function moduleId(root, path) {
++  return JSON.stringify(relative(root, path));
++}
++
++const BUILTINS = new Set(builtinModules);
++
++// node's CJS resolution for a literal require(): exact path, then the
++// extensions, then the index forms. Only relative and absolute specifiers
++// resolve; bare names never join the graph (builtins became __builtin
++// before this call, the rest stay dynamic).
++const CJS_EXTS = ["", ".js", ".cjs", ".mjs", ".json"];
++const CJS_INDEXES = ["/index.js", "/index.cjs", "/index.mjs"];
++
++function isFile(path) {
++  try { return statSync(path).isFile(); } catch { return false; }
++}
++
++function resolveCjsPath(fromDir, spec) {
++  if (!(spec.startsWith("./") || spec.startsWith("../") || spec === "." || spec === ".." || spec.startsWith("/"))) return null;
++  const base = resolve(fromDir, spec);
++  for (const ext of CJS_EXTS) if (isFile(base + ext)) return base + ext;
++  for (const index of CJS_INDEXES) if (isFile(base + index)) return base + index;
++  return null;
++}
++
++function builtinRef(spec) {
++  if (spec.startsWith("node:")) return spec;
++  if (BUILTINS.has(spec)) return spec;
++  return null;
++}
++
++// The CJS transform: rewrite the literal require() call sites, leaving
++// everything else (including the line layout, for stack traces) alone.
++function transformCjs(source, path, root) {
++  const deps = [];
++  const imports = new Map(); // module id -> "*"
++  const dir = dirname(path);
++  const n = source.length;
++  let out = "";
++  let i = 0;
++  while (i < n) {
++    const c = source[i];
++    if (c === "/" && source[i + 1] === "/") {
++      const end = source.indexOf("\n", i);
++      const to = end === -1 ? n : end;
++      out += source.slice(i, to);
++      i = to;
++      continue;
++    }
++    if (c === "/" && source[i + 1] === "*") {
++      const end = source.indexOf("*/", i + 2);
++      const to = end === -1 ? n : end + 2;
++      out += source.slice(i, to);
++      i = to;
++      continue;
++    }
++    if (c === '"' || c === "'" || c === "`") {
++      let j = i + 1;
++      while (j < n) {
++        if (source[j] === "\\") j += 2;
++        else if (source[j] === c) { j++; break; }
++        else j++;
++      }
++      out += source.slice(i, j);
++      i = j;
++      continue;
++    }
++    if (c === "r" && !/[A-Za-z0-9_$.]/.test(source[i - 1] ?? "") && /^require\b/.test(source.slice(i))) {
++      // read require ( "spec" ) by hand: the specifier must be a plain
++      // string literal, and the scan must not mistake comments or strings
++      // for call sites (nor a method named require on a receiver, which
++      // the identifier check above rejects).
++      let j = i + 7; // past "require"
++      const ws = () => { while (j < n && (source[j] === " " || source[j] === "\t" || source[j] === "\n" || source[j] === "\r")) j++; };
++      ws();
++      let end = -1;
++      let spec = null;
++      if (source[j] === "(") {
++        j++;
++        ws();
++        const q = source[j];
++        if (q === '"' || q === "'") {
++          const parts = [];
++          let k = j + 1;
++          let closed = false;
++          while (k < n) {
++            const ch = source[k];
++            if (ch === "\\") { parts.push(source[k + 1]); k += 2; continue; }
++            if (ch === q) { closed = true; break; }
++            if (ch === "\n") break;
++            parts.push(ch);
++            k++;
++          }
++          if (closed) {
++            j = k + 1;
++            ws();
++            if (source[j] === ")") { end = j + 1; spec = parts.join(""); }
++          }
++        }
++      }
++      if (end !== -1) {
++        const builtin = builtinRef(spec);
++        const target = builtin ? null : resolveCjsPath(dir, spec);
++        if (builtin) {
++          out += `__builtin(${JSON.stringify(builtin)})`;
++          i = end;
++          continue;
++        }
++        if (target) {
++          deps.push(target);
++          const id = moduleId(root, target);
++          imports.set(id, "*");
++          out += `__require(${id})`;
++          i = end;
++          continue;
++        }
++      }
++      out += "require"; // a dynamic or unresolved require: the wrapper's
++      i += 7;          // require parameter answers at run time
++      continue;
++    }
++    out += c;
++    i++;
++  }
++  const body = out.replace(/\bimport\.meta\.url\b/g, JSON.stringify(pathToFileURL(path).href));
++  return { body, deps, exports: [], stars: [], imports };
++}
++
++function parseSpecifiers(list) {
++  return list.split(",").map((s) => s.trim()).filter(Boolean).map((s) => {
++    const m = new RegExp(`^(${IDENT}|default)(?:\\s+as\\s+(${IDENT}|default))?$`).exec(s);
++    if (!m) throw new LinkError(`unsupported import/export specifier: ${s}`);
++    return { imported: m[1], local: m[2] || m[1] };
++  });
++}
++
++function transform(source, path, root) {
++  const deps = [];
++  const exports = []; // [name, expression]
++  const stars = [];
++  const dir = dirname(path);
++  let counter = 0;
++
++  const imports = new Map(); // module id -> Set of names, or "*"
++  const moduleRef = (spec, names = []) => {
++    if (spec.startsWith("node:")) return `__builtin(${JSON.stringify(spec)})`;
++    if (!spec.startsWith(".")) throw new LinkError(`${path}: can't link the package import "${spec}"`);
++    const target = resolve(dir, spec);
++    deps.push(target);
++    const id = moduleId(root, target);
++    if (names === "*" || imports.get(id) === "*") imports.set(id, "*");
++    else {
++      if (!imports.has(id)) imports.set(id, new Set());
++      for (const name of names) imports.get(id).add(name);
++    }
++    return `__require(${id})`;
++  };
++
++  const lines = source.split("\n");
++  const out = [];
++  for (let i = 0; i < lines.length; i++) {
++    const line = lines[i];
++    if (!/^(?:import|export)\b/.test(line)) {
++      out.push(line);
++      continue;
++    }
++    // a statement may span lines: join until it is complete
++    let stmt = line;
++    const complete = (s) => /^import\s*["']/.test(s) ? /;\s*$/.test(s)
++      : /^(?:import|export)\s*(?:\{|\*)/.test(s) || /^import\s/.test(s) ? /(?:from\s*["'][^"']+["']|\})\s*;\s*$/.test(s)
++      : true;
++    let consumed = 0;
++    while (!complete(stmt) && i + consumed + 1 < lines.length) {
++      consumed++;
++      stmt += "\n" + lines[i + consumed];
++    }
++    const flat = stmt.replace(/\s+/g, " ").trim();
++    let m;
++    let replacement;
++    if ((m = /^import ["']([^"']+)["'];?$/.exec(flat))) {
++      replacement = `${moduleRef(m[1])};`;
++    } else if ((m = new RegExp(`^import \\* as (${IDENT}) from ["']([^"']+)["'];?$`).exec(flat))) {
++      replacement = `const ${m[1]} = ${moduleRef(m[2], "*")};`;
++    } else if ((m = new RegExp(`^import (?:(${IDENT})\\s*,?\\s*)?(?:\\{([^}]*)\\})? ?from ["']([^"']+)["'];?$`).exec(flat))) {
++      const names = [...(m[1] ? ["default"] : []), ...(m[2] ? parseSpecifiers(m[2]).map((sp) => sp.imported) : [])];
++      const ref = moduleRef(m[3], names);
++      const tmp = `__m${counter++}`;
++      const decls = [`const ${tmp} = ${ref};`];
++      if (m[1]) decls.push(`const ${m[1]} = ${tmp}.default;`);
++      if (m[2]) {
++        const specs = parseSpecifiers(m[2]);
++        if (specs.length) decls.push(`const { ${specs.map((s) => (s.imported === s.local ? s.local : `${s.imported}: ${s.local}`)).join(", ")} } = ${tmp};`);
++      }
++      replacement = decls.join(" ");
++    } else if ((m = /^export \* from ["']([^"']+)["'];?$/.exec(flat))) {
++      // (a module id, or the expression of a node: module)
++      const ref = moduleRef(m[1], "*");
++      stars.push(m[1].startsWith("node:") ? { expr: ref } : ref.slice("__require(".length, -1));
++      replacement = "";
++    } else if ((m = /^export \{([^}]*)\} from ["']([^"']+)["'];?$/.exec(flat))) {
++      const tmp = `__m${counter++}`;
++      replacement = `const ${tmp} = ${moduleRef(m[2], parseSpecifiers(m[1]).map((sp) => sp.imported))};`;
++      for (const s of parseSpecifiers(m[1])) exports.push([s.local, `${tmp}.${s.imported}`]);
++    } else if ((m = /^export \{([^}]*)\};?$/.exec(flat))) {
++      for (const s of parseSpecifiers(m[1])) exports.push([s.local, s.imported]);
++      replacement = "";
++    } else if ((m = /^export default /.exec(line))) {
++      exports.push(["default", "__default"]);
++      out.push(line.replace(/^export default /, "const __default = "));
++      continue;
++    } else if ((m = new RegExp(`^export ((?:async )?function\\*? ?(${IDENT})|class (${IDENT})|(?:const|let|var) (${IDENT}))`).exec(line))) {
++      const name = m[2] || m[3] || m[4];
++      exports.push([name, name]);
++      out.push(line.slice("export ".length));
++      continue;
++    } else {
++      throw new LinkError(`${path}: unsupported statement: ${flat.slice(0, 80)}`);
++    }
++    out.push(replacement);
++    // keep the line count (for stack traces)
++    for (let k = 0; k < consumed; k++) out.push("");
++    i += consumed;
++  }
++
++  const body = out.join("\n").replace(/\bimport\.meta\.url\b/g, JSON.stringify(pathToFileURL(path).href));
++  if (/\bimport\s*\(/.test(body.replace(/\/\/.*$/gm, ""))) {
++    // dynamic import() stays as it is (works in ES module output only)
++  }
++  return { body, deps, exports, stars, imports };
++}
+diff --git a/lib/opal/compiler/builder/processors.mjs b/lib/opal/compiler/builder/processors.mjs
+index 490b9a5681f09d5a0784ba75815ef29684eb7dd2..2eca104f04736476b27a744ca09207214389c38e 100644
+--- a/lib/opal/compiler/builder/processors.mjs
++++ b/lib/opal/compiler/builder/processors.mjs
+@@ -6,7 +6,7 @@ import { SourceMapFile } from "../source_map/file.mjs";
+ import { prepareErb, renderErb } from "../erb.mjs";
+ import { rubyInspect } from "../helpers.mjs";
+ import { extname } from "node:path";
+-import { linkModules, assembleLinked, hasModuleSyntax } from "./esm_linker.mjs";
++import { linkModules, assembleLinked, hasModuleSyntax, hasCommonJsExports } from "./js_linker.mjs";
+ import { OPAL_ROOT } from "../paths.mjs";
+ 
+ // A source map from a cached compile result.
+@@ -42,9 +42,9 @@ export class Processor {
+     // a run(js) function for renderErb, for ERB templates (see builder.mjs)
+     this.erbRunner = this.options.erbRunner;
+     delete this.options.erbRunner;
+-    // the ES modules linked so far in this build (see JsProcessor)
+-    this.esmLinked = this.options.esmLinked;
+-    delete this.options.esmLinked;
++    // the JS modules linked so far in this build (see JsProcessor)
++    this.jsLinked = this.options.jsLinked;
++    delete this.options.jsLinked;
+     this.requires = [];
+     this.requiredTrees = [];
+     this.autoloads = [];
+@@ -75,29 +75,44 @@ export class Processor {
+ }
+ 
+ export class JsProcessor extends Processor {
+-  static extensions = ["js", "mjs"];
++  static extensions = ["js", "mjs", "cjs"];
+ 
+   constructor(...args) {
+     super(...args);
+-    // An ES module is linked with its imports into a script; its exports
+-    // end up in Opal.esm["<name without .mjs>"].
++    // Three JS entry forms (see js_linker.mjs):
++    // - an ES module (.mjs with import/export statements) is linked with
++    //   its import graph; its exports end up in
++    //   Opal.esm["<name without .mjs>"].
++    // - a CJS entry (.cjs, or a .js/.mjs that exports through
++    //   module.exports/exports) is linked with its require graph; its
++    //   module.exports ends up in Opal.esm["<name as required>"], keeping
++    //   the extension (Opal.normalize collapses "./name.js" to the very
++    //   name the require asks with).
++    // - a side-effect JS file with no exports (Opal's own runtime files,
++    //   the compiled .js trees of gems) is still spliced verbatim.
+     if (this.absPath && this.absPath.endsWith(".mjs") && hasModuleSyntax(this.sourceValue)) {
+       // The modules are kept in Opal.$$esm_registry (ids relative to
+-      // Opal's root), so a module that an earlier .mjs file of the build
++      // Opal's root), so a module that an earlier JS file of the build
+       // has linked (the compiler of opal-parser in opal-builder) is shared,
+       // not included again.
+       this.esmName = this.filename.replace(/^\.\//, "").replace(/\.mjs$/, "");
+-      this.esmGraph = linkModules(this.absPath, { root: OPAL_ROOT, registry: "Opal.$$esm_registry", linked: this.esmLinked || null });
+-      this.assembleEsm();
++      this.jsGraph = linkModules(this.absPath, { root: OPAL_ROOT, registry: "Opal.$$esm_registry", linked: this.jsLinked || null });
++      this.assembleJs();
++    } else if (this.absPath && (this.absPath.endsWith(".cjs")
++      || ((this.absPath.endsWith(".js") || this.absPath.endsWith(".mjs")) && hasCommonJsExports(this.sourceValue)))) {
++      this.cjsName = this.filename.replace(/^\.\//, "");
++      this.jsGraph = linkModules(this.absPath, { root: OPAL_ROOT, registry: "Opal.$$esm_registry", linked: this.jsLinked || null });
++      this.assembleJs();
+     }
+   }
+ 
+-  // The script of the linked ES modules; with `used` (see usedExports in
+-  // esm_linker.mjs) the modules only export what is used (Builder's
+-  // esmPrune).
+-  assembleEsm(used = null, idSuffix = "") {
+-    const linked = assembleLinked(this.esmGraph, { used, idSuffix });
+-    this.sourceValue = `(Opal.esm || (Opal.esm = {}))[${JSON.stringify(this.esmName)}] = ${linked};\n`;
++  // The script of the linked graph; with `used` (see usedExports in
++  // js_linker.mjs) the ES modules only export what is used (Builder's
++  // esmPrune; CJS modules never prune).
++  assembleJs(used = null, idSuffix = "") {
++    const linked = assembleLinked(this.jsGraph, { used, idSuffix });
++    const name = this.cjsName ?? this.esmName;
++    this.sourceValue = `(Opal.esm || (Opal.esm = {}))[${JSON.stringify(name)}] = ${linked};\n`;
+     this.sourceMapValue = null;
+   }
+ 
+diff --git a/lib/opal/language-server/transport.mjs b/lib/opal/language-server/transport.mjs
+index 4b96ba6c7e80dce5671df4472efdb0999c0f4abf..560580a88eb59edbb4d0cdf3738b7b8e53ca230d 100644
+--- a/lib/opal/language-server/transport.mjs
++++ b/lib/opal/language-server/transport.mjs
+@@ -9,7 +9,7 @@
+ // drains inline only up to its ~64KB capacity and would queue the rest
+ // as an async libuv write this synchronous loop never pumps (LSP.md
+ // §9 P7d - that was a deadlock). Named imports only: the exe bundle is
+-// linked by esm_linker, and a builtin's default import would resolve to
++// linked by js_linker, and a builtin's default import would resolve to
+ // the missing `.default` property of its CJS exports.
+ import { readSync, writeSync } from "node:fs";
+ 
+diff --git a/spec/lib/compiler/builder.test.mjs b/spec/lib/compiler/builder.test.mjs
+index a22b37cea16adea52813d83ebc963bdafb2713e3..fb4c8dd71fa3d1506e7ab852188f2adfe03fa4f4 100644
+--- a/spec/lib/compiler/builder.test.mjs
++++ b/spec/lib/compiler/builder.test.mjs
+@@ -13,7 +13,7 @@ import { NullCache } from "../../../lib/opal/compiler/builder/cache.mjs";
+ import { JsProcessor, RubyProcessor } from "../../../lib/opal/compiler/builder/processors.mjs";
+ import { PathReader } from "../../../lib/opal/compiler/builder/path_reader.mjs";
+ import { locateRootDir } from "../../../lib/opal/compiler/builder/project.mjs";
+-import { link, LinkError } from "../../../lib/opal/compiler/builder/esm_linker.mjs";
++import { link, LinkError } from "../../../lib/opal/compiler/builder/js_linker.mjs";
+ import { Fragment, Directive } from "../../../lib/opal/compiler/fragment.mjs";
+ import { defaultPaths, OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+ import { VERSION } from "../../../lib/opal/compiler/version.mjs";
+diff --git a/spec/lib/compiler/js_dep.test.mjs b/spec/lib/compiler/js_dep.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b1827cdde41e9aabf4deb01c161533b42b7121e
+--- /dev/null
++++ b/spec/lib/compiler/js_dep.test.mjs
+@@ -0,0 +1,194 @@
++// JS dependency inclusion (lib/opal/compiler/builder/js_linker.mjs): the
++// builder links the whole require()/import graph behind a literal
++// `require "x.js" / "x.mjs" / "x.cjs"`, and only those files. Companion to
++// the ESM cases in builder.test.mjs; here the CJS side: .cjs/.json/
++// extension-less edges, builtins, dynamic requires left alone, cycles,
++// sharing, and the marker-free .js verbatim path.
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join, sep } from "node:path";
++import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
++import { NullCache } from "../../../lib/opal/compiler/builder/cache.mjs";
++import { link, linkModules, LinkError } from "../../../lib/opal/compiler/builder/js_linker.mjs";
++
++const newBuilder = (options = {}) => new Builder({ cache: new NullCache(), ...options });
++
++// mkFixture({"a.js": "...", "lib/b.cjs": "..."}) -> a directory with files
++function mkFixture(files, prefix) {
++  const dir = mkdtempSync(join(tmpdir(), `opal-${prefix}-`));
++  for (const [name, source] of Object.entries(files)) {
++    const path = join(dir, name);
++    mkdirSync(join(path, ".."), { recursive: true });
++    writeFileSync(path, source);
++  }
++  return dir;
++}
++
++describe("CJS graph linking", () => {
++  // index.js -> ./lib/a.cjs -> ../b (extensionless) -> ./c.mjs (ESM edge),
++  // plus .json files, node: and bare builtins, and a require that the
++  // resolver cannot answer (it stays dynamic).
++  const graphFiles = {
++    "index.js": [
++      "'use strict';",
++      'const a = require("./lib/a.cjs");',
++      'const data = require("./data.json");',
++      'const nodePath = require("node:path");',
++      'const events = require("events");',
++      'let optional = "unresolved";',
++      'try { require("./no-such-file"); optional = "found"; } catch (e) { optional = "dynamic-miss"; }',
++      "module.exports = { a, data, pathSep: nodePath.sep, events: typeof events.EventEmitter, optional };",
++      "",
++    ].join("\n"),
++    "lib/a.cjs": 'const b = require("../b");\nconst dep = require("../dep.json");\nmodule.exports = { name: "a", bName: b.name, cMade: b.cMade, depValue: dep.value };\n',
++    "b.js": 'const c = require("./c.mjs");\nmodule.exports = { name: "b", cMade: c.made };\n',
++    "c.mjs": 'export const made = "esm-c";\n',
++    "data.json": '{"value": 42}\n',
++    "dep.json": '{"value": 7}\n',
++  };
++
++  test("links the require graph of an entry .js and answers its exports", () => {
++    const dir = mkFixture(graphFiles, "jsdep-graph");
++    try {
++      const exports = (0, eval)(link(join(dir, "index.js")));
++      assert.equal(exports.a.name, "a");
++      assert.equal(exports.a.bName, "b"); // (the extensionless edge resolved to b.js)
++      assert.equal(exports.a.cMade, "esm-c"); // (b.js required the ESM c.mjs)
++      assert.equal(exports.a.depValue, 7); // (.json through a.cjs)
++      assert.equal(exports.data.value, 42); // (.json through the entry)
++      assert.equal(exports.pathSep, sep); // (node:path builtin)
++      assert.equal(exports.events, "function"); // (bare builtin)
++      assert.equal(exports.optional, "dynamic-miss"); // (the miss stayed a live require())
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("rewrites builtins to __builtin and leaves unresolved requires alone", () => {
++    const dir = mkFixture(graphFiles, "jsdep-emit");
++    try {
++      const script = link(join(dir, "index.js"));
++      assert.ok(script.includes('__builtin("node:path")') && script.includes('__builtin("events")'));
++      assert.ok(script.includes('require("./no-such-file")')); // still dynamic
++      // the graph is wrapped per kind and cached per registry
++      assert.match(script, /__cjs\["[^"]*b\.js"\] = function \(module, exports, require\) \{/);
++      assert.match(script, /__modules\["[^"]*c\.mjs"\] = function\(__exports\) \{/);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("a CJS cycle links and carries node's partial-exports semantics", () => {
++    const dir = mkFixture({
++      "x.js": 'exports.seen = "partial";\nconst y = require("./y.js");\nmodule.exports = { name: "x", yName: y.name, yXSeen: y.xSeen };\n',
++      "y.js": 'const x = require("./x.js");\nmodule.exports = { name: "y", xSeen: x.seen, xName: x.name };\n',
++    }, "jsdep-cycle");
++    try {
++      // x -> y -> x: y reads x's exports mid-evaluation ("partial", no name)
++      assert.deepEqual((0, eval)(link(join(dir, "x.js"))), { name: "x", yName: "y", yXSeen: "partial" });
++      // every edge of the cycle is CJS: it may be a .mjs file too, kinds count
++      const g = linkModules(join(dir, "x.js"));
++      assert.deepEqual(g.modules.map((m) => m.kind), ["cjs", "cjs"]);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("a pure-ESM import cycle stays a LinkError", () => {
++    const dir = mkFixture({
++      "a.mjs": 'import { b } from "./b.mjs";\nexport const a = 1;\n',
++      "b.mjs": 'import { a } from "./a.mjs";\nexport const b = 2;\n',
++    }, "jsdep-esm-cycle");
++    try {
++      assert.throws(() => link(join(dir, "a.mjs")), (e) => e instanceof LinkError && /import cycle: a\.mjs -> b\.mjs -> a\.mjs/.test(e.message));
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("an ESM import of a CJS module binds node's interop default", () => {
++    const dir = mkFixture({
++      "main.mjs": 'import b from "./bcjs.js";\nexport const out = [b.name, b.default === b];\n',
++      "bcjs.js": 'module.exports = { name: "bcjs" };\n',
++    }, "jsdep-interop");
++    try {
++      assert.deepEqual((0, eval)(link(join(dir, "main.mjs"))).out, ["bcjs", true]);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
++
++describe("JS graphs in a build", () => {
++  test("a CJS module required by two entries is included once, and shared", () => {
++    const dir = mkFixture({
++      "shared.js": 'let n = 0;\nexports.bump = () => ++n;\nexports.count = () => n;\n',
++      "one.js": 'require("./shared.js").bump();\nmodule.exports = { tag: "one" };\n',
++      "two.js": 'const s = require("./shared.js");\ns.bump();\nmodule.exports = { tag: "two", count: s.count() };\n',
++      "main.rb": 'require "one.js"\nrequire "two.js"\n',
++    }, "jsdep-shared");
++    try {
++      const builder = newBuilder();
++      builder.appendPaths(dir);
++      builder.build("main.rb");
++      const one = builder.processed.find((p) => p.filename.endsWith("one.js")).source;
++      const two = builder.processed.find((p) => p.filename.endsWith("two.js")).source;
++      assert.equal(one.split("shared.js\"] = function").length - 1, 1);
++      assert.equal(two.split("shared.js\"] = function").length - 1, 0);
++      assert.match(two, /__require\("[^"]*shared\.js"\)/); // (still asked for, just not carried)
++      const Opal = { loaded() {}, modules: {} };
++      new Function("Opal", one + two)(Opal);
++      // the Opal.esm key keeps the extension (as required)
++      assert.equal(Opal.esm["one.js"].tag, "one");
++      assert.deepEqual([Opal.esm["two.js"].tag, Opal.esm["two.js"].count], ["two", 2]);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("a marker-free .js file stays spliced verbatim", () => {
++    const dir = mkFixture({
++      "plain.js": "globalThis.__opal_verbatim_probe = (globalThis.__opal_verbatim_probe || 0) + 1;\n",
++    }, "jsdep-verbatim");
++    try {
++      const builder = newBuilder();
++      builder.appendPaths(dir);
++      builder.buildStr('require "plain.js"', "main.rb");
++      const source = builder.processed.find((p) => p.filename.endsWith("plain.js")).source;
++      assert.ok(source.includes("__opal_verbatim_probe"));
++      assert.ok(!source.includes("__cjs["));
++      assert.ok(!source.includes("Opal.esm"));
++      assert.ok(source.includes('Opal.loaded("./plain.js")'));
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("dependentFiles covers the linked graph, not just the entry", () => {
++    const dir = mkFixture(graphFiles2(), "jsdep-watch");
++    try {
++      const builder = newBuilder();
++      builder.appendPaths(dir);
++      builder.buildStr('require "index.js"', "main.rb");
++      const deps = builder.dependentFiles;
++      for (const name of ["index.js", "lib/a.cjs", "b.js", "c.mjs", "data.json", "dep.json"]) {
++        assert.ok(deps.some((f) => f.endsWith(name)), name);
++      }
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
++
++function graphFiles2() {
++  return {
++    "index.js": 'const a = require("./lib/a.cjs");\nconst data = require("./data.json");\nmodule.exports = { a, data };\n',
++    "lib/a.cjs": 'const b = require("../b");\nconst dep = require("../dep.json");\nmodule.exports = { b, dep };\n',
++    "b.js": 'const c = require("./c.mjs");\nmodule.exports = { c };\n',
++    "c.mjs": 'export const made = "esm-c";\n',
++    "data.json": '{"value": 42}\n',
++    "dep.json": '{"value": 7}\n',
++  };
++}
+diff --git a/tasks/lsp/bundle.mjs b/tasks/lsp/bundle.mjs
+index 9671edc5d4930a407cc243c71fa78fccc6d7d080..099df3a72f093abcebe8024042ebd5b70439c3e9 100644
+--- a/tasks/lsp/bundle.mjs
++++ b/tasks/lsp/bundle.mjs
+@@ -4,7 +4,7 @@
+ // payloads (baked_index.mjs, corelib_sources.mjs), Opal's parser and the
+ // Compiler (the compile gate and opalLsp/compileToJs ask it at run time,
+ // LSP.md §5) - the whole static ESM graph inlined into one classic script
+-// by the builder's esm_linker, then minified with terser - mangle only,
++// by the builder's js_linker, then minified with terser - mangle only,
+ // compress off: the build is ~2x faster for ~1% more bytes (AGENTS.md).
+ // One relocatable file: no checkout paths baked (the lsp suite pins
+ // that).
+@@ -13,7 +13,7 @@
+ // the server logs through window/logMessage and process.stderr.write, and
+ // the CLI's human output through process.stdout.write.
+ import { join } from "node:path";
+-import { link } from "../../lib/opal/compiler/builder/esm_linker.mjs";
++import { link } from "../../lib/opal/compiler/builder/js_linker.mjs";
+ import { minifyJs } from "../../lib/opal/compiler/cli/minify.mjs";
+ import { ROOT } from "../testing/common.mjs";
+ 

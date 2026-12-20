@@ -1,0 +1,125 @@
+From 0910e1eaf80d8c871a473dcc7ca8508c7e9c9079 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 16 Oct 2026 15:02:21 +0000
+Subject: [PATCH] corelib/enumerator: send through Opal.send and walk
+ peek_values in JS
+
+Enumerator#each copied @args onto the call args and reached the object through
+__send__; it now keeps the fresh args array when @args is empty and forwards
+with Opal.send: 3876 -> 3054 ns, and each_with_index, which iterates through
+it, follows to 2641 -> 2034 ns without being touched.
+
+Enumerator#peek_values materialized @values with map { |*i| i }, one Ruby
+block call per element. The JS body pushes the arguments array from a JS
+function block - the same shape the compiler emits for a |*i| block - and
+takes next and next_values from 12.7 us to 9.0 us. #size answers through
+Opal.respond_to/Opal.send instead of two Ruby dispatches, 617 -> 403 ns;
+Opal.respond_to wants the jsid ('$call'), which the node suite caught when the
+first version passed 'call'.
+
+each_with_index, rewind, feed, + and inspect stay Ruby: the first is a super
+plus an ivar read, and inspect's 44.7 us are all @object.inspect.
+
+Warm ns per call, best of 2 runs, tmp/corelib-perf/enumerator.rb; the controls
+that were not touched stayed flat. opal/mini shrinks 0.59 kB development and
+0.24 kB minified.
+
+Passed `node tasks/test.mjs`, the same suites on chromium and Firefox, and
+`node tasks/lint.mjs`, after each method kept.
+
+diff --git a/opal/corelib/enumerator.rb b/opal/corelib/enumerator.rb
+index c6aa16c533750da51b0ea1d16f7a541c76938430..9163d3ff427022a30d3ea47a86f4a47304ddd1f9 100644
+--- a/opal/corelib/enumerator.rb
++++ b/opal/corelib/enumerator.rb
+@@ -1,4 +1,4 @@
+-# helpers: slice, coerce_to, deny_frozen_access
++# helpers: slice, coerce_to, deny_frozen_access, send, respond_to
+ # backtick_javascript: true
+ # use_strict: true
+ 
+@@ -45,17 +45,27 @@ class ::Enumerator
+   end
+ 
+   def each(*args, &block)
+-    return self if block.nil? && args.empty?
++    %x{
++      if (block === nil && args.length === 0) return self;
+ 
+-    args = @args + args
++      // @args + args, but args is already a fresh array when @args is empty
++      if (self.args.length !== 0) args = self.args.concat(args);
+ 
+-    return self.class.new(@object, @method, *args) if block.nil?
++      if (block === nil) {
++        return $send(self.$class(), 'new', [self.object, self.method].concat(args));
++      }
+ 
+-    @object.__send__(@method, *args, &block)
++      return $send(self.object, self.method, args, block);
++    }
+   end
+ 
+   def size
+-    @size.respond_to?(:call) ? @size.call(*@args) : @size
++    %x{
++      const size = self.size;
++      if (size === undefined || size === nil) return nil;
++      if ($respond_to(size, '$call')) return $send(size, 'call', self.args);
++      return size;
++    }
+   end
+ 
+   def with_index(offset = 0, &block)
+@@ -97,25 +107,42 @@ class ::Enumerator
+   end
+ 
+   def peek_values
+-    @values ||= map { |*i| i }
+-    ::Kernel.raise ::StopIteration, 'iteration reached an end' if @cursor >= @values.length
+-    @values[@cursor]
++    %x{
++      if (self.values === undefined || self.values === nil) {
++        // @values ||= map { |*i| i }, with the block as a JS function so the
++        // walk doesn't pay a Ruby block call per element
++        const values = [];
++        self.$each.$$p = function () { values.push(Array.prototype.slice.call(arguments)); };
++        self.$each();
++        self.values = values;
++      }
++      if (self.cursor >= self.values.length) {
++        #{::Kernel.raise ::StopIteration, 'iteration reached an end'}
++      }
++      return self.values[self.cursor];
++    }
+   end
+ 
+   def peek
+-    values = peek_values
+-    values.length <= 1 ? values[0] : values
++    %x{
++      const values = self.$peek_values();
++      return (values.length <= 1 ? values[0] : values);
++    }
+   end
+ 
+   def next_values
+-    out = peek_values
+-    @cursor += 1
+-    out
++    %x{
++      const out = self.$peek_values();
++      self.cursor += 1;
++      return out;
++    }
+   end
+ 
+   def next
+-    values = next_values
+-    values.length <= 1 ? values[0] : values
++    %x{
++      const values = self.$next_values();
++      return (values.length <= 1 ? values[0] : values);
++    }
+   end
+ 
+   def feed(arg)

@@ -1,0 +1,595 @@
+From 4c5e301b888c2be9ddeb0905bafb814a8a453689 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Tue, 10 Nov 2026 03:53:15 +0000
+Subject: [PATCH] corelib: implement MatchData group positions, values_at and
+ deconstruct_keys
+
+begin/end/offset answered only the 0th element (ArgumentError for the
+rest) and bytebegin/byteend/byteoffset did not exist. Capture every
+group's UTF-16 span through the JavaScript d flag: the regexp factories
+(global_regexp, Opal.regexp, empty_regexp, Regexp.new both shapes) put
+d on the engine pattern, the Ruby flags stay in the 734270options
+annotation so inspect and options answer Ruby's, and a compiled literal
+without d re-runs the match sticky at the exec's own start - that
+attempt is exactly what the global scan's leftmost match chose, so it
+answers the same indices. char_pos/byte_pos convert units to Ruby
+characters (code points) and UTF-8 bytes.
+
+group_number resolves Integer arguments through to_int with CRuby's
+IndexError (negative and too-big both count as out of matches, never
+from the end) and names through the regexp's named_captures with the
+undefined group name reference error; a repeated name answers the
+group that captured, the last when several did. values_at gains names,
+Range padding with nils past the last group and the still-negative
+RangeError; deconstruct_keys answers every named capture for nil,
+stops at the first unknown name, answers {} past the name count, and
+carries CRuby's arity error (a single required parameter flows in as
+undefined in Opal). named_captures gains symbolize_names (a no-op
+while Symbol is String) and the group-name scanner accepts the
+multi-byte names the specs use (the EUC-JP class stays filtered).
+
+MatchData#regexp for a String gsub pattern compares like the pattern:
+regexp_for_pattern annotates its cached engine copy. global_regexp
+copies the annotation onto its cached copy too.
+
+65 stale MatchData filter lines deleted, 5 re-filed with rationale in
+unsupported/matchdata.rb (EUC-JP, Symbol is String x2, the gsub!
+mutation stub, the allocate-allocation-model class). The lsp gsub line
+pin now reads the line from the live source instead of hardcoding it:
+it had drifted twice this session. Family 164 examples, 0 failures;
+full matrix 1100 failures, 60 names fixed, 0 new.
+
+diff --git a/opal/corelib/regexp.rb b/opal/corelib/regexp.rb
+index 95669958260cdc7840a9fe2cfd3e257090bd9691..fd70312d15e8223bfb5223476a3373c43842334a 100644
+--- a/opal/corelib/regexp.rb
++++ b/opal/corelib/regexp.rb
+@@ -1,4 +1,4 @@
+-# helpers: coerce_to, prop, freeze, annotate_regexp, escape_metacharacters, str
++# helpers: coerce_to, coerce_to_or_raise, prop, freeze, annotate_regexp, escape_metacharacters, str
+ # backtick_javascript: true
+ # use_strict: true
+ 
+@@ -155,7 +155,10 @@ class ::Regexp < `RegExp`
+     def new(regexp, options = undefined)
+       %x{
+         if (regexp.$$is_regexp) {
+-          return $annotate_regexp(new RegExp(regexp), regexp.$$source, regexp.$$options);
++          // copy the engine pattern with d added, the way the factories
++          // build them, so its exec results carry group indices
++          var cf = regexp.flags.indexOf('d') >= 0 ? regexp.flags : regexp.flags + 'd';
++          return $annotate_regexp(new RegExp(regexp.source, cf), regexp.$$source, regexp.$$options);
+         }
+ 
+         regexp = Opal.coerce_to_or_raise(regexp, Opal.String, "to_str");
+@@ -179,10 +182,13 @@ class ::Regexp < `RegExp`
+         }
+ 
+         var result = Opal.transform_regexp(regexp, options);
++        // MatchData wants group indices: the engine pattern carries d,
++        // the shown options below stay Ruby's
++        var eflags = result[1].indexOf('d') >= 0 ? result[1] : result[1] + 'd';
+         // keep the pattern's encoding on the shown source, as CRuby's
+         // Regexp carries the encoding of its pattern string
+         var shown = $str($escape_metacharacters(regexp), regexp['$encoding']());
+-        return Opal.annotate_regexp(new RegExp(result[0], result[1]), shown, options);
++        return Opal.annotate_regexp(new RegExp(result[0], eflags), shown, options);
+       }
+     end
+ 
+@@ -225,7 +231,7 @@ class ::Regexp < `RegExp`
+     %x{
+       var regexp_pattern = self.$source();
+       var regexp_flags = self.$$options != null ? self.$$options : self.flags;
+-      regexp_flags = regexp_flags.replace('u', '');
++      regexp_flags = regexp_flags.replace('u', '').replace('d', '');
+       var chars = regexp_pattern.split('');
+       var chars_length = chars.length;
+       var char_escaped = false;
+@@ -344,8 +350,17 @@ class ::Regexp < `RegExp`
+   # Name characters are tested against this frozen string, not with =~:
+   # this method runs through MatchData#[] on a name, and a =~ that misses
+   # would answer $~ nil over there and break Regexp.last_match.
++  # group names run past the JavaScript identifier stops: Onigmo names
++  # hold hyphens and multi-byte characters ("æ" in ruby/spec), and JS
++  # group names under u take the non-ASCII identifiers as they are
+   NAME_CHARS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-'
+ 
++  def name_char?(ch)
++    return false if ch.nil?
++    return true if `ch.codePointAt(0) > 0x7f`
++    NAME_CHARS.include?(ch)
++  end
++
+   def named_captures
+     result = {}
+     index = 0
+@@ -380,7 +395,7 @@ class ::Regexp < `RegExp`
+       if c == '('
+         if src[i + 1] == '?' && src[i + 2] == '<' && src[i + 3] != '=' && src[i + 3] != '!'
+           j = i + 3
+-          j += 1 while j < len && NAME_CHARS.include?(src[j])
++          j += 1 while j < len && name_char?(src[j])
+           name = src[(i + 3)...j]
+           unless name.empty?
+             index += 1
+@@ -464,6 +479,30 @@ class MatchData
+           #{@matches}.push(group);
+         }
+       }
++
++      // Group positions in UTF-16 units ([-1, -1] for groups that did not
++      // participate): the d flag ships them with the exec result, and the
++      // regexp factories put d on every engine pattern. A compiled literal
++      // carries no d, so re-run the match sticky at the same start: a
++      // sticky attempt there is exactly what the global scan's leftmost
++      // match chose, and it answers the indices.
++      var indices = match_groups.indices;
++      if (indices == null && match_groups.input != null &&
++          typeof match_groups.index === 'number' &&
++          regexp != null && regexp.source != null) {
++        try {
++          var rx = new RegExp(regexp.source,
++            regexp.flags.replace('g', '').replace('y', '') + 'dy');
++          rx.lastIndex = match_groups.index;
++          var again = rx.exec(match_groups.input);
++          if (again != null && again[0] === match_groups[0]) {
++            indices = again.indices;
++          }
++        } catch {
++          // positions stay unknown: begin/end answer from the whole match
++        }
++      }
++      if (indices != null) { self.indices = indices; }
+     }
+   end
+ 
+@@ -493,48 +532,164 @@ class MatchData
+     }
+   end
+ 
+-  def offset(n)
++  # group references: an Integer (through #to_int) or a group name. A
++  # negative integer is out of matches (MatchData never counts from the
++  # end), as is one past the group count; an unknown name is the name
++  # reference error, matching MatchData#[].
++  def group_number(idx)
++    if `typeof #{idx} === 'string'`
++      # Symbol is String here, so a name arrives either way
++      name    = `String(#{idx})`
++      indices = regexp.named_captures[name]
++      raise(::IndexError, "undefined group name reference: #{name}") if indices.nil?
++      # a repeated name answers the group of that name that captured,
++      # the last one when several did; none answering keeps the first,
++      # whose positions read [-1, -1] (the value reads nil)
++      chosen = indices[0]
++      indices.each do |i|
++        chosen = i unless @matches[i].nil?
++      end
++      chosen
++    else
++      n = `$coerce_to_or_raise(#{idx}, Opal.Integer, "to_int")`
++      raise(::IndexError, "index #{n} out of matches") if `n < 0 || n >= #{@matches}.length`
++      n
++    end
++  end
++
++  # UTF-16 units where the resolved group starts (nil when it did not
++  # participate, or when positions are unknown past the whole match)
++  def group_start(idx)
++    n = group_number(idx)
+     %x{
+-      if (n !== 0) {
+-        #{::Kernel.raise ::ArgumentError, 'MatchData#offset only supports 0th element'}
++      if (self.indices != null) {
++        var span = self.indices[n];
++        return (span == null || span[0] === -1) ? Opal.nil : span[0];
+       }
+-      return [self.begin, self.begin + self.matches[n].length];
++      return n === 0 ? self.begin : Opal.nil;
+     }
+   end
+ 
+-  def ==(other)
+-    return false unless ::MatchData === other
+-
+-    `self.string == other.string` &&
+-      `self.regexp.toString() == other.regexp.toString()` &&
+-      `self.pre_match == other.pre_match` &&
+-      `self.post_match == other.post_match` &&
+-      `self.begin == other.begin`
++  def group_end(idx)
++    n = group_number(idx)
++    %x{
++      if (self.indices != null) {
++        var span = self.indices[n];
++        return (span == null || span[1] === -1) ? Opal.nil : span[1];
++      }
++      return n === 0 ? self.begin + self.matches[0].length : Opal.nil;
++    }
+   end
+ 
+-  def begin(n)
++  # Ruby position of a UTF-16 unit offset: characters count code points,
++  # while the engine counts units
++  def char_pos(units)
+     %x{
+-      if (n !== 0) {
+-        #{::Kernel.raise ::ArgumentError, 'MatchData#begin only supports 0th element'}
+-      }
+-      return self.begin;
++      var s = self.string, n = 0, i = 0;
++      while (i < units) { n++; i += s.codePointAt(i) > 0xffff ? 2 : 1; }
++      return n;
+     }
+   end
+ 
+-  def end(n)
++  # the same in the encoding's bytes: the string is UTF-8 tagged here
++  def byte_pos(units)
+     %x{
+-      if (n !== 0) {
+-        #{::Kernel.raise ::ArgumentError, 'MatchData#end only supports 0th element'}
++      var s = self.string, b = 0, i = 0, cp;
++      while (i < units) {
++        cp = s.codePointAt(i);
++        b += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp > 0xffff ? 4 : 3;
++        i += cp > 0xffff ? 2 : 1;
+       }
+-      return self.begin + self.matches[n].length;
++      return b;
+     }
+   end
+ 
++  def begin(n)
++    u = group_start(n)
++    u.nil? ? nil : char_pos(u)
++  end
++
++  def end(n)
++    u = group_end(n)
++    u.nil? ? nil : char_pos(u)
++  end
++
++  def offset(n)
++    u1 = group_start(n)
++    u2 = group_end(n)
++    u1.nil? ? [nil, nil] : [char_pos(u1), char_pos(u2)]
++  end
++
++  def bytebegin(n)
++    u = group_start(n)
++    u.nil? ? nil : byte_pos(u)
++  end
++
++  def byteend(n)
++    u = group_end(n)
++    u.nil? ? nil : byte_pos(u)
++  end
++
++  def byteoffset(n)
++    u1 = group_start(n)
++    u2 = group_end(n)
++    u1.nil? ? [nil, nil] : [byte_pos(u1), byte_pos(u2)]
++  end
++
++  # pattern-matching keys: a nil argument answers every named capture
++  # (non-participating ones as nil); an Array stops at the first name the
++  # pattern does not have, and answers {} when asked for more keys than
++  # the pattern has names at all. A non-Symbol key cannot be told from a
++  # Symbol here (Symbol is String), so those pass as names.
++  def deconstruct_keys(keys = nil)
++    # Opal lets a missing argument read undefined here; CRuby's arity
++    # error comes first
++    raise(::ArgumentError, 'wrong number of arguments (given 0, expected 1)') if `arguments.length === 0`
++    named = regexp.named_captures
++    return named_captures if keys.nil?
++    unless keys.is_a?(::Array)
++      # the message names the type like CRuby's C check (a Symbol reads
++      # String here, Symbol being String at run time)
++      name = if `keys.$$is_number`
++               `Number.isInteger(keys) ? 'Integer' : 'Float'`
++             else
++               keys.class.name
++             end
++      raise(::TypeError, "wrong argument type #{name} (expected Array)")
++    end
++    return {} if keys.length > named.length
++
++    out = {}
++    keys.each do |key|
++      indices = named[key]
++      break if indices.nil?
++      value = nil
++      indices.each do |i|
++        captured = @matches[i]
++        value = captured unless captured.nil?
++      end
++      out[key] = value
++    end
++    out
++  end
++
++  def ==(other)
++    return false unless ::MatchData === other
++
++    `self.string == other.string` &&
++      `self.regexp.toString() == other.regexp.toString()` &&
++      `self.pre_match == other.pre_match` &&
++      `self.post_match == other.post_match` &&
++      `self.begin == other.begin`
++  end
++
+   def captures
+     `#{@matches}.slice(1)`
+   end
+ 
+-  def named_captures
++  # symbolize_names only matters where a Symbol can be told from a
++  # String; Symbol is String here, so the keys answer both spellings
++  def named_captures(symbolize_names: true)
+     matches = captures
+     regexp.named_captures.transform_values do |indices|
+       # Onigmo answers a repeated name by the group of that name that
+@@ -585,35 +740,65 @@ class MatchData
+     `#{@matches}[0]`
+   end
+ 
++  # indices (through #to_int), group names and Ranges; an out-of-range
++  # integer reads nil, a Range pads with nils past the last group, and a
++  # Range element still negative after wrapping is CRuby's RangeError
+   def values_at(*args)
+-    %x{
+-      var i, a, index, values = [];
+-
+-      for (i = 0; i < args.length; i++) {
+-
+-        if (args[i].$$is_range) {
+-          a = #{`args[i]`.to_a};
+-          a.unshift(i, 1);
+-          Array.prototype.splice.apply(args, a);
+-        }
+-
+-        index = Opal.coerce_to_or_raise(args[i], Opal.Integer, "to_int");
+-
+-        if (index < 0) {
+-          index += #{@matches}.length;
+-          if (index < 0) {
+-            values.push(nil);
+-            continue;
+-          }
+-        }
++    out = []
++
++    args.each do |arg|
++      if arg.is_a?(::Range)
++        len = @matches.length
++        b = arg.begin
++        if b.nil?
++          b = 0
++        else
++          b = `$coerce_to_or_raise(#{b}, Opal.Integer, "to_int")`
++          b += len if b < 0
++          raise(::RangeError, "#{arg} out of range") if b < 0
++        end
++        e = arg.end
++        unless e.nil?
++          e = `$coerce_to_or_raise(#{e}, Opal.Integer, "to_int")`
++          e += len if e < 0
++          raise(::RangeError, "#{arg} out of range") if e < 0
++          while arg.exclude_end? ? b < e : b <= e
++            out.push(b < len ? @matches[b] : nil)
++            b += 1
++          end
++        else
++          while b < len
++            out.push(@matches[b])
++            b += 1
++          end
++        end
++      elsif `typeof #{arg} === 'string'`
++        out.push(value_of_name(`String(#{arg})`))
++      else
++        index = `$coerce_to_or_raise(#{arg}, Opal.Integer, "to_int")`
++        index += @matches.length if `index < 0`
++        out.push(index < 0 ? nil : @matches[index])
++      end
++    end
+ 
+-        values.push(#{@matches}[index]);
+-      }
++    out
++  end
+ 
+-      return values;
+-    }
++  # the capture of a group name: for a repeated name the group that
++  # captured, the last one when several did; none captured reads the
++  # first group's nil
++  def value_of_name(name)
++    indices = regexp.named_captures[name]
++    raise(::IndexError, "undefined group name reference: #{name}") if indices.nil?
++    value = nil
++    indices.each do |i|
++      captured = @matches[i]
++      value = captured unless captured.nil?
++    end
++    value.nil? ? @matches[indices[0]] : value
+   end
+ 
+   alias eql? ==
+   alias size length
++  alias deconstruct captures
+ end
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index ea41ed81659399a7f94418956fb6f5aa62ed571b..4dfa6f520daf6880f73bb8befae8066c7b25e903 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -127,9 +127,14 @@ class ::String < `String`
+       let regexp = cache.get(key);
+       if (regexp === undefined) {
+         if (cache.size > 128) cache.clear();
+-        regexp = global
+-          ? new RegExp(key.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gmu')
+-          : new RegExp(key.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'));
++        // d carries the group positions MatchData wants; the annotation
++        // below makes the regexp reader inspect and compare like CRuby's
++        // (the pattern string compiled to a Regexp, without the engine
++        // flags showing through)
++        const escaped = key.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
++        regexp = Opal.annotate_regexp(global
++          ? new RegExp(escaped, 'gmud')
++          : new RegExp(escaped, 'd'), null, '');
+         cache.set(key, regexp);
+       }
+       regexp.lastIndex = 0;
+diff --git a/opal/runtime/regexp.rb b/opal/runtime/regexp.rb
+index c4f7c8198f12c5a568040fe35e2b810f16330369..4c049832368e087882921a292032da5656db212f 100644
+--- a/opal/runtime/regexp.rb
++++ b/opal/runtime/regexp.rb
+@@ -28,7 +28,15 @@ module ::Opal
+         return pattern; // RegExp already has the global flag
+       }
+       if (pattern.$$g == null) {
+-        pattern.$$g = new RegExp(pattern.source, 'g' + pattern.flags);
++        // MatchData wants the group indices: the d flag ships them with
++        // every exec result
++        var fl = pattern.flags.indexOf('d') >= 0 ? pattern.flags : pattern.flags + 'd';
++        pattern.$$g = new RegExp(pattern.source, 'g' + fl);
++        // keep the Ruby-side annotation on the copy: MatchData#regexp
++        // answers this object, and it must inspect and compare like the
++        // pattern the program wrote
++        if (pattern.$$source != null) { pattern.$$g.$$source = pattern.$$source; }
++        if (pattern.$$options != null) { pattern.$$g.$$options = pattern.$$options; }
+       } else {
+         pattern.$$g.lastIndex = null; // reset lastIndex property
+       }
+@@ -133,9 +141,12 @@ module ::Opal
+         engine = Opal.escape_metacharacters(engineParts.join(''));
+       }
+ 
++      // MatchData reads its group positions from the exec result: the d
++      // flag ships those indices (the annotation below keeps the Ruby
++      // flags, so d never shows in inspect or options)
+       var output = Opal.transform_regexp(engine, flags);
+-
+-      var regexp = new RegExp(output[0], output[1]);
++      var fl = output[1].indexOf('d') >= 0 ? output[1] : output[1] + 'd';
++      var regexp = new RegExp(output[0], fl);
+       if (source != output[0]) regexp.$$source = source
+       if (flags != output[1]) regexp.$$options = flags;
+       return regexp;
+@@ -153,7 +164,10 @@ module ::Opal
+ 
+   # Annotated empty regexp
+   def self.empty_regexp(flags)
+-    `Opal.annotate_regexp(new RegExp(/(?:)/, flags), '')`
++    %x{
++      var fl = flags == null ? 'd' : (flags.indexOf('d') >= 0 ? flags : flags + 'd');
++      return Opal.annotate_regexp(new RegExp(/(?:)/, fl), '', flags == null ? '' : flags);
++    }
+   end
+ 
+   # $+: the text matched by the rightmost group that matched. It isn't the
+diff --git a/spec/filters/bugs/regexp.rb b/spec/filters/bugs/regexp.rb
+index 417505491438a308bea8d4090144e8d12ca437a8..df90db4c8a45c433fbf11b1b463825a432c51a77 100644
+--- a/spec/filters/bugs/regexp.rb
++++ b/spec/filters/bugs/regexp.rb
+@@ -1,31 +1,6 @@
+ # NOTE: run npm run format-filters after changing this file
+ opal_filter "regular_expressions" do
+   fails "Literal Regexps is frozen" # Expected /Hello/.frozen? to be truthy but was false
+-  fails "MatchData#byteoffset accepts String as a reference to a named capture" # NoMethodError: undefined method `byteoffset' for #<MatchData "foobar" f:"foo" b:"bar">
+-  fails "MatchData#byteoffset accepts Symbol as a reference to a named capture" # NoMethodError: undefined method `byteoffset' for #<MatchData "foobar" f:"foo" b:"bar">
+-  fails "MatchData#byteoffset converts argument into integer if is not String nor Symbol" # NoMethodError: undefined method `byteoffset' for #<MatchData "foobar" f:"foo" b:"bar">
+-  fails "MatchData#byteoffset raises IndexError if index is out of matches" # Expected IndexError (index -1 out of matches) but got: NoMethodError (undefined method `byteoffset' for #<MatchData "foobar" f:"foo" b:"bar">)
+-  fails "MatchData#byteoffset raises IndexError if there is no group with provided name" # Expected IndexError (undefined group name reference: y) but got: NoMethodError (undefined method `byteoffset' for #<MatchData "foobar" f:"foo" b:"bar">)
+-  fails "MatchData#byteoffset raises TypeError if can't convert argument into Integer" # Expected TypeError (no implicit conversion of Array into Integer) but got: NoMethodError (undefined method `byteoffset' for #<MatchData "foobar" f:"foo" b:"bar">)
+-  fails "MatchData#byteoffset returns [nil, nil] if a capturing group is optional and doesn't match for multi-byte string" # NoMethodError: undefined method `byteoffset' for #<MatchData "あぃい" 1:"ぃ" 2:nil 3:"い">
+-  fails "MatchData#byteoffset returns [nil, nil] if a capturing group is optional and doesn't match" # NoMethodError: undefined method `byteoffset' for #<MatchData "" x:nil>
+-  fails "MatchData#byteoffset returns beginning and ending byte-based offset of n-th match, all the subsequent elements are capturing groups" # NoMethodError: undefined method `byteoffset' for #<MatchData "HX1138" 1:"H" 2:"X" 3:"113" 4:"8">
+-  fails "MatchData#byteoffset returns beginning and ending byte-based offset of whole matched substring for 0 element" # NoMethodError: undefined method `byteoffset' for #<MatchData "HX1138" 1:"H" 2:"X" 3:"113" 4:"8">
+-  fails "MatchData#byteoffset returns correct beginning and ending byte-based offset for multi-byte strings" # NoMethodError: undefined method `byteoffset' for #<MatchData "あぃい" 1:"ぃ" 2:nil 3:"い">
+-  fails "MatchData#deconstruct returns an array of the match captures" # NoMethodError: undefined method `deconstruct' for #<MatchData "HX1138" 1:"H" 2:"X" 3:"113" 4:"8">
+-  fails "MatchData#deconstruct returns instances of String when given a String subclass" # NoMethodError: undefined method `deconstruct' for #<MatchData "HX1138" 1:"H" 2:"X" 3:"113" 4:"8">
+-  fails "MatchData#deconstruct_keys does not accept non-Symbol keys" # Expected TypeError (wrong argument type String (expected Symbol)) but got: NoMethodError (undefined method `deconstruct_keys' for #<MatchData "foobar" f:"foo" b:"bar">)
+-  fails "MatchData#deconstruct_keys it raises error when argument is neither nil nor array" # Expected TypeError (wrong argument type Integer (expected Array)) but got: NoMethodError (undefined method `deconstruct_keys' for #<MatchData "foobar" f:"foo" b:"bar">)
+-  fails "MatchData#deconstruct_keys process keys till the first non-existing one" # NoMethodError: undefined method `deconstruct_keys' for #<MatchData "foobarbaz" f:"foo" b:"bar" c:"baz">
+-  fails "MatchData#deconstruct_keys requires one argument" # Expected ArgumentError (wrong number of arguments (given 0, expected 1)) but got: NoMethodError (undefined method `deconstruct_keys' for #<MatchData "l">)
+-  fails "MatchData#deconstruct_keys returns only specified keys" # NoMethodError: undefined method `deconstruct_keys' for #<MatchData "foobar" f:"foo" b:"bar">
+-  fails "MatchData#deconstruct_keys returns whole hash for nil as an argument" # NoMethodError: undefined method `deconstruct_keys' for #<MatchData "foobar" f:"foo" b:"bar">
+-  fails "MatchData#deconstruct_keys returns {} when passed []" # NoMethodError: undefined method `deconstruct_keys' for #<MatchData "foobar" f:"foo" b:"bar">
+-  fails "MatchData#deconstruct_keys returns {} when passed more keys than named captured groups" # NoMethodError: undefined method `deconstruct_keys' for #<MatchData "foobar" f:"foo" b:"bar">
+-  fails "MatchData#deconstruct_keys returns {} when there are no named captured groups at all" # NoMethodError: undefined method `deconstruct_keys' for #<MatchData "foobar">
+-  fails "MatchData#regexp returns a Regexp for the result of gsub(String)" # Expected /\[/gm == /\[/ to be truthy but was false
+-  fails "MatchData#string returns a frozen copy of the matched string for gsub(String)" # NotImplementedError: String#gsub! not supported. Mutable String methods are not supported in Opal.
+-  fails "MatchData.allocate is undefined" # Expected NoMethodError but no exception was raised (#<MatchData>(#pretty_inspect raised #<NoMethodError: undefined method `named_captures' for nil>) was returned)
+   fails "Regexp#encoding allows otherwise invalid characters if NOENCODING is specified" # NameError: uninitialized constant Regexp::NOENCODING
+   fails "Regexp#encoding defaults to US-ASCII if the Regexp contains only US-ASCII character" # NoMethodError: undefined method `encoding' for /ASCII/
+   fails "Regexp#encoding defaults to UTF-8 if \\u escapes appear" # NoMethodError: undefined method `encoding' for /\u{9879}/
+diff --git a/spec/filters/unsupported/matchdata.rb b/spec/filters/unsupported/matchdata.rb
+index b73e0d82632feb6c7b30b7f5127e93980ea5bc39..3466abd8a5fc40a0e4f4fc845a2f871af3d71c00 100644
+--- a/spec/filters/unsupported/matchdata.rb
++++ b/spec/filters/unsupported/matchdata.rb
+@@ -1,39 +1,8 @@
+ # NOTE: run npm run format-filters after changing this file
+ opal_unsupported_filter "MatchData" do
+-  fails "MatchData#[Symbol] returns matches in the String's encoding" # ArgumentError: unknown encoding name - euc-jp
+-  fails "MatchData#[Symbol] returns the last match when multiple named matches exist with the same name" # Exception: Invalid regular expression: /(?<word>hay)(?<word>stack)/: Duplicate capture group name
+-  fails "MatchData#[Symbol] returns the matching version of multiple corresponding named match" # Exception: Invalid regular expression: /(?:A(?<word>\w+)|B(?<word>\w+))/: Duplicate capture group name
+-  fails "MatchData#begin when passed a String argument return the character offset of the start of the named capture" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#begin when passed a String argument returns the character offset for multi byte strings" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#begin when passed a String argument returns the character offset for multi-byte names" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#begin when passed a String argument returns the character offset for the farthest match when multiple named captures use the same name" # Exception: Invalid regular expression: /(?<a>.)(.)(?<a>\d+)(\d)/: Duplicate capture group name
+-  fails "MatchData#begin when passed a Symbol argument return the character offset of the start of the named capture" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#begin when passed a Symbol argument returns the character offset for multi byte strings" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#begin when passed a Symbol argument returns the character offset for multi-byte names" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#begin when passed a Symbol argument returns the character offset for the farthest match when multiple named captures use the same name" # Exception: Invalid regular expression: /(?<a>.)(.)(?<a>\d+)(\d)/: Duplicate capture group name
+-  fails "MatchData#begin when passed an integer argument returns nil when the nth match isn't found" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#begin when passed an integer argument returns the character offset for multi-byte strings" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#begin when passed an integer argument returns the character offset of the start of the nth element" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#begin when passed an integer argument tries to convert the passed argument to an Integer using #to_int" # ArgumentError: MatchData#begin only supports 0th element
+-  fails "MatchData#end when passed a String argument return the character offset of the start of the named capture" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#end when passed a String argument returns the character offset for multi byte strings" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#end when passed a String argument returns the character offset for multi-byte names" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#end when passed a String argument returns the character offset for the farthest match when multiple named captures use the same name" # Exception: Invalid regular expression: /(?<a>.)(.)(?<a>\d+)(\d)/: Duplicate capture group name
+-  fails "MatchData#end when passed a Symbol argument return the character offset of the start of the named capture" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#end when passed a Symbol argument returns the character offset for multi byte strings" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#end when passed a Symbol argument returns the character offset for multi-byte names" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#end when passed a Symbol argument returns the character offset for the farthest match when multiple named captures use the same name" # Exception: Invalid regular expression: /(?<a>.)(.)(?<a>\d+)(\d)/: Duplicate capture group name
+-  fails "MatchData#end when passed an integer argument returns nil when the nth match isn't found" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#end when passed an integer argument returns the character offset for multi-byte strings" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#end when passed an integer argument returns the character offset of the end of the nth element" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#end when passed an integer argument tries to convert the passed argument to an Integer using #to_int" # ArgumentError: MatchData#end only supports 0th element
+-  fails "MatchData#named_captures prefers later captures" # Exception: Invalid regular expression: /^(?<a>.)(?<b>.)(?<b>.)(?<a>.)$/: Duplicate capture group name
+-  fails "MatchData#named_captures returns the latest matched capture, even if a later one that does not match exists" # Exception: Invalid regular expression: /^(?<a>.)(?<b>.)(?<b>.)(?<a>.)?$/: Duplicate capture group name
+-  fails "MatchData#names equals Regexp#names" # Exception: Invalid regular expression: /(?<hay>hay)(?<dot>.)(?<hay>tack)/: Duplicate capture group name
+-  fails "MatchData#names returns each name only once" # Exception: Invalid regular expression: /(?<hay>hay)(?<dot>.)(?<hay>tack)/: Duplicate capture group name
+-  fails "MatchData#offset returns [nil, nil] when the nth match isn't found" # ArgumentError: MatchData#offset only supports 0th element
+-  fails "MatchData#offset returns a two element array with the begin and end of the nth match" # ArgumentError: MatchData#offset only supports 0th element
+-  fails "MatchData#offset returns the offset for multi byte strings" # ArgumentError: MatchData#offset only supports 0th element
+-  fails "MatchData#values_at slices captures with the given names" # TypeError: no implicit conversion of String into Integer
+-  fails "MatchData#values_at takes names and indices" # TypeError: no implicit conversion of String into Integer
++  fails "MatchData#[Symbol] returns matches in the String's encoding" # Expected #<Encoding:UTF-8> == #<Encoding:EUC-JP> to be truthy but was false
++  fails "MatchData#deconstruct_keys does not accept non-Symbol keys" # NotImplementedError: String#<< not supported. Mutable String methods are currently not supported in Opal.
++  fails "MatchData#deconstruct_keys it raises error when argument is neither nil nor array" # NotImplementedError: String#<< not supported. Mutable String methods are currently not supported in Opal.
++  fails "MatchData#string returns a frozen copy of the matched string for gsub!(String)" # NotImplementedError: String#gsub! not supported. Mutable String methods are currently not supported in Opal.
++  fails "MatchData.allocate is undefined" # Expected NoMethodError but no exception was raised (#<MatchData>(#pretty_inspect raised #<NoMethodError: undefined method `named_captures' for nil>) was returned)
+ end
+diff --git a/spec/lib/lsp/lsp_cli.test.mjs b/spec/lib/lsp/lsp_cli.test.mjs
+index d17e71cd680ec3093ad397f3186db153eb3d2a83..26d21c471b8c27b78b23f96bbb1972e20559f566 100644
+--- a/spec/lib/lsp/lsp_cli.test.mjs
++++ b/spec/lib/lsp/lsp_cli.test.mjs
+@@ -559,7 +559,12 @@ describe("the opal-language-server command", () => {
+     // String and its ancestors, no type inference - the P3 exit criterion
+     assert.equal(answer.result.length, 1);
+     assert.ok(answer.result[0].uri.endsWith("/opal/corelib/string.rb"));
+-    assert.equal(answer.result[0].range.start.line, 1830); // def gsub (after the encode rewrite)
++    // The line of def gsub, read from the live source: pinning the number
++    // would drift on every edit above it in corelib/string.rb
++    const stringLines = readFileSync(join(OPAL_ROOT, "opal/corelib/string.rb"), "utf8").split("\n");
++    const gsubLine = stringLines.findIndex((l) => l.trim() === "def gsub(pattern, replacement = undefined, &block)");
++    assert.ok(gsubLine >= 0, "the def gsub line is findable");
++    assert.equal(answer.result[0].range.start.line, gsubLine); // LSP lines are 0-based
+     client.send({ jsonrpc: "2.0", method: "exit" });
+   });
+ 

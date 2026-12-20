@@ -1,0 +1,105 @@
+From 763a227bd9cfe54edbbfedc42242830f782f4e70 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sun, 18 Oct 2026 20:55:36 +0000
+Subject: [PATCH] builder: pass the ERB worker only the options a Worker
+ accepts
+
+Node.js 26 hands a `node --test` child the whole resolved set of its options
+through process.execArgv, and new Worker rejects most of them with
+ERR_WORKER_INVALID_EXEC_ARGV, which took down the compiler suite. Which
+options a Worker takes moves between versions (--stack-trace-limit= was
+accepted in 22 and is refused in 26), so the flags are chosen from an
+allowlist and a refusal retries without any.
+
+diff --git a/lib/opal/compiler/builder/erb_runner.mjs b/lib/opal/compiler/builder/erb_runner.mjs
+index 3c46cfe6bdaa2b2981c36b6a2115011080969bdb..d0018780208292b8c659bd47adab0852aa99b352 100644
+--- a/lib/opal/compiler/builder/erb_runner.mjs
++++ b/lib/opal/compiler/builder/erb_runner.mjs
+@@ -13,6 +13,40 @@ import { OPAL_ROOT } from "../paths.mjs";
+ 
+ let state = null;
+ 
++// The flags of the current process worth carrying into the worker: the ones
++// that change how the template's code runs. Node.js 26 hands a `node --test`
++// child the whole resolved set of its options through process.execArgv, and a
++// Worker rejects most of them with ERR_WORKER_INVALID_EXEC_ARGV. Which ones
++// it refuses moves between Node versions (--stack-trace-limit= was taken in
++// 22 and is refused in 26), so the list is chosen by hand and startWorker
++// falls back to no flags at all if Node still objects.
++const WORKER_FLAGS = /^(?:--enable-source-maps|--disable-source-map-(?:generation|consumption)|--title=|--deprecation=|--no-deprecation|--pending-deprecation|--throw-deprecation|--force-context-aware)/;
++const WORKER_FLAGS_WITH_VALUE = ["-r", "--require", "--import", "--conditions"];
++
++export function workerExecArgv(argv = process.execArgv) {
++  const kept = [];
++  for (let index = 0; index < argv.length; index++) {
++    const arg = argv[index];
++    if (WORKER_FLAGS_WITH_VALUE.includes(arg)) {
++      kept.push(arg, argv[++index]);
++    } else if (WORKER_FLAGS.test(arg)) {
++      kept.push(arg);
++    }
++  }
++  return kept;
++}
++
++// A Worker that Node refuses for one of its inherited options is started
++// again without any: the options only tune the worker, none is needed.
++function startWorker(url, options) {
++  try {
++    return new Worker(url, options);
++  } catch (error) {
++    if (error?.code !== "ERR_WORKER_INVALID_EXEC_ARGV" || !options.execArgv?.length) throw error;
++    return startWorker(url, { ...options, execArgv: [] });
++  }
++}
++
+ function start(Builder) {
+   const builder = new Builder({ warn: () => {} });
+   builder.build("opal", { requirable: true, load: true });
+@@ -20,9 +54,9 @@ function start(Builder) {
+   // 0 until the worker has replied
+   const shared = new Int32Array(new SharedArrayBuffer(4));
+   const { port1, port2 } = new MessageChannel();
+-  const worker = new Worker(new URL("./erb_worker.mjs", import.meta.url), {
+-    // (--input-type, e.g. from `node --input-type=module -e`, is invalid for a worker file)
+-    execArgv: process.execArgv.filter((arg) => !arg.startsWith("--input-type")),
++  const worker = startWorker(new URL("./erb_worker.mjs", import.meta.url), {
++    // only the options a worker accepts (see workerExecArgv)
++    execArgv: workerExecArgv(),
+     // ENV is the builder's (also when it changes later)
+     env: SHARE_ENV,
+     workerData: { runtime: builder.toString(), shared, port: port2, nodeModules: join(OPAL_ROOT, "stdlib", "nodejs", "node_modules", "_") },
+diff --git a/spec/lib/compiler/erb.test.mjs b/spec/lib/compiler/erb.test.mjs
+index 7ce7a3eb7a507436c90893348672ef87765bfaa2..aa48de3a24d1931b84554e7f0a8a041ca91689f2 100644
+--- a/spec/lib/compiler/erb.test.mjs
++++ b/spec/lib/compiler/erb.test.mjs
+@@ -9,12 +9,28 @@ import { spawnSync } from "node:child_process";
+ import { erbToRuby, renderErb } from "../../../lib/opal/compiler/erb.mjs";
+ import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
+ import { NullCache } from "../../../lib/opal/compiler/builder/cache.mjs";
+-import { nodeErbRunner } from "../../../lib/opal/compiler/builder/erb_runner.mjs";
++import { nodeErbRunner, workerExecArgv } from "../../../lib/opal/compiler/builder/erb_runner.mjs";
+ import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+ 
+ const run = nodeErbRunner(Builder);
+ const render = (source, file = "/tmp/t.erb") => renderErb(source, { file, run });
+ 
++describe("workerExecArgv", () => {
++  test("keeps the options that change how the worker runs", () => {
++    assert.deepEqual(
++      workerExecArgv(["--enable-source-maps", "--require", "./preload.js", "--no-deprecation"]),
++      ["--enable-source-maps", "--require", "./preload.js", "--no-deprecation"]
++    );
++  });
++
++  test("drops the options a Worker refuses, all of which Node.js 26's test runner passes", () => {
++    assert.deepEqual(
++      workerExecArgv(["--test-concurrency=0", "--input-type=module", "--v8-pool-size=4", "--stack-trace-limit=10", "--node-snapshot", "-e", "1"]),
++      []
++    );
++  });
++});
++
+ describe("erbToRuby", () => {
+   test("translates text, output, code and comments", () => {
+     assert.equal(erbToRuby("a <%= x %> b"), '_erbout = []; _erbout << "a "; _erbout << (( x ).to_s); _erbout << " b"; _erbout.join');

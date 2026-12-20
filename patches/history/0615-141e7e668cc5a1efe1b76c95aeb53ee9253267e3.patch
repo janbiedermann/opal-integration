@@ -1,0 +1,225 @@
+From 141e7e668cc5a1efe1b76c95aeb53ee9253267e3 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 18 Nov 2026 23:02:23 +0000
+Subject: [PATCH] compiler: flag keyword-form arguments and enforce **nil at
+ def entry
+
+KeywordHashNode call arguments compile through the flagged hash
+factories (kwmarked), kwsplats through $mark_kwargs, zsuper's forwarded
+kwargs likewise. ArityCheckNode emits the $$is_kwargs guard for
+kwnilarg defs and blocks before the arity report (CRuby's 'no keywords
+accepted' wins over wrong-number-of-arguments), independent of -A, and
+such bodies skip the def/iter shortcuts. expandArguments drops a
+literal **{} (CRuby counts no argument there). KwSplatNode now compiles
+$kwsplat, giving nil the Ruby 3.4 empty-Hash expansion in literals and
+call lists. Five stale language.rb filter lines retire; spec/opal's
+no_keywords_spec pins the new model.
+
+diff --git a/lib/opal/compiler/nodes/call.mjs b/lib/opal/compiler/nodes/call.mjs
+index 60cea2f6ae456a22fcad28e68b1374c0ee7a2e61..a4cfe5435d362a60da66d3bdbd2968e54c86616d 100644
+--- a/lib/opal/compiler/nodes/call.mjs
++++ b/lib/opal/compiler/nodes/call.mjs
+@@ -29,7 +29,13 @@ export function expandArguments(node) {
+     // `**nil` passes no keywords (Ruby 3.4)
+     if (arg.type === "KeywordHashNode") {
+       arg = withoutNilKwsplat(arg);
++      // A literal `**{}` splats nothing (CRuby counts it as no arguments)
++      if (arg.elements.length === 1 && arg.elements[0].type === "AssocSplatNode" &&
++          arg.elements[0].value?.type === "HashNode" && arg.elements[0].value.elements.length === 0) continue;
+       if (arg.elements.length === 0) continue;
++      // Mark the keyword form so a `**nil` def or block can tell `m(a: 1)`
++      // from the positional `m({a: 1})` (the Hash factory flags the result)
++      arg = { ...arg, kwmarked: true };
+     }
+     switch (arg.type) {
+       case "SplatNode":
+diff --git a/lib/opal/compiler/nodes/collections.mjs b/lib/opal/compiler/nodes/collections.mjs
+index bd1ddd0b0dd33d684f2bc0097a9527436d95b1b5..53a64acf6bb91ad6df9f30cd7d4fa2b6a979a4a8 100644
+--- a/lib/opal/compiler/nodes/collections.mjs
++++ b/lib/opal/compiler/nodes/collections.mjs
+@@ -72,6 +72,11 @@ export class HashNode extends Base {
+   compile() {
+     if (this.elements.some((e) => e.type === "AssocSplatNode")) {
+       this.compileMerge();
++      // A keyword-form argument with kwsplats: flag the merged result.
++      if (this.node.kwmarked) {
++        this.helper("mark_kwargs");
++        this.wrap("$mark_kwargs(", ")");
++      }
+     } else {
+       this.compileHash();
+     }
+@@ -121,11 +126,21 @@ export class HashNode extends Base {
+     if (elements.length === 0) {
+       this.push("(new Map())");
+     } else if (elements.every((pair) => SIMPLE_KEY_TYPES.has(pair.key.type) || isPlainStringLiteral(this.compiler, pair.key))) {
+-      this.helper("hash_new");
+-      this.wrap("$hash_new(", ")");
++      if (this.node.kwmarked) {
++        this.helper("hash_new_kw");
++        this.wrap("$hash_new_kw(", ")");
++      } else {
++        this.helper("hash_new");
++        this.wrap("$hash_new(", ")");
++      }
+     } else {
+-      this.helper("hash_new2");
+-      this.wrap("$hash_new2(", ")");
++      if (this.node.kwmarked) {
++        this.helper("hash_new2_kw");
++        this.wrap("$hash_new2_kw(", ")");
++      } else {
++        this.helper("hash_new2");
++        this.wrap("$hash_new2(", ")");
++      }
+     }
+   }
+ }
+@@ -138,8 +153,8 @@ export class KwSplatNode extends Base {
+ 
+   compile() {
+     const value = this.node.value || this.s("OpalLvar", { name: "$fwd_kwrest" });
+-    this.helper("to_hash");
+-    this.push("$to_hash(", this.expr(value), ")");
++    this.helper("kwsplat");
++    this.push("$kwsplat(", this.expr(value), ")");
+   }
+ }
+ 
+diff --git a/lib/opal/compiler/nodes/def.mjs b/lib/opal/compiler/nodes/def.mjs
+index 7bf744ad213a7a70f00d751afd7e249bfece96e1..9221671a28d665cba4fe975406c176cf2c69210f 100644
+--- a/lib/opal/compiler/nodes/def.mjs
++++ b/lib/opal/compiler/nodes/def.mjs
+@@ -140,6 +140,9 @@ export class NodeWithArgs extends ScopeNode {
+ 
+     const plan = planArgs(node, this.originalArgs, this.argsType);
+     this.inlineArgs = plan.inline;
++    // A `**nil` declaration needs the real function prologue (the keyword
++    // guard in ArityCheckNode), so it is excluded from the body shortcuts
++    this.kwnilarg = this.originalArgs.some((a) => a.argType === "kwnilarg");
+ 
+     // MlhsArgs and InlineArgs prepend their initialization to the body
+     let body = this.bodyNode;
+@@ -172,7 +175,7 @@ export class NodeWithArgs extends ScopeNode {
+     // The shortcuts don't check arity. If we want to check arity,
+     // we can't use them. A reflective body also needs the real function,
+     // which carries the frame-slot stamp around the body.
+-    if (this.compiler.isArityCheck || this.reflective) return this.compileBody();
++    if (this.compiler.isArityCheck || this.reflective || this.kwnilarg) return this.compileBody();
+ 
+     for (const [name, appliesTo, when, compile] of SHORTCUTS) {
+       if ((appliesTo === nodeType || appliesTo === "*") && when(this)) {
+@@ -473,6 +476,16 @@ export class ArityCheckNode extends Base {
+ 
+     this.scope.arity = this.arity();
+ 
++    // `**nil`: CRuby rejects keyword-form arguments ("no keywords accepted")
++    // before any arity complaint. The call site flags the keyword Hash
++    // ($hash_new_kw/$hash_new2_kw/$mark_kwargs), which is the only way to
++    // tell `m(a: 1)` from the positional `m({a: 1})` at run time.
++    if (this.a.kwnilarg) {
++      this.helper("raise");
++      this.line("if (arguments.length) { var $kwnil$ = arguments[arguments.length - 1];");
++      this.line(`  if ($kwnil$ != null && $kwnil$.$$is_kwargs && $kwnil$.size > 0) { $raise(Opal.ArgumentError, "no keywords accepted"); } }`);
++    }
++
+     if (!this.compiler.isArityCheck) return;
+ 
+     const checks = this.arityChecks();
+diff --git a/lib/opal/compiler/nodes/super.mjs b/lib/opal/compiler/nodes/super.mjs
+index d7d6c462b334b9db843c469b0abdf43406fae16f..451694b87c303e81cff399cd2e9d964fdb3d2528 100644
+--- a/lib/opal/compiler/nodes/super.mjs
++++ b/lib/opal/compiler/nodes/super.mjs
+@@ -182,7 +182,7 @@ export class ZsuperNode extends SuperNode {
+       }
+     }
+ 
+-    if (kwargs.length > 0) args.push(this.s("OpalHash", { elements: kwargs }));
++    if (kwargs.length > 0) args.push(this.s("OpalHash", { elements: kwargs, kwmarked: true }));
+     return args;
+   }
+ }
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index ad59b71a6ebb585c194dcf272a3dd4f094e05526..229699cefdc1836110c1a97f1469b57bb5fd733c 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -3,10 +3,6 @@ opal_filter "language" do
+   fails "$LOAD_PATH.resolve_feature_path return nil if feature cannot be found" # NoMethodError: undefined method `resolve_feature_path' for []
+   fails "$LOAD_PATH.resolve_feature_path returns what will be loaded without actual loading, .rb file" # NoMethodError: undefined method `resolve_feature_path' for []
+   fails "$LOAD_PATH.resolve_feature_path returns what will be loaded without actual loading, .so file" # NoMethodError: undefined method `resolve_feature_path' for []
+-  fails "A Proc evaluates  '@p = proc { |**nil| :ok }'" # **nil keyword rejection is not implemented in Opal blocks
+-  fails "A Proc evaluates  '@p = proc { |a, **nil| a }'" # **nil keyword rejection is not implemented in Opal blocks
+-  fails "A Proc for definition '@p = proc { |**nil| :ok }'" # **nil keyword rejection is not implemented in Opal blocks
+-  fails "A Proc for definition '@p = proc { |a, **nil| a }'" # **nil keyword rejection is not implemented in Opal blocks
+   fails "A Proc taking |*a, **kw| arguments does not autosplat keyword arguments" # Expected [[1], {"a"=>1}] == [[[1, {"a"=>1}]], {}] to be truthy but was false
+   fails "A Symbol literal raises an EncodingError at parse time when Symbol with invalid bytes" # Expected EncodingError (invalid symbol in encoding UTF-8 :"\xC3") but no exception was raised ("Ã" was returned)
+   fails "A block yielded a single Array assigns elements to mixed argument types" # Expected [1, 2, [], 3, 2, {"x"=>9}] == [1, 2, [3], {"x"=>9}, 2, {}] to be truthy but was false
+@@ -28,7 +24,6 @@ opal_filter "language" do
+   fails "A method assigns local variables from method parameters for definition 'def m(*a) a end'" # Expected [{}] == [] to be truthy but was false
+   fails "A method assigns local variables from method parameters for definition 'def m(a, **) a end'" # Expected ArgumentError but no exception was raised ({"a"=>1, "b"=>2} was returned)
+   fails "A method assigns local variables from method parameters for definition 'def m(a, **k) [a, k] end'" # Expected ArgumentError but no exception was raised ([{"a"=>1, "b"=>2}, {}] was returned)
+-  fails "A method assigns local variables from method parameters for definition 'def m(a, **nil); a end;'" # Expected ArgumentError but no exception was raised ({"a"=>1} was returned)
+   fails "A method assigns local variables from method parameters for definition 'def m(a, b: 1) [a, b] end'" # Expected ArgumentError but no exception was raised ([{"a"=>1, "b"=>2}, 1] was returned)
+   fails "A method assigns local variables from method parameters for definition 'def m(a:) a end'" # Expected ArgumentError but no exception was raised (1 was returned)
+   fails "A method assigns local variables from method parameters for definition 'def m(a:, **k) [a, k] end'" # Expected [1, {"b"=>2}] == [1, {"a"=>1, "b"=>2}] to be truthy but was false
+diff --git a/spec/opal/core/no_keywords_spec.rb b/spec/opal/core/no_keywords_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..f04363f9eabf27b3b7a30f69389decbe15af218d
+--- /dev/null
++++ b/spec/opal/core/no_keywords_spec.rb
+@@ -0,0 +1,55 @@
++describe 'No-keyword definitions (**nil)' do
++  it 'raises ArgumentError no keywords accepted for keyword-form arguments' do
++    def opal_nokey_m(x = :nokey, **nil)
++      x
++    end
++
++    opal_nokey_m.should == :nokey
++    opal_nokey_m({ "a" => 1 }).should == { 'a' => 1 }
++    -> { opal_nokey_m("a" => 1) }.should raise_error(ArgumentError, 'no keywords accepted')
++    -> { opal_nokey_m(**{ "a" => 1 }) }.should raise_error(ArgumentError, 'no keywords accepted')
++  end
++
++  it 'raises for lambdas and procs declaring **nil' do
++    l = -> (a, **nil) { a }
++    l.call({ 'a' => 1 }).should == { 'a' => 1 }
++    -> { l.call(a: 1) }.should raise_error(ArgumentError, 'no keywords accepted')
++
++    p = proc { |**nil| :ok }
++    p.call.should == :ok
++    -> { p.call(a: 1) }.should raise_error(ArgumentError, 'no keywords accepted')
++  end
++
++  it 'passes no arguments for a literal **{}' do
++    def opal_nokey_m(x = :nokey, **nil)
++      x
++    end
++
++    opal_nokey_m(**{}).should == :nokey
++  end
++
++  it 'does not flag a user hash passed positionally' do
++    def opal_nokey_m(x = :nokey, **nil)
++      x
++    end
++
++    h = { 'a' => 1 }
++    begin
++      opal_nokey_m(**h)
++    rescue ArgumentError
++      # the kwsplat duplicates before flagging, so h stays unflagged
++    end
++    opal_nokey_m(h).should == { 'a' => 1 }
++  end
++
++  it 'raises through send and Method#call keyword forms' do
++    o = Object.new
++    def o.nilkw_m(**nil)
++      :ok
++    end
++
++    o.nilkw_m.should == :ok
++    -> { o.send(:nilkw_m, a: 1) }.should raise_error(ArgumentError, 'no keywords accepted')
++    -> { o.method(:nilkw_m).call(a: 1) }.should raise_error(ArgumentError, 'no keywords accepted')
++  end
++end

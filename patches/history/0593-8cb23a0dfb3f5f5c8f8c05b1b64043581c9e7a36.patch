@@ -1,0 +1,301 @@
+From 8cb23a0dfb3f5f5c8f8c05b1b64043581c9e7a36 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Tue, 17 Nov 2026 12:29:31 +0000
+Subject: [PATCH] corelib+compiler: model CRuby's method frame for
+ __callee__/__method__
+
+The __callee__/__method__ cluster: 12 inventory names fixed; the 6
+remaining spellings ("is a private method", "is a public method") sit
+in the Kernel-visibility family.
+
+CRuby keeps the called name on the running method frame; Opal had only
+compile-time literals (scope.mid), which answered nil inside blocks
+and define_method bodies and could not see aliases, send or eval.
+Opal now carries a frame slot, Opal.current_method:
+
+- the compiler marks a def reflective when its subtree reads the
+  frame (a bare __callee__ through blocks, a receiver-qualified call,
+  or a send/eval naming either reflection in a string or symbol -
+  those dispatch to the real readers or compile the string); such a
+  def gets a prologue/finally around its body that saves the slot,
+  sets it to its own name (consuming Opal.pending_method when an
+  alias wrapper handed the call-site name over), and restores it on
+  exit;
+- Opal.alias stamps $$reflective_stamp on the wrapper of a reflective
+  body, and wrap_method_body publishes it as Opal.pending_method on
+  each call - the shared body stamps the name the call came in on, so
+  alias :g :f answers __callee__ = :g while __method__ stays the
+  definition-site name (still the compile-time literal);
+- Module#define_method's Proxy wrapper stamps the slot with the
+  define_method name on entry (the block is the method frame), so
+  __method__/__callee__ answer :dm inside define_method blocks and
+  blocks inside them;
+- Kernel gains the real (private in CRuby) __callee__/#__method__
+  readers, which read the slot without restamping it - that is the
+  shape send "__method__" dispatches to; the eval bridge reaches the
+  slot read through the nested compile.
+
+A bare __method__ with a lexically enclosing def still compiles to
+the definition-site literal (walk stops at class-body scopes, where
+CRuby answers nil), so the stdlib's to_enum(:__method__) pattern and
+the aliased __method__ examples keep their byte-identical fast path.
+The reflective marking is deliberately narrow (bare __method__ calls
+mark nothing) to keep the stamping population small.
+
+kernel leg 1670/72 - every leg name except the readline mock-verify
+report variant pre-exists in the full88 inventory (the mock failure
+is the same "Kernel#readline calls ARGF.readline" name full88 already
+carries); proc 215/2, unboundmethod 104/0, module 677/19, method
+175/0, eval 28/1, all pre-existing. full89: 21662 examples / 240 failures / 237 names, 0 new vs full88,
+exactly the 12 frame-reflection names retired.
+
+diff --git a/lib/opal/compiler/nodes/call_specials.mjs b/lib/opal/compiler/nodes/call_specials.mjs
+index 9b5c4b21a01df21fee17ff7b5067e9478eda490d..9d7e5e892b1fc6000a2d541c8cd4645e27b97be2 100644
+--- a/lib/opal/compiler/nodes/call_specials.mjs
++++ b/lib/opal/compiler/nodes/call_specials.mjs
+@@ -14,13 +14,29 @@ function dirname(path) {
+ 
+ // reflection.rb
+ 
++// CRuby reads these off the running method frame, so Opal keeps one in
++// `Opal.current_method`: reflective defs stamp it (def.mjs), the define_method
++// wrapper stamps it (Module#define_method), and an alias wrapper hands the
++// call-site name over in `Opal.pending_method`. Unset answers nil, which is
++// CRuby's answer outside a method.
++const currentMethodRead = "(Opal.current_method === undefined ? nil : Opal.current_method)";
++
+ for (const name of ["__callee__", "__method__"]) {
+   addSpecial(name, function () {
+-    if (this.scope.isDef()) {
+-      this.push(this.fragment(rubyInspect(String(this.scope.mid))));
+-    } else {
+-      this.push(this.fragment("nil"));
++    if (name === "__method__") {
++      // The lexically enclosing definition answers at compile time when one
++      // encloses here (CRuby's definition-site name: an alias keeps it); the
++      // walk stops at a class/body boundary where no method frame encloses.
++      let scope = this.scope;
++      while (scope && !scope.isDef() && !scope.isClassScope() && !scope.isSclass() && !scope.isTop()) {
++        scope = scope.parent;
++      }
++      if (scope && scope.isDef()) {
++        this.push(this.fragment(rubyInspect(String(scope.mid))));
++        return;
++      }
+     }
++    this.push(this.fragment(currentMethodRead));
+   });
+ }
+ 
+diff --git a/lib/opal/compiler/nodes/def.mjs b/lib/opal/compiler/nodes/def.mjs
+index d896c3c0c819cd67b437627aa1c669bb2b4fd999..7bf744ad213a7a70f00d751afd7e249bfece96e1 100644
+--- a/lib/opal/compiler/nodes/def.mjs
++++ b/lib/opal/compiler/nodes/def.mjs
+@@ -11,6 +11,62 @@ import { isPlainStringLiteral } from "./literal.mjs";
+ 
+ const SIMPLE_VALUE_TYPES = new Set(["TrueNode", "FalseNode", "NilNode", "IntegerNode", "FloatNode", "SymbolNode"]);
+ 
++// A def whose body (through blocks) reads the method frame - directly with
++// __callee__, or through a send/eval of its name, which reaches the runtime
++// readers - must stamp the frame slot; see the frame-slot comment in
++// call_specials.mjs. A bare __method__ answers at compile time and doesn't.
++const FRAME_REFLECTION_NAMES = new Set(["__callee__", "__method__"]);
++const FRAME_REFLECTION_SENDERS = new Set(["send", "__send__", "public_send", "eval", "instance_eval", "module_eval", "class_eval"]);
++
++function subtreeNeedsFrame(node, seen) {
++  if (!node || typeof node !== "object") return false;
++  if (Array.isArray(node)) return node.some((n) => subtreeNeedsFrame(n, seen));
++  if (!node.type || seen.has(node)) return false;
++  seen.add(node);
++
++  // A nested definition is its own frame with its own marking.
++  if (node.type === "DefNode") return false;
++
++  if (node.type === "CallNode" || node.type === "CSendNode") {
++    const name = String(node.name ?? "");
++    const bare = !node.receiver || node.receiver.type === "SelfNode";
++    if (FRAME_REFLECTION_NAMES.has(name) && !(name === "__method__" && bare)) return true;
++    if (FRAME_REFLECTION_SENDERS.has(name)) {
++      let args = node.arguments;
++      if (args && args.type === "ArgumentsNode") args = args.arguments;
++      for (const arg of Array.isArray(args) ? args : []) {
++        if (
++          (arg.type === "StringNode" && FRAME_REFLECTION_NAMES.has(arg.unescaped)) ||
++          (arg.type === "SymbolNode" && FRAME_REFLECTION_NAMES.has(arg.value))
++        ) {
++          return true;
++        }
++      }
++    }
++  }
++
++  for (const key of Object.keys(node)) {
++    const value = node[key];
++    if (value && typeof value === "object" && (Array.isArray(value) || value.type)) {
++      if (subtreeNeedsFrame(value, seen)) return true;
++    }
++  }
++  return false;
++}
++
++// Walk the definition's parts (the DefNode itself is excluded by the rule
++// above, so it starts from the children).
++function defNeedsFrame(node) {
++  const seen = new Set([node]);
++  for (const key of Object.keys(node)) {
++    const value = node[key];
++    if (value && typeof value === "object" && (Array.isArray(value) || value.type)) {
++      if (subtreeNeedsFrame(value, seen)) return true;
++    }
++  }
++  return false;
++}
++
+ function isSimpleValue(node, compiler) {
+   return !!node && (SIMPLE_VALUE_TYPES.has(node.type) || isPlainStringLiteral(compiler, node));
+ }
+@@ -114,8 +170,9 @@ export class NodeWithArgs extends ScopeNode {
+ 
+   compileBodyOrShortcut(nodeType) {
+     // The shortcuts don't check arity. If we want to check arity,
+-    // we can't use them.
+-    if (this.compiler.isArityCheck) return this.compileBody();
++    // we can't use them. A reflective body also needs the real function,
++    // which carries the frame-slot stamp around the body.
++    if (this.compiler.isArityCheck || this.reflective) return this.compileBody();
+ 
+     for (const [name, appliesTo, when, compile] of SHORTCUTS) {
+       if ((appliesTo === nodeType || appliesTo === "*") && when(this)) {
+@@ -159,11 +216,16 @@ export class DefNode extends NodeWithArgs {
+   }
+ 
+   compile() {
++    // (the frame slot's save/restore wraps the body, so mark before the
++    // body is assembled; see the frame-slot comment in call_specials.mjs)
++    this.reflective = defNeedsFrame(this.node);
++
+     this.compileBodyOrShortcut("def");
+ 
+     const blockopts = {};
+ 
+     if (this.arity < 0) blockopts.$$arity = this.arity;
++    if (this.reflective) blockopts.$$reflective = "true";
+     if (this.compiler.isArityCheck) blockopts.$$parameters = this.parametersCode();
+     if (this.compiler.isParseComments) blockopts.$$comments = this.commentsCode();
+     if (this.compiler.isEnableSourceLocation) blockopts.$$source_location = this.sourceLocation();
+@@ -201,9 +263,25 @@ export class DefNode extends NodeWithArgs {
+ 
+         this.compileArityCheck(false);
+ 
++        if (this.reflective) {
++          // (CRuby's frame method name: the def stamps the frame slot,
++          // consuming a name handed over by an alias wrapper, and restores
++          // it on the way out; see call_specials.mjs)
++          this.unshift(
++            `\n${this.currentIndent}var $cm$ = Opal.current_method, $pd$ = Opal.pending_method; ` +
++              `Opal.pending_method = undefined; ` +
++              `Opal.current_method = $pd$ === undefined ? ${rubyInspect(String(this.mid))} : $pd$;\n` +
++              `${this.currentIndent}try {`
++          );
++        }
++
+         this.unshift(`\n${this.currentIndent}`, this.toVars());
+ 
+         this.line(stmtCode);
++
++        if (this.reflective) {
++          this.push(`\n${this.currentIndent}} finally { Opal.current_method = $cm$; }`);
++        }
+       });
+     });
+ 
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index baf03eb9e1f766dd850b77cd7e6b54b4d3a4ec99..662392a5e88a9286aa317ec57f3fc6d8ab6d35e5 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -336,6 +336,19 @@ module ::Kernel
+ 
+   # callcc - is obsolete and we don't have a 'continuation' module
+ 
++  # CRuby defines the frame reflections as real (private) methods too: they
++  # answer the running method name for the shapes that bypass the compiler
++  # special (send "__callee__", eval of a receiver-qualified call). The
++  # frame slot is stamped by reflective defs and the define_method wrapper;
++  # these readers deliberately do not stamp it themselves.
++  def __callee__
++    `Opal.current_method === undefined ? nil : Opal.current_method`
++  end
++
++  def __method__
++    `Opal.current_method === undefined ? nil : Opal.current_method`
++  end
++
+   def caller(start = 1, length = nil)
+     # Returns the current execution stack—an array containing strings in the form file:line or file:line: in `method'.
+     %x{
+diff --git a/opal/corelib/module.rb b/opal/corelib/module.rb
+index 94ca5069f0303171443f48ef4bb5f51b4a7b3c7b..279fe3b44685f34a9c416bc8211cba549a317552 100644
+--- a/opal/corelib/module.rb
++++ b/opal/corelib/module.rb
+@@ -452,6 +452,12 @@ class ::Module
+             var old_name = target.$$jsid, old_lambda = target.$$is_lambda;
+             target.$$jsid = name;
+             target.$$is_lambda = true;
++            // (a define_method method is a method frame: it stamps the
++            // frame slot read by __callee__/__method__ in the block,
++            // consuming the name an alias wrapper handed over)
++            var old_cm = Opal.current_method, pend = Opal.pending_method;
++            Opal.pending_method = undefined;
++            Opal.current_method = pend === undefined ? (typeof name === "string" ? name : String(name)) : pend;
+             try {
+               return target.apply(self, args);
+             } catch(e) {
+@@ -463,6 +469,7 @@ class ::Module
+             } finally {
+               target.$$jsid = old_name;
+               target.$$is_lambda = old_lambda;
++              Opal.current_method = old_cm;
+             }
+           }
+         })
+@@ -472,6 +479,9 @@ class ::Module
+       block.$$s           = null;
+       block.$$def         = block;
+       block.$$define_meth = true;
++      // (the frame slot is stamped by the wrapper above; an alias of this
++      // method hands its own name over through Opal.pending_method)
++      block.$$reflective  = true;
+ 
+       return Opal.defn(self, $jsid(name), block);
+     }
+diff --git a/opal/runtime/method.rb b/opal/runtime/method.rb
+index 8d1b04647aaa5643f0607e4203923b614b490d7e..0950934120a10e97e65da004cfedb8f6a7d4f848 100644
+--- a/opal/runtime/method.rb
++++ b/opal/runtime/method.rb
+@@ -247,6 +247,12 @@ module ::Opal
+       alias.$$original_name = (definition_name === undefined || definition_name === nil) ?
+         (src_stamp !== undefined ? src_stamp : old) : definition_name;
+ 
++      // A reflective body reads the frame slot; the wrapper hands over the
++      // name of this slot so __callee__ answers the name the call used.
++      if (body.$$reflective) {
++        alias.$$reflective_stamp = typeof name === "string" ? name : String(name);
++      }
++
+       Opal.defn(obj, id, alias);
+ 
+       return obj;
+@@ -275,6 +281,13 @@ module ::Opal
+ 
+         wrapped.$$p = nil;
+ 
++        // (a reflective body stamps the frame slot itself and takes the
++        // name from the pending one: an alias calls the shared body, but
++        // the call came in under this slot's name - see call_specials.mjs)
++        if (wrapped.$$reflective_stamp !== undefined) {
++          Opal.pending_method = wrapped.$$reflective_stamp;
++        }
++
+         return Opal.send(this, body, arguments, block);
+       };
+ 

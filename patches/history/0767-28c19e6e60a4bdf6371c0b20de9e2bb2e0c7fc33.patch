@@ -1,0 +1,449 @@
+From 28c19e6e60a4bdf6371c0b20de9e2bb2e0c7fc33 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 4 Dec 2026 03:35:48 +0000
+Subject: [PATCH] parser: Ruby 4.1 void value expressions (bug 21669)
+
+Port preview1's pm_check_value_expression delta onto the checker the
+1.9 port already carried:
+
+- begin/rescue: with an else clause the body statements are no longer
+  checked at 4.1; a rescue body that is not a value aborts the whole
+  check (below 4.1 it still resets void_node and breaks); the else
+  clause is checked eagerly before the walk descends into it.
+- new case/case-match arms, 4.1-only: every when/in body must be a
+  value, the else clause continues the walk.
+- statements: at 4.1 a non-tail return/break/next/redo/retry/&. is
+  the reported void node, so `x = (return; 1)` is now a syntax error
+  (4.0.9 accepts it, preview1 rejects it).
+- and/or no longer descend into the left operand - not version-gated
+  in C (the left side was checked at node creation; the descent
+  double-reported and was quadratic on && chains). The released
+  2.1.0 WASM agrees at every version, so the two-void-value fixture
+  was already stale at 4.0 and its pin was regenerated too.
+
+Fixtures whose expected text changed at 4.1 split by version
+directory: the three affected files keep their old text under
+3.3-4.0/ (one regenerated for the AND/OR dedup) and get 4.1 pins
+rendered through errorsFormat. preview1's own prism segfaults on
+`t next&&do end&=` and heap-corrupts on a nested begin/rescue/else
+probe - unreleased-prism crashes; the port follows the released WASM.
+
+Gates: parser 8473/0, the compiler and drill specs, the full matrix,
+lint, and a byte-identical 4.0-mode corpus+corelib compile.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index e4e15a86d5d5cb3a6695642e9b4d0878c4f746dd..28c27e613a15206d11af4115b3b7410a3f2a53eb 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -2396,7 +2396,15 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   past that tag: when an AST mismatch vs the WASM is one preview1's
+   source clearly intends (extra recovery nodes, void-value warnings),
+   it is reference skew to pin with a comment, not a port gap - the
+-  C-harness below settles which side is right.
++  C-harness below settles which side is right (preview1's prism
++  *crashes* on some fuzzer inputs the released 2.1.0 handles: it
++  segfaults on `t next&&do end&=` and heap-corrupts on `x = begin
++  return; rescue; return; else return end` - the WASM wins there).
++  Error fixtures whose expected text changed at 4.1 split by version
++  directory (`spec/lib/fixtures/parser_errors/3.3-4.0/` and `4.1/`);
++  a 4.1 re-pin regenerates itself: `errorsFormat(stripCarets(oldText),
++  env.errors, env.offsets)` from `rawEnvelope(source, { version })` is
++  the fixture text byte-for-byte.
+ - To probe preview1's (or 4.0.9's) real C parser directly - the ground
+   truth the port must match - link a tiny `ptest.c` against the vendored
+   `.o` files: `gcc ptest.c shims.c -I<RUBY>/gems/src/prism/include
+diff --git a/lib/opal/parser/parts/parser_part1.mjs b/lib/opal/parser/parts/parser_part1.mjs
+index 44a16633b49a47801b9cd075d9456ed83a32d322..2f2af67644487af06be888c5ed0568dad6814de7 100644
+--- a/lib/opal/parser/parts/parser_part1.mjs
++++ b/lib/opal/parser/parts/parser_part1.mjs
+@@ -893,25 +893,33 @@ function pm_check_value_expression(parser, node) {
+ 
+                     node = node.ensure_clause;
+                 } else if (node.rescue_clause !== null) {
+-                    if (node.statements === null) return null;
++                    // https://bugs.ruby-lang.org/issues/21669
++                    if (node.else_clause === null || parser.version < PM_OPTIONS_VERSION_CRUBY_4_1) {
++                        if (node.statements === null) return null;
+ 
+-                    const vn = pm_check_value_expression(parser, node.statements);
+-                    if (vn === null) return null;
+-                    if (void_node === null) void_node = vn;
++                        const vn = pm_check_value_expression(parser, node.statements);
++                        if (vn === null) return null;
++                        if (void_node === null) void_node = vn;
++                    }
+ 
+                     for (let rescue_clause = node.rescue_clause; rescue_clause !== null; rescue_clause = rescue_clause.subsequent) {
+                         const vn = pm_check_value_expression(parser, rescue_clause.statements);
+                         if (vn === null) {
++                            // https://bugs.ruby-lang.org/issues/21669
++                            if (parser.version >= PM_OPTIONS_VERSION_CRUBY_4_1) return null;
+                             void_node = null;
+                             break;
+                         }
+-                        if (void_node === null) {
+-                            void_node = vn;
+-                        }
+                     }
+ 
+                     if (node.else_clause !== null) {
+                         node = node.else_clause;
++
++                        // https://bugs.ruby-lang.org/issues/21669
++                        if (parser.version >= PM_OPTIONS_VERSION_CRUBY_4_1) {
++                            const vn = pm_check_value_expression(parser, node);
++                            if (vn !== null) return vn;
++                        }
+                     } else {
+                         return void_node;
+                     }
+@@ -921,6 +929,36 @@ function pm_check_value_expression(parser, node) {
+ 
+                 break;
+             }
++            case PM_CASE_NODE: {
++                // https://bugs.ruby-lang.org/issues/21669
++                if (parser.version < PM_OPTIONS_VERSION_CRUBY_4_1) return null;
++
++                if (node.else_clause === null) return null;
++
++                for (const condition of node.conditions) {
++                    const vn = pm_check_value_expression(parser, condition.statements);
++                    if (vn === null) return null;
++                    if (void_node === null) void_node = vn;
++                }
++
++                node = node.else_clause;
++                break;
++            }
++            case PM_CASE_MATCH_NODE: {
++                // https://bugs.ruby-lang.org/issues/21669
++                if (parser.version < PM_OPTIONS_VERSION_CRUBY_4_1) return null;
++
++                if (node.else_clause === null) return null;
++
++                for (const condition of node.conditions) {
++                    const vn = pm_check_value_expression(parser, condition.statements);
++                    if (vn === null) return null;
++                    if (void_node === null) void_node = vn;
++                }
++
++                node = node.else_clause;
++                break;
++            }
+             case PM_ENSURE_NODE: {
+                 node = node.statements;
+                 break;
+@@ -930,6 +968,23 @@ function pm_check_value_expression(parser, node) {
+                 break;
+             }
+             case PM_STATEMENTS_NODE: {
++                // https://bugs.ruby-lang.org/issues/21669
++                if (parser.version >= PM_OPTIONS_VERSION_CRUBY_4_1) {
++                    for (const body_part of node.body) {
++                        switch (body_part.type) {
++                            case PM_RETURN_NODE:
++                            case PM_BREAK_NODE:
++                            case PM_NEXT_NODE:
++                            case PM_REDO_NODE:
++                            case PM_RETRY_NODE:
++                            case PM_MATCH_REQUIRED_NODE:
++                                if (void_node === null) void_node = body_part;
++                                return void_node;
++                            default: break;
++                        }
++                    }
++                }
++
+                 node = node.body[node.body.length - 1];
+                 break;
+             }
+@@ -965,14 +1020,14 @@ function pm_check_value_expression(parser, node) {
+                 node = node.statements;
+                 break;
+             }
+-            case PM_AND_NODE: {
+-                node = node.left;
+-                break;
+-            }
+-            case PM_OR_NODE: {
+-                node = node.left;
+-                break;
+-            }
++            case PM_AND_NODE:
++            case PM_OR_NODE:
++                // The left operand of an and/or node was already checked for a
++                // value when the node was created, so descending into it again
++                // would re-report the same void value and, in a chain such as
++                // `a && a && ...`, walk the whole left branch on every operator,
++                // which is quadratic in the length of the chain.
++                return null;
+             case PM_LOCAL_VARIABLE_WRITE_NODE: {
+ 
+                 let scope = parser.current_scope;
+diff --git a/spec/lib/fixtures/parser_errors/3.3-4.0/destroy_call_operator_write_arguments.txt b/spec/lib/fixtures/parser_errors/3.3-4.0/destroy_call_operator_write_arguments.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..740bd3ceadc4d8d2535c7167ca9c416d32621830
+--- /dev/null
++++ b/spec/lib/fixtures/parser_errors/3.3-4.0/destroy_call_operator_write_arguments.txt
+@@ -0,0 +1,10 @@
++t next&&do end&=
++        ^~ unexpected 'do'; expected an expression after the operator
++  ^~~~ unexpected void value expression
++^~~~~~~~~~~~~~ unexpected write target
++              ^~ unexpected operator after a call with arguments
++              ^~ unexpected operator after a call with a block
++''while=
++  ^~~~~ expected a predicate expression for the `while` statement
++       ^ unexpected '='; target cannot be written
++
+diff --git a/spec/lib/fixtures/parser_errors/3.3-4.0/singleton_method_for_literals.txt b/spec/lib/fixtures/parser_errors/3.3-4.0/singleton_method_for_literals.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..6247b4f025523f0685c29704d25a567e99c99d61
+--- /dev/null
++++ b/spec/lib/fixtures/parser_errors/3.3-4.0/singleton_method_for_literals.txt
+@@ -0,0 +1,39 @@
++def (1).g; end
++     ^ cannot define singleton method for literals
++def ((a; 1)).foo; end
++         ^ cannot define singleton method for literals
++def ((return; 1)).bar; end
++              ^ cannot define singleton method for literals
++def (((1))).foo; end
++       ^ cannot define singleton method for literals
++def (__FILE__).foo; end
++     ^~~~~~~~ cannot define singleton method for literals
++def (__ENCODING__).foo; end
++     ^~~~~~~~~~~~ cannot define singleton method for literals
++def (__LINE__).foo; end
++     ^~~~~~~~ cannot define singleton method for literals
++def ("foo").foo; end
++     ^~~~~ cannot define singleton method for literals
++def (3.14).foo; end
++     ^~~~ cannot define singleton method for literals
++def (3.14i).foo; end
++     ^~~~~ cannot define singleton method for literals
++def (:foo).foo; end
++     ^~~~ cannot define singleton method for literals
++def (:'foo').foo; end
++     ^~~~~~ cannot define singleton method for literals
++def (:'f{o}').foo; end
++     ^~~~~~~ cannot define singleton method for literals
++def ('foo').foo; end
++     ^~~~~ cannot define singleton method for literals
++def ("foo").foo; end
++     ^~~~~ cannot define singleton method for literals
++def ("#{fo}o").foo; end
++     ^~~~~~~~ cannot define singleton method for literals
++def (/foo/).foo; end
++     ^~~~~ cannot define singleton method for literals
++def (/f#{oo}/).foo; end
++     ^~~~~~~~ cannot define singleton method for literals
++def ([1]).foo; end
++     ^~~ cannot define singleton method for literals
++
+diff --git a/spec/lib/fixtures/parser_errors/3.3-4.0/void_value_expression_in_begin_statement.txt b/spec/lib/fixtures/parser_errors/3.3-4.0/void_value_expression_in_begin_statement.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa8f1ded964c668c2e893dcac96fa26e5fe4406e
+--- /dev/null
++++ b/spec/lib/fixtures/parser_errors/3.3-4.0/void_value_expression_in_begin_statement.txt
+@@ -0,0 +1,21 @@
++x = return 1
++    ^~~~~~~~ unexpected void value expression
++x = return, 1
++    ^~~~~~ unexpected void value expression
++x = 1, return
++       ^~~~~~ unexpected void value expression
++x, y = return
++       ^~~~~~ unexpected void value expression
++x = begin return ensure end
++          ^~~~~~ unexpected void value expression
++x = begin ensure return end
++                 ^~~~~~ unexpected void value expression
++x = begin return ensure return end
++          ^~~~~~ unexpected void value expression
++x = begin return; rescue; return end
++          ^~~~~~ unexpected void value expression
++x = begin return; rescue; return; else return end
++          ^~~~~~ unexpected void value expression
++x = begin; return; rescue; retry; end
++           ^~~~~~ unexpected void value expression
++
+diff --git a/spec/lib/fixtures/parser_errors/4.1/destroy_call_operator_write_arguments.txt b/spec/lib/fixtures/parser_errors/4.1/destroy_call_operator_write_arguments.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..740bd3ceadc4d8d2535c7167ca9c416d32621830
+--- /dev/null
++++ b/spec/lib/fixtures/parser_errors/4.1/destroy_call_operator_write_arguments.txt
+@@ -0,0 +1,10 @@
++t next&&do end&=
++        ^~ unexpected 'do'; expected an expression after the operator
++  ^~~~ unexpected void value expression
++^~~~~~~~~~~~~~ unexpected write target
++              ^~ unexpected operator after a call with arguments
++              ^~ unexpected operator after a call with a block
++''while=
++  ^~~~~ expected a predicate expression for the `while` statement
++       ^ unexpected '='; target cannot be written
++
+diff --git a/spec/lib/fixtures/parser_errors/4.1/singleton_method_for_literals.txt b/spec/lib/fixtures/parser_errors/4.1/singleton_method_for_literals.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..12dd3689809f5058e0170e52574ce87f06921c43
+--- /dev/null
++++ b/spec/lib/fixtures/parser_errors/4.1/singleton_method_for_literals.txt
+@@ -0,0 +1,40 @@
++def (1).g; end
++     ^ cannot define singleton method for literals
++def ((a; 1)).foo; end
++         ^ cannot define singleton method for literals
++def ((return; 1)).bar; end
++      ^~~~~~ unexpected void value expression
++              ^ cannot define singleton method for literals
++def (((1))).foo; end
++       ^ cannot define singleton method for literals
++def (__FILE__).foo; end
++     ^~~~~~~~ cannot define singleton method for literals
++def (__ENCODING__).foo; end
++     ^~~~~~~~~~~~ cannot define singleton method for literals
++def (__LINE__).foo; end
++     ^~~~~~~~ cannot define singleton method for literals
++def ("foo").foo; end
++     ^~~~~ cannot define singleton method for literals
++def (3.14).foo; end
++     ^~~~ cannot define singleton method for literals
++def (3.14i).foo; end
++     ^~~~~ cannot define singleton method for literals
++def (:foo).foo; end
++     ^~~~ cannot define singleton method for literals
++def (:'foo').foo; end
++     ^~~~~~ cannot define singleton method for literals
++def (:'f{o}').foo; end
++     ^~~~~~~ cannot define singleton method for literals
++def ('foo').foo; end
++     ^~~~~ cannot define singleton method for literals
++def ("foo").foo; end
++     ^~~~~ cannot define singleton method for literals
++def ("#{fo}o").foo; end
++     ^~~~~~~~ cannot define singleton method for literals
++def (/foo/).foo; end
++     ^~~~~ cannot define singleton method for literals
++def (/f#{oo}/).foo; end
++     ^~~~~~~~ cannot define singleton method for literals
++def ([1]).foo; end
++     ^~~ cannot define singleton method for literals
++
+diff --git a/spec/lib/fixtures/parser_errors/4.1/void_value_expression_in_begin_statement.txt b/spec/lib/fixtures/parser_errors/4.1/void_value_expression_in_begin_statement.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ad40b684dc22f8b35b722253227e66813452264
+--- /dev/null
++++ b/spec/lib/fixtures/parser_errors/4.1/void_value_expression_in_begin_statement.txt
+@@ -0,0 +1,21 @@
++x = return 1
++    ^~~~~~~~ unexpected void value expression
++x = return, 1
++    ^~~~~~ unexpected void value expression
++x = 1, return
++       ^~~~~~ unexpected void value expression
++x, y = return
++       ^~~~~~ unexpected void value expression
++x = begin return ensure end
++          ^~~~~~ unexpected void value expression
++x = begin ensure return end
++                 ^~~~~~ unexpected void value expression
++x = begin return ensure return end
++          ^~~~~~ unexpected void value expression
++x = begin return; rescue; return end
++          ^~~~~~ unexpected void value expression
++x = begin return; rescue; return; else return end
++                                       ^~~~~~ unexpected void value expression
++x = begin; return; rescue; retry; end
++           ^~~~~~ unexpected void value expression
++
+diff --git a/spec/lib/fixtures/parser_errors/destroy_call_operator_write_arguments.txt b/spec/lib/fixtures/parser_errors/destroy_call_operator_write_arguments.txt
+deleted file mode 100644
+index c3c72f92260d0256dbda2267a55dec003c177de8..0000000000000000000000000000000000000000
+--- a/spec/lib/fixtures/parser_errors/destroy_call_operator_write_arguments.txt
++++ /dev/null
+@@ -1,11 +0,0 @@
+-t next&&do end&=
+-        ^~ unexpected 'do'; expected an expression after the operator
+-  ^~~~ unexpected void value expression
+-  ^~~~ unexpected void value expression
+-^~~~~~~~~~~~~~ unexpected write target
+-              ^~ unexpected operator after a call with arguments
+-              ^~ unexpected operator after a call with a block
+-''while=
+-  ^~~~~ expected a predicate expression for the `while` statement
+-       ^ unexpected '='; target cannot be written
+-
+diff --git a/spec/lib/fixtures/parser_errors/singleton_method_for_literals.txt b/spec/lib/fixtures/parser_errors/singleton_method_for_literals.txt
+deleted file mode 100644
+index 6247b4f025523f0685c29704d25a567e99c99d61..0000000000000000000000000000000000000000
+--- a/spec/lib/fixtures/parser_errors/singleton_method_for_literals.txt
++++ /dev/null
+@@ -1,39 +0,0 @@
+-def (1).g; end
+-     ^ cannot define singleton method for literals
+-def ((a; 1)).foo; end
+-         ^ cannot define singleton method for literals
+-def ((return; 1)).bar; end
+-              ^ cannot define singleton method for literals
+-def (((1))).foo; end
+-       ^ cannot define singleton method for literals
+-def (__FILE__).foo; end
+-     ^~~~~~~~ cannot define singleton method for literals
+-def (__ENCODING__).foo; end
+-     ^~~~~~~~~~~~ cannot define singleton method for literals
+-def (__LINE__).foo; end
+-     ^~~~~~~~ cannot define singleton method for literals
+-def ("foo").foo; end
+-     ^~~~~ cannot define singleton method for literals
+-def (3.14).foo; end
+-     ^~~~ cannot define singleton method for literals
+-def (3.14i).foo; end
+-     ^~~~~ cannot define singleton method for literals
+-def (:foo).foo; end
+-     ^~~~ cannot define singleton method for literals
+-def (:'foo').foo; end
+-     ^~~~~~ cannot define singleton method for literals
+-def (:'f{o}').foo; end
+-     ^~~~~~~ cannot define singleton method for literals
+-def ('foo').foo; end
+-     ^~~~~ cannot define singleton method for literals
+-def ("foo").foo; end
+-     ^~~~~ cannot define singleton method for literals
+-def ("#{fo}o").foo; end
+-     ^~~~~~~~ cannot define singleton method for literals
+-def (/foo/).foo; end
+-     ^~~~~ cannot define singleton method for literals
+-def (/f#{oo}/).foo; end
+-     ^~~~~~~~ cannot define singleton method for literals
+-def ([1]).foo; end
+-     ^~~ cannot define singleton method for literals
+-
+diff --git a/spec/lib/fixtures/parser_errors/void_value_expression_in_begin_statement.txt b/spec/lib/fixtures/parser_errors/void_value_expression_in_begin_statement.txt
+deleted file mode 100644
+index aa8f1ded964c668c2e893dcac96fa26e5fe4406e..0000000000000000000000000000000000000000
+--- a/spec/lib/fixtures/parser_errors/void_value_expression_in_begin_statement.txt
++++ /dev/null
+@@ -1,21 +0,0 @@
+-x = return 1
+-    ^~~~~~~~ unexpected void value expression
+-x = return, 1
+-    ^~~~~~ unexpected void value expression
+-x = 1, return
+-       ^~~~~~ unexpected void value expression
+-x, y = return
+-       ^~~~~~ unexpected void value expression
+-x = begin return ensure end
+-          ^~~~~~ unexpected void value expression
+-x = begin ensure return end
+-                 ^~~~~~ unexpected void value expression
+-x = begin return ensure return end
+-          ^~~~~~ unexpected void value expression
+-x = begin return; rescue; return end
+-          ^~~~~~ unexpected void value expression
+-x = begin return; rescue; return; else return end
+-          ^~~~~~ unexpected void value expression
+-x = begin; return; rescue; retry; end
+-           ^~~~~~ unexpected void value expression
+-

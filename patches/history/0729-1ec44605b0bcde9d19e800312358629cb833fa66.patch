@@ -1,0 +1,217 @@
+From 1ec44605b0bcde9d19e800312358629cb833fa66 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 2 Dec 2026 07:03:19 +0000
+Subject: [PATCH] corelib: faithful Process kill delivery and wait statuses
+
+Three seams were breaking the Process status family:
+- platform.kill looked the Signal.list map up with an 'SIG'+name key it
+  never holds, so every signal but the node default reached the child as
+  SIGTERM; the names are bare, look them up as they stand.
+- Process.kill on our own pid with no registered handler raised a Ruby
+  SignalException/Interrupt (exit 1 with a backtrace); CRuby takes the
+  signal's default disposition and dies by the signal. The bogus
+  'emulation' tail that stamped $? = exit 0 after every kill is gone -
+  kill never touches $?.
+- a popen child's status reached $? as a raw number wrapped in the
+  EXITED flag: an exit code 0 answered exitstatus nil (status || nil),
+  and a signal death answered a clean exit. SpawnPipe.close now answers
+  the Status-shaped object (exit code + EXITED, or signal + SIGNALED),
+  Status#exitstatus gates on exited? only, and #to_s/#inspect render
+  CRuby's 'pid N SIGNAME (signal M)'.
+- Process::Status.wait called wait2 with an undefined 'flag' (missing
+  the whole family); it now drives the seam directly, answers CRuby's
+  pid -1 Status for no child instead of ECHILD, answers nil under
+  WNOHANG, and never touches $? (unlike Process.wait, as CRuby pins).
+- Process::Tms answers the four writable attributes CRuby has.
+
+diff --git a/opal/corelib/io.rb b/opal/corelib/io.rb
+index e4158a80bda204a9801fc831b9b98e46c0072864..0991f521a176802689e28af0de7118949be27c36 100644
+--- a/opal/corelib/io.rb
++++ b/opal/corelib/io.rb
+@@ -1192,9 +1192,10 @@ class ::IO
+       // a closed pipe reading end answers EPIPE here, as its write(2) does)
+       close_finalize(self);
+       let status = (self.fd && truthy(self.autoclose)) ? $platform.io_close(self.fd) : nil;
+-      if (status !== nil && status !== undefined) {
+-        // must have been a #popen
+-        Opal.gvar_set_child_status(#{::Process::Status}.$new({ status: status, flags: 4 }, self.pid ?? nil));
++      if (status !== null && status !== nil && status !== undefined) {
++        // must have been a #popen: the seam answers a Status-shaped object
++        // (exit code + EXITED flag, or signal + SIGNALED)
++        Opal.gvar_set_child_status(#{::Process::Status}.$new(status, self.pid ?? nil));
+       }
+       self.closed = 'both';
+       self.pid = nil;
+diff --git a/opal/corelib/process.rb b/opal/corelib/process.rb
+index 591fe548f6c6f19c765f41434535d619af683577..d4e18729ea28316764eeae14d69816a5e283be45 100644
+--- a/opal/corelib/process.rb
++++ b/opal/corelib/process.rb
+@@ -405,19 +405,19 @@ module ::Process
+               count += 1
+               next
+             end
+-            raise(::SignalException, 'TERM') if signame == 'TERM'
+-            raise(::Interrupt) if signame == 'INT'
+-            next if signame == 'EXIT'
++            # With no registered handler CRuby takes the signal's default
++            # disposition: the process dies by the signal itself (the wait
++            # status is signaled, not exit 1), so hand the signal to the OS
++            # rather than raising a Ruby exception.
++            raise(::Errno::ESRCH) if `$platform.kill(pd, #{signame}.toString()) === 'ESRCH'`
++            count += 1
++            next
+           end
+           # ESRCH must reach the caller: ruby/spec uses kill(0, pid) as the
+           # "process is gone" probe after waiting for it
+           raise(::Errno::ESRCH) if `$platform.kill(pd, #{signame}.toString()) === 'ESRCH'`
+           count += 1
+         end
+-        # emulation for other specs to pass
+-        ps = Process::Status.new(`{ status: 0, flags: 4 }`, ids[ids.size - 1])
+-        `ps.signaled = true`
+-        `Opal.gvar_set_child_status(ps)`
+         count
+       end
+     else
+diff --git a/opal/corelib/process/status.rb b/opal/corelib/process/status.rb
+index 7f12f1b94778a8cbe9ed335ec905cf6931e22265..d0bbd8194cffc3965858de2a63f656da3002e247 100644
+--- a/opal/corelib/process/status.rb
++++ b/opal/corelib/process/status.rb
+@@ -1,3 +1,6 @@
++# backtick_javascript: true
++# helpers: platform, coerce_to_or_raise
++
+ module ::Process
+   class Status
+     # status interpretation flags:
+@@ -8,9 +11,20 @@ module ::Process
+     # PROCESS_STOPPED   16
+ 
+     def self.wait(pid = -1, flags = 0)
+-      # Like Process.wait, but returns a Process::Status object (instead of an integer pid or nil)
+-      _pid, status = ::Process.wait2(pid, flag)
+-      status
++      # Like Process.wait, but returns a Process::Status object (instead of
++      # an integer pid or nil); unlike Process.wait it never touches $?.
++      # With no child to wait for CRuby wraps the failed waitpid(2) into a
++      # Status answering pid -1 and the exit-0 shape, not an ECHILD raise.
++      pid = `$coerce_to_or_raise(pid, Opal.Integer, "to_int")`
++      result = `$platform.waitpid(pid, flags)`
++      return nil if `result.pid === null` # WNOHANG: the child is still running
++      if `result.pid === -1`
++        return new(`{ status: 0, flags: 4, signal: null }`, -1)
++      end
++      new(
++        `{ status: result.status, flags: result.exited ? 4 : (result.signal == null ? 0 : 8), signal: result.signal }`,
++        `result.pid`
++      )
+     end
+ 
+     def initialize(status, pid)
+@@ -40,12 +54,11 @@ module ::Process
+ 
+     def exitstatus
+       # Returns the least significant eight bits of the return code of the process if it has exited
+-      @status.JS[:status] || nil
++      `#{@status.JS[:status]} ?? nil` if exited?
+     end
+ 
+     def inspect
+-      # Returns a string representation of self
+-      "#<Process::Status: pid #{@pid} exit #{exitstatus}>"
++      "#<Process::Status: #{to_s}>"
+     end
+ 
+     attr_reader :pid # Returns the process ID of the process
+@@ -83,7 +96,7 @@ module ::Process
+     def to_i
+       # The wait status word, as waitpid() reports it: the exit status in the
+       # high byte and the signal that ended the process in the low one.
+-      ((@status.JS[:status] || 0) << 8) | (termsig || 0)
++      ((exitstatus || 0) << 8) | (termsig || 0)
+     end
+ 
+     def >>(digits)
+@@ -93,7 +106,11 @@ module ::Process
+     end
+ 
+     def to_s
+-      "pid #{@pid} exit #{exitstatus}"
++      if signaled?
++        "pid #{@pid} #{::Signal.signame(termsig)} (signal #{termsig})"
++      else
++        "pid #{@pid} exit #{exitstatus}"
++      end
+     end
+   end
+ end
+diff --git a/opal/corelib/process/tms.rb b/opal/corelib/process/tms.rb
+index 71b09917414489a8e8b6d95869ae0dc5fff0c421..5ab144a250f35dd501b71da323e6d9dcaa56f528 100644
+--- a/opal/corelib/process/tms.rb
++++ b/opal/corelib/process/tms.rb
+@@ -1,16 +1,16 @@
+ module Process
+   class Tms
+     # User CPU time
+-    attr_reader :utime
++    attr_accessor :utime
+ 
+     # System CPU time
+-    attr_reader :stime
++    attr_accessor :stime
+ 
+     # User CPU time of children
+-    attr_reader :cutime
++    attr_accessor :cutime
+ 
+     # System CPU time of children
+-    attr_reader :cstime
++    attr_accessor :cstime
+ 
+     def initialize(utime = 0.0, stime = 0.0, cutime = 0.0, cstime = 0.0)
+       @utime, @stime, @cutime, @cstime = utime, stime, cutime, cstime
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index b9a9b37a300b74faa017b815f7a4b83a86008345..ce03ce08860d6cf48f1158a5967df5649d9ccd97 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -193,13 +193,15 @@ if (Opal.platform.name == "node") {
+       // signal is a bare signal name ("TERM"), or "0" for the liveness
+       // probe; answers "ESRCH" when the process is gone so the corelib can
+       // raise the Ruby errno itself (a thrown node error would only reach a
+-      // bare rescue and vanish)
++      // bare rescue and vanish). The Signal.list map is keyed by those bare
++      // names, so look the name up as it stands (an "SIG"+name key never hit
++      // it and node silently fell back to its SIGTERM default).
+       if (signal !== "0" && children[pid]) {
+-        children[pid].kill(platform.process_sig_list.get("SIG" + signal));
++        children[pid].kill(platform.process_sig_list.get(signal));
+         delete children[pid];
+         return null;
+       }
+-      const sig = signal === "0" ? 0 : platform.process_sig_list.get("SIG" + signal);
++      const sig = signal === "0" ? 0 : platform.process_sig_list.get(signal);
+       try {
+         process.kill(pid, sig);
+       } catch (e) {
+@@ -1221,12 +1223,15 @@ if (Opal.platform.name == "node") {
+           fs.closeSync(this.pfd);
+         } catch {}
+         fs.rmSync(this.ptd, { recursive: true });
+-        if (!this.chpr) return 0;
+-        // (a signal death - the run timeout's SIGTERM among them - carries
+-        // a null status: hand that through, CRuby's $? answers a Status with
+-        // a nil exitstatus for a killed child, and exitCode only exists on
+-        // the async spawn object)
+-        return this.chpr.status ?? this.chpr.exitCode ?? null;
++        if (!this.chpr) return null;
++        // A Process::Status-shaped answer for IO#close to drop into $?:
++        // the exit code under the EXITED flag, or the terminating signal
++        // under SIGNALED (a signal death - the run timeout's SIGTERM among
++        // them - carries a null status on node's result object).
++        const code = this.chpr.status ?? this.chpr.exitCode;
++        if (code != null) return { status: code, flags: 4, signal: null };
++        const sig = this.chpr.signal ? os.constants.signals[this.chpr.signal] || null : null;
++        return { status: null, flags: sig === null ? 4 : 8, signal: sig };
+       }
+     }
+ 

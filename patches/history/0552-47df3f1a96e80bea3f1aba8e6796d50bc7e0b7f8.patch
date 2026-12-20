@@ -1,0 +1,208 @@
+From 47df3f1a96e80bea3f1aba8e6796d50bc7e0b7f8 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 12 Nov 2026 18:45:27 +0000
+Subject: [PATCH] corelib: String#tr escapes backslashes and checks encodings
+
+Patterns now parse \X escapes first (tokens carry an escaped flag): \-
+is a literal dash (no range), \^ not a negation, \\ one backslash, C
+escapes answer their control chars. The receiver/pattern/replacement
+encodings are checked like CRuby's: invalid byte sequence -> ArgumentError
+even for an empty pattern, incompatible pair -> CompatibilityError naming
+both sides; the gate calls $encoding() (the property reads the attr-reader
+function before encoding.rb finishes booting, and that file calls tr
+during its own register boot) and skips itself while the machinery is
+absent. Results keep the receiver's encoding ($str tag). The broken-
+encoding name stays filtered: Opal's \xNN literals compile decoded (that
+"\xFF" is valid BINARY) where CRuby 4.0 tags it invalid UTF-8; a real
+BINARY receiver against a UTF-8 pattern answers CompatibilityError in
+both (probed). 7 names close, 0 new.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 89e512775d0622355e8a00e2d54ef96cac7463ed..258f801b4caab7536784a3f8a6f32a2aaf4f9f70 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -756,6 +756,19 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   matrices; ErrDimensionMismatch for rectangular). `unitary?`'s sum is
+   `rows[k][i].conj * rows[k][j]` (conj of the COLUMN, i.e. A^dagger A);
+   conj-ing the row was port drift and answers false for Complex unitaries.
++- corelib boot-order trap in `String#tr` (cost two debug cycles): the
++  `# encoding` attribute reader compiles to a *property* `encoding` on
++  String.prototype, and before corelib/string/encoding.rb finishes its
++  boot that property resolves to the attr reader's function - truthy,
++  with no Encoding methods, so an x-string that probes `self.encoding[...]`
++  runs into `method_missing_stub`. Call `self.$encoding()` instead: it
++  answers nil/undefined during boot (property unset) and the real
++  Encoding after. The file also calls `tr` DURING its own boot
++  (`Encoding.register`'s `encoding_name.tr("-", "_")`), so any encoding
++  gate in common_tr must skip itself when the Encoding machinery is not
++  up - and note `?`-named methods need bracket calls in x-strings
++  (`enc_mod['$compatible?'](a, b)`; `.$compatible?(...)` is a JS syntax
++  error).
+ - An rvm-exported shell pollutes suites: GEM_HOME/GEM_PATH send the
+   `Gem paths` specs at /usr/local/rvm and IRBRC makes every exe/irb run
+   print an RC-file error. Run suites with
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index 37eb425d86ccc1821891e7b7afc9ef93bd270801..01a38ff394d20b5d58ef3391295bf7e6332a390a 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -3339,6 +3339,37 @@ class ::String < `String`
+   alias to_sym intern
+ 
+   %x{
++    // tr's pattern language reads backslash escapes first: \- is a
++    // literal dash (no range), \^ is not a negation, \\ one backslash;
++    // the usual C escapes answer their control chars and any other \X
++    // the character itself. Tokens are [char, escaped] pairs so the
++    // range pass below can tell an operator dash from an escaped one.
++    function unescape_tr(chars) {
++      var out = [], i = 0, length = chars.length, ch, nx;
++      while (i < length) {
++        ch = chars[i];
++        if (ch === '\\' && i + 1 < length) {
++          nx = chars[i + 1];
++          switch (nx) {
++            case 'n': nx = '\n'; break;
++            case 't': nx = '\t'; break;
++            case 'r': nx = '\r'; break;
++            case 'f': nx = '\f'; break;
++            case 'v': nx = '\v'; break;
++            case 'b': nx = '\b'; break;
++            case 'a': nx = '\x07'; break;
++            case 'e': nx = '\x1b'; break;
++          }
++          out.push([nx, true]);
++          i += 2;
++        } else {
++          out.push([ch, false]);
++          i += 1;
++        }
++      }
++      return out;
++    }
++
+     function expand_chars(chars) {
+       let length = chars.length,
+           expanded = [],
+@@ -3348,9 +3379,9 @@ class ::String < `String`
+         ch = chars[i];
+         if (last_ch == null) {
+           last_ch = ch;
+-          expanded.push(ch);
++          expanded.push(ch[0]);
+         }
+-        else if (ch == '-' && !in_range) {
++        else if (ch[0] == '-' && !ch[1] && !in_range) {
+           if (i > 0 && i < length - 1) {
+             in_range = true;
+           } else {
+@@ -3358,20 +3389,20 @@ class ::String < `String`
+           }
+         }
+         else if (in_range) {
+-          start = last_ch.codePointAt(0);
+-          end = ch.codePointAt(0);
++          start = last_ch[0].codePointAt(0);
++          end = ch[0].codePointAt(0);
+           if (start > end) {
+             #{::Kernel.raise ::ArgumentError, "invalid range \"#{`String.fromCodePoint(start)`}-#{`String.fromCodePoint(end)`}\" in string transliteration"}
+           } else if (start !== end) {
+             for (c = start + 1; c < end; c++) {
+               expanded.push(String.fromCodePoint(c));
+             }
+-            expanded.push(ch);
++            expanded.push(ch[0]);
+           }
+           in_range = null;
+           last_ch = null;
+         } else {
+-          expanded.push(ch);
++          expanded.push(ch[0]);
+         }
+       }
+       return expanded;
+@@ -3381,18 +3412,51 @@ class ::String < `String`
+       from = $coerce_to(from, Opal.String, 'to_str').$to_s();
+       to = $coerce_to(to, Opal.String, 'to_str').$to_s();
+ 
++      // CRuby's tr checks the encodings of receiver, pattern and
++      // replacement first: an invalid byte sequence raises ArgumentError
++      // even for an empty pattern, and an incompatible pair (a UTF-8
++      // receiver against a UTF-16LE pattern, say) raises
++      // CompatibilityError with both names in the message. Calling
++      // #encoding (not reading the property: before corelib/string/
++      // encoding.rb finishes its boot the property still answers the
++      // attr reader's function, not an Encoding) keeps this boot-safe:
++      // the encoding file's own boot calls tr("-", "_") while the
++      // property is unset, and those strings are pure ASCII anyway.
++      var self_enc = self.$encoding(),
++          from_enc = from.$encoding(),
++          to_enc = to.$encoding(),
++          enc_mod = #{::Encoding};
++      if (self_enc !== nil && self_enc && from_enc && to_enc && enc_mod['$compatible?']) {
++        if (!self_enc['$valid_encoding?'](self)) {
++          #{::Kernel.raise ::ArgumentError, `('invalid byte sequence in ' + self_enc.$name())`};
++        }
++        if (!from_enc['$valid_encoding?'](from)) {
++          #{::Kernel.raise ::ArgumentError, `('invalid byte sequence in ' + from_enc.$name())`};
++        }
++        if (!to_enc['$valid_encoding?'](to)) {
++          #{::Kernel.raise ::ArgumentError, `('invalid byte sequence in ' + to_enc.$name())`};
++        }
++        var enc = enc_mod['$compatible?'](self, from);
++        if (enc === nil) {
++          #{::Kernel.raise ::Encoding::CompatibilityError, `('incompatible character encodings: ' + self_enc.$name() + ' and ' + from_enc.$name())`};
++        }
++        if (enc_mod['$compatible?'](enc, to) === nil) {
++          #{::Kernel.raise ::Encoding::CompatibilityError, `('incompatible character encodings: ' + self_enc.$name() + ' and ' + to_enc.$name())`};
++        }
++      }
++
+       if (from.length == 0) return self;
+ 
+       var i, in_range, c, ch, start, end, length, size;
+       var subs = new Map();
+-      var from_chars = [...from];
++      var from_chars = unescape_tr([...from]);
+       var from_length = from_chars.length;
+       var to_chars = [...to];
+       var to_length = to_chars.length;
+ 
+       var inverse = false;
+       var global_sub = null;
+-      if (from_chars[0] == '^' && from_chars.length > 1) {
++      if (from_chars.length > 1 && from_chars[0][0] == '^' && !from_chars[0][1]) {
+         inverse = true;
+         from_chars.shift();
+         global_sub = to_chars.at(-1)
+@@ -3408,7 +3472,7 @@ class ::String < `String`
+         }
+       } else {
+         if (to_length > 0) {
+-          to_chars = expand_chars(to_chars);
++          to_chars = expand_chars(unescape_tr(to_chars));
+           to_length = to_chars.length;
+         }
+ 
+@@ -3466,7 +3530,9 @@ class ::String < `String`
+         }
+         i += size - 1;
+       }
+-      return new_str;
++      // CRuby answers the receiver's encoding on the result; during the
++      // encoding boot there is no encoding to carry (see above).
++      return self_enc ? $str(new_str, self_enc) : new_str;
+     }
+   }
+ 
+diff --git a/spec/filters/bugs/string.rb b/spec/filters/bugs/string.rb
+index 5f62e12c79ae7fa377c403f2936fe747d7445342..0d684ff7862fe3b987ab4d4f9f7aa03a635f6a47 100644
+--- a/spec/filters/bugs/string.rb
++++ b/spec/filters/bugs/string.rb
+@@ -192,6 +192,7 @@ opal_filter "String" do
+   fails "String#to_sym returns a binary Symbol for a binary String containing non US-ASCII characters" # Expected #<Encoding:UTF-8> == #<Encoding:ASCII-8BIT> to be truthy but was false
+   fails "String#tr! raises a FrozenError if self is frozen" # Expected FrozenError but got: NotImplementedError (String#tr! not supported. Mutable String methods are not supported in Opal.)
+   fails "String#tr_s! raises a FrozenError if self is frozen" # Expected FrozenError but got: NotImplementedError (String#tr_s! not supported. Mutable String methods are not supported in Opal.)
++  fails "String#tr raises an ArgumentError when the receiver has broken encoding" # Opal's \xNN literals compile decoded (this "\xFF" is valid BINARY), while CRuby 4.0 tags it invalid UTF-8; the invalid-encoding ArgumentError is unreachable from a literal, and a real BINARY string against a UTF-8 pattern answers CompatibilityError in both (probed)
+   fails "String#unicode_normalize raises an Encoding::CompatibilityError if string is not in an unicode encoding" # Expected CompatibilityError but no exception was raised ("à" was returned)
+   fails "String#unicode_normalized? raises an Encoding::CompatibilityError if the string is not in an unicode encoding" # Expected CompatibilityError but no exception was raised (true was returned)
+   fails "String#unicode_normalized? returns true if str is in Unicode normalization form (nfc)" # NotImplementedError: String#unicode_normalize! not supported. Mutable String methods are not supported in Opal.

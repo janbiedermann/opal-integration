@@ -1,0 +1,934 @@
+From f24f5284d898e4497e0dd8dd2cfd2b9c01d2d496 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 26 Oct 2026 15:16:13 +0000
+Subject: [PATCH] cli/drill: make exe/opal compiler-only, move the run specs to
+ spec/lib/drill
+
+opal keeps input, builder output and the compiler/debug options; -e and
+the Running Options left for drill, and a lost one gets a pointer to
+exe/ruby / exe/drill (exit 64) instead of "invalid option". The CLI
+class now defaults to the compile runner; the transitional registry
+re-export is gone (compiler -> drill imports: none; the SEA fuse lives
+in exe_compiler, which drill links). Usage/help is per-table: drill's
+-h says drill.
+
+Spec triage: spec/lib/drill/{cli,top_level}.test.mjs own the run-mode
+cases (each rebuilds a private tmp/ drill via OUT - parallel files must
+not truncate one tracked exe); builder's magic-comment and erb's build
+cases compile with opal + run with node; bundler_local probes run
+through exe/ruby; the gems --gem case checks the gem load paths at
+compile time. The version probe reads the runtime through drill. The
+drill suite is registered in tasks/test.mjs (node suites run it always).
+
+Not yet green on this commit: mspec/minitest - the harness still drives
+exe/opal in run mode; that moves to drill in the next change.
+
+diff --git a/exe/opal b/exe/opal
+index 30a2c4014a1098b911c82d9209956f7c42351e4c..039613dbdd70b81b50536e1b5ff4b1963af86874 100755
+--- a/exe/opal
++++ b/exe/opal
+@@ -1,5 +1,6 @@
+ #!/usr/bin/env node
+-// opal: compile and run Ruby code with Opal (lib/opal/compiler/cli).
++// opal: compiles Ruby to JavaScript (lib/opal/compiler/cli). Running programs
++// lives in exe/drill (lib/opal/drill) and exe/ruby.
+ // Error codes are taken from /usr/include/sysexits.h
+ 
+ // Node's on-disk cache of the compiled toolchain modules makes starting
+@@ -8,5 +9,5 @@
+ process.getBuiltinModule?.("node:module").enableCompileCache?.();
+ 
+ import("../lib/opal/compiler/cli/cli.mjs")
+-  .then((cli) => cli.main(process.argv.slice(2)))
++  .then((cli) => cli.opalMain(process.argv.slice(2)))
+   .then((status) => { process.exitCode = status; });
+diff --git a/lib/opal/compiler/cli/cli.mjs b/lib/opal/compiler/cli/cli.mjs
+index 600491ac1ddf7547fccdacfe8b6f5276e378a0c2..d2257b750f440ddbcea6e234e112e8596fd5832c 100644
+--- a/lib/opal/compiler/cli/cli.mjs
++++ b/lib/opal/compiler/cli/cli.mjs
+@@ -1,5 +1,6 @@
+-// The `opal` command (exe/opal). Port of the former Ruby lib/opal/cli.rb and
+-// exe/opal.
++// The `opal` command (exe/opal): compiles Ruby to JavaScript. Port of the
++// former Ruby lib/opal/cli.rb and exe/opal; running programs left for
++// exe/drill (lib/opal/drill/) and exe/ruby.
+ import { readFileSync } from "node:fs";
+ import { resolve } from "node:path";
+ import { pathToFileURL } from "node:url";
+@@ -9,12 +10,8 @@ import { gemLoadPaths } from "../builder/gem_paths.mjs";
+ import { decodeSource } from "../builder/path_reader.mjs";
+ import { Compiler } from "../compiler.mjs";
+ import { parseWithMetadata } from "../../parser/index.mjs";
+-import { parseOptions, InvalidOption } from "./options.mjs";
+-// Transitional until opal is compiler-only: exe/opal still runs programs, so
+-// it reaches the runtime runners (now drill's) through these; the compile
+-// runner stays here.
+-import { RUNNERS } from "./runners/index.mjs";
+-import { RunnerError } from "../../drill/runners/system.mjs";
++import { parseOptions, InvalidOption, movedOption, OPAL_OPTIONS } from "./options.mjs";
++import { compiler } from "./runners/compiler.mjs";
+ import { compileExe, seaUnsupported } from "./exe_compiler.mjs";
+ 
+ // Options passed on to the compiler (CLI#compiler_option_names)
+@@ -34,11 +31,10 @@ export class CLI {
+       delete options[key];
+       return value;
+     };
+-    // The runner registry is injected: the opal CLI answers with its own
+-    // (the compile runner plus, until it stops running programs, the
+-    // runtime runners), drill passes drill's.
+-    this.runners = take("runners", RUNNERS);
+-    this.runnerType = take("runner", "nodejs");
++    // The runner registry is injected: opal compiles (the compiler runner),
++    // drill passes its own runtime runners.
++    this.runners = take("runners", { compiler });
++    this.runnerType = take("runner", "compiler");
+     this.runnerOptions = take("runner_options", {});
+     this.sexp = take("sexp");
+     this.noExit = take("no_exit");
+@@ -251,12 +247,29 @@ function sexpChild(v, indent) {
+   return `[${v.map((n) => `\n${indent}  ${sexp(n, indent + "  ")}`).join(",")}]`;
+ }
+ 
+-// exe/opal: returns the process exit status.
+-export async function main(args = process.argv.slice(2), io = {}) {
++// exe/opal: compiles Ruby to JavaScript and answers the process exit status.
++// It no longer runs programs: -e and the -R family moved to exe/drill (and
++// evaluating Ruby from a shell moved to exe/ruby), and a lost one gets the
++// pointer rather than "invalid option".
++const MOVED_TO_DRILL = new Map([
++  ["-R", "this is the compiler; run programs with exe/ruby, and the test matrix lives in exe/drill (-R nodejs, chrome, firefox, server, ...)"],
++  ["--runner", "this is the compiler; run programs with exe/ruby, and the test matrix lives in exe/drill (--runner)"],
++  ["--server-port", "this is the compiler; exe/drill serves the built program (--server-port)"],
++  ["--runner-options", "this is the compiler; exe/drill takes the runners' options (--runner-options)"],
++  ["-e", "this is the compiler; to evaluate Ruby use exe/ruby -e (or pipe: echo ... | opal)"],
++  ["--eval", "this is the compiler; to evaluate Ruby use exe/ruby -e (or pipe: echo ... | opal)"],
++]);
++
++export async function opalMain(args = process.argv.slice(2), io = {}) {
+   const stdout = io.stdout || process.stdout;
+   const stderr = io.stderr || process.stderr;
+   let parsed;
+   try {
++    const moved = movedOption(args, OPAL_OPTIONS, MOVED_TO_DRILL);
++    if (moved) {
++      stderr.write(`opal: ${moved} (-h will show valid options)\n`);
++      return 64; // EX_USAGE
++    }
+     let exitNow = null;
+     parsed = parseOptions(args, {
+       out: (s) => stdout.write(s),
+@@ -277,16 +290,11 @@ export async function main(args = process.argv.slice(2), io = {}) {
+ 
+   const options = parsed.options;
+   if (!options.lib_only) options.argv = parsed.argv;
+-  try {
+-    const cli = new CLI({ ...options, stdout, stderr, stdin: io.stdin });
+-    const status = await cli.run();
+-    return status || 0;
+-  } catch (e) {
+-    if (e instanceof RunnerError) {
+-      stderr.write(e.message + "\n");
+-      return 72;
+-    }
+-    throw e;
+-  }
++  // The runner is the compiler, whatever the options picked (-c and
++  // --compile-to-exe say it themselves; there is no other on opal's
++  // registry).
++  const cli = new CLI({ ...options, stdout, stderr, stdin: io.stdin });
++  const status = await cli.run();
++  return status || 0;
+ }
+ 
+diff --git a/lib/opal/compiler/cli/exe_compiler.mjs b/lib/opal/compiler/cli/exe_compiler.mjs
+index b7080fd909f6eb436eb307cb4dd4181a19691498..1dd9c600d52a2b373818c854658203479cfc5238 100644
+--- a/lib/opal/compiler/cli/exe_compiler.mjs
++++ b/lib/opal/compiler/cli/exe_compiler.mjs
+@@ -4,11 +4,13 @@ import { spawnSync } from "node:child_process";
+ import { mkdtempSync, readFileSync, writeFileSync, unlinkSync, chmodSync, copyFileSync, rmSync, openSync, readSync, closeSync } from "node:fs";
+ import { tmpdir, platform } from "node:os";
+ import { join, basename } from "node:path";
+-import { EXE_RUNTIMES } from "./runners/index.mjs";
+ import { bundleNpmPackages } from "./npm_bundler.mjs";
+ 
+-const isWindows = platform() === "win32";
++// Runtimes for --compile-to-exe (opal's option; drill has none).
+ const isMacos = platform() === "darwin";
++export const EXE_RUNTIMES = ["node", ...(isMacos ? ["osascript"] : [])];
++
++const isWindows = platform() === "win32";
+ 
+ function system(cmd, args, opts = {}) {
+   return spawnSync(cmd, args, { stdio: "inherit", ...opts }).status === 0;
+diff --git a/lib/opal/compiler/cli/options.mjs b/lib/opal/compiler/cli/options.mjs
+index f62c5b25fa72b49d40eaba7927ae0a9c54718de6..5a89f90ba942cccc1841c68ae3db14fb0d0b7e43 100644
+--- a/lib/opal/compiler/cli/options.mjs
++++ b/lib/opal/compiler/cli/options.mjs
+@@ -6,9 +6,7 @@
+ // end the options. Prefix abbreviations of long options resolve within the
+ // table being parsed.
+ import { VERSION } from "../version.mjs";
+-// Transitional until opal drops the runner options: the runtime runners moved
+-// to lib/opal/drill/, this re-export carries them to the -R help/validation.
+-import { RUNNERS, EXE_RUNTIMES } from "./runners/index.mjs";
++import { EXE_RUNTIMES } from "./exe_compiler.mjs";
+ 
+ export class InvalidOption extends Error {}
+ 
+@@ -23,7 +21,6 @@ export function choice(values, name) {
+   };
+ }
+ 
+-const RUNNER_NAMES = Object.keys(RUNNERS);
+ export const SEVERITIES = ["error", "warning", "ignore"];
+ 
+ // [short, long, argument ("required"/"optional"/null), description lines, apply]
+@@ -113,7 +110,9 @@ export function runnerEntry(names) {
+     (o, v) => { o.runner = choice(names, "--runner")(v); }];
+ }
+ 
+-// The `opal` compiler CLI's table.
++// The `opal` compiler CLI's table: input in, JavaScript out. The Running
++// Options and -e left for drill (lib/opal/drill/options.mjs): opal answers
++// them with the pointer in cli.mjs's moved-options map.
+ export const OPAL_OPTIONS = [
+   ["section", "Basic Options:"],
+   ENTRY.exe,
+@@ -122,17 +121,12 @@ export const OPAL_OPTIONS = [
+   ENTRY.debug,
+   ENTRY.version,
+   ENTRY.help,
+-  ENTRY.eval,
+   ENTRY.require,
+   ENTRY.plugin,
+   ENTRY.include,
+   ENTRY.stub,
+   ENTRY.preload,
+   ENTRY.gem,
+-  ["section", "Running Options:"],
+-  runnerEntry(RUNNER_NAMES),
+-  ENTRY.serverPort,
+-  ENTRY.runnerOptions,
+   ["section", "Builder Options:"],
+   ENTRY.compile,
+   ENTRY.minify,
+@@ -209,6 +203,29 @@ export function helpText(table = OPAL_OPTIONS, usage = table.usage || OPAL_USAGE
+   return lines.join("\n") + "\n";
+ }
+ 
++// Options an exe no longer owns, moved to its sibling: parsing would answer
++// "invalid option", so the mains scan argv for them first and replace the
++// message with the pointer the muscle memory needs. Answers the first moved
++// token found ("--name", or a short flag inside a cluster - the walk stops
++// at the first option whose value follows), else null.
++export function movedOption(args, table, moved) {
++  for (const a of args) {
++    if (a === "--") break;
++    if (a.startsWith("--")) {
++      const name = a.split("=")[0];
++      if (moved.has(name)) return `${name}: ${moved.get(name)}`;
++    } else if (a.length > 1 && a.startsWith("-")) {
++      for (let j = 1; j < a.length; j++) {
++        const flag = `-${a[j]}`;
++        if (moved.has(flag)) return `${flag}: ${moved.get(flag)}`;
++        const entry = table.find((e) => e[0] !== "section" && e[0] === flag);
++        if (entry && entry[2]) break;
++      }
++    }
++  }
++  return null;
++}
++
+ // Long options can be abbreviated to any unambiguous prefix, as in
+ // OptionParser; the resolution runs over the table being parsed.
+ function findLong(entries, name) {
+diff --git a/lib/opal/compiler/cli/runners/index.mjs b/lib/opal/compiler/cli/runners/index.mjs
+deleted file mode 100644
+index 8dabd83578259fd0b3845d65e50d85db89c8651b..0000000000000000000000000000000000000000
+--- a/lib/opal/compiler/cli/runners/index.mjs
++++ /dev/null
+@@ -1,26 +0,0 @@
+-// Transitional re-export, until the opal/drill split is complete: `exe/opal`
+-// still runs programs, so its CLI keeps the whole registry — the runtime
+-// runners now in lib/opal/drill/runners/ plus the compile runner here. When
+-// opal becomes compiler-only, this file goes away and options.mjs stops
+-// naming runners.
+-import { platform } from "node:os";
+-import { RUNNERS as DRILL_RUNNERS } from "../../../drill/runners/index.mjs";
+-import { compiler } from "./compiler.mjs";
+-
+-const isMacos = platform() === "darwin";
+-
+-export const RUNNERS = {
+-  chrome: DRILL_RUNNERS.chrome,
+-  compiler,
+-  firefox: DRILL_RUNNERS.firefox,
+-  nodejs: DRILL_RUNNERS.nodejs,
+-  server: DRILL_RUNNERS.server,
+-  node: DRILL_RUNNERS.node,
+-};
+-if (DRILL_RUNNERS.gjs) RUNNERS.gjs = DRILL_RUNNERS.gjs;
+-if (DRILL_RUNNERS.applescript) RUNNERS.applescript = DRILL_RUNNERS.applescript;
+-if (DRILL_RUNNERS.safari) RUNNERS.safari = DRILL_RUNNERS.safari;
+-if (DRILL_RUNNERS.osascript) RUNNERS.osascript = DRILL_RUNNERS.osascript;
+-
+-// Runtimes for --compile-to-exe
+-export const EXE_RUNTIMES = ["node", ...(isMacos ? ["osascript"] : [])];
+diff --git a/lib/opal/drill/cli.mjs b/lib/opal/drill/cli.mjs
+index 16f34d59bff02626f10f374f388911a6a22622f5..b5f101b02b3e34174cac63fe5aff020768c9f430 100644
+--- a/lib/opal/drill/cli.mjs
++++ b/lib/opal/drill/cli.mjs
+@@ -6,7 +6,7 @@
+ // (DRILL_OPTIONS), which keeps what changes the program and drops what
+ // shapes output.
+ import { CLI } from "../compiler/cli/cli.mjs";
+-import { parseOptions, InvalidOption } from "../compiler/cli/options.mjs";
++import { parseOptions, InvalidOption, movedOption } from "../compiler/cli/options.mjs";
+ import { DRILL_OPTIONS } from "./options.mjs";
+ import { RUNNERS } from "./runners/index.mjs";
+ import { RunnerError } from "./runners/system.mjs";
+@@ -35,26 +35,6 @@ const MOVED_TO_OPAL = new Map([
+   ["--debug-source-map", "exe/opal shows the source map (--debug-source-map)"],
+ ]);
+ 
+-// The first moved option in argv, reported with the token the user typed.
+-function movedOption(args) {
+-  for (const a of args) {
+-    if (a === "--") break;
+-    if (a.startsWith("--")) {
+-      const name = a.split("=")[0];
+-      if (MOVED_TO_OPAL.has(name)) return `${name}: ${MOVED_TO_OPAL.get(name)}`;
+-    } else if (a.length > 1 && a.startsWith("-")) {
+-      for (let j = 1; j < a.length; j++) {
+-        const flag = `-${a[j]}`;
+-        if (MOVED_TO_OPAL.has(flag)) return `${flag}: ${MOVED_TO_OPAL.get(flag)}`;
+-        // the rest of the cluster is this option's value
+-        const entry = DRILL_OPTIONS.find((e) => e[0] !== "section" && e[0] === flag);
+-        if (entry && entry[2]) break;
+-      }
+-    }
+-  }
+-  return null;
+-}
+-
+ // exe/drill: returns the process exit status (the program's own status when
+ // a runner ran it; sysexits codes for command problems).
+ export async function main(args = process.argv.slice(2), io = {}) {
+@@ -62,7 +42,7 @@ export async function main(args = process.argv.slice(2), io = {}) {
+   const stderr = io.stderr || process.stderr;
+   let parsed;
+   try {
+-    const moved = movedOption(args);
++    const moved = movedOption(args, DRILL_OPTIONS, MOVED_TO_OPAL);
+     if (moved) {
+       stderr.write(`drill: ${moved} (-h will show drill's options)\n`);
+       return 64; // EX_USAGE
+@@ -93,6 +73,8 @@ export async function main(args = process.argv.slice(2), io = {}) {
+     // from) - a bundle bakes no checkout path.
+     const cli = new CLI({
+       ...options,
++      // The class defaults to the compiler runner (opal's); drill runs.
++      runner: options.runner || "nodejs",
+       runners: RUNNERS,
+       stdout,
+       stderr,
+diff --git a/spec/lib/compiler/builder.test.mjs b/spec/lib/compiler/builder.test.mjs
+index 0a58e12a0ca2b2e340e60309588ed0cc42308edb..cab5249ba7e70894d4c8a2fbad54e21fa761cd3a 100644
+--- a/spec/lib/compiler/builder.test.mjs
++++ b/spec/lib/compiler/builder.test.mjs
+@@ -346,7 +346,11 @@ describe("source encodings", () => {
+     try {
+       const file = join(dir, "main.rb");
+       writeFileSync(file, Buffer.from([...Buffer.from('# encoding: iso-8859-1\np "caf'), 0xe9, ...Buffer.from('".bytes\n')]));
+-      const result = spawnSync(process.execPath, [join(OPAL_ROOT, "exe", "opal"), "--no-source-map", file], { encoding: "utf8", env: { ...process.env, OPAL_CACHE_DISABLE: "1" } });
++      // (compiled to a file and run by node: exe/opal is compiler-only now)
++      const compiled = join(dir, "main.js");
++      const build = spawnSync(process.execPath, [join(OPAL_ROOT, "exe", "opal"), "--no-source-map", "-c", "-o", compiled, file], { encoding: "utf8", env: { ...process.env, OPAL_CACHE_DISABLE: "1" } });
++      assert.equal(build.status, 0, build.stderr);
++      const result = spawnSync(process.execPath, [compiled], { encoding: "utf8" });
+       assert.equal(result.stdout, "[99, 97, 102, 233]\n");
+     } finally {
+       rmSync(dir, { recursive: true, force: true });
+diff --git a/spec/lib/compiler/cli.test.mjs b/spec/lib/compiler/cli.test.mjs
+index 1de169cd49ed19db2a9aa406607e2c4bbf548e5a..ddddce37b265c356e2279d869ceeaea2dad011bb 100644
+--- a/spec/lib/compiler/cli.test.mjs
++++ b/spec/lib/compiler/cli.test.mjs
+@@ -2,15 +2,14 @@
+ // cli_runners_spec.rb, cli_runners/server_spec.rb and simple_server_spec.rb.
+ import { test, describe } from "node:test";
+ import assert from "node:assert/strict";
+-import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync, chmodSync } from "node:fs";
++import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join, resolve } from "node:path";
+ import { spawnSync } from "node:child_process";
+ import { CLI } from "../../../lib/opal/compiler/cli/cli.mjs";
+ import { parseOptions, InvalidOption, helpText } from "../../../lib/opal/compiler/cli/options.mjs";
+-import { RUNNERS } from "../../../lib/opal/drill/runners/index.mjs";
++import { DRILL_OPTIONS } from "../../../lib/opal/drill/options.mjs";
+ import { SimpleServer } from "../../../lib/opal/drill/runners/server.mjs";
+-import { shellwords } from "../../../lib/opal/drill/runners/system.mjs";
+ import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
+ import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+ import { VERSION } from "../../../lib/opal/compiler/version.mjs";
+@@ -39,28 +38,9 @@ async function outputOf(options) {
+ const compile = (options) => outputOf({ runner: "compiler", skip_opal_require: true, no_exit: true, ...options });
+ 
+ describe("CLI", () => {
+-  test("runs a file", async () => {
+-    const run = spawnSync(process.execPath, [EXE, "--no-source-map", FILE], { encoding: "utf8" });
+-    assert.equal(run.stdout, "hi from opal!\n");
+-    assert.equal(run.status, 0);
+-  });
+-
+-  test("the node runner runs the program with the NODE_EXE executable", () => {
+-    const dir = mkdtempSync(join(tmpdir(), "opal-node-exe-"));
+-    try {
+-      const wrapper = join(dir, "marked-node");
+-      writeFileSync(wrapper, `#!/bin/sh\necho a marked node\nexec ${process.execPath} "$@"\n`);
+-      chmodSync(wrapper, 0o755);
+-      const run = spawnSync(process.execPath, [EXE, "--no-source-map", "-Rnode", FILE], { encoding: "utf8", env: { ...process.env, NODE_EXE: wrapper } });
+-      assert.equal(run.stdout, "a marked node\nhi from opal!\n", run.stderr);
+-      assert.equal(run.status, 0);
+-      // (a missing one is reported instead of running the program with node)
+-      const missing = spawnSync(process.execPath, [EXE, "--no-source-map", "-Rnode", FILE], { encoding: "utf8", env: { ...process.env, NODE_EXE: join(dir, "no-such-node") } });
+-      assert.match(missing.stderr, /no-such-node \(from NODE_EXE\) not found/);
+-      assert.notEqual(missing.status, 0);
+-    } finally {
+-      rmSync(dir, { recursive: true, force: true });
+-    }
++  test("compiles a file given as the argument", async () => {
++    const { output } = await compile({ argv: [FILE] });
++    assert.ok(output.includes('.$puts("hi from opal!")'));
+   });
+ 
+   test("a Node.js executable gets Node.js's platform and no source map", () => {
+@@ -126,7 +106,8 @@ describe("CLI", () => {
+       writeFileSync(join(dir, "a.rb"), "");
+       writeFileSync(join(dir, "b.txt"), "");
+       const program = join(dir, "program.js");
+-      const build = spawnSync(process.execPath, [EXE, "-rnodejs", "--no-source-map", "-c", "-o", program, "-e", 'p Dir.glob("*.{rb,txt}").sort'], { encoding: "utf8" });
++      // (the source arrives through stdin: -e belongs to drill now)
++      const build = spawnSync(process.execPath, [EXE, "-rnodejs", "--no-source-map", "-c", "-o", program], { encoding: "utf8", input: 'p Dir.glob("*.{rb,txt}").sort' });
+       assert.equal(build.status, 0, build.stderr);
+       const npm = bundleNpmPackages(readFileSync(program, "utf8"), { cwd: dir, nodePath: "" });
+       assert.deepEqual([npm.packages, npm.missing], [[], []]);
+@@ -147,7 +128,7 @@ describe("CLI", () => {
+     const dir = mkdtempSync(join(tmpdir(), "opal-nodejs-platform-"));
+     try {
+       const out = join(dir, "program.js");
+-      const build = spawnSync(process.execPath, [EXE, "-rnodejs", "--no-source-map", "-c", "-o", out, "-e", "puts ARGV.inspect"], { encoding: "utf8" });
++      const build = spawnSync(process.execPath, [EXE, "-rnodejs", "--no-source-map", "-c", "-o", out], { encoding: "utf8", input: "puts ARGV.inspect" });
+       assert.equal(build.status, 0, build.stderr);
+       const env = { ...process.env };
+       delete env.NODE_PATH;
+@@ -328,20 +309,34 @@ describe("CLI", () => {
+ describe("exe/opal", () => {
+   const run = (args, input) => spawnSync(process.execPath, [EXE, ...args], { encoding: "utf8", input, env: { ...process.env, OPAL_CACHE_DISABLE: "1" } });
+ 
+-  test("runs the provided source through pipes", () => {
+-    assert.equal(run(["--no-source-map", "-ropal/platform", "-e", "puts gets.reverse"], "foo\n").stdout.trim(), "oof");
+-  });
+-
+   test("compiles the provided source from stdin", () => {
+     assert.ok(run(["--no-source-map", "-c", "-E", "-O"], "puts 123\n").stdout.includes("self.$puts(123)"));
+   });
+ 
+-  test("passes the program arguments", () => {
+-    assert.equal(run(["--no-source-map", "-rnodejs", "-e", "p ARGV", "--", "a", "-b"]).stdout, '["a", "-b"]\n');
++  test("compiles a file given as the argument (it no longer runs)", () => {
++    // (the fixture requires "opal", so the compiled text goes to a file -
++    // stdout would blow spawnSync's maxBuffer)
++    const dir = mkdtempSync(join(tmpdir(), "opal-compile-only-"));
++    try {
++      const out = join(dir, "app.js");
++      const compiled = run(["--no-source-map", "-c", "-E", "-O", "-o", out, FILE]);
++      assert.equal(compiled.status, 0, compiled.stderr);
++      assert.ok(readFileSync(out, "utf8").includes('.$puts("hi from opal!")'));
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("-e answers the pointer to the runners, not a script", () => {
++    const result = run(["-e", "puts 1"]);
++    assert.equal(result.status, 64);
++    assert.match(result.stderr, /opal: .*this is the compiler.*exe\/ruby/);
+   });
+ 
+-  test("returns the program's exit status", () => {
+-    assert.equal(run(["-rnodejs", "-e", "exit 3"]).status, 3);
++  test("-R answers the pointer to exe/drill", () => {
++    const result = run(["-Rnode", FILE]);
++    assert.equal(result.status, 64);
++    assert.match(result.stderr, /opal: .*test matrix.*exe\/drill/);
+   });
+ 
+   test("exits with 64 for invalid options", () => {
+@@ -372,9 +367,8 @@ describe("options", () => {
+   });
+ 
+   test("parses long options with = or a separate argument, and abbreviations", () => {
+-    const { options } = parse(["--output=x.js", "--runner", "node", "--no-source", "--missing-require", "warning"]);
++    const { options } = parse(["--output=x.js", "--no-source", "--missing-require", "warning"]);
+     assert.equal(options.output, "x.js");
+-    assert.equal(options.runner, "node");
+     assert.equal(options.runner_options.no_source_map, true);
+     assert.equal(options.missing_require_severity, "warning");
+   });
+@@ -394,7 +388,7 @@ describe("options", () => {
+   });
+ 
+   test("stops at --", () => {
+-    assert.deepEqual(parse(["-e", "1", "--", "-c"]).argv, ["-c"]);
++    assert.deepEqual(parse(["-rjson", "--", "-c"]).argv, ["-c"]);
+   });
+ 
+   test("--enable accepts the features Opal already has and rejects the rest", () => {
+@@ -405,7 +399,10 @@ describe("options", () => {
+ 
+   test("rejects invalid options and values", () => {
+     assert.throws(() => parse(["-x"]), InvalidOption);
++    // the run options moved to drill: opal's table doesn't carry them (-e
++    // gets exe/opal's friendly pointer, but parsing itself is the gate)
+     assert.throws(() => parse(["--runner", "nope"]), InvalidOption);
++    assert.throws(() => parse(["-Rchrome"]), InvalidOption);
+     assert.throws(() => parse(["-e"]), InvalidOption);
+     // the --irb leftover of opal-repl is gone: IRB compiles with irb: true
+     // in-process (opal-parser's Kernel#eval), the CLI never needed the flag
+@@ -422,18 +419,18 @@ describe("options", () => {
+   test("the help lists the options", () => {
+     const help = helpText();
+     assert.ok(help.startsWith("Usage: opal [options] -- [programfile]"));
+-    for (const flag of ["--eval SOURCE", "--runner RUNNER", "--dce [OPTIONS]", "--plugin MODULE", "--sexp"]) assert.ok(help.includes(flag), flag);
+-  });
+-});
+-
+-describe("runners", () => {
+-  test("node is an alias of nodejs", () => {
+-    assert.equal(RUNNERS.node, RUNNERS.nodejs);
+-  });
+-
+-  test("shellwords splits like a shell", () => {
+-    assert.deepEqual(shellwords(`--a "b c" 'd e' f\\ g`), ["--a", "b c", "d e", "f g"]);
+-    assert.deepEqual(shellwords(undefined), []);
++    for (const flag of ["--compile-to-exe RUNTIME", "--dce [OPTIONS]", "--plugin MODULE", "--sexp"]) assert.ok(help.includes(flag), flag);
++    // and not the ones drill owns:
++    for (const gone of ["--eval SOURCE", "--runner RUNNER", "--server-port PORT"]) assert.ok(!help.includes(gone), gone);
++  });
++
++  test("drill's table carries the run options opal dropped", () => {
++    const drillParse = (args) => parseOptions(args, { out: () => {}, err: () => {}, exit: (s) => { throw s; } }, DRILL_OPTIONS);
++    const { options } = drillParse(["-e", "puts 1", "-R", "node"]);
++    assert.deepEqual(options.evals, ["puts 1"]);
++    assert.equal(options.runner, "node"); // (the nodejs alias, drill's registry)
++    assert.throws(() => drillParse(["--runner", "nope"]), InvalidOption);
++    assert.throws(() => drillParse(["-c"]), InvalidOption); // (-c is opal's)
+   });
+ });
+ 
+diff --git a/spec/lib/compiler/erb.test.mjs b/spec/lib/compiler/erb.test.mjs
+index a9c96c1f7175e26e151f9dcac96104825d535a43..60b6673a6e74d1f80b80a8e2f4428bf167d9e128 100644
+--- a/spec/lib/compiler/erb.test.mjs
++++ b/spec/lib/compiler/erb.test.mjs
+@@ -84,7 +84,11 @@ describe("processors", () => {
+       builder.build("app.rb");
+       assert.ok(builder.toString().includes('"DATA_JS", "in-process"'));
+       assert.ok(builder.toString().includes('Opal.modules["data"] = function() {Opal.Object.$const_set("DATA_JS", "'));
+-      const result = spawnSync(process.execPath, [join(OPAL_ROOT, "exe", "opal"), "--no-source-map", "-I", dir, join(dir, "app.rb")], { encoding: "utf8", env: { ...process.env, ERB_TEST: "hello", OPAL_CACHE_DISABLE: "1" } });
++      // (exe/opal is compiler-only: compile with it, run the program with node)
++      const compiled = join(dir, "app.js");
++      const build = spawnSync(process.execPath, [join(OPAL_ROOT, "exe", "opal"), "--no-source-map", "-c", "-I", dir, "-o", compiled, join(dir, "app.rb")], { encoding: "utf8", env: { ...process.env, ERB_TEST: "hello", OPAL_CACHE_DISABLE: "1" } });
++      assert.equal(build.status, 0, build.stderr);
++      const result = spawnSync(process.execPath, [compiled], { encoding: "utf8" });
+       assert.equal(result.stdout, "[10, 20]\nhello\n");
+     } finally {
+       rmSync(dir, { recursive: true, force: true });
+diff --git a/spec/lib/compiler/top_level.test.mjs b/spec/lib/compiler/top_level.test.mjs
+deleted file mode 100644
+index 43fb9736acbe3b3b4adb053adc224c8e405fa09c..0000000000000000000000000000000000000000
+--- a/spec/lib/compiler/top_level.test.mjs
++++ /dev/null
+@@ -1,42 +0,0 @@
+-// A top-level return, BEGIN { } and END { }, run with exe/opal.
+-import { test } from "node:test";
+-import assert from "node:assert/strict";
+-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+-import { tmpdir } from "node:os";
+-import { join } from "node:path";
+-import { spawnSync } from "node:child_process";
+-import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+-
+-// Writes the files to a temporary directory and runs the first one.
+-function run(files, args = []) {
+-  const dir = mkdtempSync(join(tmpdir(), "opal-top-level-"));
+-  try {
+-    for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source);
+-    const result = spawnSync(process.execPath, [join(OPAL_ROOT, "exe", "opal"), "--no-source-map", "-I", dir, ...args, join(dir, Object.keys(files)[0])], { encoding: "utf8", env: { ...process.env, OPAL_CACHE_DISABLE: "1" } });
+-    assert.equal(result.stderr.replace(/^warning: .*\n/gm, ""), "");
+-    return result.stdout;
+-  } finally {
+-    rmSync(dir, { recursive: true, force: true });
+-  }
+-}
+-
+-test("a top-level return ends the file", () => {
+-  assert.equal(run({
+-    "main.rb": 'require "lib"\nputs "main"\nx = 0\nwhile true\n  x += 1\n  begin\n    return if x == 3\n  ensure\n    puts "ensure #{x}"\n  end\nend\nputs "unreachable"\n',
+-    "lib.rb": 'puts "lib"\nreturn if true\nputs "lib after return"\n',
+-  }), "lib\nmain\nensure 1\nensure 2\nensure 3\n");
+-});
+-
+-test("a top-level return inside an expression ends the file", () => {
+-  assert.equal(run({ "main.rb": 'puts "a"\ny = begin\n  return if true\n  1\nrescue\n  2\nend\nputs "b"\n' }), "a\n");
+-});
+-
+-test("BEGIN runs first, in FIFO order, in the top-level scope", () => {
+-  assert.equal(run({ "main.rb": 'puts "main #{defined?(a).inspect}"\nBEGIN { a = 1; puts "begin1" }\nBEGIN { puts "begin2" }\np a\n' }), "begin1\nbegin2\nmain nil\n1\n");
+-});
+-
+-test("END registers its block once, run at exit like at_exit", () => {
+-  assert.equal(run({
+-    "main.rb": 'x = 1\n3.times { |i| END { puts "end #{i} #{x}" } }\nEND { puts "end2" }\nat_exit { puts "at_exit" }\ndef m; END { puts "in m" }; end\nm; m\nx = 2\nputs "main"\n',
+-  }, []), "main\nin m\nat_exit\nend2\nend 0 2\n");
+-});
+diff --git a/spec/lib/compiler/version.test.mjs b/spec/lib/compiler/version.test.mjs
+index 334581d1b75054bf352070f11a70d9511f80c126..6e5284ba1510b8222e2240aaf34a3d58df5c824a 100644
+--- a/spec/lib/compiler/version.test.mjs
++++ b/spec/lib/compiler/version.test.mjs
+@@ -6,6 +6,7 @@ import { test } from "node:test";
+ import assert from "node:assert/strict";
+ import { readFileSync } from "node:fs";
+ import { spawnSync } from "node:child_process";
++import { join } from "node:path";
+ import { fileURLToPath } from "node:url";
+ import { VERSION } from "../../../lib/opal/compiler/index.mjs";
+ 
+@@ -28,8 +29,14 @@ test("no other version literal is written in the tree", () => {
+ });
+ 
+ test("the runtime answers the version", () => {
++  // the probe runs Ruby: exe/opal is compiler-only, so this reads the
++  // runtime through drill, rebuilt to a private tmp/ OUT (the parallel
++  // spec-file trap: no two rebuilds may truncate one tracked exe)
++  const out = join(fileURLToPath(root), `tmp/opal-drill-version-${process.pid}`);
++  const build = spawnSync(process.execPath, [fileURLToPath(new URL("tasks/drill.mjs", root))], { encoding: "utf8", env: { ...process.env, OUT: `tmp/opal-drill-version-${process.pid}` } });
++  assert.equal(build.status, 0, build.stderr);
+   const probe = 'print RUBY_ENGINE_VERSION, "|"; require "opal/version"; print Opal::VERSION';
+-  const run = spawnSync(process.execPath, [fileURLToPath(new URL("exe/opal", root)), "--no-cache", "-e", probe], { encoding: "utf8" });
++  const run = spawnSync(process.execPath, [out, "--no-cache", "-e", probe], { encoding: "utf8" });
+   assert.equal(run.status, 0, run.stderr);
+   assert.equal(run.stdout, `${VERSION}|${VERSION}`);
+ });
+diff --git a/spec/lib/drill/cli.test.mjs b/spec/lib/drill/cli.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fe59bd30a3b8a86885d2a552cb0c640f57dc92b
+--- /dev/null
++++ b/spec/lib/drill/cli.test.mjs
+@@ -0,0 +1,121 @@
++// The `drill` runner command (lib/opal/drill, exe/drill built by
++// tasks/drill.mjs): the run-mode cases the opal CLI used to own, drill's
++// cross-exe option rejections, and its registry.
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, writeFileSync, chmodSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync } from "node:child_process";
++import { helpText } from "../../../lib/opal/compiler/cli/options.mjs";
++import { DRILL_OPTIONS } from "../../../lib/opal/drill/options.mjs";
++import { DRILL_RUNNERS } from "../../../lib/opal/drill/index.mjs";
++import { shellwords } from "../../../lib/opal/drill/runners/system.mjs";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++import { VERSION } from "../../../lib/opal/compiler/version.mjs";
++
++const FIXTURES = join(OPAL_ROOT, "spec", "lib", "fixtures");
++const FILE = join(FIXTURES, "opal_file.rb");
++
++// exe/drill is a build output: rebuild it for this run (the gems/lsp specs
++// do the same). Each spec file builds its own copy through a tmp/ OUT: node
++// --test runs files in parallel processes, and two rebuilds truncating one
++// tracked exe would be the phantom-failure trap. (OUT joins ROOT, so it is
++// repo-relative - tmp/ is the gitignored scratch.)
++const DRILL_OUT = `tmp/opal-drill-spec-${process.pid}`;
++function buildDrill() {
++  const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "drill.mjs")], { encoding: "utf8", env: { ...process.env, OUT: DRILL_OUT } });
++  assert.equal(build.status, 0, build.stderr);
++  return join(OPAL_ROOT, DRILL_OUT);
++}
++
++describe("exe/drill", () => {
++  const EXE = buildDrill();
++
++  const run = (args, input) => spawnSync(process.execPath, [EXE, ...args], { encoding: "utf8", input, env: { ...process.env } });
++
++  test("runs a file", () => {
++    const spawned = run(["--no-source-map", FILE]);
++    assert.equal(spawned.stdout, "hi from opal!\n");
++    assert.equal(spawned.status, 0);
++  });
++
++  test("the node runner runs the program with the NODE_EXE executable", () => {
++    const dir = mkdtempSync(join(tmpdir(), "drill-node-exe-"));
++    try {
++      const wrapper = join(dir, "marked-node");
++      writeFileSync(wrapper, `#!/bin/sh\necho a marked node\nexec ${process.execPath} "$@"\n`);
++      chmodSync(wrapper, 0o755);
++      const marked = spawnSync(process.execPath, [EXE, "--no-source-map", "-Rnode", FILE], { encoding: "utf8", env: { ...process.env, NODE_EXE: wrapper } });
++      assert.equal(marked.stdout, "a marked node\nhi from opal!\n", marked.stderr);
++      assert.equal(marked.status, 0);
++      // (a missing one is reported instead of running the program with node)
++      const missing = spawnSync(process.execPath, [EXE, "--no-source-map", "-Rnode", FILE], { encoding: "utf8", env: { ...process.env, NODE_EXE: join(dir, "no-such-node") } });
++      assert.match(missing.stderr, /no-such-node \(from NODE_EXE\) not found/);
++      assert.notEqual(missing.status, 0);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("runs the provided source through pipes", () => {
++    assert.equal(run(["--no-source-map", "-ropal/platform", "-e", "puts gets.reverse"], "foo\n").stdout.trim(), "oof");
++  });
++
++  test("passes the program arguments", () => {
++    assert.equal(run(["--no-source-map", "-e", "p ARGV", "--", "a", "-b"]).stdout, '["a", "-b"]\n');
++  });
++
++  test("returns the program's exit status", () => {
++    assert.equal(run(["-e", "exit 3"]).status, 3);
++  });
++
++  test("prints the version", () => {
++    assert.equal(run(["--version"]).stdout, `Opal v${VERSION}\n`);
++  });
++
++  test("the help is drill's own, run options and all", () => {
++    const spawned = run(["-h"]);
++    assert.equal(spawned.status, 0);
++    assert.ok(spawned.stdout.startsWith("Usage: drill "), spawned.stdout);
++    assert.ok(spawned.stdout.includes("--runner RUNNER"));
++    assert.ok(spawned.stdout.includes("--eval SOURCE"));
++  });
++
++  test("compile options are answered with the pointer to exe/opal", () => {
++    for (const args of [["-c", FILE], ["-o", "out.js", FILE], ["--sexp", "-e", "x"]]) {
++      const spawned = run(args);
++      assert.equal(spawned.status, 64, args.join(" "));
++      assert.match(spawned.stderr, /drill: .*(use exe\/opal to compile|exe\/opal)/, args.join(" "));
++    }
++  });
++
++  test("a file compiles to nothing on its own: drill runs it", () => {
++    // (the exe/opal case that got its compile pointer: drill answers the
++    // same invocation by running the file)
++    assert.equal(run(["--no-source-map", FILE]).stdout, "hi from opal!\n");
++  });
++});
++
++describe("drill runners", () => {
++  test("node is an alias of nodejs", () => {
++    assert.equal(DRILL_RUNNERS.node, DRILL_RUNNERS.nodejs);
++  });
++
++  test("the compile runner is not a drill runner", () => {
++    // (opal's; -Rcompiler and -c can't reach it through drill)
++    assert.equal(DRILL_RUNNERS.compiler, undefined);
++  });
++
++  test("shellwords splits like a shell", () => {
++    assert.deepEqual(shellwords(`--a "b c" 'd e' f\\ g`), ["--a", "b c", "d e", "f g"]);
++    assert.deepEqual(shellwords(undefined), []);
++  });
++
++  test("the help table is drill's", () => {
++    const help = helpText(DRILL_OPTIONS);
++    assert.ok(help.startsWith("Usage: drill "));
++    for (const flag of ["--runner RUNNER", "--server-port PORT", "--eval SOURCE", "--gem GEM_NAME"]) assert.ok(help.includes(flag), flag);
++    for (const gone of ["--compile", "--output FILE", "--minify", "--sexp", "--compile-to-exe"]) assert.ok(!help.includes(gone), gone);
++  });
++});
+diff --git a/spec/lib/drill/top_level.test.mjs b/spec/lib/drill/top_level.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..86b49ccb7f4e0ac00068472559f475032d64aaaf
+--- /dev/null
++++ b/spec/lib/drill/top_level.test.mjs
+@@ -0,0 +1,51 @@
++// A top-level return, BEGIN { } and END { }, run with exe/drill (the
++// at-exit semantics live in running the program; exe/opal is compiler-only).
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++// exe/drill is a build output: rebuild it once per spec file, into a private
++// tmp/ OUT (two rebuilds must not truncate one tracked exe).
++const EXE = (() => {
++  const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "drill.mjs")], { encoding: "utf8", env: { ...process.env, OUT: `tmp/opal-drill-top-level-${process.pid}` } });
++  assert.equal(build.status, 0, build.stderr);
++  return join(OPAL_ROOT, `tmp/opal-drill-top-level-${process.pid}`);
++})();
++
++// Writes the files to a temporary directory and runs the first one.
++function run(files, args = []) {
++  const dir = mkdtempSync(join(tmpdir(), "opal-top-level-"));
++  try {
++    for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source);
++    const result = spawnSync(process.execPath, [EXE, "--no-source-map", "-I", dir, ...args, join(dir, Object.keys(files)[0])], { encoding: "utf8", env: { ...process.env } });
++    assert.equal(result.stderr.replace(/^warning: .*\n/gm, ""), "");
++    return result.stdout;
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++}
++
++test("a top-level return ends the file", () => {
++  assert.equal(run({
++    "main.rb": 'require "lib"\nputs "main"\nx = 0\nwhile true\n  x += 1\n  begin\n    return if x == 3\n  ensure\n    puts "ensure #{x}"\n  end\nend\nputs "unreachable"\n',
++    "lib.rb": 'puts "lib"\nreturn if true\nputs "lib after return"\n',
++  }), "lib\nmain\nensure 1\nensure 2\nensure 3\n");
++});
++
++test("a top-level return inside an expression ends the file", () => {
++  assert.equal(run({ "main.rb": 'puts "a"\ny = begin\n  return if true\n  1\nrescue\n  2\nend\nputs "b"\n' }), "a\n");
++});
++
++test("BEGIN runs first, in FIFO order, in the top-level scope", () => {
++  assert.equal(run({ "main.rb": 'puts "main #{defined?(a).inspect}"\nBEGIN { a = 1; puts "begin1" }\nBEGIN { puts "begin2" }\np a\n' }), "begin1\nbegin2\nmain nil\n1\n");
++});
++
++test("END registers its block once, run at exit like at_exit", () => {
++  assert.equal(run({
++    "main.rb": 'x = 1\n3.times { |i| END { puts "end #{i} #{x}" } }\nEND { puts "end2" }\nat_exit { puts "at_exit" }\ndef m; END { puts "in m" }; end\nm; m\nx = 2\nputs "main"\n',
++  }, []), "main\nin m\nat_exit\nend2\nend 0 2\n");
++});
+diff --git a/spec/lib/gems/bundler_local.test.mjs b/spec/lib/gems/bundler_local.test.mjs
+index b1fe89ee65133f3acbf96614e181485bf432bc82..594651379e404876607e5f0b63bd3b8e866c31ec 100644
+--- a/spec/lib/gems/bundler_local.test.mjs
++++ b/spec/lib/gems/bundler_local.test.mjs
+@@ -1,5 +1,5 @@
+ // Bundler's local half over the port's own repository (M8.1b, M8.2): an
+-// exe/opal run requires "bundler", parses a fixture Gemfile.lock, and resolves
++// exe/ruby run requires "bundler", parses a fixture Gemfile.lock, and resolves
+ // it against the gems `exe gem` installed in the temporary repository, plus a
+ // path source whose .gemspec it evaluates - and now a full PubGrub resolution
+ // of the Gemfile through Bundler::Definition. The run stays hermetic: a
+@@ -12,7 +12,6 @@ import { tmpdir } from "node:os";
+ import { spawnSync } from "node:child_process";
+ import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+ 
+-const OPAL = join(OPAL_ROOT, "exe", "opal");
+ const GEM = join(OPAL_ROOT, "exe", "gem");
+ const RUBY = join(OPAL_ROOT, "exe", "ruby");
+ const DIR = mkdtempSync(join(tmpdir(), "opal-bundler-"));
+@@ -241,7 +240,7 @@ describe("Bundler over a local repository", () => {
+   after(() => rmSync(DIR, { recursive: true, force: true }));
+ 
+   test("the local rubygems source indexes the installed repository", () => {
+-    const r = run(OPAL, app, {}, [join(DIR, "bundler_probe.rb")]);
++    const r = run(RUBY, app, {}, [join(DIR, "bundler_probe.rb")]);
+     assert.equal(r.status, 0, r.err);
+     const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
+ 
+@@ -255,7 +254,7 @@ describe("Bundler over a local repository", () => {
+   });
+ 
+   test("the path source loads its gemspec, the SourceMap wires the requirements", () => {
+-    const r = run(OPAL, app, {}, [join(DIR, "bundler_probe.rb")]);
++    const r = run(RUBY, app, {}, [join(DIR, "bundler_probe.rb")]);
+     assert.equal(r.status, 0, r.err);
+     const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
+ 
+@@ -273,7 +272,7 @@ describe("Bundler over a local repository", () => {
+   });
+ 
+   test("PubGrub resolves the Gemfile against the repository, and the lock reads back", () => {
+-    const r = run(OPAL, app, {}, [join(DIR, "bundler_resolve_probe.rb")]);
++    const r = run(RUBY, app, {}, [join(DIR, "bundler_resolve_probe.rb")]);
+     assert.equal(r.status, 0, r.err);
+     const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
+ 
+@@ -290,7 +289,7 @@ describe("Bundler over a local repository", () => {
+   test("the installer installs, binstubs the path gem and writes a readable lock", () => {
+     // DEBUG raises the Shell UI level so the debug print_using_message lines
+     // are visible, as with upstream's bundle install runs.
+-    const r = run(OPAL, app, { DEBUG: "1" }, [join(DIR, "bundler_install_probe.rb")]);
++    const r = run(RUBY, app, { DEBUG: "1" }, [join(DIR, "bundler_install_probe.rb")]);
+     assert.equal(r.status, 0, r.err);
+     const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
+ 
+diff --git a/spec/lib/gems/cli.test.mjs b/spec/lib/gems/cli.test.mjs
+index a7529aa372761fe38c454538357e61cfc45ded50..e15249d09e1bb2b3eabd12051b8dcd315ae92627 100644
+--- a/spec/lib/gems/cli.test.mjs
++++ b/spec/lib/gems/cli.test.mjs
+@@ -531,8 +531,21 @@ describe("the gem command", () => {
+     const installed = gemIn(greet.dir, {}, "install", "./greet-1.0.0.gem", "--no-document");
+     assert.equal(installed.status, 0, `${installed.out}${installed.err}`);
+ 
++    // exe/opal is compiler-only: --gem joins the *build's* load paths, and
++    // the self-contained program then runs on node - the gem paths answer
++    // at compile time either way.
+     const OPAL = join(OPAL_ROOT, "exe", "opal");
+-    let r = run(OPAL, DIR, {}, ["--gem", "greet", "-e", "require 'greet'; puts Greet.hello"]);
++    let probeN = 0;
++    const compileAndRun = (gemArgs, source) => {
++      const src = join(DIR, `gem_probe_${probeN}.rb`);
++      const js = join(DIR, `gem_probe_${probeN}.js`);
++      probeN++;
++      writeFileSync(src, source);
++      const build = spawnSync(process.execPath, [OPAL, ...gemArgs, "-c", "-o", js, src], { cwd: DIR, env: env({}), encoding: "utf8" });
++      const program = spawnSync(process.execPath, [js], { cwd: DIR, encoding: "utf8" });
++      return { out: program.stdout, err: `${build.stderr}${program.stderr}`, status: program.status, build };
++    };
++    let r = compileAndRun(["--gem", "greet"], "require 'greet'; puts Greet.hello");
+     assert.equal(r.out.trim(), "greet", `${r.out}${r.err}`);
+     assert.equal(r.status, 0, r.err);
+ 
+@@ -542,12 +555,12 @@ describe("the gem command", () => {
+     // quietly find another copy.
+     assert.equal(gem("compile", "greet").status, 0);
+     rmSync(join(DIR, "repo", "gems", "greet-1.0.0", "lib", "greet.rb"));
+-    r = run(OPAL, DIR, {}, ["--gem", "greet", "-e", "require 'greet'; puts Greet.hello"]);
++    r = compileAndRun(["--gem", "greet"], "require 'greet'; puts Greet.hello");
+     assert.equal(r.out.trim(), "greet", `${r.out}${r.err}`);
+     assert.equal(r.status, 0, r.err);
+ 
+     // A name no repository owns warns, and the build runs on.
+-    const missing = run(OPAL, DIR, {}, ["--gem", "nosuchgem", "-e", "puts 1"]);
++    const missing = compileAndRun(["--gem", "nosuchgem"], "puts 1");
+     assert.match(missing.err, /gem nosuchgem is not installed in the gem repositories/, missing.err);
+     assert.equal(missing.out.trim(), "1");
+     assert.equal(missing.status, 0, missing.err);
+diff --git a/tasks/test.mjs b/tasks/test.mjs
+index f92d65ad44fa552e73f02d6b223a59de159982ee..39002a50dd940e56844d3e01618b9a4db9b34eb6 100644
+--- a/tasks/test.mjs
++++ b/tasks/test.mjs
+@@ -6,7 +6,7 @@
+ //   node tasks/test.mjs -R chrome mspec  # browser runners for the Opal suites
+ //   node tasks/test.mjs spec/opal/core/kernel spec/ruby/core/array/flatten_spec.rb test/opal/test_base64.rb
+ //
+-// Suites: parser, compiler, gems, mspec_opal, mspec_ruby, minitest_cruby,
++// Suites: parser, compiler, drill, gems, mspec_opal, mspec_ruby, minitest_cruby,
+ // minitest_node; "mspec" and "minitest" name both of theirs. Files and
+ // directories run their specs/tests. The suites read the
+ // environment variables PATTERN, FILES, RANDOM_SEED, ... (see AGENTS.md).
+@@ -22,6 +22,7 @@ const nodeTest = (pattern) => run(process.execPath, ["--test", ...glob(pattern)]
+ const SUITES = {
+   parser: () => nodeTest("spec/lib/parser/*.test.mjs"),
+   compiler: () => nodeTest("spec/lib/compiler/**/*.test.mjs"),
++  drill: () => nodeTest("spec/lib/drill/*.test.mjs"),
+   gems: () => nodeTest("spec/lib/gems/*.test.mjs"),
+   mspec_opal: (platform) => mspec("opal", platform),
+   mspec_ruby: (platform) => mspec("ruby", platform),
+@@ -29,7 +30,7 @@ const SUITES = {
+   minitest_node: () => minitestNode(),
+ };
+ const GROUPS = { mspec: ["mspec_opal", "mspec_ruby"], minitest: ["minitest_cruby", "minitest_node"] };
+-const ALL = ["parser", "compiler", "gems", "mspec_opal", "mspec_ruby", "minitest_cruby", "minitest_node"];
++const ALL = ["parser", "compiler", "drill", "gems", "mspec_opal", "mspec_ruby", "minitest_cruby", "minitest_node"];
+ 
+ function usage(status) {
+   console.log("usage: node tasks/test.mjs [-R platform] [suite | file | directory]...");

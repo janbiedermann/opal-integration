@@ -1,0 +1,120 @@
+From e5918b870456fb4a139a9e94aea96f2415bea153 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 12 Nov 2026 05:53:39 +0000
+Subject: [PATCH] kernel: raise keeps the $! pairing and CRuby's cause attach
+ rules
+
+- a bare re-raise throws $! as-is (CRuby's raise_raise): no cause touch
+  and no Opal.exceptions push - each compiled rescue pops one entry per
+  catch, paired with Kernel#raise's push, and a re-raise that also
+  pushed made leaked $! values permanent (9293 leaked protects in the
+  mspec matrix vs the pre-existing 2108)
+- the implicit $! attach: only when the exception carries no cause yet
+  (raise never overwrites), never nil (nothing is stamped nil), never
+  onto $! itself, and a would-be cycle is silently skipped - only an
+  explicit cause: kwarg overwrites and answers 'circular causes'
+- ruby-spec's 'Kernel#raise with previously rescued exception' block
+  (9 shared examples) now passes; the mspec_ruby name inventory at
+  seed 67537 is 0 new / 78 gone against the batch baseline
+
+diff --git a/AGENTS.md b/AGENTS.md
+index fb1d9f7973d6db5ea38fd58074e0615c5aec69a8..46481d44d9d2fd0c0e98499efd05d90ac0aaf1c0 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -605,6 +605,40 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   global, so an `evaluate <<-ruby` example registers as "X evaluates ..."
+   or "X for definition ..." depending on shuffle order. Filter both
+   spellings when the family fails (the proc_spec `**nil` pair).
++- The mspec legs compile EVERYTHING with `-A` (arity checks, see
++  tasks/testing/mspec.mjs's runOpal args) while drill compiles without
++  any: corelib methods on raise/rescue/constructor paths must carry the
++  splat/optional shapes CRuby's C versions have, and drill probes cannot
++  see arity bugs - reproduce them with `node exe/drill -A file.rb`.
++- Kernel#raise follows CRuby's raise.c: the `#exception` protocol is
++  called with all remaining args through `$send(first, 'exception', rest)`
++  - the BARE name, because '$exception' gets jsid'd to '$$exception',
++  send2 misses it and method_missing raises the very NoMethodError being
++  raised (endless recursion). Only Exception classes/objects respond to
++  `$exception`, so plain objects fall to "exception class/object expected"
++  by themselves. `cause` attaches at RAISE, never in `Exception.new`; the
++  implicit `$!` attach only when the exception carries no cause yet, never
++  nil, never onto $! itself, and a would-be cycle is SKIPPED SILENTLY -
++  only an explicit `cause:` kwarg overwrites and answers ArgumentError
++  'circular causes' (ruby-spec's "previously rescued exception" block
++  pins all of it). A bare `raise` must early-throw $! without pushing it
++  onto `Opal.exceptions`: a compiled rescue's finally `$pop_exception`
++  pairs with one push per raise, and the re-raise's extra push keeps a
++  leaked $! alive forever (mspec saw 9293 leaked-$! protects vs 2108).
++  clone/copy copy the cause slot only when the source has one. A cleared
++  backtrace is refilled at raise gated on the backtrace SLOT only
++  (set_backtrace(nil) stores Opal nil, truthy in JS): reading the `.stack`
++  accessor formats the whole V8 trace, and under the node runner's
++  source-map-support shim that dies with a SyntaxError when program text
++  embeds opal-parser - stdlib/opal/source_map/map.rb's map footer
++  `//# sourceMappingURL=data:...` is scannable source there. `raise Klass`
++  calls Klass.new with NO args, so exception `initialize`s need CRuby's
++  optional message (NameError/NoMethodError/KeyError/FrozenError/
++  LocalJumpError; UncaughtThrowError stays required, CRuby requires it
++  too); `Exception#exception` is `*args` splat (CRuby's C one is variadic,
++  `raise exc, msg, bt` passes msg+bt through it); `def raise(*args)` must
++  not take `**kwargs` - the bridge's `$ensure_kwargs` rejects exception
++  objects that respond to `to_hash`.
+ - An rvm-exported shell pollutes suites: GEM_HOME/GEM_PATH send the
+   `Gem paths` specs at /usr/local/rvm and IRBRC makes every exe/irb run
+   print an RC-file error. Run suites with
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index 1c6b548b6962022b5582df482d6280d60b2589d5..a2c74ca7326e400f1ab5c9d00433e57da66cd550 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -610,10 +610,14 @@ module ::Kernel
+         Opal.raise(Opal.ArgumentError, 'wrong number of arguments (given ' + args.length + ', expected 0..3)');
+       }
+       if (args.length === 0) {
+-        // bare raise: re-throw $!, or an empty RuntimeError outside a rescue
+-        // (CRuby re-raises $! through #exception, which answers self)
++        // bare raise: re-throw $!, or an empty RuntimeError outside a rescue.
++        // The re-raise throws as-is (CRuby's raise_raise): no cause attach,
++        // no $! push either. Opal's compiled rescue pops one stack entry per
++        // catch, paired with Kernel#raise's push below; a re-raise that also
++        // pushed would leave that entry to keep a stale $! alive forever
+         exception = $gvars['!'];
+-        if (exception === nil) exception = Opal.RuntimeError.$new('');
++        if (exception !== nil) throw exception;
++        exception = Opal.RuntimeError.$new('');
+       } else {
+         var first = args[0];
+         if (args.length === 1 && first !== nil) {
+@@ -650,8 +654,10 @@ module ::Kernel
+       // never attaches and never overwrites (CRuby's exc_setup_cause skips
+       // a nil cause entirely, so `raise e2, cause: nil` keeps e2's own
+       // cause); a cause equal to the exception sets nil. The circular walk
+-      // runs before the attach (CRuby's order never forms a cyclic chain),
+-      // and once a raise marked the cause it is never set implicitly again
++      // runs before the attach (CRuby's order never forms a cyclic chain).
++      // The implicit $! attach: only with a non-nil $!, and never onto the
++      // exception itself (re-raising $! keeps its own cause); a nil $!
++      // leaves an existing cause in place, so nothing is ever stamped nil
+       if (cause !== Opal.$$cause_absent) {
+         if (cause !== nil && !cause.$$is_exception) {
+           Opal.raise(Opal.TypeError, 'exception object expected');
+@@ -665,12 +671,16 @@ module ::Kernel
+           }
+           exception.cause = cause;
+         }
+-      } else if (!exception.hasOwnProperty('cause')) {
++      } else {
++        // the implicit $! attach: only when the exception carries no cause
++        // yet (never overwrites), never nil, never the exception itself,
++        // and an attach that would form a cycle is silently skipped - only
++        // an explicit cause: kwarg answers 'circular causes'
+         var implicit_cause = $gvars['!'];
+-        if (implicit_cause !== nil && _opal_raise_circular_(implicit_cause, exception)) {
+-          Opal.raise(Opal.ArgumentError, 'circular causes');
++        if (!exception.hasOwnProperty('cause') && implicit_cause !== nil &&
++            implicit_cause !== exception && !_opal_raise_circular_(implicit_cause, exception)) {
++          exception.cause = implicit_cause;
+         }
+-        exception.cause = implicit_cause;
+       }
+ 
+       var bt = args.length > 2 ? args[2] : undefined;

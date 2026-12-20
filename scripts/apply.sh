@@ -2,8 +2,9 @@
 # Apply the whole patch series to an Opal checkout at the base commit.
 #   ./scripts/apply.sh /path/to/opal-checkout
 set -euo pipefail
-patches=$(cd "$(dirname "$0")/../patches" && pwd)
-cache=$(dirname "$patches")/tmp/patch_sh
+root=$(cd "$(dirname "$0")/.." && pwd)
+patches=$(cd "${PATCHES_DIR:-$root/patches}" && pwd)
+cache="$root/tmp/patch_sh"
 target=${1:?usage: ./scripts/apply.sh <opal-checkout-dir>}
 cd "$target"
 tmp=$(mktemp -d)

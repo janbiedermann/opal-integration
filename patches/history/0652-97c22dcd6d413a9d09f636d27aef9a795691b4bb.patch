@@ -1,0 +1,179 @@
+From 97c22dcd6d413a9d09f636d27aef9a795691b4bb Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 21 Nov 2026 04:58:25 +0000
+Subject: [PATCH] corelib: Module#deprecate_constant and the alias_method
+ warning
+
+deprecate_constant marks the owner's name in $$deprecated_constants;
+all three constant lookup paths (const_get_name, the nesting walk,
+the ancestors walk) then answer CRuby's 'constant X::NAME is
+deprecated' warning through Opal.warn_deprecated_constant, gated on
+the :deprecated category, and remove_const warns too (CRuby bug
+#20900's shape). The old unsupported.rb stub loaded after module.rb
+and would clobber the real method.
+
+Module#alias_method answers the verbose 'method redefined; discarding
+old NAME' warning when the discarded own method's ORIGINAL definition
+name differs from the aliased method's (Opal.alias's
+$$original_name stamp): aliasing a body onto its own name or over an
+alias of the same definition stays silent, matching every spec pin.
+
+diff --git a/opal/corelib/module.rb b/opal/corelib/module.rb
+index 00a4769cfaaafe164ba2ca136d25900bac15f9c1..bee38cab8a00e967053a880fcf34d2ed146b9635 100644
+--- a/opal/corelib/module.rb
++++ b/opal/corelib/module.rb
+@@ -180,6 +180,26 @@ class ::Module
+ 
+     newname = `$coerce_to(newname, #{::String}, 'to_str')`
+     oldname = `$coerce_to(oldname, #{::String}, 'to_str')`
++
++    # CRuby's redefinition warning (verbose level): the alias discards an
++    # own method whose ORIGINAL definition name differs from the aliased
++    # method's. The spec pins: `alias_method :bar, :foo` twice over an
++    # alias-of-foo target is silent, and so is repeating it after `foo`
++    # was redefined in place — the original-name identity survives both.
++    # (CRuby compares definition bodies deeper — the prepend case with
++    # two same-named definitions warns there and answers silent here.)
++    if $VERBOSE == true
++      %x{
++        var tid = '$' + newname.valueOf(), sid = '$' + oldname.valueOf();
++        var old_body = Object.hasOwn(self.$$prototype, tid) ? self.$$prototype[tid] : undefined;
++        if (old_body && !old_body.$$stub) {
++          var src_body = self.$$prototype[sid];
++          if ((old_body.$$original_name || newname) !== (src_body && src_body.$$original_name || oldname))
++            #{::Kernel.warn("method redefined; discarding old #{newname}")}
++        }
++      }
++    end
++
+     `Opal.alias(self, newname, oldname)`
+ 
+     self
+@@ -492,6 +512,31 @@ class ::Module
+   def public_constant(const_name)
+   end
+ 
++  def deprecate_constant(*names)
++    `$deny_frozen_access(self)`
++
++    names.each do |name|
++      name = Opal.const_name!(name)
++      if `Opal.CONST_NAME_REGEXP`
++        ::Kernel.raise ::NameError.new("wrong constant name #{name}", name) unless name =~ ::Opal::CONST_NAME_REGEXP
++      end
++
++      # CRuby checks ruby_const_defined: the name must exist (a real
++      # constant or a registered autoload) without running const_missing
++      # or firing the autoload itself
++      unless `Opal.const_defined_no_miss(self, name)`
++        ::Kernel.raise ::NameError.new("undefined constant #{name} for #{self}", name)
++      end
++
++      %x{
++        if (!self.$$deprecated_constants) self.$$deprecated_constants = Object.create(null);
++        self.$$deprecated_constants[name] = true;
++      }
++    end
++
++    self
++  end
++
+   def define_method(name, method = undefined, &block)
+     %x{
+       $deny_frozen_access(self);
+diff --git a/opal/corelib/unsupported.rb b/opal/corelib/unsupported.rb
+index 53b9cf116b0854764c6a79f37837582f5ce95a8d..a7004ef49b7f1a79b0da109855e9469cb8c89dcb 100644
+--- a/opal/corelib/unsupported.rb
++++ b/opal/corelib/unsupported.rb
+@@ -32,10 +32,6 @@ class ::Module
+   def private_constant(*)
+   end
+ 
+-  def deprecate_constant(*)
+-    self
+-  end
+-
+   alias public_class_method private_class_method
+   alias public_instance_method instance_method
+   # public_instance_methods lives in corelib/module.rb: CRuby's answer
+diff --git a/opal/runtime/const.rb b/opal/runtime/const.rb
+index 3a2e848873c731e778a76d9f93d6874424787329..edd5bf8ff9e18941c44ff4b8f64bc8c9fe3f22df 100644
+--- a/opal/runtime/const.rb
++++ b/opal/runtime/const.rb
+@@ -16,6 +16,8 @@ module ::Opal
+       for (i = 0, ii = nesting.length; i < ii; i++) {
+         constant = nesting[i].$$const[name];
+         if (constant != null) {
++          if (nesting[i].$$deprecated_constants && nesting[i].$$deprecated_constants[name])
++            Opal.warn_deprecated_constant(nesting[i], name);
+           return constant;
+         } else if (nesting[i].$$autoload && nesting[i].$$autoload[name]) {
+           return Opal.handle_autoload(nesting[i], name);
+@@ -39,10 +41,46 @@ module ::Opal
+     `(cref || $Object)`.const_missing(name)
+   end
+ 
++  # True when the name is a real constant or a registered autoload, walking
++  # the same chain as the lookups but without firing const_missing or the
++  # autoload (Module#deprecate_constant's defined check).
++  def self.const_defined_no_miss(cref, name)
++    %x{
++      var i, ii, mods;
++
++      if (cref == null) mods = $ancestors($Object);
++      else if (cref.$$is_module)
++        mods = $ancestors(cref).concat([$Object]).concat($ancestors($Object));
++      else mods = $ancestors(cref);
++
++      for (i = 0, ii = mods.length; i < ii; i++) {
++        if (mods[i].$$const && $has_own(mods[i].$$const, name)) return true;
++        if (mods[i].$$autoload && mods[i].$$autoload[name]) return true;
++      }
++      return false;
++    }
++  end
++
++  # The deprecate_constant warning: category :deprecated, CRuby's
++  # "constant <owner>::NAME is deprecated" shape. The message is built in
++  # JS: a runtime-mode file has no $dstr helper for Ruby interpolation.
++  def self.warn_deprecated_constant(owner, name)
++    # the :deprecated category gate, read directly: a runtime-mode file
++    # can't build a kwargs Hash literal for Kernel#warn
++    return nil unless `Opal.Warning && Opal.Warning['$[]']('deprecated')`
++
++    msg = `(() => { var label = owner.$name(); if (label == null || label === nil) label = owner.$inspect().valueOf(); else label = label.valueOf(); return 'warning: constant ' + label + '::' + name + ' is deprecated'; })()`
++    ::Kernel.warn msg
++  end
++
+   def self.const_get_name(cref, name)
+     %x{
+       if (cref) {
+-        if (cref.$$const[name] != null) { return cref.$$const[name]; }
++        if (cref.$$const[name] != null) {
++          if (cref.$$deprecated_constants && cref.$$deprecated_constants[name])
++            Opal.warn_deprecated_constant(cref, name);
++          return cref.$$const[name];
++        }
+         if (cref.$$autoload && cref.$$autoload[name]) {
+           return Opal.handle_autoload(cref, name);
+         }
+@@ -61,6 +99,8 @@ module ::Opal
+ 
+       for (i = 0, ii = ancestors.length; i < ii; i++) {
+         if (ancestors[i].$$const && $has_own(ancestors[i].$$const, name)) {
++          if (ancestors[i].$$deprecated_constants && ancestors[i].$$deprecated_constants[name])
++            Opal.warn_deprecated_constant(ancestors[i], name);
+           return ancestors[i].$$const[name];
+         } else if (ancestors[i].$$autoload && ancestors[i].$$autoload[name]) {
+           return Opal.handle_autoload(ancestors[i], name);
+@@ -210,6 +250,10 @@ module ::Opal
+       Opal.const_cache_version++;
+ 
+       if (cref.$$const[name] != null) {
++        // CRuby bug #20900: removing a deprecated constant warns like an
++        // access does
++        if (cref.$$deprecated_constants && cref.$$deprecated_constants[name])
++          Opal.warn_deprecated_constant(cref, name);
+         var old = cref.$$const[name];
+         delete cref.$$const[name];
+         return old;

@@ -1,0 +1,223 @@
+From ac317c76b6d223ac3ff4e00a700daa12a2692d6f Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 19 Nov 2026 16:48:33 +0000
+Subject: [PATCH] corelib: CRuby attr names, and primitives refuse instance
+ variables
+
+Module#attr, #attr_reader and #attr_writer answer the array of method
+names they defined (attr_accessor interleaves reader,writer per name),
+and every name goes through the file's ensure_symbol_or_string helper:
+the bodies called $jsid(name) raw, so a to_str-able object defined a
+junk-named method and an uncoercible one raised no TypeError at all.
+The helper's fast path tests typeof name === 'string' first - a string
+primitive has no $$is_string until corelib/string installs the bridge,
+so the old test sent corelib's own boot-time attr_reader through the
+String constant and into const_missing. Its message gains the closing
+paren CRuby writes.
+
+Opal.deny_frozen_access now treats the JS primitives as the always-frozen
+values CRuby says they are: a primitive carries no $$frozen flag, so
+true.instance_variable_set and an attr writer defined on TrueClass died
+with a bare JS TypeError that escapes every Ruby rescue. The class name
+splits Integer/Float through Number.isInteger because Opal primitives
+report the bridged Number class, and nil renders as 'nil'. String
+primitives stay out of the guard: Symbol is String, so a Symbol-name
+write cannot raise while the mutable-string instance-variable specs
+remain filtered.
+
+16 ruby/spec filter lines retire; the four 'applies current visibility to
+methods created' names stay (no visibility model) and
+'Module#attr_accessor on immediates can read through the accessor' stays
+(methods defined on class Integer do not reach JS-number primitives).
+
+diff --git a/opal/corelib/module.rb b/opal/corelib/module.rb
+index 0ce9faac6d3d4565e78853a2baa1f7b6615e8c60..22f51101f6ad72fc3144579e591ccea33ff647f0 100644
+--- a/opal/corelib/module.rb
++++ b/opal/corelib/module.rb
+@@ -5,16 +5,20 @@
+ class ::Module
+   %x{
+     function ensure_symbol_or_string(name) {
+-      if (name.$$is_string) {
++      // The typeof test is what keeps this usable during the corelib boot: a
++      // string primitive has no $$is_string property until corelib/string
++      // installs the bridge, and reaching for the String constant before that
++      // dies in const_missing.
++      if (typeof name === 'string' || name.$$is_string) {
+         return name;
+       };
+       var converted_name = #{::Opal.try_convert(`name`, ::String, :to_str)};
+-      if (converted_name.$$is_string) {
++      if (typeof converted_name === 'string' || converted_name.$$is_string) {
+         return converted_name;
+       } else if (converted_name === nil) {
+         #{::Kernel.raise ::TypeError, "#{`name`} is not a symbol nor a string"}
+       } else {
+-        #{::Kernel.raise ::TypeError, "can't convert #{`name`.class} to String (#{`name`.class}#to_str gives #{`converted_name`.class}"}
++        #{::Kernel.raise ::TypeError, "can't convert #{`name`.class} to String (#{`name`.class}#to_str gives #{`converted_name`.class})"}
+       }
+     }
+   }
+@@ -131,8 +135,9 @@ class ::Module
+   end
+ 
+   def attr_accessor(*names)
+-    attr_reader(*names)
+-    attr_writer(*names)
++    # CRuby answers the reader and the writer of each name, in the order the
++    # names were given.
++    attr_reader(*names).zip(attr_writer(*names)).flatten
+   end
+ 
+   def attr(*args)
+@@ -140,8 +145,8 @@ class ::Module
+       if (args.length == 2 && (args[1] === true || args[1] === false)) {
+         #{warn 'optional boolean argument is obsoleted', uplevel: 1}
+ 
+-        args[1] ? #{attr_accessor(`args[0]`)} : #{attr_reader(`args[0]`)};
+-        return nil;
++        var res = args[1] ? #{attr_accessor(`args[0]`)} : #{attr_reader(`args[0]`)};
++        return res;
+       }
+     }
+ 
+@@ -153,9 +158,10 @@ class ::Module
+       $deny_frozen_access(self);
+ 
+       var proto = self.$$prototype;
++      var defined_names = [];
+ 
+       for (var i = names.length - 1; i >= 0; i--) {
+-        var name = names[i],
++        var name = ensure_symbol_or_string(names[i]),
+             id   = $jsid(name),
+             ivar = $ivar(name);
+ 
+@@ -168,10 +174,12 @@ class ::Module
+         body.$$arity = 0;
+ 
+         Opal.defn(self, id, body);
++
++        defined_names.unshift(name);
+       }
+     }
+ 
+-    nil
++    `defined_names`
+   end
+ 
+   def attr_writer(*names)
+@@ -179,9 +187,10 @@ class ::Module
+       $deny_frozen_access(self);
+ 
+       var proto = self.$$prototype;
++      var defined_names = [];
+ 
+       for (var i = names.length - 1; i >= 0; i--) {
+-        var name = names[i],
++        var name = ensure_symbol_or_string(names[i]),
+             id   = $jsid(name + '='),
+             ivar = $ivar(name);
+ 
+@@ -194,10 +203,12 @@ class ::Module
+         Opal.prop(proto, ivar, nil);
+ 
+         Opal.defn(self, id, body);
++
++        defined_names.unshift(name + '=');
+       }
+     }
+ 
+-    nil
++    `defined_names`
+   end
+ 
+   def autoload(const, path)
+diff --git a/opal/runtime/freeze.rb b/opal/runtime/freeze.rb
+index c1c051497b1a8006470c012d3605d1d91d234045..144819725ec0e62ab4ab0dda856f6e217786bc4d 100644
+--- a/opal/runtime/freeze.rb
++++ b/opal/runtime/freeze.rb
+@@ -69,8 +69,15 @@ module ::Opal
+   # Helper that can be used from methods
+   def self.deny_frozen_access(obj)
+     %x{
+-      if (obj.$$frozen)
+-        $raise(Opal.FrozenError, "can't modify frozen " + (obj.$class()) + ": " + (obj), new Map([["receiver", obj]]));
++      // nil/true/false/Integer/Float are always frozen in CRuby, but a JS
++      // primitive carries no $$frozen flag, so name them here - without this a
++      // write to one dies with a bare JS TypeError ("Cannot create property...")
++      // that escapes every Ruby rescue.
++      if (obj.$$frozen || typeof obj === 'boolean' || typeof obj === 'number') {
++        var $cls = typeof obj === 'number' ? (Number.isInteger(obj) ? 'Integer' : 'Float') : (obj.$class());
++        var $val = obj === Opal.nil ? 'nil' : obj;
++        $raise(Opal.FrozenError, "can't modify frozen " + $cls + ": " + $val, new Map([["receiver", obj]]));
++      }
+     }
+   end
+ end
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index e97714d070563a3c177fab447dcb5ecc56d3a938..b97945e989a7ea677d58785d91f77f619d4e90fc 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -90,7 +90,6 @@ opal_filter "Kernel" do
+   fails "Kernel#inspect returns a String for an object without #class method" # NoMethodError: undefined method `class' for #<Object:0x42c12>
+   fails "Kernel#instance_variable_set on frozen objects accepts unicode instance variable names" # NameError: '@💙' is not allowed as an instance variable name
+   fails "Kernel#instance_variable_set on frozen objects raises for frozen objects" # Expected NameError but got: FrozenError (can't modify frozen NilClass: )
+-  fails "Kernel#instance_variables immediate values returns the correct array if an instance variable is added" # Expected RuntimeError but got: Exception (Cannot create property 'test' on number '0')
+   fails "Kernel#is_a? does not take into account `class` method overriding" # TypeError: can't define singleton
+   fails "Kernel#kind_of? does not take into account `class` method overriding" # TypeError: can't define singleton
+   fails "Kernel#local_variables contains the locals of the main script" # Symbol==String residue: Opal's local_variables names inspect as "a" strings where CRuby prints :a symbols
+diff --git a/spec/filters/bugs/module.rb b/spec/filters/bugs/module.rb
+index f0dcb953bc8d6867de10a58b4d1dde6e462ac744..d5c9596437814e4539fee8bda17edaf469dd6217 100644
+--- a/spec/filters/bugs/module.rb
++++ b/spec/filters/bugs/module.rb
+@@ -6,25 +6,10 @@ opal_filter "Module" do
+   fails "Module#alias_method returned value returns symbol of the defined method name" # Expected #<Class:0x3c3d6> to be identical to "checking_return_value"
+   fails "Module#append_features on Class raises a TypeError if calling after rebinded to Class" # Expected TypeError but no exception was raised (#<Class:0x3a2da> was returned)
+   fails "Module#attr applies current visibility to methods created" # Expected NoMethodError but no exception was raised (nil was returned)
+-  fails "Module#attr converts non string/symbol names to strings using to_str" # Expected false == true to be truthy but was false
+-  fails "Module#attr raises a TypeError when the given names can't be converted to strings using to_str" # Expected TypeError but no exception was raised (#<Class:0x3a44c> was returned)
+-  fails "Module#attr returns an array of defined method names as symbols" # Expected nil == ["foo", "bar"] to be truthy but was false
+   fails "Module#attr_accessor applies current visibility to methods created" # Expected NoMethodError but no exception was raised (nil was returned)
+-  fails "Module#attr_accessor converts non string/symbol names to strings using to_str" # Expected false == true to be truthy but was false
+-  fails "Module#attr_accessor not allows creating an attr_accessor on an immediate class" # Expected FrozenError but got: Exception (Cannot create property 'spec_attr_accessor' on boolean 'true')
+   fails "Module#attr_accessor on immediates can read through the accessor" # NoMethodError: undefined method `foobar' for 1
+-  fails "Module#attr_accessor raises a TypeError when the given names can't be converted to strings using to_str" # Expected TypeError but no exception was raised (#<Class:0x3a710> was returned)
+-  fails "Module#attr_accessor returns an array of defined method names as symbols" # Expected nil == ["foo", "foo=", "bar", "bar="] to be truthy but was false
+   fails "Module#attr_reader applies current visibility to methods created" # Expected NoMethodError but no exception was raised (nil was returned)
+-  fails "Module#attr_reader converts non string/symbol names to strings using to_str" # Expected false == true to be truthy but was false
+-  fails "Module#attr_reader not allows for adding an attr_reader to an immediate" # Expected RuntimeError but got: Exception (Cannot create property 'spec_attr_reader' on boolean 'true')
+-  fails "Module#attr_reader raises a TypeError when the given names can't be converted to strings using to_str" # Expected TypeError but no exception was raised (#<Class:0x3ba86> was returned)
+-  fails "Module#attr_reader returns an array of defined method names as symbols" # Expected nil == ["foo", "bar"] to be truthy but was false
+   fails "Module#attr_writer applies current visibility to methods created" # Expected NoMethodError but no exception was raised (1 was returned)
+-  fails "Module#attr_writer converts non string/symbol names to strings using to_str" # Expected false == true to be truthy but was false
+-  fails "Module#attr_writer not allows for adding an attr_writer to an immediate" # Expected FrozenError but got: Exception (Cannot create property 'spec_attr_writer' on boolean 'true')
+-  fails "Module#attr_writer raises a TypeError when the given names can't be converted to strings using to_str" # Expected TypeError but no exception was raised (#<Class:0x23050> was returned)
+-  fails "Module#attr_writer returns an array of defined method names as symbols" # Expected nil == ["foo=", "bar="] to be truthy but was false
+   fails "Module#class_eval activates refinements from the eval scope" # NoMethodError: undefined method `foo' for #<ModuleSpecs::NamedClass:0x5db0a>
+   fails "Module#class_eval converts a non-string filename to a string using to_str" # Mock 'ruby/core/module/shared/class_eval.rb' expected to receive to_str("any_args") exactly 1 times but received it 0 times
+   fails "Module#class_eval raises a TypeError when the given eval-string can't be converted to string using to_str" # Expected TypeError (no implicit conversion of MockObject into String) but got: NoMethodError (undefined method `encoding' for #<MockObject:0x5d8a0 @name="x" @null=nil>)
+diff --git a/spec/opal/core/frozen_primitives_spec.rb b/spec/opal/core/frozen_primitives_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e6df96f3b3ecf66587b43a160744cad81437dd0
+--- /dev/null
++++ b/spec/opal/core/frozen_primitives_spec.rb
+@@ -0,0 +1,18 @@
++describe 'Frozen primitives' do
++  it 'answers FrozenError with the CRuby message on an instance variable write' do
++    -> { nil.instance_variable_set(:@x, 1) }.should raise_error(FrozenError, "can't modify frozen NilClass: nil")
++    -> { true.instance_variable_set(:@x, 1) }.should raise_error(FrozenError, "can't modify frozen TrueClass: true")
++    -> { false.instance_variable_set(:@x, 1) }.should raise_error(FrozenError, "can't modify frozen FalseClass: false")
++    -> { 0.instance_variable_set(:@x, 1) }.should raise_error(FrozenError, "can't modify frozen Integer: 0")
++    -> { 1.5.instance_variable_set(:@x, 1) }.should raise_error(FrozenError, "can't modify frozen Float: 1.5")
++  end
++
++  it 'answers it from an attr writer defined on an immediate class' do
++    class TrueClass
++      attr_writer :opal_frozen_primitives_attr
++    end
++
++    -> { true.opal_frozen_primitives_attr = 1 }
++      .should raise_error(FrozenError, "can't modify frozen TrueClass: true")
++  end
++end

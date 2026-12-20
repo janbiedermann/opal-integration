@@ -1,0 +1,196 @@
+From 6a565f85cd892ea9456701c3466ee26de8615eb1 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Tue, 6 Oct 2026 07:07:51 +0000
+Subject: [PATCH] cli: Node.js executables start from a startup snapshot
+
+A Node.js executable (--compile-to-exe node) is a single executable
+application with a startup snapshot (useSnapshot): the corelib and
+Node.js's platform are booted when it is built, and the other libraries
+(given with -r or required by the program) and the program run at start,
+from v8.startupSnapshot.setDeserializeMainFunction. A `puts 1` executable
+starts in 29 ms instead of 65 ms (with the code cache; 82 ms before these
+changes), on official Node.js 22 (`node -e ''`: 20 ms). Without a place
+to cut (no platform), it has the code cache as before.
+
+- nodejs/base sets ARGV (the same array, replaced) and $0 (new; the
+  script, or the executable; alias $PROGRAM_NAME) in a function on
+  Opal.process_start_hooks, which the snapshot runs again at start; the
+  rest of the platform reads the process's state when used.
+- Error.stackTraceLimit isn't kept in the snapshot (Node warned it would
+  override --stack-trace-limit); it is set again at start.
+
+An executable built with other arguments and environment than it runs
+with gets its own ARGV, ENV, $0, stdin, random numbers and time zone;
+at_exit and exit statuses work. A spec builds a snapshot with
+`node --build-snapshot` and runs it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/docs/getting_started.md b/docs/getting_started.md
+index 7218e6f75aecb4145109ec50de441ae81017c162..c4436439185f98478af4604440313376886f0758 100644
+--- a/docs/getting_started.md
++++ b/docs/getting_started.md
+@@ -69,8 +69,13 @@ $ ./hello world
+ ```
+ 
+ The executable gets Node.js's platform (`ARGV`, `ENV`, `STDIN`, `File`,
+-`Dir`, ... as with `require 'nodejs'`) and the V8 code cache of the program,
+-and leaves out the source map. It is made from the Node.js that runs `opal`,
++`Dir`, ... as with `require 'nodejs'`) and leaves out the source map. It
++starts from a startup snapshot: the corelib and the platform are booted when
++the executable is built, and the other libraries (given with `-r` or
++required by the program) and the program itself run at start (a `puts 1`
++executable starts in about 30 ms, 70 ms without the snapshot). The
++platform's per-process state is set again at start
++(`Opal.process_start_hooks`: `ARGV`, `$0`). It is made from the Node.js that runs `opal`,
+ which must have the single executable application fuse: the official builds
+ have it, some Linux distributions' builds don't (`opal` checks this before
+ compiling and says so, exiting with status 69). `postject` comes from npm
+diff --git a/lib/opal/compiler/cli/exe_compiler.mjs b/lib/opal/compiler/cli/exe_compiler.mjs
+index 1b242d3a91060e490fba3366a9bcdd4f46210895..0212b98ac026714c720828bed7175a664f497dc8 100644
+--- a/lib/opal/compiler/cli/exe_compiler.mjs
++++ b/lib/opal/compiler/cli/exe_compiler.mjs
+@@ -46,9 +46,42 @@ export function seaUnsupported(path = process.execPath, version = process.versio
+   return why("has no single executable application fuse (some Linux distributions build Node.js without it)");
+ }
+ 
+-// The configuration of a Node.js single executable application.
+-export function seaConfig(main) {
+-  return { main, output: "sea-prep.blob", useCodeCache: true, disableExperimentalSEAWarning: true };
++// The configuration of a Node.js single executable application: with a
++// startup snapshot (see snapshotEntry), else with the V8 code cache of
++// the program; no "experimental feature" warning on every start.
++export function seaConfig(main, { snapshot = false } = {}) {
++  const config = { main, output: "sea-prep.blob", disableExperimentalSEAWarning: true };
++  if (snapshot) config.useSnapshot = true;
++  else config.useCodeCache = true;
++  return config;
++}
++
++// The cut of a compiled program for a startup snapshot: after Node.js's
++// platform (nodejs) is loaded. Its modules and the corelib's are booted
++// when the executable is built; the libraries required after it and the
++// program run at start (they could read the process's state when they
++// load).
++const SNAPSHOT_CUT = 'Opal.queue(()=>{ Opal.load_normalized("nodejs") });\n';
++
++// The main script of an executable with a startup snapshot (made of the
++// compiled program `source`), or null if the program has no place to cut.
++// At start it runs Opal.process_start_hooks (ARGV), then the rest.
++export function snapshotEntry(source) {
++  const cut = source.indexOf(SNAPSHOT_CUT);
++  if (cut === -1) return null;
++  const boot = source.slice(0, cut + SNAPSHOT_CUT.length);
++  const rest = source.slice(cut + SNAPSHOT_CUT.length).replace(/\n\/\/# sourceMappingURL=\S*\s*$/, "\n");
++  return [
++    boot,
++    // (a snapshot would keep the corelib's Error.stackTraceLimit, over --stack-trace-limit)
++    "var __opal_stack_trace_limit__ = Error.stackTraceLimit; delete Error.stackTraceLimit;",
++    'require("v8").startupSnapshot.setDeserializeMainFunction(function() {',
++    "Error.stackTraceLimit = __opal_stack_trace_limit__;",
++    "(Opal.process_start_hooks || []).forEach(function(hook) { hook(); });",
++    rest,
++    "});",
++    "",
++  ].join("\n");
+ }
+ 
+ // srcPath: the compiled program (removed afterwards); returns an exit status.
+@@ -75,7 +108,11 @@ export function compileExe(type, srcPath, out = (s) => process.stdout.write(s))
+         // copied into the executable, as they must match)
+         const run = (cmd, args) => system(cmd, args, { cwd: dir });
+         const node = join(dir, "node_copy.exe");
+-        writeFileSync(join(dir, "sea-config.json"), JSON.stringify(seaConfig(src)));
++        // (a startup snapshot of the booted corelib and platform, when the
++        // program has them)
++        const entry = snapshotEntry(readFileSync(src, "utf8"));
++        if (entry) writeFileSync(src, entry);
++        writeFileSync(join(dir, "sea-config.json"), JSON.stringify(seaConfig(src, { snapshot: !!entry })));
+         res = run(process.execPath, ["--experimental-sea-config", "sea-config.json"]);
+         if (res) {
+           copyFileSync(process.execPath, node);
+diff --git a/spec/lib/compiler/cli.test.mjs b/spec/lib/compiler/cli.test.mjs
+index 656a79a87a494dc681a955e45ae6f85add254554..1d93a44d6deee2196e43cc4f9a31c9f5ef3cd1e7 100644
+--- a/spec/lib/compiler/cli.test.mjs
++++ b/spec/lib/compiler/cli.test.mjs
+@@ -16,7 +16,7 @@ import { isIncomplete } from "../../../lib/opal/compiler/cli/repl.mjs";
+ import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
+ import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+ import { VERSION } from "../../../lib/opal/compiler/version.mjs";
+-import { seaConfig, seaUnsupported } from "../../../lib/opal/compiler/cli/exe_compiler.mjs";
++import { seaConfig, seaUnsupported, snapshotEntry } from "../../../lib/opal/compiler/cli/exe_compiler.mjs";
+ 
+ const FIXTURES = resolve(OPAL_ROOT, "spec", "lib", "fixtures");
+ const FILE = join(FIXTURES, "opal_file.rb");
+@@ -51,8 +51,10 @@ describe("CLI", () => {
+     assert.deepEqual(cli.requires, ["opal", "nodejs", "set"]);
+     assert.equal(cli.runnerOptions.no_source_map, true);
+     assert.deepEqual(new CLI({ evals: ["puts 1"] }).requires, ["opal"]);
+-    // (the code cache goes into the executable; no warning on every start)
+-    assert.deepEqual(seaConfig("main.js"), { main: "main.js", output: "sea-prep.blob", useCodeCache: true, disableExperimentalSEAWarning: true });
++    // (a startup snapshot, else the code cache, goes into the executable;
++    // no warning on every start)
++    assert.deepEqual(seaConfig("main.js", { snapshot: true }), { main: "main.js", output: "sea-prep.blob", disableExperimentalSEAWarning: true, useSnapshot: true });
++    assert.deepEqual(seaConfig("main.js"), { main: "main.js", output: "sea-prep.blob", disableExperimentalSEAWarning: true, useCodeCache: true });
+   });
+ 
+   test("a Node.js executable needs a Node.js with the application fuse", async () => {
+@@ -79,6 +81,29 @@ describe("CLI", () => {
+     }
+   });
+ 
++  test("a Node.js executable's startup snapshot boots the corelib and the platform", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-snapshot-"));
++    try {
++      const program = join(dir, "program.js");
++      const build = spawnSync(process.execPath, [EXE, "-rnodejs", "--no-source-map", "-c", "-o", program, "-e", 'puts ARGV.inspect; puts ENV["OPAL_SNAPSHOT_TEST"]; puts File.basename($PROGRAM_NAME); puts rand < 1'], { encoding: "utf8" });
++      assert.equal(build.status, 0, build.stderr);
++      const entry = snapshotEntry(readFileSync(program, "utf8"));
++      assert.ok(entry.includes("setDeserializeMainFunction"));
++      assert.equal(snapshotEntry("puts 1"), null); // (no platform: no place to cut)
++      writeFileSync(join(dir, "entry.js"), entry);
++      // built with other arguments and environment than it runs with
++      const blob = join(dir, "snapshot.blob");
++      const snapshot = spawnSync(process.execPath, ["--snapshot-blob", blob, "--build-snapshot", "entry.js", "built"], { cwd: dir, encoding: "utf8", env: { ...process.env, OPAL_SNAPSHOT_TEST: "build" } });
++      assert.equal(snapshot.status, 0, snapshot.stderr);
++      assert.ok(!/stackTraceLimit/.test(snapshot.stderr), snapshot.stderr);
++      // (process.argv[1] is the executable in a single executable application)
++      const run = spawnSync(process.execPath, ["--snapshot-blob", blob, "app", "a", "b"], { cwd: dir, encoding: "utf8", env: { ...process.env, OPAL_SNAPSHOT_TEST: "run" } });
++      assert.equal(run.stdout, '["a", "b"]\nrun\napp\ntrue\n', run.stderr);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
+   test("a program with Node.js's platform needs npm packages only when it uses them", () => {
+     // (as in a single executable application, where only Node's own
+     // modules can be required)
+diff --git a/stdlib/nodejs/base.rb b/stdlib/nodejs/base.rb
+index 0fac0e7a7e613d3928172aef8e99ae42b93a2788..963a2cd6ca82855e6aeee1fe20a806322cb98baf 100644
+--- a/stdlib/nodejs/base.rb
++++ b/stdlib/nodejs/base.rb
+@@ -6,8 +6,21 @@ end
+ 
+ `Opal.exit = process.exit`
+ 
+-ARGV = `process.argv.slice(2)`
+-ARGV.shift if ARGV.first == '--'
++# ARGV and $0 (the script, or the executable) are the process's: set again
++# at start when the program comes from a startup snapshot taken after this
++# file ran (Node.js executables run Opal.process_start_hooks then).
++ARGV = []
++alias $PROGRAM_NAME $0
++%x{
++  function set_argv() {
++    var argv = process.argv.slice(2);
++    if (argv[0] === '--') argv.shift();
++    #{ARGV.replace(`argv`)};
++    Opal.gvars['0'] = process.argv[1] == null ? nil : process.argv[1];
++  }
++  (Opal.process_start_hooks = Opal.process_start_hooks || []).push(set_argv);
++  set_argv();
++}
+ 
+ STDOUT.write_proc = ->(string) { `process.stdout.write(string)` }
+ STDERR.write_proc = ->(string) { `process.stderr.write(string)` }

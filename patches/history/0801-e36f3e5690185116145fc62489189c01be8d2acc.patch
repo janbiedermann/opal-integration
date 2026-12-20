@@ -1,0 +1,598 @@
+From e36f3e5690185116145fc62489189c01be8d2acc Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 7 Dec 2026 06:54:14 +0000
+Subject: [PATCH] compiler: x-string mirror sources make the JavaScript inside
+ x-strings debuggable
+
+The xstring_source_maps option (--xstring-source-maps, opal and drill) adds a
+source-map mirror source per x-string body: <file>.rb.x<N>.js holds the body
+verbatim in a function shell, the body's fragments map to it at body-local
+coordinates and the #{...} interpolations keep mapping to the .rb. Directory
+mode writes the mirrors beside the copied sources. Off by default: mapped
+x-string frames would move Ruby backtraces. Generated JS is unchanged;
+verified end-to-end in VS Code (VSDEBUG.md 5a(ii), suite 6).
+
+diff --git a/docs/source_maps.md b/docs/source_maps.md
+index 3845a96c5f4a6da87b331548757745d5345f8339..355fb8301e244701811261015678d49b23792c79 100644
+--- a/docs/source_maps.md
++++ b/docs/source_maps.md
+@@ -44,3 +44,23 @@ with its source map embedded.
+ `new Compiler(source, { file }).sourceMap` is the source map of a single
+ compiled file (`map()` gives the JSON object, `toDataUriComment()` the
+ comment to append).
++
++## X-string mirror sources
++
++By default the JavaScript inside an x-string (`` `...` `` or `%x{...}`)
++maps back to the Ruby line it was written on, so the debugger's Ruby
++view is faithful but the body has no coordinates of its own. The
++compiler option `xstring_source_maps` (CLI `--xstring-source-maps`, on
++both `opal` and `drill`) adds a **mirror source** per x-string: a map
++source named `<file>.rb.x<N>.js` holding the body verbatim inside a
++two-line `function opal_xstr_N() { … }` shell. Body fragments then map
++to the mirror — line = 2 + body-line index, column = body-relative
++column — while `#{}` interpolations keep mapping to the `.rb`. The
++generated JavaScript is unchanged; mirrors are map sources only, and
++in [directory mode](directory_mode.md) they are written beside the
++copied Ruby sources (`opal/src/<file>.rb.x<N>.js`) so an editor can
++open and debug them as real files. This is what makes x-string bodies
++debuggable as JavaScript under js-debug — see `VSDEBUG.md` §5a(ii).
++
++The option is off by default: mapped x-string frames would change Ruby
++backtraces, and the runtime suite pins those.
+diff --git a/lib/opal/compiler/builder/builder.mjs b/lib/opal/compiler/builder/builder.mjs
+index b593242b46a5bd2e960e2313e097e8f375457fb9..8100690aebeef3791aa7414419ccd4ef314b1858 100644
+--- a/lib/opal/compiler/builder/builder.mjs
++++ b/lib/opal/compiler/builder/builder.mjs
+@@ -367,15 +367,21 @@ export class Builder {
+       });
+ 
+       if (withSourceMap) {
++        // The map's extra sources are the x-string mirror sources, written
++        // beside the copied Ruby source they hang off (source_map/xstring.mjs).
++        const map = { ...file.sourceMap.map() };
++        const contents = map.sourcesContent || [];
++        const mirrors = map.sources.slice(1).map((name, i) => ({ name: cleanpath(name), content: contents[i + 1] }));
++
+         write(`${this.versionPrefix}/${moduleName}.map`, () => {
+           // Correct the map to point to source files and remove embedded source
+-          const map = { ...file.sourceMap.map() };
+           map.sourceRoot = `./${"../".repeat(depth)}../../${this.sourcePrefix}`;
+-          map.sources = [fileName];
++          map.sources = [fileName, ...mirrors.map((mirror) => mirror.name)];
+           delete map.sourcesContent;
+           return JSON.stringify(map);
+         });
+         write(`${this.sourcePrefix}/${fileName}`, () => file.originalSource);
++        for (const mirror of mirrors) write(`${this.sourcePrefix}/${mirror.name}`, mirror.content);
+       }
+     }
+ 
+diff --git a/lib/opal/compiler/cli/options.mjs b/lib/opal/compiler/cli/options.mjs
+index cfb3c38bf0640befd8a2efcd0d87b23dd549d2a3..064496e894b31b3b943cdd3002cf4577bc4d41fc 100644
+--- a/lib/opal/compiler/cli/options.mjs
++++ b/lib/opal/compiler/cli/options.mjs
+@@ -84,6 +84,7 @@ export const ENTRY = {
+   missingRequire: [null, "--missing-require LEVEL", "required", ["Set level of missing require severity.", `(default: error, values: ${SEVERITIES.join(", ")})`],
+     (o, v) => { o.missing_require_severity = choice(SEVERITIES, "--missing-require")(v); }],
+   enableSourceLocation: [null, "--enable-source-location", null, ["Compiles source location for each method definition."], set("enable_source_location")],
++  xstringSourceMaps: [null, "--xstring-source-maps", null, ["Gives each x-string body its own source map source, so the JavaScript", "inside it maps to JavaScript positions instead of the Ruby lines."], set("xstring_source_maps")],
+   coverage: [null, "--coverage", null, ["Compiles per-line code-coverage counters (Opal.coverage, stdlib coverage library)."], set("coverage")],
+   parseComments: [null, "--parse-comments", null, ["Compiles comments for each method definition."], set("parse_comments")],
+   enableFileSourceEmbed: [null, "--enable-file-source-embed", null, ["Embeds file sources to be accessed by applications."], set("enable_file_source_embed")],
+@@ -136,6 +137,7 @@ export const OPAL_OPTIONS = [
+   ENTRY.dynamicRequire,
+   ENTRY.missingRequire,
+   ENTRY.enableSourceLocation,
++  ENTRY.xstringSourceMaps,
+   ENTRY.coverage,
+   ENTRY.parseComments,
+   ENTRY.enableFileSourceEmbed,
+diff --git a/lib/opal/compiler/cli/program.mjs b/lib/opal/compiler/cli/program.mjs
+index c55459315bba2dc5d5ffc7cebf57e8ba24b25c69..c4cd99051fbb7e1856893ccb118d10a92c8e6fac 100644
+--- a/lib/opal/compiler/cli/program.mjs
++++ b/lib/opal/compiler/cli/program.mjs
+@@ -17,7 +17,7 @@ import { decodeSource } from "../builder/path_reader.mjs";
+ const COMPILER_OPTION_NAMES = [
+   "method_missing", "arity_check", "dynamic_require_severity", "inline_operators",
+   "enable_source_location", "enable_file_source_embed", "use_strict", "parse_comments",
+-  "esm", "directory", "await", "coverage",
++  "esm", "directory", "await", "coverage", "xstring_source_maps",
+ ];
+ 
+ export class Program {
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+index fddbfcdfa2d0915a6d9984d9b2f7e1693156caa4..ea3e46aece8b13b069aece0c4e89c180d387b613 100644
+--- a/lib/opal/compiler/compiler.mjs
++++ b/lib/opal/compiler/compiler.mjs
+@@ -6,6 +6,7 @@ import { Fragment, flatten, eachFragment, codeOf, lastFragment } from "./fragmen
+ import { sourceTextEncoding } from "./nodes/literal.mjs";
+ import { cleanpath } from "./helpers.mjs";
+ import { SourceMapFile } from "./source_map/file.mjs";
++import { XstrRegion } from "./source_map/xstring.mjs";
+ import { handlers } from "./nodes/base.mjs";
+ import { transform } from "./transforms/index.mjs";
+ import "./nodes/index.mjs";
+@@ -78,6 +79,10 @@ const OPTIONS = {
+   enable_source_location: { default: false },
+   // Embeds source code along compiled files
+   enable_file_source_embed: { default: false },
++  // Gives every x-string body its own source-map "mirror" source, so the
++  // JavaScript spliced into the program maps to JavaScript positions instead of
++  // the surrounding Ruby text (source_map/xstring.mjs, VSDEBUG.md §5a(ii)).
++  xstring_source_maps: { default: false },
+   // Enables JavaScript's strict mode (i.e., adds 'use strict'; statement)
+   use_strict: { default: false, magicComment: true },
+   // Builds a JavaScript file that is aimed to reside as part of a directory
+@@ -152,6 +157,8 @@ export class Compiler {
+     this.eofContent = null;
+     this.whileLoop = null;
+     this.coverageData = null;
++    // The x-string bodies that get a mirror source (nodes/x_string.mjs)
++    this.xstrRegions = [];
+   }
+ 
+   // Fetches and memoizes the value for an option.
+@@ -186,6 +193,7 @@ export class Compiler {
+   get isEval() { return this.option("eval"); }
+   get isEnableSourceLocation() { return this.option("enable_source_location"); }
+   get isEnableFileSourceEmbed() { return this.option("enable_file_source_embed"); }
++  get isXstringSourceMaps() { return this.option("xstring_source_maps"); }
+   get isUseStrict() { return this.option("use_strict"); }
+   get isDirectory() { return this.option("directory"); }
+   get isParseComments() { return this.option("parse_comments"); }
+@@ -299,6 +307,16 @@ export class Compiler {
+     return new SourceMapFile(this.fragmentSequence, this.file, this.source, this.compile());
+   }
+ 
++  // Records an x-string body as a mirror source region (source_map/xstring.mjs)
++  // and returns it, or null when the body is empty. The index numbers the
++  // mirror's name, so it stays inside `xstrRegions`.
++  addXstrRegion(node, parts) {
++    const region = new XstrRegion(this.file, this.xstrRegions.length, this.source, node, parts, this.lineOf(node));
++    if (region.isEmpty) return null;
++    this.xstrRegions.push(region);
++    return region;
++  }
++
+   parse() {
+     const options = {};
+     pm_options_filepath_set(options, this.file);
+diff --git a/lib/opal/compiler/nodes/x_string.mjs b/lib/opal/compiler/nodes/x_string.mjs
+index f434e902dfa5d7570165cec11263afccf29f03e4..b1d1f97d035f6e14a8b27ad5eaa6db5da7afeabf 100644
+--- a/lib/opal/compiler/nodes/x_string.mjs
++++ b/lib/opal/compiler/nodes/x_string.mjs
+@@ -129,6 +129,12 @@ export class XStringNode extends Base {
+     const children = this.children;
+     const stripped = stripEmptyChildren(children);
+ 
++    // With `xstring_source_maps` the body's own JavaScript maps to a mirror
++    // source of its own (source_map/xstring.mjs) instead of the Ruby lines.
++    this.xstrRegion = this.compiler.isXstringSourceMaps && children.length > 0
++      ? this.compiler.addXstrRegion(this.node, children)
++      : null;
++
+     if (isSingleLine(stripped)) {
+       // If it's a single line we'll try to:
+       //
+@@ -154,7 +160,7 @@ export class XStringNode extends Base {
+       case "OpalXstrPart": {
+         const value = child.source;
+         if (value.includes("self")) this.scope.getSelf();
+-        this.push(new Fragment(value, this.scope, child));
++        this.push(new Fragment(value, this.scope, this.xstrMapNode(child)));
+         break;
+       }
+       case "EmbeddedStatementsNode":
+@@ -199,12 +205,18 @@ export class XStringNode extends Base {
+     }
+ 
+     if (isStr(lastChild)) {
+-      this.push(new Fragment(lastValue, this.scope, lastChild));
++      this.push(new Fragment(lastValue, this.scope, this.xstrMapNode(lastChild)));
+     } else {
+       this.compileChild(lastChild);
+     }
+   }
+ 
++  // The node an x-string part maps through: the Ruby part itself, or its
++  // region's mirror node when the body gets a mirror source.
++  xstrMapNode(part) {
++    return this.xstrRegion ? this.xstrRegion.partNode(part) : part;
++  }
++
+   // Will drop the trailing semicolon if all conditions are met
+   extractLastValue(lastChild) {
+     let lastValue = lastChild.source.trimEnd();
+diff --git a/lib/opal/compiler/source_map/file.mjs b/lib/opal/compiler/source_map/file.mjs
+index ccc603d72947ec46c355252922f274b35151b969..456abed167506d688c6163a7c1c87780dc1ed3e0 100644
+--- a/lib/opal/compiler/source_map/file.mjs
++++ b/lib/opal/compiler/source_map/file.mjs
+@@ -21,6 +21,9 @@ export class SourceMapFile {
+     this.generatedCodeValue = generatedCode;
+     this.namesMap = new Map();
+     this.starts = lineStarts(source);
++    // x-string mirror sources this map has had to add, in the order their
++    // fragments appeared (xstring.mjs); the value is the index in `sources`.
++    this.mirrorSources = new Map();
+   }
+ 
+   get generatedCode() {
+@@ -35,11 +38,13 @@ export class SourceMapFile {
+   }
+ 
+   map({ sourceRoot = "" } = {}) {
++    this.build();
++    const mirrors = [...this.mirrorSources.keys()];
+     return {
+       version: 3,
+       sourceRoot,
+-      sources: [this.file],
+-      sourcesContent: [this.source],
++      sources: [this.file, ...mirrors.map((region) => region.name)],
++      sourcesContent: [this.source, ...mirrors.map((region) => region.content)],
+       names: this.names(),
+       mappings: this.mappings,
+     };
+@@ -59,6 +64,17 @@ export class SourceMapFile {
+     return [...this.namesMap.keys()];
+   }
+ 
++  // The index of an x-string region's mirror source in `sources` (0 is the
++  // compiled file itself); each region is registered on first use.
++  mirrorSourceIndex(region) {
++    let index = this.mirrorSources.get(region);
++    if (index === undefined) {
++      index = this.mirrorSources.size + 1;
++      this.mirrorSources.set(region, index);
++    }
++    return index;
++  }
++
+   // [line (1-based), column (0-based)] of a source offset
+   position(offset) {
+     const line = this.lineIndex(offset);
+@@ -100,6 +116,8 @@ export class SourceMapFile {
+     let lastLocation;
+     let originalLine = 0;
+     let originalColumn = 0;
++    let sourceIndex = 0; // index into `sources` (0 is the compiled file)
++    let previousSourceIndex = 0;
+     let nameIndex = null;
+ 
+     const segment = (fragment) => {
+@@ -107,16 +125,24 @@ export class SourceMapFile {
+         lastNode = fragment.node;
+         lastScope = fragment.scope;
+         lastLocation = fragment.location;
+-        if (fragment.line !== undefined) {
++        if (lastNode && lastNode.type === "OpalXstrBodyPart") {
++          // The JavaScript of an x-string body: the region's mirror source
++          // (source_map/xstring.mjs), not the Ruby line the body sits in.
++          sourceIndex = this.mirrorSourceIndex(lastNode.region);
++          [originalLine, originalColumn] = lastNode.region.position(lastNode.offset);
++        } else if (fragment.line !== undefined) {
+           // a fragment with an explicit position (JS files)
++          sourceIndex = 0;
+           originalLine = Math.max(0, fragment.line - 1);
+           originalColumn = fragment.column || 0;
+           lastNode = undefined; // (not cached)
+         } else if (lastLocation) {
+           const offset = lastLocation.start;
++          sourceIndex = 0;
+           originalLine = this.lineIndex(offset);
+           originalColumn = offset - this.starts[originalLine];
+         } else {
++          sourceIndex = 0;
+           originalLine = 0;
+           originalColumn = 0;
+         }
+@@ -134,13 +160,14 @@ export class SourceMapFile {
+         if (fragment.sourceMapName !== undefined) lastNode = undefined;
+       }
+ 
+-      let code = encode1(column - previousColumn) + "A" + encode1(originalLine - previousLine) + encode1(originalColumn - previousOriginalColumn);
++      let code = encode1(column - previousColumn) + encode1(sourceIndex - previousSourceIndex) + encode1(originalLine - previousLine) + encode1(originalColumn - previousOriginalColumn);
+       if (nameIndex !== null) {
+         code += encode1(nameIndex - previousName);
+         previousName = nameIndex;
+       }
+       line = line === "" ? code : line + "," + code;
+       previousColumn = column;
++      previousSourceIndex = sourceIndex;
+       previousLine = originalLine;
+       previousOriginalColumn = originalColumn;
+     };
+@@ -257,6 +284,7 @@ function sourceMapNameFor(fragment, node) {
+     case "XStringNode":
+     case "InterpolatedXStringNode":
+     case "OpalXstrPart":
++    case "OpalXstrBodyPart":
+       return scopeName(fragment);
+     default:
+       return null;
+diff --git a/lib/opal/compiler/source_map/xstring.mjs b/lib/opal/compiler/source_map/xstring.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..403b1418aa84dd5bec51015822074b2233b7607a
+--- /dev/null
++++ b/lib/opal/compiler/source_map/xstring.mjs
+@@ -0,0 +1,98 @@
++// Source-map "mirror" sources for x-strings (the `xstring_source_maps` option,
++// plan of record in VSDEBUG.md §5a(ii)).
++//
++// An x-string body is spliced verbatim into the generated JavaScript, so a map
++// of the Ruby file alone can only point the mappings inside a body at the
++// surrounding Ruby text: a stack frame in the body, or a breakpoint on the
++// JavaScript, lands on a line of Ruby. A mirror source gives each body its own
++// coordinate space: a pseudo file `<file>.x<N>.js` holding the body inside a
++// function shell, which every mapping of the body's own text points at. The
++// `#{}` interpolations keep mapping to the Ruby file, since their generated
++// code is compiled from Ruby.
++//
++// The mirror is also a real file in a directory build (Builder#writeDirectory
++// writes it beside the copied Ruby sources), so the editor can open the body as
++// JavaScript and read it while debugging.
++
++// The mirror's body starts after these lines (the comment and the `function`).
++const WRAPPER_LINES = 2;
++
++export function xstrMirrorName(file, index) {
++  return `${file}.x${index}.js`;
++}
++
++// Line starts of a string, as SourceMapFile keeps them for the Ruby source.
++function lineStarts(text) {
++  const starts = [0];
++  for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) starts.push(i + 1);
++  return starts;
++}
++
++function lineOf(offset, starts) {
++  let low = 0;
++  let high = starts.length - 1;
++  while (low < high) {
++    const mid = (low + high + 1) >> 1;
++    if (starts[mid] <= offset) low = mid;
++    else high = mid - 1;
++  }
++  return low;
++}
++
++export class XstrRegion {
++  // file: the compiled file's name; index: the x-string's place in the file
++  // (in compile order); source: the Ruby source; node: the XStringNode or
++  // InterpolatedXStringNode; parts: the xstrChildren() list, whose OpalXstrPart
++  // entries are the literal JavaScript and whose other entries are the `#{}`
++  // (or `#@foo`) interpolations; rubyLine: the 1-based line the x-string starts
++  // on (the caller has the file's line table, this one only needs the body's).
++  constructor(file, index, source, node, parts, rubyLine = 0) {
++    this.file = file;
++    this.index = index;
++    this.node = node;
++
++    let start = null;
++    let end = null;
++    for (const part of parts) {
++      const location = part.location;
++      if (!location) continue;
++      if (start === null || location.start < start) start = location.start;
++      if (end === null || location.end > end) end = location.end;
++    }
++    // An x-string with no parts at all (`%x{}`) has no body to mirror.
++    this.bodyStart = start;
++    this.bodyEnd = end;
++    this.body = start === null ? "" : source.slice(start, end);
++    this.starts = lineStarts(this.body);
++    // 1-based line of the x-string in the Ruby source, for the header comment.
++    this.rubyLine = rubyLine || 0;
++  }
++
++  get isEmpty() { return this.bodyStart === null; }
++
++  // The map's source name (and, in a directory build, the file name).
++  get name() { return xstrMirrorName(this.file, this.index); }
++
++  // The body verbatim inside a function shell, so the mirror is a JavaScript
++  // program on its own: the shell lines carry no mapping, and the body keeps
++  // the columns it has in the generated code.
++  get content() {
++    if (this.contentValue === undefined) {
++      this.contentValue = `// Opal: the x-string #${this.index} of ${this.file}, at Ruby line ${this.rubyLine}\n` +
++        `function opal_xstr_${this.index}() {\n${this.body}\n}\n`;
++    }
++    return this.contentValue;
++  }
++
++  // [0-based line, 0-based column] in the mirror file of an offset into the body.
++  position(offset) {
++    const line = lineOf(offset, this.starts);
++    return [WRAPPER_LINES + line, offset - this.starts[line]];
++  }
++
++  // The node carried by a fragment of the body's literal JavaScript: the map
++  // builder turns it into a segment pointing at this region's mirror source.
++  partNode(part) {
++    return { type: "OpalXstrBodyPart", location: part.location, region: this, offset: part.location.start - this.bodyStart };
++  }
++}
+diff --git a/lib/opal/drill/options.mjs b/lib/opal/drill/options.mjs
+index 3dad834cddb4b6e117e7d9578bb427b3ec2dd35e..5bd849df9323f5459c85f28eb7b8badb30283da4 100644
+--- a/lib/opal/drill/options.mjs
++++ b/lib/opal/drill/options.mjs
+@@ -58,6 +58,7 @@ export const DRILL_OPTIONS = [
+   ENTRY.dynamicRequire,
+   ENTRY.missingRequire,
+   ENTRY.enableSourceLocation,
++  ENTRY.xstringSourceMaps,
+   ENTRY.coverage,
+   ENTRY.parseComments,
+   ENTRY.await,
+diff --git a/spec/lib/compiler/xstring_source_maps.test.mjs b/spec/lib/compiler/xstring_source_maps.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e566b7495a08cff81b3e064fef10541597ce69e
+--- /dev/null
++++ b/spec/lib/compiler/xstring_source_maps.test.mjs
+@@ -0,0 +1,163 @@
++// X-string mirror sources: the `xstring_source_maps` option gives the
++// JavaScript of each `%x{}` body its own source-map source, so a position
++// inside the body maps to JavaScript instead of to the Ruby line the body sits
++// in (lib/opal/compiler/source_map/xstring.mjs, VSDEBUG.md §5a(ii)).
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, readFileSync } from "node:fs";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { Compiler } from "../../../lib/opal/compiler/compiler.mjs";
++import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
++import { NullCache } from "../../../lib/opal/compiler/builder/cache.mjs";
++import { decodeMappings } from "../../../lib/opal/compiler/source_map/vlq.mjs";
++
++const SOURCE = "# backtick_javascript: true\n" +
++  "class Foo\n" +
++  "  def one\n" +
++  "    %x{ return 1 + 2 }\n" +
++  "  end\n" +
++  "\n" +
++  "  def two(path)\n" +
++  "    %x{\n" +
++  "      var p = #{path};\n" +
++  "      if (p > 1) {\n" +
++  "        return p + 1;\n" +
++  "      }\n" +
++  "      return 0;\n" +
++  "    }\n" +
++  "  end\n" +
++  "\n" +
++  "  def three\n" +
++  "    %x{}\n" +
++  "  end\n" +
++  "end\n";
++
++function compile(options = {}) {
++  const compiler = new Compiler(SOURCE, { file: "probe.rb", ...options });
++  const code = compiler.compile();
++  return { compiler, code, map: compiler.sourceMap.map() };
++}
++
++// 0-based line and column of the first occurrence of needle in code.
++function positionOf(needle, code) {
++  const index = code.indexOf(needle);
++  assert.notEqual(index, -1, `${needle} not found`);
++  const before = code.slice(0, index);
++  const line = before.split("\n").length - 1;
++  return { line, column: index - (before.lastIndexOf("\n") + 1) };
++}
++
++// The [source, line, column] a generated position maps to: the last segment at
++// or before that column, following the source index the segments carry.
++function lookup(map, { line, column }) {
++  let source = 0, origLine = 0, origColumn = 0;
++  let found = null;
++  decodeMappings(map.mappings).forEach((segments, l) => {
++    let generatedColumn = 0;
++    for (const segment of segments) {
++      generatedColumn += segment[0];
++      if (segment.length >= 4) {
++        source += segment[1];
++        origLine += segment[2];
++        origColumn += segment[3];
++      }
++      if (l === line && generatedColumn <= column && segment.length >= 4) found = [map.sources[source], origLine, origColumn];
++    }
++  });
++  return found;
++}
++
++function expectPosition(map, code, needle, file, line, column) {
++  assert.deepEqual(lookup(map, positionOf(needle, code)), [file, line, column], needle);
++}
++
++describe("x-string source maps, off by default", () => {
++  const { code, map } = compile();
++
++  test("keeps one source, the Ruby file", () => {
++    assert.deepEqual(map.sources, ["probe.rb"]);
++    assert.deepEqual(map.sourcesContent, [SOURCE]);
++  });
++
++  test("maps a body line to the Ruby line it is written on", () => {
++    expectPosition(map, code, "return p + 1", "probe.rb", 10, 0);
++  });
++});
++
++describe("x-string mirror sources", () => {
++  const { code, map } = compile({ xstring_source_maps: true });
++
++  test("one mirror source per non-empty x-string body", () => {
++    assert.deepEqual(map.sources, ["probe.rb", "probe.rb.x0.js", "probe.rb.x1.js"]);
++    assert.equal(map.sourcesContent.length, 3);
++  });
++
++  test("a mirror is the body verbatim inside a function shell", () => {
++    assert.equal(map.sourcesContent[1],
++      "// Opal: the x-string #0 of probe.rb, at Ruby line 4\nfunction opal_xstr_0() {\n return 1 + 2 \n}\n");
++    assert.equal(map.sourcesContent[2],
++      "// Opal: the x-string #1 of probe.rb, at Ruby line 8\nfunction opal_xstr_1() {\n" +
++      "\n      var p = #{path};\n      if (p > 1) {\n        return p + 1;\n      }\n      return 0;\n    \n}\n");
++  });
++
++  test("the body maps to the mirror, line by line", () => {
++    // The mirror's body starts after its two shell lines.
++    expectPosition(map, code, "var p = path;", "probe.rb.x1.js", 3, 0);
++    expectPosition(map, code, "if (p > 1) {", "probe.rb.x1.js", 4, 0);
++    expectPosition(map, code, "return p + 1", "probe.rb.x1.js", 5, 0);
++    expectPosition(map, code, "return 0;", "probe.rb.x1.js", 7, 0);
++  });
++
++  test("a single-line body maps to its mirror line", () => {
++    expectPosition(map, code, "return 1 + 2", "probe.rb.x0.js", 2, 0);
++  });
++
++  test("an interpolation keeps mapping to the Ruby file", () => {
++    expectPosition(map, code, "path;", "probe.rb", 8, 16);
++  });
++
++  test("the Ruby code around the body keeps mapping to the Ruby file", () => {
++    expectPosition(map, code, "$def(self, '$one'", "probe.rb", 2, 2);
++    expectPosition(map, code, "$def(self, '$two'", "probe.rb", 6, 2);
++  });
++
++  test("a body keeps the name of the method that holds it", () => {
++    assert.ok(map.names.includes("one"));
++    assert.ok(map.names.includes("two"));
++  });
++
++  test("a command x-string (no backtick_javascript) has no mirror", () => {
++    const compiler = new Compiler("def m\n  `id -u`\nend\n", { file: "cmd.rb" });
++    compiler.compile();
++    assert.deepEqual(compiler.sourceMap.map().sources, ["cmd.rb"]);
++  });
++});
++
++describe("the builder writes the mirrors beside the sources", () => {
++  const dir = mkdtempSync(join(tmpdir(), "opal-xstr-mirrors-"));
++  const withMaps = new Builder({ cache: new NullCache(), compilerOptions: { xstring_source_maps: true } });
++  withMaps.buildStr(SOURCE, "probe.rb");
++  withMaps.compileToDirectory(dir);
++
++  test("the map lists the mirrors as sources, without embedding them", () => {
++    const map = JSON.parse(readFileSync(join(dir, "opal", "3.2", "probe.map"), "utf8"));
++    assert.deepEqual(map.sources, ["probe.rb", "probe.rb.x0.js", "probe.rb.x1.js"]);
++    assert.equal(map.sourcesContent, undefined);
++  });
++
++  test("the mirror files sit beside the copied Ruby source", () => {
++    const mirror = readFileSync(join(dir, "opal", "src", "probe.rb.x1.js"), "utf8");
++    assert.match(mirror, /^\/\/ Opal: the x-string #1 of probe\.rb, at Ruby line 8\nfunction opal_xstr_1\(\) \{\n/);
++    assert.ok(mirror.includes("var p = #{path};"));
++    assert.equal(readFileSync(join(dir, "opal", "src", "probe.rb"), "utf8"), SOURCE);
++  });
++
++  test("a bundle keeps the mirror content inside its index map", () => {
++    const compiled = withMaps.toString();
++    const sections = withMaps.sourceMap.map().sections;
++    assert.deepEqual(sections[0].map.sources, ["probe.rb", "probe.rb.x0.js", "probe.rb.x1.js"]);
++    assert.match(sections[0].map.sourcesContent[2], /var p = #\{path\};/);
++    assert.ok(compiled.length > 0);
++  });
++});

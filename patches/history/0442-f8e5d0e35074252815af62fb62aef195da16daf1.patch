@@ -1,0 +1,380 @@
+From f8e5d0e35074252815af62fb62aef195da16daf1 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 4 Nov 2026 21:05:47 +0000
+Subject: [PATCH] up: build exe/up and exe/up.exe with the loader-pattern
+ config.ru compile
+
+tasks/up.mjs bundles lib/opal/exe/up.rb the way tasks/ruby.mjs bundles
+ruby.rb: opal/full, thread, rubygems and opal-parser at boot, plus the
+server stack (net/http/server, rack/handler/up) booted, the stdlib
+requirable - and deliberately no trailing ::Kernel.exit, since the
+listening socket owns the process. The command compiles the app's
+config.ru in this process (RuntimeLoader.cached_compile, await-poisoned
+like exe/ruby's script) and runs it through JavaScript's eval; rack is
+required by a computed name so the builder's static scan leaves the
+not-yet-vendored gem to the loader. tasks/up_exe.mjs builds the SEA via
+the shared sea_exe half. npm run build gained build-up/build-up-exe.
+
+diff --git a/.gitignore b/.gitignore
+index 08132a32a0588524d3d40d033ef09ee115b65883..ca71213e73e665d4c335b6609a09881c7d72d735 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -31,6 +31,7 @@ spec/rubyspec
+ /exe/lsp
+ /exe/irb
+ /exe/drill
++/exe/up
+ /lib/opal/parser/parser.mjs
+ /lib/opal/parser/convert.mjs
+ /lib/opal/parser/field_order.mjs
+diff --git a/lib/opal/exe/up.rb b/lib/opal/exe/up.rb
+index a6ac65773ffa1a160d1a1363452ed9960b027828..3a4162a9557a485e7f4a5149cbc0915811f98a55 100644
+--- a/lib/opal/exe/up.rb
++++ b/lib/opal/exe/up.rb
+@@ -1,34 +1,53 @@
+ # backtick_javascript: true
++# await: get_app, run, await
+ # The `up` command: run a Rack application on the Net::HTTPServer stack,
+ # through Rack::Handler::Up.
+ #
+-# Like tasks/ruby.mjs builds exe/ruby out of this file's sibling
+-# ruby.rb, a build task builds exe/up out of this file: a standalone
+-# Node.js program bundling the corelib, the parser and the compiler,
+-# the whole stdlib - rack and the Net::HTTPServer stack included - and
+-# this script. It parses the options, compiles the application's
+-# config.ru in this process, and serves it, so the app shares this
+-# runtime: its requires answer from the bundle, and only files outside
+-# it - installed gems, -I paths, the current directory - are resolved
+-# against $LOAD_PATH at runtime, the way ruby.rb's loader does it.
++# Like tasks/ruby.mjs builds exe/ruby out of this file's sibling ruby.rb,
++# tasks/up.mjs builds exe/up out of this file (and tasks/up_exe.mjs the
++# single-file executable): a standalone Node.js program bundling the
++# corelib, the parser and the compiler, the whole stdlib - the rack
++# handler and the Net::HTTPServer stack included - and this script. It
++# parses the options, compiles the application's config.ru in this
++# process, and serves it, so the app shares this runtime: its requires
++# answer from the bundle first, and only files outside it - installed
++# gems, -I paths, the current directory - are resolved through the
++# RuntimeLoader against $LOAD_PATH and Gem.try_activate, the way
++# ruby.rb's loader does it.
+ #
+-# This replaced the two-stage bin/up scripts, which compiled this file
+-# from matz ruby first; nothing here runs under matz ruby, the bundle
+-# is the program.
++# The file runs async (docs/async.md): config.ru is compiled with the
++# same await-poison on require that exe/ruby gives its script, so an app
++# file with an async body finishes before the server starts. The program
++# JS goes to JavaScript's eval, not to Kernel#eval - opal-parser's eval
++# compiles its argument as Ruby and would parse the compiled JS as a
++# source error - and the .await joins its Promise, so UP_APP is read
++# only after the whole config.ru ran. An app that raises at its own boot
++# is reported by Opal.queue's own catch ($uncaught_exception: full
++# backtrace, status 1), the way exe/ruby reports a failing script. The
++# whole run chain (run -> get_app) is one async function, so every exit
++# path goes through stdlib/await.rb's async Kernel#exit (a direct
++# platform exit - the SystemExit raise a plain Kernel#exit throws only
++# ever leaves a rejected Promise behind in an async frame), and #run
++# rescues the command's problem paths, which must therefore never
++# reject: an escaping exception would strand the bundle's boot queue as
++# an unhandled rejection. On success the listening socket keeps the
++# process up (the bundle carries no trailing ::Kernel.exit, see
++# tasks/up/bundle.mjs); on failure the message prints here and the exit
++# ends it.
+ #
+ # Unlike the original bin/up it can not hand a Gemfile's gems to the
+ # compiler ahead of time: what an app requires beyond the bundle is
+-# found through $LOAD_PATH and the tree's gem activation as the app's
+-# requires run. The node backend needs the ws npm package next to the
+-# app.
++# found through $LOAD_PATH and the gem activation as the app's requires
++# run. The vendored ws package is linked into this bundle, so no npm
++# install is needed beside the app.
+ #
+ # Usage (from the application directory):
+ #
+ #   exe/up [options] [config.ru]
+ 
+ require 'opal-parser'
+-require 'opal/builder'
+-require 'opal/builder/processor'
++require 'opal/exe/runtime_loader'
++require 'await'
+ require 'rack/handler/up'
+ require 'optparse'
+ require 'logger'
+@@ -40,25 +59,37 @@ module UpCommand
+ 
+   class << self
+     def run
++      # the app's requires outside the bundle answer through $LOAD_PATH
++      # and the gem activation (runtime_loader.rb, as in ruby.rb)
++      RuntimeLoader.install_loader
+       @options = get_options
+       Rack::Handler::Up.run(get_app, @options)
++    rescue UpCommand::Error => e
++      warn "up: #{e.message}"
++      exit 4
++    rescue ::StandardError => e
++      # the async run chain must never reject (see the header): an
++      # unexpected failure still gets a report and a status, as the
++      # queue's uncaught handler would give a synchronous program
++      warn "up: #{e.message}"
++      exit 1
+     end
+ 
+     # Options are consumed from the front of ARGV; what remains is the
+     # config.ru path.
+     def get_options
+       options = {
+-        Host: '127.0.0.1',
+-        Port: 3000,
++        host: '127.0.0.1',
++        port: 3000,
+       }
+       parser = OptionParser.new do |opts|
+         opts.banner = 'Usage: up [options] [config.ru]'
+ 
+         opts.on('-p', '--port PORT', Integer, 'TCP port to listen on, defaults to 3000') do |v|
+-          options[:Port] = v
++          options[:port] = v
+         end
+         opts.on('-b', '--host HOST', 'address to bind, defaults to 127.0.0.1') do |v|
+-          options[:Host] = v
++          options[:host] = v
+         end
+         opts.on('-w', '--workers COUNT', Integer, 'worker processes to fork, 0 runs workers = cpu cores, default is 1') do |v|
+           options[:workers] = v
+@@ -73,12 +104,15 @@ module UpCommand
+           options[:ca_file] = v
+         end
+         opts.on('-s', '--self-signed', 'start TLS with an unusable self-signed certificate') do
++          # the Net::HTTPServer stack has no certificate generator: the
++          # flag is parsed for compatibility with the original bin/up and
++          # stays without effect until one lands
+           options[:self_signed] = true
+         end
+         opts.on('-P', '--pid FILE', 'write the pid of each listening process to FILE') do |v|
+           options[:pid_file] = v
+         end
+-        opts.on('-l', '--log FILE', 'log requests to FILE instead of stdout') do |v|
++        opts.on('-l', '--log FILE', 'log requests to FILE instead of stderr') do |v|
+           options[:log] = v
+         end
+         opts.on('-v', '--version', 'print the version and exit') do
+@@ -94,6 +128,9 @@ module UpCommand
+ 
+       options[:config_ru] = ARGV[0] if ARGV[0]
+ 
++      if options[:log]
++        options[:logger] = Logger.new(File.open(options[:log], 'a'))
++      end
+       if options[:pid_file]
+         File.write(options[:pid_file], `process.pid.toString()`)
+       end
+@@ -104,35 +141,55 @@ module UpCommand
+     # way ruby.rb compiles the script it runs - so the requires inside
+     # it answer from the bundle first and only then from $LOAD_PATH and
+     # the gems an activation puts on it. The wrapper is the one rack's
+-    # rackup puts around a config.ru; esbuild, the original stage-2
+-    # minifier, goes: this evals the compiled program directly.
++    # rackup puts around a config.ru; the original's stage-2 esbuild
++    # minifier goes: this evals the compiled program directly.
+     def get_app
+       config_ru = @options[:config_ru] || File.join(Dir.pwd, 'config.ru')
++      unless File.file?(config_ru)
++        raise UpCommand::Error, "no rackup file at #{config_ru} (name it as an argument or keep a config.ru here)"
++      end
+       source = File.read(config_ru)
+       unless source =~ /^run\s/
+         raise UpCommand::Error, "No application defined in #{config_ru} file"
+       end
+ 
++      # rack is not vendored, so its require can not sit in this file as
++      # a literal (the builder would ask for it at build time): it runs
++      # here, as a computed name, through the loader installed above
++      rack_builder = "rack/" + "builder"
++      begin
++        require rack_builder
++      rescue ::LoadError
++        raise UpCommand::Error, "rack is not available (a config.ru's bare `run` needs the rack gem): #{config_ru} can require it itself, or install it with `gem install rack`"
++      end
++
+       wrapper = <<~RUBY
+-        require 'rack/builder'
+         UP_APP = Rack::Builder.new do
+       #{source}
+         end.to_app
+       RUBY
+ 
+-      builder = Opal::Builder.new
+-      builder.append_paths(Dir.pwd, *$LOAD_PATH)
+-      builder.build_str(wrapper, 'config.rb')
+-      code = builder.to_s
+-      # the compiled config.ru defines the module, running it is what
+-      # hands the app to rack; like ruby.rb, this evals compiled code.
+-      %x{
+-        eval(String(#{code}));
+-        Opal.load('config');
+-      }
+-      unless Object.const_defined?(:UP_APP)
+-        raise UpCommand::Error, "rackup file #{config_ru} doesn't define an app"
++      begin
++        js = RuntimeLoader.cached_compile(wrapper, { file: config_ru, await: ['require'] })
++      rescue Opal::SyntaxError => e
++        raise UpCommand::Error, "#{config_ru}: #{e.message}"
++      end
++      begin
++        # JavaScript's eval, String() in JS: a boxed Opal String reaches
++        # node's eval as the source; Kernel#eval would compile it as Ruby
++        # (see the header). The .await joins the compiled program's
++        # Promise (a sync program answers a plain value), so UP_APP is
++        # read only once the whole config.ru ran.
++        `eval(String(#{js}))`.await
++      rescue ::StandardError => e
++        # safety net for the synchronous path (an eval failure itself):
++        # an app that raises at its own boot is reported by the queue's
++        # $uncaught_exception (Opal.queue carries a catch for it) with a
++        # full backtrace and status 1 - the way exe/ruby reports a
++        # failing script, and like CRuby's rackup
++        raise UpCommand::Error, "#{config_ru} failed to load: #{e.message}"
+       end
++      # the joined eval ran the whole program; UP_APP is its assignment
+       Object.const_get(:UP_APP)
+     end
+   end
+diff --git a/package.json b/package.json
+index c66dcf944ca6dae8b0610acd1c4541f4660915ac..3bb3f5f01cc1b2613c93ed37d53c941417667dbc 100644
+--- a/package.json
++++ b/package.json
+@@ -2,7 +2,7 @@
+   "name": "opal-dev",
+   "private": true,
+   "scripts": {
+-    "build": "npm run build-parser && npm run compiler-gen-fixtures && npm run lsp-gen-index-sources && npm run build-ruby && npm run build-gem && npm run build-bundler && npm run build-lsp && npm run build-irb && npm run build-drill && npm run build-ruby-exe && npm run build-gem-exe && npm run build-bundler-exe && npm run build-lsp-exe && npm run build-irb-exe && npm run build-drill-exe",
++    "build": "npm run build-parser && npm run compiler-gen-fixtures && npm run lsp-gen-index-sources && npm run build-ruby && npm run build-gem && npm run build-bundler && npm run build-lsp && npm run build-irb && npm run build-drill && npm run build-up && npm run build-ruby-exe && npm run build-gem-exe && npm run build-bundler-exe && npm run build-lsp-exe && npm run build-irb-exe && npm run build-drill-exe && npm run build-up-exe",
+     "build-bundler": "node tasks/bundler.mjs",
+     "build-bundler-exe": "node tasks/bundler_exe.mjs",
+     "build-drill": "node tasks/drill.mjs",
+@@ -16,6 +16,8 @@
+     "build-parser": "node tasks/build-parser.mjs",
+     "build-ruby": "node tasks/ruby.mjs",
+     "build-ruby-exe": "node tasks/ruby_exe.mjs",
++    "build-up": "node tasks/up.mjs",
++    "build-up-exe": "node tasks/up_exe.mjs",
+     "codesize": "node tasks/codesize.mjs",
+     "compiler-gen-fixtures": "node tasks/compiler/update_fixtures.mjs",
+     "format-filters": "node tasks/format-filters.mjs",
+diff --git a/tasks/up.mjs b/tasks/up.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..731f5dc6eef5a1be701d74c0dacb3c4c593db322
+--- /dev/null
++++ b/tasks/up.mjs
+@@ -0,0 +1,15 @@
++#!/usr/bin/env node
++// Builds the `up` command (lib/opal/exe/up.rb) into exe/up (or OUT): a
++// standalone Node.js program that serves a Rack application on the
++// Net::HTTPServer stack. See tasks/up/bundle.mjs for the bundle's
++// contents and the missing trailing exit that keeps the server up.
++import { writeFileSync, chmodSync, mkdirSync } from "node:fs";
++import { dirname, join } from "node:path";
++import { ROOT } from "./testing/common.mjs";
++import { buildUpBundle } from "./up/bundle.mjs";
++
++const out = join(ROOT, process.env.OUT || "exe/up");
++mkdirSync(dirname(out), { recursive: true });
++writeFileSync(out, `#!/usr/bin/env node\n${await buildUpBundle()}`);
++chmodSync(out, 0o755);
++console.log(`built ${out}`);
+diff --git a/tasks/up/bundle.mjs b/tasks/up/bundle.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1528e82eccdf04b7d460435bd602c3c7b176feda
+--- /dev/null
++++ b/tasks/up/bundle.mjs
+@@ -0,0 +1,67 @@
++// The JS bundle of the `up` command, shared by tasks/up.mjs (exe/up) and
++// tasks/up_exe.mjs (exe/up.exe): the same shape as tasks/ruby/bundle.mjs -
++// the full corelib (opal), opal/full, the thread shim, the RubyGems port
++// and the parser/compiler (opal-parser) at boot, plus the server stack the
++// command serves with (net/http/server and the rack handler, so the whole
++// Net::HTTPServer/Rack surface and the linked ws package are already
++// booted), and the whole stdlib as requirable modules, with
++// lib/opal/exe/up.rb as the program: it compiles the app's config.ru in
++// this process (RuntimeLoader) and hands the app to Rack::Handler::Up.
++//
++// The one deliberate difference: no trailing ::Kernel.exit. The server
++// owns the process - an appended exit would answer every request's
++// process a dead one. The command's own problem paths call exit in
++// lib/opal/exe/up.rb.
++import { readFileSync } from "node:fs";
++import { join } from "node:path";
++import { Builder } from "../../lib/opal/compiler/builder/builder.mjs";
++import { minifyJs } from "../../lib/opal/compiler/cli/minify.mjs";
++import { ROOT } from "../testing/common.mjs";
++import { compilerKey, treeRequireNames } from "../ruby/bundle.mjs";
++
++export async function buildUpBundle() {
++  // dynamic_require_severity: the app's `require`s inside config.ru are
++  // runtime lookups through the loader, the warning would only be noise.
++  const builder = new Builder({ compilerOptions: { dynamic_require_severity: "ignore" }, warn: (msg) => process.stderr.write(msg + "\n") });
++  // load: true puts them in the bundle's boot index, as the CLI does for
++  // its requires, so they run before the program (see tasks/ruby/bundle.mjs
++  // for why each boot entry is there).
++  builder.build("opal", { requirable: true, load: true });
++  builder.build("opal/full", { requirable: true, load: true });
++  builder.build("thread", { requirable: true, load: true });
++  // the loader the program installs calls Gem.try_activate for the gems a
++  // config.ru requires beyond the bundle (rack foremost).
++  builder.build("rubygems", { requirable: true, load: true });
++  // the runtime compiler and loader live in the program file; the parser
++  // and compiler they drive ship in opal-parser.
++  builder.build("opal-parser", { requirable: true, load: true });
++  // The server stack, booted: an up bundle is a server, so the evented
++  // Net::HTTPServer (with the js_linker graph of the vendored ws package
++  // it requires) and the Rack handler run before the program, exactly as
++  // a CLI's own requires do. This is also what sets RACK_HANDLER=up and
++  // registers the handler with a rack that loads later.
++  builder.build("net/http/server", { requirable: true, load: true });
++  builder.build("rack/handler/up", { requirable: true, load: true });
++  // The whole stdlib, compiled and requirable but not loaded, exactly as
++  // in tasks/ruby/bundle.mjs (see the reasoning there): the sweep dedups
++  // on the raw require name, so the boot entries above stay as expanded.
++  const bootNames = new Set(["thread", "opal-parser", "opal-builder", "rubygems", "opal", "opal/full", "net/http/server", "rack/handler/up"]);
++  for (const name of treeRequireNames("stdlib")) {
++    if (!bootNames.has(name)) builder.buildRequire(name);
++  }
++  builder.buildRequire("opal/base");
++  builder.buildRequire("opal/mini");
++  // What the program is, with no path in it (same constants as the other
++  // exe bundles: SharedHelpers#program_path and friends answer paths
++  // from these).
++  builder.buildStr("OPAL_COMPILED_BUNDLE = true\n", "(opal-compiled-bundle)", { no_export: true });
++  builder.buildStr("OPAL_PROGRAM = \"up\"\n", "(opal-program)", { no_export: true });
++  builder.buildStr(`OPAL_COMPILER_KEY = ${JSON.stringify(compilerKey())}\n`, "(opal-compiler-key)", { no_export: true });
++  builder.buildStr(readFileSync(join(ROOT, "lib", "opal", "exe", "up.rb"), "utf8"), "lib/opal/exe/up.rb");
++  // No trailing ::Kernel.exit (exe/ruby's bundle has one): the listening
++  // socket owns the process lifetime; lib/opal/exe/up.rb exits its own
++  // problem paths.
++
++  // terser mangle-only: the compress pass doubles the build for ~5% of size
++  return minifyJs(`${builder}`, { mangle: true });
++}
+diff --git a/tasks/up_exe.mjs b/tasks/up_exe.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..23cc7a1cf252ef4701e665421a059487c3572fb0
+--- /dev/null
++++ b/tasks/up_exe.mjs
+@@ -0,0 +1,14 @@
++#!/usr/bin/env node
++// Builds exe/up.exe (or OUT): the `up` command as a Node.js single
++// executable application, the way `opal --compile-to-exe node` does. The
++// executable embeds a copy of the Node.js that made it, and the re-run under
++// the SEA-capable Node.js is the shared half of tasks/sea_exe.mjs.
++import { buildSeaExecutable } from "./sea_exe.mjs";
++import { buildUpBundle } from "./up/bundle.mjs";
++
++process.exitCode = await buildSeaExecutable({
++  bundle: buildUpBundle,
++  task: new URL(import.meta.url).pathname,
++  envFlag: "OPAL_UP_EXE_NODE",
++  out: "exe/up.exe",
++});

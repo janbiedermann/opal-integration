@@ -1,0 +1,902 @@
+From c32566c83177651e73cb111afabfd82082cf1a0a Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 28 Nov 2026 08:43:47 +0000
+Subject: [PATCH] corelib: follow CRuby through the method- and
+ constant-privacy family
+
+- toplevel defs mark private at the def site (Opal.defs on Opal.top
+  unless Object's toggle says public), and Opal.load_normalized runs
+  each required file body in a fresh visibility frame: CRuby frames
+  leak nothing, def.rb's file-level `private` no longer poisons later
+  files' define_method
+- named visibility commands search from the receiver's origin (own def
+  beats a prepended module, rb_export_method) and the Module receiver
+  falls back to Object; their clone of an inherited name is a live
+  alias-shaped trampoline (CRuby installs a ZSUPER), so later home
+  redefinitions are seen through it, Method/UnboundMethod#super_method
+  skips entries sharing the definition, and the stamp rides the clone
+- public/private/protected/instance-method reporting, respond_to? and
+  the conversion protocols (#to_ary, #coerce, marshal_dump) reach
+  private entries through include_all=true
+- private_constant/public_constant: per-module marks, the gate on
+  qualified reads only (const_get_qualified skip_private flag, the
+  const_priv_hit marker, the klass_def/module_def qualified arg),
+  NameError message/receiver/name from the marked entry's OWNER, and
+  the constants() listing excludes marked names
+- Marshal reaches private marshal_dump through respond_to?(.., true)
+
+diff --git a/opal/corelib/array.rb b/opal/corelib/array.rb
+index a363735f93f39d798ea5a79364d79ce36b84ca9a..b05d4cd4310e8eb94a53320d067ad7955bc1a76f 100644
+--- a/opal/corelib/array.rb
++++ b/opal/corelib/array.rb
+@@ -190,7 +190,7 @@ class ::Array < `Array`
+         if (size.$$is_array) {
+           #{replace(size.to_a)}
+           return self;
+-        } else if (#{size.respond_to? :to_ary}) {
++        } else if (#{size.respond_to?(:to_ary, true)}) {
+           #{replace(size.to_ary)}
+           return self;
+         }
+diff --git a/opal/corelib/basic_object.rb b/opal/corelib/basic_object.rb
+index 3600360e111eb3cace25b020cb37b9680362c079..05d772d643766cbe68b85ea6010ed9115f28375e 100644
+--- a/opal/corelib/basic_object.rb
++++ b/opal/corelib/basic_object.rb
+@@ -157,4 +157,14 @@ class ::BasicObject
+   def respond_to_missing?(method_name, include_all = false)
+     false
+   end
++
++  # CRuby's BasicObject private hooks: probed private_instance_methods(false)
++  # is exactly initialize, method_missing and the three singleton_method_*
++  # hooks (respond_to_missing? and initialize ride the defn auto-rule).
++  %x{
++    Opal.mark_private(self, '$method_missing');
++    Opal.mark_private(self, '$singleton_method_added');
++    Opal.mark_private(self, '$singleton_method_removed');
++    Opal.mark_private(self, '$singleton_method_undefined');
++  }
+ end
+diff --git a/opal/corelib/error.rb b/opal/corelib/error.rb
+index b758868c1e05ae6b9450ad45641a369e2ca6b7e6..4c85eec90602b3f63f6af784928da60ba6daef0d 100644
+--- a/opal/corelib/error.rb
++++ b/opal/corelib/error.rb
+@@ -554,10 +554,19 @@ class ::NameError
+   attr_reader :name
+ 
+   # message defaults to nil (CRuby's NameError.new takes no required
+-  # argument), so raise NameError with no message never takes an arity error
+-  def initialize(message = nil, name = nil)
++  # argument), so raise NameError with no message never takes an arity error.
++  # The receiver slot is filled by the lookup paths that know the base
++  # (private-constant gates); an unfilled slot answers CRuby's ArgumentError
++  # (the KeyError 'no receiver is available' shape).
++  def initialize(message = nil, name = nil, receiver: nil)
+     super message
+     @name = name
++    @receiver = receiver
++  end
++
++  def receiver
++    return @receiver if @receiver != nil
++    ::Kernel.raise(::ArgumentError, 'no receiver is available')
+   end
+ end
+ 
+@@ -628,13 +637,16 @@ class ::NoMethodError
+     }
+   }
+ 
+-  def initialize(message = nil, name = nil, args = [], receiver: nil, super_method: nil)
++  def initialize(message = nil, name = nil, args = [], receiver: nil, super_method: nil, visibility: nil)
+     super message, name
+     @args = args
+     @receiver = receiver
+     # set by Opal.find_super for a super with no superclass method: the
+     # message reads "no superclass method" instead of "undefined method"
+     @super_method = super_method
++    # set by Kernel#public_send for a private/protected answer: the message
++    # reads "private method 'x' called for ..." (CRuby's shape)
++    @visibility = visibility
+   end
+ 
+   # CRuby raises when the receiver slot was never filled; a receiver
+@@ -664,6 +676,11 @@ class ::NoMethodError
+       var recv = self.receiver;
+       if (recv === undefined)
+         recv = nil;
++      // CRuby's private/protected-call message (Kernel#public_send raises
++      // this shape; "called for", not "for")
++      var vis = self.visibility;
++      if (vis != null && vis !== undefined && vis !== nil)
++        return vis + " method `" + mid + "' called for " + nme_receiver_desc(recv);
+       // CRuby's super-without-superclass-method message (the only case
+       // that spells it this way, and it keeps the call form as prefix)
+       var lead = self.super_method === true ? 'super: no superclass method' : 'undefined method';
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index 4e92b57d14c19b94c0bae64a7436c4bab9968fb2..ab3c3c089804d7cfdb193411531032d8c5016a5b 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -1469,7 +1469,16 @@ module ::Kernel
+     `Opal.receiver_visibility_methods(self, 'protected', all)`
+   end
+ 
+-  alias public_send __send__ # Invokes the method identified by symbol, passing it any arguments specified.
++  # CRuby's public_send refuses a name the receiver resolves non-public
++  # (the check rides the mark-table resolution - general dispatch stays
++  # permissive, the visibility-enforcement model gap).
++  def public_send(name, *args, &block)
++    vis = `(Opal.receiver_visibility(self, $jsid(name)) || '')`
++    if vis == 'private' || vis == 'protected'
++      raise ::NoMethodError.new(nil, name, args, receiver: self, visibility: vis)
++    end
++    __send__(name, *args, &block)
++  end
+ 
+   def remove_instance_variable(name)
+     # Removes the named instance variable from obj, returning that variable’s value.
+@@ -1492,11 +1501,21 @@ module ::Kernel
+     # Returns true if obj responds to the given method.
+     # Private and protected methods are included in the search only if the optional second parameter evaluates to true.
+     %x{
+-      var body = self[$jsid(name)];
++      var jsid = $jsid(name);
++      var body = self[jsid];
+ 
+       if (typeof(body) === "function") {
+         if (body.$$alias_of == self.$__not_implemented__) return false;
+-        else if (!body.$$stub) return true;
++        else if (!body.$$stub) {
++          // CRuby's visibility rule: a non-public answer only counts with
++          // include_all; otherwise the search falls through to the
++          // respond_to_missing? hook (the mock pins keep it called for a
++          // hidden method). A null resolution (stub nearer, etc) keeps the
++          // found-body answer.
++          var vis = Opal.receiver_visibility(self, jsid);
++          if (vis === null || vis === 'public' || $truthy(include_all))
++            return true;
++        }
+       }
+ 
+       if (typeof(self['$respond_to_missing?']) !== 'function' ||
+@@ -1507,7 +1526,9 @@ module ::Kernel
+       if (self['$respond_to_missing?'].$$pristine === true) {
+         return false;
+       } else {
+-        return #{respond_to_missing?(name, include_all)};
++        // CRuby RTESTs the hook's answer - a nil/false hook answer is
++        // false, never the raw value (a mock returning nil pins this).
++        return $truthy(#{respond_to_missing?(name, include_all)});
+       }
+     }
+   end
+diff --git a/opal/corelib/marshal/write_buffer.rb b/opal/corelib/marshal/write_buffer.rb
+index 10bbf97159930abaf65a28110d9ced2862182af7..4a674105899db3799c23e3024d943f99a047c677 100644
+--- a/opal/corelib/marshal/write_buffer.rb
++++ b/opal/corelib/marshal/write_buffer.rb
+@@ -203,7 +203,7 @@ module ::Marshal
+     def write(object = @object)
+       if idx = @cache.index(object.object_id)
+         write_object_link(idx)
+-      elsif object.respond_to?(:marshal_dump)
++      elsif object.respond_to?(:marshal_dump, true)
+         write_usr_marshal(object)
+       elsif object.respond_to?(:_dump, true)
+         write_userdef(object)
+diff --git a/opal/corelib/method.rb b/opal/corelib/method.rb
+index 8580dff012d7072572b09f04d388c3cd33659dc6..116bdb7813b1a24869ba4ee84d9852fab5db63e9 100644
+--- a/opal/corelib/method.rb
++++ b/opal/corelib/method.rb
+@@ -15,6 +15,13 @@
+   // alias entries share the original definition for the super walk.
+   function method_super_lookup(chain, name, method, owner) {
+     var body = resolve_method_body(method);
++    // a visibility-command clone's DEFINITION is live: compare by what it
++    // dispatches to NOW (the CRuby clone references the original entry,
++    // and a redefinition at the home replaces the definition both share)
++    if (method.$$vis_clone) {
++      var live = Opal.visibility_clone_body(method.$$vis_clone[0], method.$$vis_clone[1]);
++      if (live !== undefined) body = resolve_method_body(live);
++    }
+     var sname = method.$$source_name !== undefined ? method.$$source_name : name;
+     var jsid = Opal.jsid(sname);
+     var i, proto, slot, pos = -1;
+@@ -31,7 +38,14 @@
+       proto = chain[i].$$prototype;
+       if (!proto || !Object.hasOwn(proto, jsid)) continue;
+       slot = proto[jsid];
+-      if (typeof slot === 'function' && !slot.$$stub) return [chain[i], slot];
++      if (typeof slot === 'function' && !slot.$$stub) {
++        // CRuby walks by method DEFINITION identity: the visibility
++        // command's clone shares the original entry's def, so the walk
++        // skips every entry carrying the SAME body (the InheritedMethods
++        // super_method pins answer A, past both the clone and its home).
++        if (resolve_method_body(slot) === body) continue;
++        return [chain[i], slot];
++      }
+     }
+     return null;
+   }
+diff --git a/opal/corelib/module.rb b/opal/corelib/module.rb
+index be9cbce879f325bf85030c08d1c54986e71f419e..2be2f77e91fde4f1458e9e9da790ad112ff2b490 100644
+--- a/opal/corelib/module.rb
++++ b/opal/corelib/module.rb
+@@ -60,16 +60,49 @@ class ::Module
+       // visibility in a child (a no-op), and the Method fixtures'
+       // `public :abort, :exit` clone onto the fixture class, leaving
+       // Kernel's own lists intact and covering only that class' subtree.
+-      var id = $jsid(name), rv = Opal.resolve_visibility(mod, id);
++      var id = $jsid(name), rv = Opal.resolve_visibility(mod, id, true);
++      // CRuby rb_export_method: when the RECEIVER IS A MODULE and the name
++      // is not in its own lookup chain, the search falls back to Object
++      // (Object contains Kernel) - the Module fixtures' private/public of
++      // an Object-defined name through an anonymous module or through
++      // Kernel land here; the found entry then clones onto the receiver.
++      if (rv === null && mod.$$is_module)
++        rv = Opal.resolve_visibility(Opal.Object, id);
+       if (rv === null) {
+-        // Object-side names answer Kernel's entry points too (Object
+-        // contains Kernel); CRuby accepts the call but the change is not
+-        // observable (probed 4.0.9: Kernel.public of an Object-defined
+-        // name changes nothing) - skip instead of raising
+-        if (find_own_or_inherited_slot(mod, name) !== null) return;
+         Opal.$raise(Opal.NameError, "undefined method '" + name + "' for " + visibility_name(mod));
+       }
+       if (rv[0] !== mod && rv[1] === target) return; // same visibility: no clone
++      if (rv[0] !== mod) {
++        // CRuby's clone copies the method ENTRY: the clone SHARES the
++        // original definition (so the super_method walk skips both) and
++        // dispatches through it live - a later redefinition at the original
++        // home is seen through the clone (the ChildPrivateMethodMadePublic
++        // pin). Opal's model of a shared definition is an alias-shaped
++        // wrapper ($$alias_of) that re-resolves the slot at call time.
++        var func = Opal.effective_proto(rv[0])[id];
++        if (func !== undefined && !func.$$stub) {
++          var tramp = function () {
++            var f = Opal.visibility_clone_body(mod, id);
++            if (f === undefined) {
++              Opal.$raise(Opal.NameError, "undefined method '" + name + "' for " + visibility_name(mod));
++            }
++            f.$$p = tramp.$$p; tramp.$$p = nil;
++            return f.apply(this, arguments);
++          };
++          tramp.$$alias_of = func;
++          tramp.$$source_name = name;
++          // the visibility command's clone keeps the definition's stamp
++          // (the Method#source_location "visibility overridden in a
++          // subclass" pin reads it through the subclass slot)
++          if (func.$$source_location !== undefined) tramp.$$source_location = func.$$source_location;
++          // the live-definition pair the super_method walk compares by
++          tramp.$$vis_clone = [mod, id];
++          Object.defineProperty(tramp, 'length', { value: func.length, configurable: true });
++          if (func.$$arity !== undefined) tramp.$$arity = func.$$arity;
++          if (func.$$parameters !== undefined) tramp.$$parameters = func.$$parameters;
++          $prop(mod.$$prototype, id, tramp);
++        }
++      }
+       if (target === 'private')
+         Opal.mark_private(mod, id);
+       else if (target === 'protected')
+@@ -550,7 +583,48 @@ class ::Module
+     loc
+   end
+ 
+-  def public_constant(const_name)
++  # CRuby's per-constant privacy marks: the mark rides a per-module table
++  # (the deprecate_constant shape) and the runtime's QUALIFIED lookups gate
++  # on it (Opal.const_get_qualified / the class-definition path). Bare and
++  # relative lookups, const_get/const_defined? and constant assignment all
++  # reach marked constants, as in CRuby (probed 4.0.9).
++  def private_constant(*names)
++    `$deny_frozen_access(self)`
++
++    names.each do |name|
++      name = Opal.const_name!(name)
++
++      # CRuby requires the name's OWN entry in the receiver (an inherited
++      # name is the NameError, probed) - a registered autoload counts too
++      unless `self.$$const && $has_own(self.$$const, name) || (self.$$autoload && self.$$autoload[name])`
++        ::Kernel.raise ::NameError.new("constant #{self}::#{name} not defined", name)
++      end
++
++      %x{
++        if (!self.$$private_constants) self.$$private_constants = Object.create(null);
++        self.$$private_constants[name] = true;
++        Opal.const_cache_version++;
++      }
++    end
++  end
++
++  def public_constant(*names)
++    `$deny_frozen_access(self)`
++
++    names.each do |name|
++      name = Opal.const_name!(name)
++
++      unless `self.$$const && $has_own(self.$$const, name) || (self.$$autoload && self.$$autoload[name])`
++        ::Kernel.raise ::NameError.new("constant #{self}::#{name} not defined", name)
++      end
++
++      %x{
++        if (self.$$private_constants && self.$$private_constants[name]) {
++          delete self.$$private_constants[name];
++          Opal.const_cache_version++;
++        }
++      }
++    end
+   end
+ 
+   def deprecate_constant(*names)
+@@ -758,6 +832,20 @@ class ::Module
+     }
+   end
+ 
++  # CRuby's visibility-aware Method fetch: the TypeError comes from the
++  # name coercion, a private/protected resolution raises NameError, and a
++  # missing name falls to instance_method's own message.
++  def public_instance_method(name)
++    %x{
++      name = ensure_symbol_or_string(name);
++      var rv = Opal.resolve_visibility(self, $jsid(name));
++      if (rv !== null && rv[1] !== 'public')
++        Opal.$raise(Opal.NameError,
++          "method '" + name + "' for " + visibility_name(self) + " is " + rv[1]);
++      return self.$instance_method(name);
++    }
++  end
++
+   def instance_methods(include_super = true)
+     %x{
+       if ($truthy(#{include_super})) {
+@@ -995,6 +1083,39 @@ class ::Module
+     }
+   end
+ 
++  # CRuby's singleton-side visibility commands: the name resolves through
++  # the singleton chain (a bare instance method is NOT in it - NameError),
++  # and the change lands in the receiver's own singleton table.
++  def private_class_method(*methods)
++    %x{
++      $deny_frozen_access(self);
++
++      var names = visibility_names(methods);
++      if (names.length === 0)
++        return self;
++
++      var sc = self.$singleton_class();
++      for (var i = 0; i < names.length; i++)
++        set_visibility(sc, ensure_symbol_or_string(names[i]), 'private');
++      return self;
++    }
++  end
++
++  def public_class_method(*methods)
++    %x{
++      $deny_frozen_access(self);
++
++      var names = visibility_names(methods);
++      if (names.length === 0)
++        return self;
++
++      var sc = self.$singleton_class();
++      for (var i = 0; i < names.length; i++)
++        set_visibility(sc, ensure_symbol_or_string(names[i]), 'public');
++      return self;
++    }
++  end
++
+   def private_instance_methods(all = true)
+     %x{
+       var names = [], seen = {}, m;
+@@ -1111,17 +1232,29 @@ class ::Module
+       else {
+         for (var i = 0, length = methods.length; i < length; i++) {
+           var meth = ensure_symbol_or_string(methods[i]),
+-              id   = find_own_or_inherited_slot(self, meth),
+-              func = id === null ? undefined : self.$$prototype[id];
++              id = $jsid(meth),
++              // CRuby's module_function runs the named-private protocol per
++              // name (rb_export_method: chain search, Object fallback for a
++              // module receiver, then flip-in-place / clone / same-vis
++              // no-op) and copies the FOUND body onto the singleton.
++              rv = Opal.resolve_visibility(self, id);
++          if (rv === null && self.$$is_module)
++            rv = Opal.resolve_visibility(Opal.Object, id);
++          if (rv === null) {
++            Opal.$raise(Opal.NameError, "undefined method '" + meth + "' for " + visibility_name(self));
++          }
+ 
++          var func = Opal.effective_proto(rv[0])[id];
+           if (func === undefined || func.$$stub) {
+             Opal.$raise(Opal.NameError, "undefined method '" + meth + "' for " + visibility_name(self));
+           }
+ 
+           // CRuby's module_function :name makes the module copy AND marks the
+-          // instance-side method private
++          // instance-side method private - the mark only where the private
++          // protocol actually changes the entry (a name the module RESOLVES
++          // private already - require through Object - marks nothing)
++          if (rv[1] !== 'private') Opal.mark_private(self, id);
+           Opal.defs(self, id, func);
+-          Opal.mark_private(self, id);
+         }
+         return methods.length === 1 ? methods[0] : methods;
+       }
+diff --git a/opal/corelib/number.rb b/opal/corelib/number.rb
+index 4c30ba39bd0c1bf0cd63ad6ad56f61faed9e4f30..633a57db56e9a04d1e4472695909b3f657b633aa 100644
+--- a/opal/corelib/number.rb
++++ b/opal/corelib/number.rb
+@@ -124,7 +124,7 @@ class ::Number < ::Numeric
+     if `other.$$is_number`
+       return `Number(self) / other`
+     end
+-    unless other.respond_to?(:coerce)
++    unless other.respond_to?(:coerce, true)
+       ::Kernel.raise ::TypeError, "#{other} can't be coerced into #{self.class}"
+     end
+     coerced = other.coerce(self)
+@@ -1360,7 +1360,7 @@ class ::Number < ::Numeric
+       q = `Math.ceil(self / other)`
+       return q === 0 ? 0 : q
+     end
+-    unless other.respond_to?(:coerce)
++    unless other.respond_to?(:coerce, true)
+       ::Kernel.raise ::TypeError, "#{other} can't be coerced into #{self.class}"
+     end
+     coerced = other.coerce(self)
+diff --git a/opal/corelib/numeric.rb b/opal/corelib/numeric.rb
+index cee6fc7d6dbffd56083164b782a4f013cdf3334d..cb16f549d8d6be06f77b9ba414a4bffc05967a2b 100644
+--- a/opal/corelib/numeric.rb
++++ b/opal/corelib/numeric.rb
+@@ -15,7 +15,7 @@ class ::Numeric
+   end
+ 
+   def __coerced__(method, other)
+-    if other.respond_to?(:coerce)
++    if other.respond_to?(:coerce, true)
+       # CRuby rb_num_coerce_bin insists on a 2-element Array - a coerce
+       # answer of anything else is the TypeError, not a downstream error.
+       coerced = other.coerce(self)
+@@ -72,7 +72,7 @@ class ::Numeric
+     x = self
+     y = other
+     unless y.is_a?(::Numeric)
+-      unless y.respond_to?(:coerce)
++      unless y.respond_to?(:coerce, true)
+         ::Kernel.raise ::TypeError, "#{y.class} can't be coerced into #{x.class}"
+       end
+       x, y = y.coerce(x)
+@@ -124,7 +124,7 @@ class ::Numeric
+       # Integer#div (fix_divide with op "div") falls through to
+       # rb_num_coerce_bin: the coerce pair's left side receives #div
+       # (the mspec pin y.coerce -> [x, y]; x.div(y)).
+-      unless other.respond_to?(:coerce)
++      unless other.respond_to?(:coerce, true)
+         ::Kernel.raise ::TypeError, "#{other.class} can't be coerced into #{self.class}"
+       end
+       coerced = other.coerce(self)
+diff --git a/opal/corelib/rational.rb b/opal/corelib/rational.rb
+index 2d83bc763ac660b9d4d3c91e885940ebaedadac0..d23acace9beff8d3888c186ff279f77cebd0b6a6 100644
+--- a/opal/corelib/rational.rb
++++ b/opal/corelib/rational.rb
+@@ -427,4 +427,8 @@ class ::Rational < ::Numeric
+   def marshal_load(payload)
+     initialize(payload[0], payload[1])
+   end
++
++  # CRuby's copy_over_check seam: Rational's marshal protocol methods are
++  # private on the class (Marshal reaches them through its own send)
++  private :marshal_dump, :marshal_load
+ end
+diff --git a/opal/corelib/unsupported.rb b/opal/corelib/unsupported.rb
+index 004f2f0eda1f4cd38d9b1340ffe024e622333b0b..6ca92a3ef0920e2564cc67d39cdc07219f844734 100644
+--- a/opal/corelib/unsupported.rb
++++ b/opal/corelib/unsupported.rb
+@@ -23,19 +23,11 @@ end
+ class ::Module
+   # Module#public/#private/#protected got real visibility-list implementations
+   # in corelib/module.rb; the old stubs (public and the private/protected
+-  # aliases of it) loaded after and would clobber them. private_class_method
+-  # has no enforcement to model, so it stays a name-answerer.
+-  def private_class_method(*methods)
+-    `return (methods.length === 1) ? methods[0] : methods`
+-  end
+-
+-  def private_constant(*)
+-  end
+-
+-  alias public_class_method private_class_method
+-  alias public_instance_method instance_method
+-  # public_instance_methods lives in corelib/module.rb: CRuby's answer
+-  # excludes protected names too, which the plain alias does not
++  # aliases of it) loaded after and would clobber them. private/
++  # public_class_method are now the singleton-side visibility commands in
++  # module.rb too, public_instance_method is the visibility-aware Method
++  # fetch there, and private_constant/public_constant are the per-constant
++  # privacy marks (the qualified-lookup gate lives in runtime/const.rb).
+ end
+ 
+ module ::Kernel
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index 9060fe2b09b48a7dff652d70cc026a8c89bffecd..e3653e96e36257018e077c9ac64e65ada8b2c01b 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -602,11 +602,28 @@
+     var module = Opal.modules[path];
+ 
+     if (module) {
+-      var retval = module(Opal);
+-      if (retval instanceof Promise) {
+-        // A special case of require having an async top:
+-        // We will need to await it.
+-        return retval.then($return_val(true));
++      // CRuby's file frames each start at default toplevel visibility and
++      // leave no residue behind: a bare `private`/`public` at the top of a
++      // required file never leaks into the files loaded after it (the
++      // language/fixtures/def.rb file-level `private` once poisoned every
++      // later top-level define_method in the process). Save the Object
++      // toggles, start the body at the default state, and restore.
++      var $Object = Opal.Object,
++          vis_p = $Object.$$private_toggle,
++          vis_r = $Object.$$protected_toggle,
++          vis_m = $Object.$$module_function;
++      $Object.$$private_toggle = $Object.$$protected_toggle = $Object.$$module_function = undefined;
++      try {
++        var retval = module(Opal);
++        if (retval instanceof Promise) {
++          // A special case of require having an async top:
++          // We will need to await it.
++          return retval.then($return_val(true));
++        }
++      } finally {
++        $Object.$$private_toggle = vis_p;
++        $Object.$$protected_toggle = vis_r;
++        $Object.$$module_function = vis_m;
+       }
+     }
+     else {
+diff --git a/opal/runtime/class.rb b/opal/runtime/class.rb
+index 16c10fdaa1636dae1010389933c9d747990d3bbc..ef5030026d60d10cffc6550213ef505d448f33cd 100644
+--- a/opal/runtime/class.rb
++++ b/opal/runtime/class.rb
+@@ -248,8 +248,9 @@ module ::Opal
+   # updated `$nesting` array. The return value of the callback becomes the
+   # value of the class expression; when no callback is given the expression
+   # evaluates to `nil` (to match Ruby semantics for `class X; end`).
+-  def self.klass_def(scope, superclass, name, body, parent_nesting, file, line)
++  def self.klass_def(scope, superclass, name, body, parent_nesting, file, line, qualified)
+     %x{
++      if (qualified) Opal.check_private_const(scope, name);
+       var klass = Opal.klass(scope, superclass, name, file == null ? null : [file, line]);
+ 
+       if (body != null) {
+@@ -402,7 +403,10 @@ module ::Opal
+         return body.apply(object, args);
+       }
+ 
+-      if (!object['$respond_to?'](method)) {
++      // CRuby's conversion protocols #funcall the method regardless of
++      // visibility (probed: a private #to_ary is used by Array()/Array.new)
++      // - the search must include private/protected entries.
++      if (!object['$respond_to?'](method, true)) {
+         $type_error(object, type);
+       }
+ 
+@@ -422,7 +426,9 @@ module ::Opal
+   end
+ 
+   def self.coerce_to_or_nil(object, type, method, args)
+-    return if `object['$respond_to?'].$$stub` || !object.respond_to?(method)
++    # include_all: the conversion protocols reach private methods (CRuby
++    # probes the private #to_ary through Array()).
++    return if `object['$respond_to?'].$$stub` || !object.respond_to?(method, true)
+ 
+     coerced = `$coerce_to(object, type, method, args)`
+ 
+diff --git a/opal/runtime/const.rb b/opal/runtime/const.rb
+index cef38af4a976b5822ea8147c8eb815c2b7c4dae9..76ec4a9bad1501a1f45c3d415c84fe36cfa6c176 100644
+--- a/opal/runtime/const.rb
++++ b/opal/runtime/const.rb
+@@ -110,10 +110,14 @@ module ::Opal
+     ::Kernel.warn msg
+   end
+ 
+-  def self.const_get_name(cref, name)
++  def self.const_get_name(cref, name, check_priv)
+     %x{
+       if (cref) {
+         if (cref.$$const[name] != null) {
++          if (check_priv && cref.$$private_constants && cref.$$private_constants[name]) {
++            Opal.const_priv_owner = cref;
++            return Opal.const_priv_hit;
++          }
+           if (cref.$$deprecated_constants && cref.$$deprecated_constants[name])
+             Opal.warn_deprecated_constant(cref, name);
+           return cref.$$const[name];
+@@ -126,7 +130,7 @@ module ::Opal
+   end
+ 
+   # Walk up the ancestors chain looking for the constant
+-  def self.const_lookup_ancestors(cref, name)
++  def self.const_lookup_ancestors(cref, name, check_priv)
+     %x{
+       var i, ii, ancestors;
+ 
+@@ -136,6 +140,10 @@ module ::Opal
+ 
+       for (i = 0, ii = ancestors.length; i < ii; i++) {
+         if (ancestors[i].$$const && $has_own(ancestors[i].$$const, name)) {
++          if (check_priv && ancestors[i].$$private_constants && ancestors[i].$$private_constants[name]) {
++            Opal.const_priv_owner = ancestors[i];
++            return Opal.const_priv_hit;
++          }
+           if (ancestors[i].$$deprecated_constants && ancestors[i].$$deprecated_constants[name])
+             Opal.warn_deprecated_constant(ancestors[i], name);
+           return ancestors[i].$$const[name];
+@@ -168,6 +176,47 @@ module ::Opal
+   end
+ 
+   # Look for the constant just in the current cref or call `#const_missing`
++  # The private_constant marker for the qualified-lookup gates: the entry
++  # exists but a qualified read may not use it (Module#const_get and
++  # const_defined? skip the check, bare/relative reads never run it). The
++  # owner slot carries the defining class - CRuby's NameError #receiver is
++  # the OWNER of the found entry, not the base of the path it was read
++  # through (the PrivConstClassChild/PrivConstClass pins).
++  `Opal.const_priv_hit = {}`
++
++  # CRuby's private-constant NameError (variable.c "private constant
++  # %2$s::%1$s referenced", ref = the OWNER of the found entry): the label
++  # AND e.receiver are the defining class, e.name the constant name. Built
++  # through Opal.NameError in JS: a ::NameError read would compile to the
++  # $$$ const helper, which const.rb captures at BOOT (before boot.js sets
++  # Opal.$$$), and the receiver slot is written as its plain ivar property
++  # (corelib ivar storage).
++  def self.raise_private_constant(owner, name)
++    `(() => { var exc = Opal.NameError.$new('private constant ' + owner.toString() + '::' + name + ' referenced', name); exc.receiver = owner; return exc; })()`
++  end
++
++  # class C::Name / module C::Name: CRuby fetches the final segment of a
++  # QUALIFIED definition path with the privacy check - a bare class name
++  # never checks it (probed: bare `class X` for a private constant X answers
++  # the "X is not a class" TypeError, not the privacy NameError).
++  def self.check_private_const(mod, name)
++    %x{
++      if (mod == null || mod === '::') mod = $Object;
++      if (!mod.$$is_module && !mod.$$is_class) return;
++
++      var mods = $ancestors(mod);
++      for (var i = 0; i < mods.length; i++) {
++        var m = mods[i];
++        if (m.$$const && $has_own(m.$$const, name)) {
++          if (m.$$private_constants && m.$$private_constants[name])
++            throw Opal.raise_private_constant(m, name);
++          return;
++        }
++        if (m.$$autoload && m.$$autoload[name]) return;
++      }
++    }
++  end
++
+   def self.const_get_local(cref, name, skip_missing)
+     %x{
+       if (cref == null) return;
+@@ -185,16 +234,23 @@ module ::Opal
+ 
+   # Look for the constant relative to a cref or call `#const_missing` (when the
+   # constant is prefixed by `::`).
+-  def self.const_get_qualified(cref, name, skip_missing)
++  def self.const_get_qualified(cref, name, skip_missing, skip_private)
+     %x{
+-      var result, cache, cached, current_version = Opal.const_cache_version;
++      // skip_private rides the JS call convention: a Ruby-level or compiled
++      // call leaves it Opal nil (JS-TRUTHY), so only an explicit true skips
++      // the private-constant check.
++      var result, cache, cached, current_version = Opal.const_cache_version, check_priv = skip_private !== true;
+ 
+       if (name == null) {
+         // A shortpath for calls like ::String => $$$("String")
+-        result = Opal.const_get_name($Object, cref);
++        result = Opal.const_get_name($Object, cref, check_priv);
+ 
++        if (result === Opal.const_priv_hit) {
++          if (skip_missing) return;
++          throw Opal.raise_private_constant(Opal.const_priv_owner, cref);
++        }
+         if (result != null) return result;
+-        return Opal.const_get_qualified($Object, cref, skip_missing);
++        return Opal.const_get_qualified($Object, cref, skip_missing, skip_private);
+       }
+ 
+       if (cref == null) return;
+@@ -212,8 +268,15 @@ module ::Opal
+       cached = cache[name];
+ 
+       if (cached == null || cached[0] !== current_version) {
+-        ((result = Opal.const_get_name(cref, name))              != null) ||
+-        ((result = Opal.const_lookup_ancestors(cref, name))      != null);
++        ((result = Opal.const_get_name(cref, name, check_priv))    != null) ||
++        ((result = Opal.const_lookup_ancestors(cref, name, check_priv)) != null);
++
++        if (result === Opal.const_priv_hit) {
++          // a marked constant reads as NOT FOUND for the defined?/skip path
++          // and as the NameError otherwise; the marker is never cached
++          if (skip_missing) return;
++          throw Opal.raise_private_constant(Opal.const_priv_owner, name);
++        }
+         cache[name] = [current_version, result];
+       } else {
+         result = cached[1];
+@@ -268,6 +331,9 @@ module ::Opal
+         if (cref !== $Object && module == $Object) break;
+ 
+         for (constant in module.$$const) {
++          // CRuby leaves private_constant names out of the listing (probed:
++          // both on the owner and through a subclass' inherited walk)
++          if (module.$$private_constants && module.$$private_constants[constant]) continue;
+           constants[constant] = true;
+         }
+         if (module.$$autoload) {
+diff --git a/opal/runtime/method.rb b/opal/runtime/method.rb
+index 279959bb892d64cf9ed7852df6d8e92ff83bc6a5..4a2ba46d907313cdfdcdd4536fb16787b6208f29 100644
+--- a/opal/runtime/method.rb
++++ b/opal/runtime/method.rb
+@@ -48,9 +48,15 @@ module ::Opal
+       $apply_blockopts(body, blockopts);
+ 
+       // Special case for a method definition in the
+-      // top-level namespace
++      // top-level namespace: the def lands on Object as a PRIVATE method
++      // (CRuby marks toplevel defs private at the definition site - the
++      // frame visibility state starts private and a bare toplevel public
++      // command flips it; define_method is not on this path, so a toplevel
++      // define_method stays public as CRuby answers).
+       if (obj === Opal.top) {
+-        return Opal.defn(Opal.Object, jsid, body);
++        var res = Opal.defn(Opal.Object, jsid, body);
++        if (Opal.Object.$$private_toggle !== false) Opal.mark_private(Opal.Object, jsid);
++        return res;
+       }
+       // if instance_eval is invoked on a module/class, it sets inst_eval_mod
+       else if (!obj.$$eval && obj.$$is_a_module) {
+@@ -124,6 +130,16 @@ module ::Opal
+         Opal.mark_private(mod, jsid);
+       }
+ 
++      // CRuby installs the copy hooks and respond_to_missing? private at
++      // the definition site whatever the body's visibility toggle says (a
++      // bare `public` before the def does not release them - only a named
++      // public/protected command after it can); singleton defs stay public
++      // (a probed `def o.respond_to_missing?` is a public singleton).
++      if (!mod.$$singleton_of && (jsid === '$initialize_copy' || jsid === '$initialize_clone' ||
++          jsid === '$initialize_dup' || jsid === '$respond_to_missing?')) {
++        Opal.mark_private(mod, jsid);
++      }
++
+       // pinned visibility (the Kernel-function protocol): a name whose
+       // visibility the runtime pins - CRuby keeps Kernel functions private
+       // although corelib re-opens the Kernel module repeatedly, and each
+@@ -222,16 +238,41 @@ module ::Opal
+     }
+   end
+ 
++  # The live body behind a visibility-command clone (Module#public/private/
++  # protected :name on an inherited name): CRuby's clone references the
++  # original entry, so the definition it answers is the one currently at the
++  # home table - found by walking mod's chain strictly below mod. Answers
++  # undefined when the home entry is gone.
++  def self.visibility_clone_body(mod, jsid)
++    %x{
++      var mods = Opal.ancestors(mod), i, p, f;
++      for (i = mods.indexOf(mod) + 1; i < mods.length; i++) {
++        p = mods[i].$$prototype;
++        if (p && Object.hasOwn(p, jsid)) { f = Opal.effective_proto(mods[i])[jsid]; break; }
++      }
++      if (f === undefined || f.$$stub) return undefined;
++      return f;
++    }
++  end
++
+   # CRuby's effective visibility of a name at a class/module: walk the
+   # Ruby ancestor order; the nearest table that either MARKS the name (a
+   # def-site or clone mark) or owns its definition answers - a definition
+   # in a nearer table resets visibility to public, a stub entry hides the
+   # name (undefined). Answers [table, 'private'|'protected'|'public'] or
+-  # null when no lookup entry is reachable.
+-  def self.resolve_visibility(mod, jsid)
++  # null when no lookup entry is reachable. With start_at_mod the walk
++  # begins at mod's OWN position, skipping the modules prepended to mod -
++  # CRuby's rb_export_method searches from RCLASS_ORIGIN, so a named
++  # visibility command sees the class' own def before a prepended module's
++  # (the "prepended module method to call super" pin).
++  def self.resolve_visibility(mod, jsid, start_at_mod = false)
+     %x{
+-      var mods = Opal.ancestors(mod);
+-      for (var i = 0; i < mods.length; i++) {
++      var mods = Opal.ancestors(mod), start = 0;
++      if (start_at_mod) {
++        var k = mods.indexOf(mod);
++        if (k > 0) start = k;
++      }
++      for (var i = start; i < mods.length; i++) {
+         var cmod = mods[i], proto = cmod.$$prototype;
+         if (Object.hasOwn(proto, '$$dummy')) proto = proto.$$define_methods_on;
+         if (Object.hasOwn(cmod, '$$private_names') && cmod.$$private_names.indexOf(jsid) !== -1)
+@@ -423,6 +464,15 @@ module ::Opal
+       // (the no_module_function flag).
+       Opal.defn(obj, id, alias, true);
+ 
++      // CRuby's alias entry carries the source's effective visibility at
++      // the alias moment: aliasing a private method is private, aliasing
++      // it before the `private :name` command is not (probed pair).
++      var vis = Opal.resolve_visibility(obj, old_id);
++      if (vis !== null && vis[1] !== 'public') {
++        if (vis[1] === 'private') Opal.mark_private(obj, id);
++        else Opal.mark_protected(obj, id);
++      }
++
+       return obj;
+     }
+   end
+@@ -599,6 +649,25 @@ module ::Opal
+     }
+   end
+ 
++  # The visibility the RECEIVER resolves a name with (public/private/
++  # protected), or null when no lookup entry is reachable (or the entry is
++  # a stub - the JS-level found-body check stays the caller's). The
++  # singleton class answers through the meta when one exists (never
++  # materializing it), the plain class otherwise.
++  def self.receiver_visibility(obj, jsid)
++    %x{
++      var rv;
++      var meta = obj.$$meta;
++      if (meta != null && meta !== nil)
++        rv = Opal.resolve_visibility(meta, jsid);
++      else if (obj.$$class != null && obj.$$class !== nil)
++        rv = Opal.resolve_visibility(obj.$$class, jsid);
++      else
++        return null;
++      return rv === null ? null : rv[1];
++    }
++  end
++
+   # Kernel#private_methods / #protected_methods: the visibility mark lists
+   # along the receiver's singleton chain (all), or the singleton's own plus
+   # the receiver class' own (the CRuby all=false shape: an included or
+@@ -626,7 +695,19 @@ module ::Opal
+         for (var m = 0; m < mods.length; m++) collect(mods[m]);
+       } else {
+         collect(singleton);
+-        collect(obj.$$class);
++        // CRuby (probed 4.0.9): a class object's all=false list walks the
++        // whole singleton superclass chain - a superclass' singleton marks
++        // show on the subclass (ReflectSpecs' ds_pri pins it) - and ends on
++        // the first non-singleton class in the chain (its own table only:
++        // Object's Kernel methods stay out). For an ordinary object that
++        // first non-singleton class is obj.$$class, already collected.
++        var sup = singleton.$$super;
++        while (sup != null && sup !== nil && sup.$$is_singleton) {
++          collect(sup);
++          sup = sup.$$super;
++        }
++        if (sup != null && sup !== nil) collect(sup);
++        else collect(obj.$$class);
+       }
+       return names;
+     }
+diff --git a/opal/runtime/module.rb b/opal/runtime/module.rb
+index 5918dfcfe21cc437b8503bfb7ee91582d10d0019..47cd7ed37c234875235af5020dd1a9e159c326fd 100644
+--- a/opal/runtime/module.rb
++++ b/opal/runtime/module.rb
+@@ -44,8 +44,9 @@ module ::Opal
+   # The +file+ and +line+ arguments (one file-level temp and a literal line
+   # at each call site) build the ['file', line] stamp the constant registry
+   # keeps for CRuby's "previous definition of X was here" TypeError line.
+-  def self.module_def(scope, name, body, parent_nesting, file, line)
++  def self.module_def(scope, name, body, parent_nesting, file, line, qualified)
+     %x{
++      if (qualified) Opal.check_private_const(scope, name);
+       var module = Opal.module(scope, name, file == null ? null : [file, line]);
+ 
+       if (body != null) {

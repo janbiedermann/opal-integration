@@ -1,0 +1,905 @@
+From 1f4dc5008295e8b48274152887de1c3f6579727c Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sun, 29 Nov 2026 09:38:54 +0000
+Subject: [PATCH] corelib: follow CRuby through the predefined-globals and
+ stdio emitters
+
+corelib/variables.rb grows the full  accessor layer: $/ and hBc0
+share one slot, String-only guards with the non-nil deprecations, $., $=,
+$~, $; coercion rules, $://hBcI and $"/ aliases,
+the read-only guards (0 $<  hBca hBcl hBcp hBcI) with Opal-exposed
+seams for corelib's own writes, and /usr/bin/bash as the script name (exe/ruby sets
+it; the drill node runner passes OPAL_PROGRAM_NAME through the environment
+so source-map positions stay exact). warning.rb fixes the :deprecated
+category from the boot verbose level like CRuby; the CLI flag layers
+(exe/ruby -w/-W<n>, drill --verbose) stamp it since corelib boots first.
+Kernel#print/puts/putc/p now run CRuby's rb_f_* emitter model - #write
+sends to , the identity split as the recursion breaker, and the
+arity-1 write send split with its deprecation. Opal.load re-reads and
+re-executes like CRuby, the node loader deciding when the registered
+module is current.
+
+diff --git a/lib/opal/compiler/cli/program.mjs b/lib/opal/compiler/cli/program.mjs
+index c3d2b118ba6743c44c29cf2ca9d055f47a0951d9..09aba1badd5ff6c20a739bce90b6962354c68afb 100644
+--- a/lib/opal/compiler/cli/program.mjs
++++ b/lib/opal/compiler/cli/program.mjs
+@@ -148,7 +148,10 @@ export class Program {
+     for (const path of this.preload) builder.buildRequire(path);
+ 
+     // --verbose
+-    if (this.verbose) builder.buildStr("$VERBOSE = true", "(flags)", { no_export: true });
++    // (CRuby -w also switches the :deprecated warning category on at
++    // boot; corelib/warning.rb fixes that category from the verbose level
++    // when it boots, before this boot line runs, so stamp it directly.)
++    if (this.verbose) builder.buildStr('$VERBOSE = true; ::Warning[:deprecated] = true', "(flags)", { no_export: true });
+ 
+     // --debug
+     if (this.debug) builder.buildStr("$DEBUG = true", "(flags)", { no_export: true });
+diff --git a/lib/opal/drill/cli.mjs b/lib/opal/drill/cli.mjs
+index db4307e3928a330f5aac89546f69aceb347a4207..d374d35cc7a7625080dab3d046d828edc2b507d8 100644
+--- a/lib/opal/drill/cli.mjs
++++ b/lib/opal/drill/cli.mjs
+@@ -100,6 +100,7 @@ export async function main(args = process.argv.slice(2), io = {}) {
+       options: runnerOptions,
+       output: stdout,
+       argv: program.argv,
++      programName: program.filename,
+       builder: () => program.createBuilder(),
+       err: (s) => stderr.write(s),
+     });
+diff --git a/lib/opal/drill/runners/nodejs.mjs b/lib/opal/drill/runners/nodejs.mjs
+index 143ba4a94b52732dc0c93d36cbb669691e79504d..31739dc4d4c3d5ba654682fe65fda90647c0b254 100644
+--- a/lib/opal/drill/runners/nodejs.mjs
++++ b/lib/opal/drill/runners/nodejs.mjs
+@@ -32,6 +32,12 @@ export function nodejs(data) {
+   if (argv.length) argv.unshift("--");
+   const opts = shellwords(process.env.NODE_OPTS);
+   const exe = process.env.NODE_EXE || "node";
++  const program_name = data.programName ?? (argv.length ? argv.find((a) => a !== "--") : null);
++  // ($0 stamping rides the environment, not the generated source: a prepended
++  // line would shift every source-map position, and the runner's stack frames
++  // and backtrace specs depend on those.)
++  if (program_name)
++    data = { ...data, options: { ...data.options, env: { ...(data.options?.env || {}), OPAL_PROGRAM_NAME: program_name } } };
+   return systemRunner(data, (path) => {
+     const args = [exe];
+     if (home) args.push("--require", join(home, "lib", "opal", "dependencies", "source-map-support-node"));
+diff --git a/lib/opal/exe/ruby.rb b/lib/opal/exe/ruby.rb
+index 97085cdc87a1c801c3c967cb91dd56bcc4d3982f..e52d5e3fffd61f07ac6980ffa83b2b12761fda27 100644
+--- a/lib/opal/exe/ruby.rb
++++ b/lib/opal/exe/ruby.rb
+@@ -46,6 +46,9 @@ module RubyCommand
+       end
+ 
+       source, file = load_source
++      # CRuby's $0 is the script name as given, the same string as the main
++      # script's __FILE__ (the ruby_exe probe programs read it).
++      $0 = file
+ 
+       if @syntax_check
+         check_syntax(source, file)
+@@ -114,8 +117,8 @@ module RubyCommand
+             when 'W' then set_warning_level(option_value(arg, i, flag))
+             when 'h' then puts usage; exit 0
+             when 'c' then @syntax_check = true
+-            when 'w' then $VERBOSE = true
+-            when 'v' then puts version_line; $VERBOSE = true
++            when 'w' then $VERBOSE = true; ::Warning[:deprecated] = true
++            when 'v' then puts version_line; $VERBOSE = true; ::Warning[:deprecated] = true
+             when 'd' then $DEBUG = true
+             when 'n' then @loop_mode = :n
+             when 'p' then @loop_mode = :p
+@@ -147,6 +150,11 @@ module RubyCommand
+       $VERBOSE = { '0' => nil, '1' => false, '2' => true }.fetch(level) do
+         raise OptionError, "invalid warning level: #{level} (use 0, 1 or 2)"
+       end
++      # CRuby's -w and -W<n> also set the :deprecated warning category at
++      # boot (the flags run in order: -w -W0 answers false); corelib's
++      # Warning fixes the category from the verbose level at boot, before
++      # this parser runs, so the flags stamp it directly.
++      ::Warning[:deprecated] = (level == '2')
+     end
+ 
+     # The script: the -e sources, the named file, or stdin.
+diff --git a/opal/corelib/argf.rb b/opal/corelib/argf.rb
+index 6ffab1f0c0dd9098b6f40be0479a405e18ef62e5..22a1dc89902b06dd9b1705e801ba4ed06339730f 100644
+--- a/opal/corelib/argf.rb
++++ b/opal/corelib/argf.rb
+@@ -51,7 +51,7 @@
+       if (self.file !== undefined && self.file !== nil) self.file.$close();
+       if (next_filename === nil) return self;
+ 
+-      $gvars.FILENAME = (self.filename = next_filename);
++      $gvars['$ro_FILENAME'] = (self.filename = next_filename);
+       self.file = nil;
+       return self;
+     }
+@@ -445,7 +445,7 @@
+ 
+       self.processed = false;
+       self.file.$close();
+-      $gvars.FILENAME = (self.filename = next_filename);
++      $gvars['$ro_FILENAME'] = (self.filename = next_filename);
+       self.file = nil;
+       return self;
+     }
+@@ -464,5 +464,6 @@
+   alias_method :write, :__not_implemented__
+ end.new(ARGV)
+ 
+-# The default input of gets/ARGV reading.
+-$< = ::ARGF
++# The default input of gets/ARGV reading ($< is read-only at the Ruby level;
++# the corelib writes its backing slot directly).
++%x{ $gvars['$ro_<'] = #{::ARGF} }
+diff --git a/opal/corelib/io.rb b/opal/corelib/io.rb
+index c666c3e54efb69e6caeafedf46d2dbf0a5a3354d..af8e86722fc31f2d2e7cb84aa4edc8f11014aba1 100644
+--- a/opal/corelib/io.rb
++++ b/opal/corelib/io.rb
+@@ -1194,7 +1194,7 @@ class ::IO
+       let status = (self.fd && truthy(self.autoclose)) ? $platform.io_close(self.fd) : nil;
+       if (status !== nil && status !== undefined) {
+         // must have been a #popen
+-        $gvars['?'] = #{::Process::Status}.$new({ status: status, flags: 4 }, self.pid ?? nil);
++        Opal.gvar_set_child_status(#{::Process::Status}.$new({ status: status, flags: 4 }, self.pid ?? nil));
+       }
+       self.closed = 'both';
+       self.pid = nil;
+@@ -1905,15 +1905,21 @@ class ::IO
+ 
+   def print(*objects)
+     # Writes the given objects to the stream; returns nil. Appends the output record
+-    # separator $OUTPUT_RECORD_SEPARATOR ($\), if it is not nil.
++    # separator $OUTPUT_RECORD_SEPARATOR ($\), if it is not nil. CRuby's
++    # rb_io_print: one #write send per object, $, ($OUTPUT_FIELD_SEPARATOR)
++    # as its own send between them when set (with the "$, is set to non-nil
++    # value" deprecation), and $\ as one trailing send.
+     %x{
+       check_writable(self);
+-      if (objects.length === 0) objects = [$gvars['_']];
+-      let lidx = objects.length - 1;
+-      let wsep = !is_nil($gvars[',']) ? $gvars[','] : (!is_nil($gvars['\\']) ? $gvars['\\'] : nil);
++      // (rb_lastline_get: an unset $_ reads as nil)
++      if (objects.length === 0) objects = [$gvars['_'] ?? nil];
++      if (objects.length > 1 && !is_nil($gvars[','])) {
++        var W = Opal.Warning;
++        if (W && W['$[]']('deprecated') === true) W.$warn('$, is set to non-nil value\n');
++      }
+       for (let idx = 0; idx < objects.length; idx++) {
+-        if (idx === lidx) self.$write(objects[idx]);
+-        else self.$write(objects[idx], wsep);
++        if (!is_nil($gvars[',']) && idx > 0) self.$write($gvars[',']);
++        self.$write(objects[idx]);
+       }
+       if (!is_nil($gvars['\\'])) self.$write($gvars['\\']);
+       return nil;
+@@ -1952,6 +1958,28 @@ class ::IO
+         self.$write('\n');
+         return nil;
+       }
++      // CRuby's rb_io_writev: a line and its newline go out as one #write
++      // send, except when #write takes exactly one argument - then they are
++      // separate sends (with the "outdated interface" deprecation under
++      // $VERBOSE, unless the stream is $stderr).
++      var writev = function (parts) {
++        if (parts.length === 1) { self.$write(parts[0]); return; }
++        var w = self['$write'];
++        var arity = w.$$arity !== undefined ? w.$$arity : w.length;
++        if (arity === 1) {
++          // (rb_io_writev's deprecation: needs $VERBOSE *and* the
++          // :deprecated category, and stays quiet for $stderr)
++          if (self !== $gvars.stderr && truthy($gvars.VERBOSE)) {
++            var W = Opal.Warning;
++            if (W && W['$[]']('deprecated') === true)
++              W.$warn(self.$class().$to_s() +
++                '#write is outdated interface which accepts just one argument\n');
++          }
++          for (var k = 0; k < parts.length; k++) self.$write(parts[k]);
++        } else {
++          self.$write.apply(self, parts);
++        }
++      };
+       for (let arg of args) {
+         // (CRuby's puts SENDS to_ary to every non-String argument - a plain
+         // object's NoMethodError is swallowed, a method_missing-based object
+@@ -1967,7 +1995,7 @@ class ::IO
+             let flat;
+             try { flat = arg.$flatten(); } catch (e) { $pop_exception(e); flat = arg; }
+             for (let a of flat) {
+-              if (a['$=='](arg)) self.$write('[...]\n');
++              if (a['$=='](arg)) writev(['[...]', '\n']);
+               else self.$puts(a);
+             }
+           }
+@@ -1977,8 +2005,9 @@ class ::IO
+           let line = arg.$to_s();
+           if (!(line != null && (line.$$is_string || typeof line === 'string')))
+             line = Opal.$inspect(arg).split(' ')[0] + '>';
+-          if (!line.endsWith("\n")) line += '\n';
+-          self.$write(line);
++          if (line === '') writev(['\n']);
++          else if (line.endsWith('\n')) writev([line]);
++          else writev([line, '\n']);
+         }
+       }
+       return nil;
+@@ -2896,6 +2925,9 @@ end
+ 
+ require 'corelib/file/constants'
+ 
++# ($stdin/$stdout/$stderr's assignment guards are accessors in corelib/variables.rb,
++# which boots before this file's ::STDIN/::STDOUT/::STDERR writes below.)
++
+ ::STDIN = $stdin = ::IO.new(0, 'r', path: '<STDIN>').set_encoding(nil, nil)
+ ::STDOUT = $stdout = ::IO.new(1, 'w', path: '<STDOUT>').set_encoding(nil, nil)
+ ::STDERR = $stderr = ::IO.new(2, 'w', path: '<STDERR>').set_encoding(nil, nil)
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index ab3c3c089804d7cfdb193411531032d8c5016a5b..4f20e238b4b7646facd992ed24e4b29322ce7731 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -70,7 +70,7 @@ module ::Kernel
+ 
+       status = `out.status > 128 ? out.status - 128 : out.status`
+       pid = `out.pid == null ? nil : out.pid`
+-      $? = ::Process::Status.new(`{ status: status, flags: 4 }`, pid)
++      `Opal.gvar_set_child_status(#{::Process::Status.new(`{ status: status, flags: 4 }`, pid)})`
+ 
+       if `out.status == 126 || out.status == 127` ||
+          (`$platform.windows` && `out.stderr.includes("is not recognized as an internal or external command")`)
+@@ -677,13 +677,26 @@ module ::Kernel
+ 
+   def p(*args)
+     # For each object obj, executes: $stdout.write(obj.inspect, "\n")
++    # (CRuby's rb_p_write: the write goes to $stdout's #write - one send
++    # with both strings, two sends when write takes exactly one argument;
++    # 'puts' is never dispatched, so a $stdout object's own #puts is not
++    # consulted either.)
+     %x{
++      var out = $gvars.stdout;
++      var w = out['$write'];
++      var arity = w && w.$$arity !== undefined ? w.$$arity : (w ? w.length : 0);
+       for (let i = 0; i < args.length; i++) {
+-        $gvars.stdout['$puts'](args[i].$inspect());
++        var inspected = args[i].$inspect();
++        if (typeof w === 'function' && !w.$$stub && arity === 1) {
++          out.$write(inspected);
++          out.$write('\n');
++        } else {
++          out.$write(inspected, '\n');
++        }
+       }
+       // (CRuby's rb_p flushes when the answer went to a File-typed stdout -
+       // that is what makes $stdout = f; p x readable before the close)
+-      if ($gvars.stdout['$is_a?'](Opal.File)) $gvars.stdout.$flush();
++      if (out['$is_a?'](Opal.File)) out.$flush();
+       return args.length > 1 ? args : (args[0] ?? nil);
+     }
+   end
+@@ -692,11 +705,17 @@ module ::Kernel
+ 
+   # pretty_inspect - is in stdlib/pp.rb
+ 
++  # The Kernel#print/puts/putc family re-emits through the $stdout gvar.
++  # CRuby's rb_f_puts/rb_f_putc split on identity: when the receiver *is*
++  # $stdout (the case a plain send would bounce back into this method),
++  # IO's own implementation runs on the object - it drives #write, so it
++  # works on an IO or on any object answering #write. Kernel#print
++  # (rb_f_print) never dispatches at all: the IO print algorithm always
++  # runs on $stdout, sending it #write.
++
+   def print(*strs)
+     # Equivalent to $stdout.print(*objects)
+-    %x{
+-      return $send($gvars.stdout, 'print', strs)
+-    }
++    `return Opal.IO.$$prototype['$print'].apply($gvars.stdout, strs)`
+   end
+ 
+   # printf - is in corelib/kernel/format.rb
+@@ -715,15 +734,23 @@ module ::Kernel
+   end
+ 
+   def putc(object)
+-    # Equivalent to: $stdout.putc(int)
+-    $stdout.putc(object)
++    # Equivalent to: $stdout.putc(int) - the rb_f_putc identity split above.
++    if `this === $gvars.stdout`
++      `Opal.IO.$$prototype['$putc'].call(this, object)`
++    else
++      $stdout.putc(object)
++    end
+   end
+ 
+   def puts(*strs)
+-    # Equivalent to $stdout.puts(objects)
+-    %x{
+-      return $send($gvars.stdout, 'puts', strs)
+-    }
++    # Equivalent to $stdout.puts(objects) - the rb_f_puts identity split
++    # above: an object with an own #puts wins the forward, a bare writer
++    # reaches this method again with itself as $stdout and takes IO's puts.
++    if `this === $gvars.stdout`
++      `Opal.IO.$$prototype['$puts'].apply(this, strs)`
++    else
++      $stdout.puts(*strs)
++    end
+   end
+ 
+   # CRuby's raise.c pieces that Kernel#raise below needs as JS helpers; a
+@@ -1079,7 +1106,7 @@ module ::Kernel
+       )
+       status = `out.status > 128 ? out.status - 128 : out.status`
+       pid = `out.pid == null ? nil : out.pid`
+-      $? = ::Process::Status.new(`{ status: status, flags: 4 }`, pid)
++      `Opal.gvar_set_child_status(#{::Process::Status.new(`{ status: status, flags: 4 }`, pid)})`
+ 
+       if exception
+         raise ::Errno::ENOENT if `out.status == 126 || out.status == 127`
+diff --git a/opal/corelib/process.rb b/opal/corelib/process.rb
+index 2d9646a1e182ee65ce1c74a35e67be953f490f7e..7531b2fefcaff82355e122536a1f0415db2bddc8 100644
+--- a/opal/corelib/process.rb
++++ b/opal/corelib/process.rb
+@@ -392,7 +392,7 @@ module ::Process
+         # emulation for other specs to pass
+         ps = Process::Status.new(`{ status: 0, flags: 4 }`, ids[ids.size - 1])
+         `ps.signaled = true`
+-        $? = ps
++        `Opal.gvar_set_child_status(ps)`
+         count
+       end
+     else
+@@ -535,7 +535,7 @@ module ::Process
+         if `out.error && typeof out.error == 'string'`
+           # $? keeps exit 127 whatever the shell answered: that is the code
+           # CRuby's failed spawn child exits with, and the specs check it
+-          $? = ::Process::Status.new(`{ status: 127, flags: 4 }`, `out.pid`)
++          `Opal.gvar_set_child_status(#{::Process::Status.new(`{ status: 127, flags: 4 }`, `out.pid`)})`
+           errcode = `out.error.toString()`
+           klass = (Errno.const_get(errcode) rescue Errno::ENOENT)
+           raise(klass, `out.exec_subject || #{cmdname}.toString()`)
+@@ -581,7 +581,7 @@ module ::Process
+         # that process. Which child it waits for depends on the value of the given pid.
+         pid = `$coerce_to_or_raise(pid, Opal.Integer, "to_int")`
+         wp, status = wait2(pid, flags)
+-        $? = status unless status.nil?
++        `if (status !== nil) Opal.gvar_set_child_status(status)`
+         wp
+       end
+ 
+@@ -596,7 +596,7 @@ module ::Process
+           `{ status: result.status, flags: result.exited ? 4 : (result.signal == null ? 0 : 8), signal: result.signal }`,
+           pid
+         )
+-        $? = status
++        `Opal.gvar_set_child_status(status)`
+         [pid, status]
+       end
+ 
+diff --git a/opal/corelib/regexp.rb b/opal/corelib/regexp.rb
+index 8b7ef88c3df26fb8e96273a96514cb9fc15f9bff..1f2ef65b9e7d37c01b71479f30c8376f7b297b03 100644
+--- a/opal/corelib/regexp.rb
++++ b/opal/corelib/regexp.rb
+@@ -581,6 +581,10 @@ class ::Regexp < `RegExp`
+ end
+ 
+ class MatchData
++  # The tag the $~ assignment guard reads (Opal.gvars['~'] only stores nil or
++  # a MatchData, and the check runs before the class is resolvable at boot).
++  %x{ self.$$prototype.$$is_matchdata = true; }
++
+   attr_reader :post_match, :pre_match, :regexp, :string
+ 
+   def initialize(regexp, match_groups, no_matchdata: false)
+diff --git a/opal/corelib/variables.rb b/opal/corelib/variables.rb
+index 5ee675a0b3ee2396dcde7613aa05874e9e47d7cd..3084feebabcd4b1eb07183f983ca54f82b871c12 100644
+--- a/opal/corelib/variables.rb
++++ b/opal/corelib/variables.rb
+@@ -4,8 +4,312 @@
+ # regexp matches
+ %x{$gvars['&'] = $gvars['~'] = $gvars['`'] = $gvars["'"] = nil}
+ 
++# The gvar assignment model (CRuby's rb_gvar setters). The globals below get
++# real accessor properties on Opal.gvars: validation at assignment, aliases
++# sharing one slot, and the deprecation/no-effect warnings.
++%x{
++  var $gvar_warn_once = new Set();
++  // (helpers are exposed on Opal right away: the boot writes below go through
++  // the accessors, and other corelib files bind them with `# helpers:` at
++  // boot, when those function declarations below are already hoisted)
++  Opal.gvar_type_name = $gvar_type_name;
++  Opal.gvar_set_stdin = $gvar_set_stdin;
++  Opal.gvar_set_child_status = $gvar_set_child_status;
++  Opal.gvar_string_value = $gvar_string_value;
++  Opal.gvar_set_line = $gvar_set_line;
++  // backing slots for the accessor gvars (the $gvars keys hold accessors,
++  // so the values live here - reading the accessor key would recurse)
++  var $rs_value = '\n', $ors_value = nil, $ofs_value = nil,
++      $dot_line_value = 0, $ignore_case_value = false,
++      $fs_semicolon_value = nil, $match_value = nil;
++
++  // CRuby's rb_deprecate_gvar: warn once per call site through the
++  // :deprecated category ("non-nil '$/' is deprecated").
++  function $warn_gvar(message) {
++    var W = Opal.Warning;
++    if (W && W['$[]']('deprecated')) W.$warn(message);
++  }
++
++  function $gvar_deprecate(name) {
++    var site = '<gvar>';
++    try {
++      var st = new Error().stack.split('\n');
++      // frames: Error, this helper, the setter, the assignment site
++      if (st.length > 3) site = st[3].trim();
++    } catch { /* keep the generic key */ }
++    var key = name + '@' + site;
++    if ($gvar_warn_once.has(key)) return;
++    $gvar_warn_once.add(key);
++    // Warning.warn is the single sink and gates the category itself; a
++    // raw-JS call passes (message, nil category) positionally.
++    $warn_gvar("non-nil '" + name + "' is deprecated\n");
++  }
++
++  function $gvar_type_name(v) {
++    if (v === nil || v === undefined) return 'NilClass';
++    if (typeof v === 'number')
++      return Number.isInteger(v) ? 'Integer' : 'Float';
++    if (typeof v === 'boolean') return v ? 'true' : 'false';
++    var n = v.$class().$name();
++    return n === 'Number' ? 'Integer' : n;
++  }
++
++  // CRuby 4's gbeg_line/gbeg: a non-String is refused with no #to_str send
++  // ("value of $/ must be String"); a String is stored frozen (a frozen,
++  // ivar-less String is kept as it stands, anything else is dup'd into a
++  // plain frozen String).
++  function $gvar_string_value(name, value) {
++    if (value === nil || value === undefined) return value;
++    if (typeof value === 'string') return value;
++    if (value.$$is_string) {
++      if (value.$$frozen && !(value.$$ivars && Object.keys(value.$$ivars).length))
++        return value;
++      var copy = value.$dup();
++      copy.$freeze();
++      return copy;
++    }
++    Opal.$raise(Opal.TypeError, 'value of ' + name + ' must be String');
++  }
++
++  // CRuby's rb_set_last_read: #to_int coercion (Integer, not Integer ->
++  // TypeError), floats truncated.
++  function $gvar_set_line(value) {
++    if (typeof value === 'number') {
++      $dot_line_value = isFinite(value) ? Math.floor(value) : 0;
++      return value;
++    }
++    if (value === nil || value === undefined) { $dot_line_value = 0; return value; }
++    var fn = value['$to_int'];
++    var got;
++    if (typeof fn === 'function' && !fn.$$stub) {
++      got = value.$to_int();
++    } else {
++      got = value;
++    }
++    if (typeof got !== 'number') {
++      Opal.$raise(Opal.TypeError, "can't convert " + $gvar_type_name(value) +
++        " to Integer (" + $gvar_type_name(value) + "#to_int gives " +
++        $gvar_type_name(got) + ')');
++    }
++    $dot_line_value = Math.floor(got);
++    return value;
++  }
++
++  function $gvar_alias(name, target) {
++    Object.defineProperty($gvars, name, {
++      configurable: true,
++      enumerable: true,
++      get: function () { return $gvars[target]; },
++      set: function (v) { $gvars[target] = v; }
++    });
++  }
++
++  // $/ and $-0 share one slot (CRuby's rb_last_line), with the deprecation
++  // warning and the String model on both spellings.
++  function $gvar_set_rs(name, value) {
++    if (name === '$/' || name === '$-0') {
++      if (value !== nil && value !== undefined) $gvar_deprecate(name);
++    }
++    $rs_value = $gvar_string_value(name, value);
++  }
++  Object.defineProperty($gvars, '/', {
++    configurable: true, enumerable: true,
++    get: function () { return $rs_value; },
++    set: function (v) { $gvar_set_rs('$/', v); }  });
++  Object.defineProperty($gvars, '-0', {
++    configurable: true, enumerable: true,
++    get: function () { return $rs_value; },
++    set: function (v) { $gvar_set_rs('$-0', v); }
++  });
++
++  // $\ and $,: same String model; assigning non-nil is deprecated.
++  Object.defineProperty($gvars, '\\', {
++    configurable: true, enumerable: true,
++    get: function () { return $ors_value; },
++    set: function (v) {
++      if (v !== nil && v !== undefined) $gvar_deprecate('$\\');
++      $ors_value = $gvar_string_value('$\\', v);
++    }
++  });
++  Object.defineProperty($gvars, ',', {
++    configurable: true, enumerable: true,
++    get: function () { return $ofs_value; },
++    set: function (v) {
++      if (v !== nil && v !== undefined) $gvar_deprecate('$,');
++      $ofs_value = $gvar_string_value('$,', v);
++    }
++  });
++
++  // $.: Integer coercion model, always readable as an Integer.
++  Object.defineProperty($gvars, '.', {
++    configurable: true, enumerable: true,
++    get: function () {
++      return $dot_line_value === undefined ? 0 : $dot_line_value;
++    },
++    set: function (v) { $gvar_set_line(v); }
++  });
++
++  // $=: no longer effective, warns on both sides; keeps the assigned value.
++  function $gvar_ignore_effect(name) {
++    var site = '<gvar>';
++    try {
++      var st = new Error().stack.split('\n');
++      if (st.length > 3) site = st[3].trim();
++    } catch { /* keep the generic key */ }
++    var key = name + '@' + site;
++    if ($gvar_warn_once.has(key)) return;
++    $gvar_warn_once.add(key);
++    $warn_gvar("variable '" + name + "' is no longer effective\n");
++  }
++  Object.defineProperty($gvars, '=', {
++    configurable: true, enumerable: true,
++    get: function () {
++      $gvar_ignore_effect('$=');
++      return $ignore_case_value === undefined ? false : $ignore_case_value;
++    },
++    set: function (v) {
++      $gvar_ignore_effect('$=');
++      $ignore_case_value = v;
++    }
++  });
++
++  // $;: assigning non-nil is deprecated (the value is still kept).
++  Object.defineProperty($gvars, ';', {
++    configurable: true, enumerable: true,
++    get: function () { return $fs_semicolon_value; },
++    set: function (v) {
++      if (v !== nil && v !== undefined) $gvar_deprecate('$;');
++      $fs_semicolon_value = v;
++    }
++  });
++
++  // $~: only nil or a MatchData may be stored.
++  Object.defineProperty($gvars, '~', {
++    configurable: true, enumerable: true,
++    get: function () { return $match_value; },
++    set: function (v) {
++      if (v === nil || v === undefined || v.$$is_matchdata) {
++        $match_value = v;
++        return;
++      }
++      Opal.$raise(Opal.TypeError, 'wrong argument type ' + $gvar_type_name(v) +
++        ' (expected MatchData)');
++    }
++  });
++
++  // Read-only globals: assignment raises NameError (CRuby's rb_gvar_readonly;
++  // $stdin is writable but its $< spelling is not, and the corelib sets $?
++  // through $gvar_set_child_status).
++  function $gvar_readonly_set(name) {
++    Opal.$raise(Opal.NameError, name + ' is a read-only variable');
++  }
++  for (const ro of [['-a', '$-a'], ['-l', '$-l'], ['-p', '$-p'],
++                    ['-I', '$-I'], ['<', '$<'], ['?', '$?'], ['FILENAME', '$FILENAME']]) {
++    (function (key, label) {
++      var slot = '$ro_' + key;
++      Object.defineProperty($gvars, key, {
++        configurable: true, enumerable: true,
++        // the getter never answers nullish: a plain read of $X compiles to
++        // `$gvars.X ??= nil`, and a nullish read would run this very setter
++        get: function () { var v = $gvars[slot]; return v === undefined ? nil : v; },
++        set: function () { $gvar_readonly_set(label); }
++      });
++    })(ro[0], ro[1]);
++  }
++  // corelib writes into the read-only slots ($?, $<) go through these:
++  function $gvar_set_child_status(v) { $gvars['$ro_?'] = v; }
++  function $gvar_set_stdin(v) { $gvars['$ro_<'] = v; }
++  Opal.gvar_set_stdin = $gvar_set_stdin;
++
++  // $stdin/$stdout/$stderr: CRuby's assignment gates are asymmetric -
++  // $stdout=/$stderr= check for a public #write (rb_get_std* "must have
++  // write method, X given", nil raises too), while $stdin= accepts ANY
++  // object (probes: $stdin = 5 answers 5; ARGF then sends #readline and
++  // answers its NoMethodError). $stdin keeps its own slot: the read-only
++  // $< ($gvars['$ro_<'], ARGF) is a different variable.
++  Object.defineProperty($gvars, 'stdin', {
++    configurable: true, enumerable: true,
++    get: function () { return $gvars['$stdin_value']; },
++    set: function (v) { $gvars['$stdin_value'] = v; }
++  });
++  Object.defineProperty($gvars, 'stdout', {
++    configurable: true, enumerable: true,
++    get: function () {
++      var v = $gvars['$stdout_value'];
++      // boot writes ($gvars.stdout = ...) may precede this defineProperty in
++      // another file's body: fall back to the pre-accessor plain key.
++      return v === undefined ? Opal.nil : v;
++    },
++    set: function (v) {
++      if (v === nil || v === undefined || !(typeof v.$write === 'function' && !v.$write.$$stub)) {
++        Opal.$raise(Opal.TypeError, '$stdout must have write method, ' +
++          Opal.gvar_type_name(v) + ' given');
++      }
++      $gvars['$stdout_value'] = v;
++    }
++  });
++  Object.defineProperty($gvars, 'stderr', {
++    configurable: true, enumerable: true,
++    get: function () {
++      var v = $gvars['$stderr_value'];
++      // (corelib/kernel.rb's Warning.warn writes $gvars.stderr at boot,
++      // before io.rb's ::STDERR line reaches this module)
++      return v === undefined ? Opal.nil : v;
++    },
++    set: function (v) {
++      if (v === nil || v === undefined || !(typeof v.$write === 'function' && !v.$write.$$stub)) {
++        Opal.$raise(Opal.TypeError, '$stderr must have write method, ' +
++          Opal.gvar_type_name(v) + ' given');
++      }
++      $gvars['$stderr_value'] = v;
++    }
++  });
++
++  // $VERBOSE stores only nil/true/false (CRuby's rb_verbose_set); nil means
++  // "silence all warnings" and must stay nil for the Kernel#warn gate.
++  Object.defineProperty($gvars, 'VERBOSE', {
++    configurable: true, enumerable: true,
++    get: function () {
++      var v = $gvars['$verbose_value'];
++      return v === undefined ? nil : v;
++    },
++    set: function (v) {
++      if (v === nil || v === undefined) $gvars['$verbose_value'] = nil;
++      else $gvars['$verbose_value'] = (v === false) ? false : true;
++    }
++  });
++
++  // $stderr's accessor (CRuby's write-method gate) lives in corelib/io.rb,
++  // next to the ::STDERR boot write.
++
++  // Aliases following the target in both directions.
++  $gvar_alias('-d', 'DEBUG');
++  $gvar_alias('-v', 'VERBOSE');
++  $gvar_alias('-w', 'VERBOSE');
++}
++
+ # requires
+-$LOADED_FEATURES = $" = `Opal.loaded_features`
++%x{
++  // (Opal.loaded_features is seeded by boot.js before this runs)
++  Object.defineProperty($gvars, '"', {
++    configurable: true, enumerable: true,
++    get: function () { return Opal.loaded_features; },
++    set: function () { $gvar_readonly_set('$"'); }
++  });
++  // $LOADED_FEATURES names the same array; the gvar itself is read-only too.
++  Object.defineProperty($gvars, 'LOADED_FEATURES', {
++    configurable: true, enumerable: true,
++    get: function () { return Opal.loaded_features; },
++    set: function () { $gvar_readonly_set('$LOADED_FEATURES'); }
++  });
++
++  // $0/$: read as their canonical spellings too.
++  Object.defineProperty($gvars, 'PROGRAM_NAME', {
++    configurable: true, enumerable: true,
++    get: function () { return $gvars['0']; },
++    set: function (v) { $gvars['0'] = v; }
++  });
++}
+ # In CRuby that array *is* the require bookkeeping: dropping a feature from
+ # $LOADED_FEATURES also drops the cache entry, so the next require loads the
+ # file again (the library/coverage specs lean on that re-require). Opal keys
+@@ -25,15 +329,69 @@ def $LOADED_FEATURES.delete(item)
+   }
+   out
+ end
+-$LOAD_PATH       = $: = []
++# $:, $LOAD_PATH and $-I name one array (CRuby's load_path feature); the
++# variables themselves are read-only, the array is mutable.
++%x{
++  Opal.load_path = [];
++  function $gvar_load_path_set(name) {
++    Opal.$raise(Opal.NameError, name + ' is a read-only variable');
++  }
++  for (const lp of [['LOAD_PATH', '$LOAD_PATH'], [':', '$:'], ['-I', '$-I']]) {
++    (function (key, label) {
++      Object.defineProperty($gvars, key, {
++        configurable: true, enumerable: true,
++        get: function () { return Opal.load_path; },
++        set: function () { $gvar_load_path_set(label); }
++      });
++    })(lp[0], lp[1]);
++  }
++}
++
++# $LOAD_PATH#resolve_feature_path (CRuby's LoadPath helper): the first entry
++# of the load path holding the feature, as [extension, path]; nil if none.
++class Array
++  def resolve_feature_path(feature)
++    return nil if feature.nil?
++    feature = feature.to_str unless `typeof feature === "string"`
++    return nil if feature.nil?
++    each do |dir|
++      base = ::File.join(dir.to_s, feature)
++      return ["rb", "#{base}.rb"] if ::File.exist?("#{base}.rb")
++      return [base[base.lastIndexOf(".") + 1..], base] if ::File.exist?(base)
++    end
++    nil
++  end
++end
+ 
+-# split lines
+-$/ = "\n"
++# split lines ($/ starts as "\n" in the accessor's backing slot; assigning
++# it at boot would fire the deprecation warning CRuby only fires on use)
+ $, = nil
+ $. = 0
++# $0 coerces through #to_str/#to_path (CRuby's rb_progname)
++%x{
++  Object.defineProperty($gvars, '0', {
++    configurable: true, enumerable: true,
++    get: function () {
++      var v = $gvars['$progname_value'];
++      return v === undefined ? nil : v;
++    },
++    set: function (v) {
++      if (v === nil || v === undefined) {
++        // CRuby's rb_progname refuses nil with the same TypeError
++        Opal.$raise(Opal.TypeError, "can't convert NilClass into String");
++      }
++      var str = (typeof v === 'string') ? v : Opal.coerce_to_or_nil(v, Opal.String, 'to_str');
++      if (str === nil || str === undefined) str = Opal.coerce_to_or_nil(v, Opal.String, 'to_path');
++      if (str === nil || str === undefined) {
++        Opal.$raise(Opal.TypeError, "can't convert " + $gvar_type_name(v) + ' into String');
++      }
++      $gvars['$progname_value'] = str;
++    }
++  });
++}
+ $0 = `Opal.platform.argv[0]`
+ $$ = `Opal.platform.getpid ? Opal.platform.getpid() : nil`
+-$? = nil
++`Opal.gvar_set_child_status(nil)`
+ $* = ::ARGV = `Opal.platform.argv.slice(1)`
+ 
+ $VERBOSE = false
+diff --git a/opal/corelib/warning.rb b/opal/corelib/warning.rb
+index 88e8d38b6e34b5bc3b998da284b7f5528c858e99..fb2bb880f90c1d920572f11d84ec30f897254907 100644
+--- a/opal/corelib/warning.rb
++++ b/opal/corelib/warning.rb
+@@ -6,7 +6,13 @@ module ::Warning
+   # $VERBOSE like CRuby's :deprecated does until explicitly assigned.
+   %x{
+     var $categories = Object.create(null);
+-    $categories.deprecated = nil;
++    // CRuby 4.0.9 fixes the :deprecated flag from the verbose level at
++    // BOOT: a later $VERBOSE write changes nothing until an explicit
++    // Warning[:deprecated]= (probes: plain -e '$VERBOSE=true;
++    // p Warning[:deprecated]' answers false; -w with $VERBOSE=nil later
++    // still answers true).
++    $categories.deprecated =
++      $gvars.VERBOSE !== nil && $gvars.VERBOSE !== undefined && $gvars.VERBOSE !== false;
+     $categories.experimental = true;
+     $categories.performance = false;
+     // CRuby 4.0.9 reads :strict_unused_block as false whenever it was not
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index e3653e96e36257018e077c9ac64e65ada8b2c01b..86edea87a840788b2e85b136771274a1188d841c 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -644,7 +644,10 @@
+   Opal.load = function(path) {
+     path = Opal.normalize(path);
+ 
+-    if (Opal.platform?.load_file && !Opal.modules[path]) {
++    // CRuby's load re-reads and re-executes the file every time; the loader
++    // decides whether the registered module is stale (a rewritten tmp file
++    // must run its new content, an unchanged file keeps its module).
++    if (Opal.platform?.load_file) {
+       Opal.platform.load_file(path);
+     }
+ 
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index 8b25d190af8a08c9e142bf0b56b80da061a8b164..67571d40b219312706417e6286178292bdff7a44 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -85,6 +85,10 @@ if (Opal.platform.name == "node") {
+     // ARGV
+     platform.argv = process.argv.slice(1);
+     if (platform.argv[1] === "--") platform.argv.splice(1, 1);
++    // The drill runners execute the program from a temporary runner file;
++    // they pass the script name through the environment so $0 names the
++    // script, not the runner.
++    if (typeof process.env.OPAL_PROGRAM_NAME === "string") platform.argv[0] = process.env.OPAL_PROGRAM_NAME;
+ 
+     // ENV
+     platform.env_keys = () => Object.keys(process.env).sort();
+@@ -1443,6 +1447,7 @@ if (Opal.platform.name == "node") {
+     // And finally, load and compile ruby files
+     // This is called from Opal.load or Opal.require and facilitates direct loading of files, just like the former
+     // stdlib/nodejs/require did. It could or should however respect LOAD_PATH, but thats for the future.
++    const BOOT_TIME = Date.now();
+     platform.load_file = function (normalized_path) {
+       if (!Opal.Opal.Compiler) {
+         // A load failure is a LoadError in CRuby; a raw JS Error here would
+@@ -1456,29 +1461,49 @@ if (Opal.platform.name == "node") {
+       // but compile under the normalized name, which is where boot.js will
+       // look for the module.
+       var read_path = normalized_path;
+-      if (!fs.existsSync(read_path)) read_path += ".rb";
+-      if (!fs.existsSync(read_path)) {
++      if (!fs.existsSync(read_path) || !fs.statSync(read_path).isFile()) read_path += ".rb";
++      if (!fs.existsSync(read_path) || !fs.statSync(read_path).isFile()) {
+         var rooted = "/" + normalized_path;
+-        if (fs.existsSync(rooted)) read_path = rooted;
+-        else if (fs.existsSync(rooted + ".rb")) read_path = rooted + ".rb";
++        if (fs.existsSync(rooted) && fs.statSync(rooted).isFile()) read_path = rooted;
++        else if (fs.existsSync(rooted + ".rb") && fs.statSync(rooted + ".rb").isFile()) read_path = rooted + ".rb";
++        else read_path = null;
+       }
+       // CRuby's require/load answer LoadError for a file that is not there
+       // (the action() wrapper would raise the raw ENOENT otherwise).
+-      if (!fs.existsSync(read_path)) {
++      if (read_path === null) {
+         Opal.raise(Opal.LoadError, "cannot load such file -- " + normalized_path);
+       }
+-      let ruby = action(fs.readFileSync, read_path).toString(),
+-        compiler = Opal.Opal.Compiler.$new(ruby, new Map().set("requirable", true).set("file", normalized_path)
++      let ruby = action(fs.readFileSync, read_path).toString();
++      // CRuby's load re-reads the file every time; the expensive part is the
++      // compile, so skip it when the module already registered under this
++      // name holds exactly this source (a repeated load of an unchanged file
++      // just runs the registered module again). For a module that was baked
++      // at build time there is no recorded source: treat it as current when
++      // the file has not been touched since this process booted, so build-
++      // time compile flags (-A, source locations, spec specials) are never
++      // silently replaced by a plain runtime compile.
++      if (Opal.modules[normalized_path]) {
++        const seen = platform.loaded_sources;
++        if (seen && seen.get(normalized_path) === ruby) return;
++        if ((!seen || !seen.has(normalized_path)) && fs.statSync(read_path).mtimeMs < BOOT_TIME) return;
++      }
++      const compiler = Opal.Opal.Compiler.$new(ruby, new Map().set("requirable", true).set("file", normalized_path)
+           .set("absolute_path", path.resolve(read_path))
+           .set("coverage", !!(Opal.coverage && Opal.coverage.compile_enabled))
+-          .set("coverage_path", path.resolve(read_path))),
+-        js = compiler.$compile(),
+-        requires = compiler.$requires(),
+-        req_path;
+-      for (req_path of requires) {
+-        platform.load_file(req_path, Opal.normalize(req_path));
++          .set("coverage_path", path.resolve(read_path)));
++      const js = compiler.$compile();
++      const requires = compiler.$requires();
++      for (const req_path of requires) {
++        // The compiled body's requires run as plain `require`s, so a feature
++        // already required (or already present as a bundled/stub module) must
++        // not be re-read: mspec's spec_helper chain names things the build
++        // resolved differently, and a bare "mspec" even lands on a directory.
++        var normalized_req = Opal.normalize(req_path);
++        if (Opal.require_table[normalized_req] || Opal.modules[normalized_req]) continue;
++        platform.load_file(req_path);
+       }
+       eval(js);
++      (platform.loaded_sources ??= new Map()).set(normalized_path, ruby);
+     };
+   });
+ }

@@ -1,0 +1,250 @@
+From 401e87543e3b18ed511f8e59bfc81df037ffba82 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 23 Nov 2026 01:04:20 +0000
+Subject: [PATCH] corelib: implement Module#const_source_location
+
+$const_set now records a per-module map of definition stamps
+($$const_locs), keyed by name: the qualified-name registry has no key
+for an anonymous module, which CRuby's const_source_location answers
+anyway. Opal's corelib is CRuby's C-core analogue, so constants defined
+under corelib/ keep no entry and answer the empty location [] like the
+C-defined ones (the same model Method#to_proc's source_location uses).
+
+Opal.const_source_location walks the const_get chain (own entry first,
+then ancestors, then Object's chain for a Module receiver; inherit false
+restricts to the receiver) and reads the stamp without firing an
+autoload; Module#const_source_location mirrors const_get's String/Symbol
+name split and CONST_NAME_REGEXP validation. Module#autoload now keeps
+the compiler call-site stamp on the entry so an unresolved autoload
+answers the autoload location, and Kernel's autoload/const_set
+delegators pass the stamp through.
+
+diff --git a/opal/corelib/main.rb b/opal/corelib/main.rb
+index 7105f682a62dfe1bc3f896d2654a3b146fe5377e..dae26296dfb48ec2f02b29136fe12410d8de3187 100644
+--- a/opal/corelib/main.rb
++++ b/opal/corelib/main.rb
+@@ -31,16 +31,16 @@ end
+ # Object as the instance forms do (Module's inherited entry would run
+ # against Kernel's own constant table).
+ module ::Kernel
+-  def autoload(const, path)
+-    ::Object.instance_method(:autoload).bind_call(::Object, const, path)
++  def autoload(const, path, file = nil, line = nil)
++    ::Object.instance_method(:autoload).bind_call(::Object, const, path, file, line)
+   end
+ 
+   def autoload?(const)
+     ::Object.instance_method(:autoload?).bind_call(::Object, const)
+   end
+ 
+-  def self.autoload(const, path)
+-    ::Object.autoload(const, path)
++  def self.autoload(const, path, file = nil, line = nil)
++    ::Object.autoload(const, path, file, line)
+   end
+ 
+   def self.autoload?(const)
+@@ -54,8 +54,8 @@ end
+ # calls, and corelib/kernel.rb's kernel_fun marks them private; the slot is
+ # found at the Object entry the same way CRuby's containment reaches it.
+ module ::Kernel
+-  def autoload(const, path)
+-    ::Object.instance_method(:autoload).bind_call(::Object, const, path)
++  def autoload(const, path, file = nil, line = nil)
++    ::Object.instance_method(:autoload).bind_call(::Object, const, path, file, line)
+   end
+ 
+   def autoload?(const)
+@@ -65,8 +65,8 @@ module ::Kernel
+   # CRuby's Kernel.singleton_methods(false) names autoload/autoload? in the
+   # module's own singleton table; Module's inherited entry would run against
+   # Kernel's own table, so these redirect to Object as the instance forms do.
+-  def self.autoload(const, path)
+-    ::Object.autoload(const, path)
++  def self.autoload(const, path, file = nil, line = nil)
++    ::Object.autoload(const, path, file, line)
+   end
+ 
+   def self.autoload?(const)
+diff --git a/opal/corelib/module.rb b/opal/corelib/module.rb
+index 88b9814df0a7ddd3f3d2033dd3e529268d3efe7b..be9cbce879f325bf85030c08d1c54986e71f419e 100644
+--- a/opal/corelib/module.rb
++++ b/opal/corelib/module.rb
+@@ -301,7 +301,7 @@ class ::Module
+     `defined_names`
+   end
+ 
+-  def autoload(const, path)
++  def autoload(const, path, file = nil, line = nil)
+     %x{
+       // Kernel.autoload names the toplevel constant table (CRuby's Kernel
+       // autoload runs against the cref, Object at the top level), not
+@@ -323,7 +323,11 @@ class ::Module
+           self.$$autoload = {};
+         }
+         Opal.const_cache_version++;
+-        self.$$autoload[#{const}] = { path: #{path}, loaded: false, required: false, success: false, exception: false };
++        // the compiler stamps the call site (the trailing optional args)
++        // so const_source_location can answer the autoload location while
++        // the entry is unresolved
++        self.$$autoload[#{const}] = { path: #{path}, loaded: false, required: false, success: false, exception: false,
++          loc: typeof file === 'string' && !Opal.opal_core_file(file) ? [file, line] : null };
+ 
+         if (self.$const_added && !self.$const_added.$$pristine) {
+           self.$const_added(#{const});
+@@ -495,7 +499,7 @@ class ::Module
+     ::Kernel.raise ::NameError.new("uninitialized constant #{full_const_name}", name)
+   end
+ 
+-  def const_set(name, value)
++  def const_set(name, value, file = nil, line = nil)
+     `$deny_frozen_access(self)`
+ 
+     name = ::Opal.const_name!(name)
+@@ -504,11 +508,48 @@ class ::Module
+       ::Kernel.raise ::NameError.new("wrong constant name #{name}", name)
+     end
+ 
+-    `$const_set(self, name, value)`
++    # the compiler stamps the call site (the trailing optional args) so
++    # const_source_location answers where const_set assigned the constant
++    `$const_set(self, name, value, file, line)`
+ 
+     value
+   end
+ 
++  def const_source_location(name, inherit = true)
++    name = Opal.const_name!(name)
++
++    # the same name-form split as const_get: a String may name a path, and
++    # the leading '::' searches the toplevel table (a Symbol carrying '::'
++    # is CRuby's NameError - unreachable here, Symbol is String). The
++    # whole string is what the NameError names.
++    full = name
++    ::Kernel.raise ::NameError.new("wrong constant name #{full}", full) if name == '::'
++    base = self
++    if name.start_with?('::')
++      base = ::Object
++      name = name[2..-1]
++    end
++
++    if name['::']
++      parts = name.split('::')
++      name = parts.pop
++      parts.each do |segment|
++        unless segment =~ ::Opal::CONST_NAME_REGEXP
++          ::Kernel.raise ::NameError.new("wrong constant name #{full}", full)
++        end
++        base = base.const_get(segment)
++      end
++      return base.const_source_location(name, inherit)
++    end
++
++    unless name =~ ::Opal::CONST_NAME_REGEXP
++      ::Kernel.raise ::NameError.new("wrong constant name #{full}", full)
++    end
++
++    loc = ::Opal.const_source_location(base, name, inherit)
++    loc
++  end
++
+   def public_constant(const_name)
+   end
+ 
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index e44165df96540843097098dc8468b80a0f1cb812..5aa7e3b30ac40ed5341b4ddb7f1accceb6a7c33f 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -230,6 +230,16 @@
+   }
+   Opal.const_loc_key = $const_loc_key;
+ 
++  // Opal's own corelib sources: the analogue of CRuby's C-defined core.
++  // Module#const_source_location answers the empty location ([]) for the
++  // constants they define, and never a corelib file/line stamp. (Not the
++  // opal/ entry points: they only require, and the prefix would also
++  // swallow spec/opal files, which load as "opal/core/...".)
++  function $opal_core_file(file) {
++    return file.startsWith("corelib/");
++  }
++  Opal.opal_core_file = $opal_core_file;
++
+   // Register the constant on a cref and opportunistically set the name of
+   // unnamed classes/modules. `file` and `line` are the definition stamp the
+   // class/module keyword nodes and constant assignments pass (a per-file
+@@ -247,10 +257,25 @@
+ 
+     // Remember where a class, module or constant was defined (CRuby's
+     // "previous definition of X was here" line); a definition with no
+-    // stamp passed (the runtime paths) keeps the previous entry.
+-    if (file != null) {
++    // stamp passed (the runtime paths) keeps the previous entry. The
++    // per-module map answers Module#const_source_location, which CRuby
++    // also gives an anonymous module (no qualified key exists there),
++    // and keeps no entry for a definition CRuby cannot locate (the boot
++    // classes: const_source_location answers [] for them, as for the C
++    // core).
++    if (typeof file === "string") {
+       var loc_key = $const_loc_key(cref, name);
+       if (loc_key != null) Opal.const_locations[loc_key] = [file, line];
++      // The per-module map answers Module#const_source_location, which
++      // CRuby also gives an anonymous module (no qualified key exists
++      // there). Opal's own core (corelib/, opal/) is its C-core analogue:
++      // those definitions get no entry, and const_source_location answers
++      // [] for them, as CRuby does for the C-defined constants.
++      if (!$opal_core_file(file)) {
++        if (!Object.hasOwn(cref, "$$const_locs") && Object.isExtensible(cref))
++          cref.$$const_locs = Object.create(null);
++        if (cref.$$const_locs) cref.$$const_locs[name] = [file, line];
++      }
+     }
+ 
+     if (value.$$is_a_module) {
+diff --git a/opal/runtime/const.rb b/opal/runtime/const.rb
+index 65a446da99f73617fdf67984c02e28b3beb3a13e..cef38af4a976b5822ea8147c8eb815c2b7c4dae9 100644
+--- a/opal/runtime/const.rb
++++ b/opal/runtime/const.rb
+@@ -61,6 +61,43 @@ module ::Opal
+     }
+   end
+ 
++  # The Module#const_source_location search: walks the same chain as the
++  # lookups (own entry first, then the ancestors, then Object's chain for
++  # a Module receiver; inherit false restricts to the receiver itself) and
++  # answers the entry's definition stamp [file, line], [] for an entry with
++  # no stamp (CRuby's answer for the C-defined core), or nil when nothing
++  # is found. An unresolved autoload is read, never fired.
++  def self.const_source_location(cref, name, inherit)
++    %x{
++      var i, ii, mods, mod, loc;
++
++      if (cref == null || cref === '::') cref = $Object;
++
++      if (!cref.$$is_module && !cref.$$is_class) {
++        $raise(Opal.TypeError, cref.toString() + " is not a class/module");
++      }
++
++      if (inherit === false || inherit === nil) mods = [cref];
++      else if (cref.$$is_module) mods = $ancestors(cref).concat($ancestors($Object));
++      else mods = $ancestors(cref);
++
++      for (i = 0, ii = mods.length; i < ii; i++) {
++        mod = mods[i];
++
++        if (mod.$$const && $has_own(mod.$$const, name)) {
++          loc = mod.$$const_locs && mod.$$const_locs[name];
++          return loc == null ? [] : loc;
++        }
++        if (mod.$$autoload && mod.$$autoload[name]) {
++          loc = mod.$$autoload[name].loc;
++          return loc == null ? [] : loc;
++        }
++      }
++
++      return nil;
++    }
++  end
++
+   # The deprecate_constant warning: category :deprecated, CRuby's
+   # "constant <owner>::NAME is deprecated" shape. The message is built in
+   # JS: a runtime-mode file has no $dstr helper for Ruby interpolation.

@@ -1,0 +1,355 @@
+From 8d9cb1112d18e5dbbb7f067bad4ad3dd14fb482c Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 5 Dec 2026 04:16:38 +0000
+Subject: [PATCH] lsp: x-string JavaScript gate on the server and in --check
+
+The acorn gate built in M1 joins every diagnostic path: keystroke
+(didOpen/didChange), save and the pull report (gateDiagnostics is now the
+four-gate composition), and check.mjs runs it headlessly, so
+`exe/lsp --check opal stdlib` lints every x-string body of the runtime on
+source, beside the eslint-over-compiled-bundles lint of `npm run lint`.
+
+One body's verdict is a pure function of its text, so verdicts are memoized
+per Document keyed on that text: a keystroke changes one of
+opal/corelib/string.rb's 230 bodies and re-parses none of the others.
+Measured on the built bundles (benchmark/parser/bench_lsp.mjs over a heavy
+x-string corpus): 6.7 ms/keystroke with the gate absent, 14.1 ms cold,
+7.4 ms memorized; the standard corpus cannot see the gate at all (no
+backtick files in it). exe/lsp grows 124 kB, the predicted acorn inline.
+
+acorn's trailing (line:col) is stripped from the message: it addresses the
+synthetic wrapper, and the range already carries the real position.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 13c57b84ca3ddd8f19ee3167ababca1a860b5374..26f0a0cd74a342e8aaedc64f66ea0bd60f3eb5ca 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -140,6 +140,47 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   single-walk API gate the gates+publish add ~1.5x over parse (~40ms per
+   keystroke at 640KB; the live re-index runs once per typing burst at the
+   next index-reading request, not per key; 9-17x/~0.5s was the Ruby server).
++  didChange fixtures use the LSP field name `text`, not `newText`:
++  `Document#pushEdits` reads `change.text`, so a change built with `newText`
++  silently *deletes* the range (a gate-answers-nothing assertion then passes
++  because the file stopped parsing and the parse gate owns it).
++- The x-string JavaScript gate (`lib/opal/language-server/features/
++  xstring_lint.mjs`, plan of record in ACORN.md): every `%x{}` body of a
++  `# backtick_javascript: true` file is parsed as JavaScript, so broken JS
++  in an x-string answers a diagnostic at its Ruby position on the keystroke
++  path, on save/pull, and headlessly through `exe/lsp --check` (the
++  source-level sibling of the eslint-over-compiled-corelib lint). Parser is
++  **acorn**, imported by *path* (`../../../../node_modules/acorn/dist/
++  acorn.mjs` - js_linker resolves relative paths only; no new build
++  dependency, the lsp task already needs node_modules for terser). Never
++  vendor it under `stdlib/dependencies/` - that tree is embedded into the
++  drill/ruby/gem payloads; acorn belongs to the lsp graph alone. Not terser:
++  its parser is an old acorn fork that *accepts invalid regex literals*
++  (`/x(/`, `/x/q`) and is 3-4x slower per body, and terser is a build tool
++  only, never in exe/lsp at run time. Each body is parsed in BOTH shapes (a
++  statement list, and one expression) inside an **async** function wrapper
++  with `allowReturnOutsideFunction: true`, and only a body failing both is
++  flagged: the compiler's position decision (`returning` / `isRecv` /
++  `JS_STATEMENT_HEAD` in nodes/x_string.mjs) is not recoverable from the
++  Prism tree - `Binding.new %x{ function(js){…} }` (opal/corelib/binding.rb)
++  is an *argument*, not a tail - and the async wrapper is what makes the
++  `# await:` bodies' bare `await` legal. Mask interpolations with
++  same-length `_` runs (whitespace strands `#{x} + 1`) and assemble the body
++  by `slice`: `charCodeAt` re-encodes corelib's Japanese comments as decimal
++  digits, which next to a mask reads to acorn as "Numeric separator must be
++  exactly one underscore" - ~100 files of false positives until pinned.
++  Files without the magic comment stay silent (their backticks are shell
++  commands at run time; `stdlib/irb/command/irb_info.rb`'s `chcp` pins that
++  side). Cost is all acorn: `opal/corelib/string.rb`'s 230 bodies walk and
++  extract in 0.27 ms and parse in 11.4 ms, so verdicts are memoized per
++  Document keyed on the **body text** (a ParseResult-keyed memo saves
++  nothing - every keystroke makes a new parse result): keystroke there
++  6.7 ms without the gate, 14.1 ms cold, 7.4 ms memorized. Only a
++  heavy-corpus leg sees it (`tmp/lspbench/xcorpus`):
++  `benchmark/parser/corpus` carries no backtick file, so before/after there
++  is noise. `exe/lsp` grows +124 kB. Zero diagnostics over the repository's
++  own 4245 bodies is the corpus gate in `spec/lib/lsp/xstring_lint.test.mjs`
++  - the net for any shape change.
+ - More x-string traps, each costing a debugging cycle: a **multiline**
+   backtick body splices as a *statement* (in a method tail or assignment
+   the value is silently dropped — `digest` returned undefined this way);
+diff --git a/lib/opal/language-server/check.mjs b/lib/opal/language-server/check.mjs
+index eed69bee3e42100b1d952938bb620976b55f70c6..bf1544442052f9c373c322964408ac4bde4371c2 100644
+--- a/lib/opal/language-server/check.mjs
++++ b/lib/opal/language-server/check.mjs
+@@ -1,10 +1,12 @@
+-// Batch mode: run the parse gate over a tree and answer a process exit
+-// status - CI's way to ask "does everything here parse under Opal?" with no
++// Batch mode: run the parse gate and the x-string JavaScript gate over a
++// tree and answer a process exit status - CI's way to ask "does everything
++// here parse under Opal, and is every %x{} body valid JavaScript?" with no
+ // protocol involved (LSP.md §6; port of ../check.rb).
+ // Named imports only (the linked exe bundle has no default for builtins).
+ import { readdirSync, readFileSync } from "node:fs";
+ import { join } from "node:path";
+-import { ParseResult } from "./parse_result.mjs";
++import { Document } from "./document.mjs";
++import { xstringDiagnostics } from "./features/xstring_lint.mjs";
+ 
+ const SEVERITIES = { 1: "error", 2: "warning", 3: "information", 4: "hint" };
+ 
+@@ -37,8 +39,11 @@ export function run(dir) {
+   let warnings = 0;
+ 
+   for (const file of files) {
+-    const result = new ParseResult(readFileSync(file, "utf8"));
+-    for (const diagnostic of result.diagnostics()) {
++    const document = new Document({ uri: file, source: readFileSync(file, "utf8") });
++    // The x-string gate answers [] when the file does not parse, so a broken
++    // file is still reported once, by the parse gate.
++    const diagnostics = document.diagnostics.concat(xstringDiagnostics(document));
++    for (const diagnostic of diagnostics) {
+       const severity = diagnostic.severity;
+       if (severity === 1) errors++;
+       if (severity === 2) warnings++;
+diff --git a/lib/opal/language-server/features/xstring_lint.mjs b/lib/opal/language-server/features/xstring_lint.mjs
+index d07022f91f592486fa9c49c64dccff15291294a6..554db3e9770d398f9b48908d82dead4adb0cb211 100644
+--- a/lib/opal/language-server/features/xstring_lint.mjs
++++ b/lib/opal/language-server/features/xstring_lint.mjs
+@@ -105,6 +105,12 @@ function collectXstrings(ast) {
+ // pins it).
+ const REGEXP_ERROR = /^Invalid regular expression\b/;
+ 
++// acorn ends every parse message with its own `(line:col)`. Those are
++// *wrapper* coordinates, so the user reads a position that matches nothing
++// on screen; the diagnostic's range is the position and the message should
++// carry only the reason.
++const ACORN_POSITION = / \(\d+:\d+\)$/;
++
+ // Parse one body in both shapes. Returns null when either shape accepts it,
+ // otherwise the error that parsed furthest into the body (the one whose
+ // position is deepest: the shallowest error of a shape that gave up early
+@@ -139,18 +145,48 @@ function errorPosition(error) {
+ // there a backtick body is a *shell command* at run time (the AGENTS.md
+ // warning), so parsing it as JavaScript would be wrong - stdlib/irb/command/
+ // irb_info.rb (`chcp`) is the pinned example.
++
++// The acorn verdicts, memoized per Document by body *text*: the whole input
++// of the parse maps to the failure or null. checkBody is a pure function of
++// that text, and a keystroke changes one of the 230 bodies of
++// opal/corelib/string.rb while the other 229 keep their text - without this
++// the gate re-parses every body on every edit (measured: 11.4 ms of acorn for
++// that file, the whole of the +7 ms keystroke cost, ACORN.md §7). Keyed
++// weakly on the Document, so the memo dies with the document; MAX_VERDICTS
++// keeps a long editing session in one body from growing it without bound.
++const VERDICTS = new WeakMap();
++const MAX_VERDICTS = 4096;
++
++function verdictMemo(document) {
++  let memo = VERDICTS.get(document);
++  if (memo === undefined) {
++    memo = new Map();
++    VERDICTS.set(document, memo);
++  } else if (memo.size > MAX_VERDICTS) {
++    memo.clear(); // only a pathological session reaches this; a fresh map costs one re-parse
++  }
++  return memo;
++}
++
+ export function xstringDiagnostics(document) {
+   const parseResult = document.parse();
+   if (parseResult.syntaxError) return []; // the parse gate already owns the file
+   const magic = parseResult.envelope.magic_comments;
+   if (!magic.some((m) => m.key === "backtick_javascript" && m.value === "true")) return [];
+ 
++  const memo = verdictMemo(document);
+   const source = document.source;
+   const out = [];
+   for (const node of collectXstrings(parseResult.ast)) {
+     const body = xstringBody(node, source);
+     if (body === null) continue;
+-    const failure = checkBody(body.text);
++    let failure;
++    if (memo.has(body.text)) {
++      failure = memo.get(body.text);
++    } else {
++      failure = checkBody(body.text);
++      memo.set(body.text, failure);
++    }
+     if (failure === null) continue;
+ 
+     // Clamp into the body: an error at the synthetic wrapper's closing
+@@ -164,7 +200,7 @@ export function xstringDiagnostics(document) {
+       severity: 1,
+       source: "opal",
+       code: REGEXP_ERROR.test(failure.error.message) ? "xstring-regexp" : "xstring-syntax",
+-      message: `${failure.error.message} (in x-string JavaScript)`,
++      message: `${failure.error.message.replace(ACORN_POSITION, "")} (in x-string JavaScript)`,
+     });
+   }
+   return out;
+diff --git a/lib/opal/language-server/server.mjs b/lib/opal/language-server/server.mjs
+index 1278bb534d0d62b55283a520b6eb7262e694660c..042f34b6abe0832a4cbf45bfe0eb1281e26c0f3d 100644
+--- a/lib/opal/language-server/server.mjs
++++ b/lib/opal/language-server/server.mjs
+@@ -33,6 +33,7 @@ import * as OpalGateFeature from "./features/opal_gate.mjs";
+ import * as CodeActionsFeature from "./features/code_actions.mjs";
+ import * as FormattingFeature from "./features/formatting.mjs";
+ import { legend as semanticLegend } from "./features/semantic_highlighting.mjs";
++import { xstringDiagnostics } from "./features/xstring_lint.mjs";
+ import { OPAL_VERSION } from "../../../opal/corelib/version.mjs";
+ 
+ // The requests whose answers read the index (NavigationTarget's
+@@ -385,10 +386,13 @@ export class Server {
+   }
+ 
+   // The parse gate on every edit (LSP.md §9 P1), joined by the API gate
+-  // (§2 gate 3): both are single AST passes and belong on the keystroke
+-  // path. Publishing an empty array clears the squiggles.
++  // (§2 gate 3) and the x-string JavaScript gate (ACORN.md): all three are
++  // single AST passes and belong on the keystroke path. Publishing an empty
++  // array clears the squiggles.
+   publishParseGate(document) {
+-    this.publishDiagnostics(document, document.diagnostics.concat(OpalGateFeature.apiDiagnostics(document)));
++    this.publishDiagnostics(document, document.diagnostics
++      .concat(OpalGateFeature.apiDiagnostics(document))
++      .concat(xstringDiagnostics(document)));
+   }
+ 
+   // The compile gate on save (§2 gate 2). A document that does not
+@@ -399,10 +403,13 @@ export class Server {
+     this.publishDiagnostics(document, this.gateDiagnostics(document));
+   }
+ 
+-  // All three gates for one document (push-on-save and pull share it):
+-  // parse + API always, the Compiler pass only over parsing source.
++  // All four gates for one document (push-on-save and pull share it):
++  // parse + API + x-string always, the Compiler pass only over parsing
++  // source.
+   gateDiagnostics(document) {
+-    const diags = document.diagnostics.concat(OpalGateFeature.apiDiagnostics(document));
++    const diags = document.diagnostics
++      .concat(OpalGateFeature.apiDiagnostics(document))
++      .concat(xstringDiagnostics(document));
+     if (!document.syntaxError) diags.push(...OpalGateFeature.compileDiagnostics(document));
+     return diags;
+   }
+diff --git a/spec/lib/lsp/lsp_cli.test.mjs b/spec/lib/lsp/lsp_cli.test.mjs
+index 26d21c471b8c27b78b23f96bbb1972e20559f566..a7139e5900bd198f3aa04dfb56ea0cea0a22e881 100644
+--- a/spec/lib/lsp/lsp_cli.test.mjs
++++ b/spec/lib/lsp/lsp_cli.test.mjs
+@@ -274,6 +274,23 @@ describe("the opal-language-server command", () => {
+     }
+   });
+ 
++  test("--check parses the x-string JavaScript of the tree", () => {
++    const dir = mkdtempSync(join(tmpdir(), "opal-lsp-xcheck-"));
++    try {
++      writeFileSync(join(dir, "broken.rb"),
++        "# backtick_javascript: true\nclass C\n  def m\n    %x{ foo(bar }\n  end\nend\n");
++      writeFileSync(join(dir, "clean.rb"), "# backtick_javascript: true\nputs %x{ return 1 + 2 }\n");
++      writeFileSync(join(dir, "shell.rb"), "puts `def(`.b\n"); // no magic comment: no JavaScript rules
++      const run = spawnSync(process.execPath, [LSP, "--check", dir], { encoding: "utf8" });
++      assert.equal(run.status, 1);
++      assert.match(run.stdout, /broken\.rb:4:16: error: Unexpected token \(in x-string JavaScript\) \[xstring-syntax\]/);
++      assert.doesNotMatch(run.stdout, /clean\.rb|shell\.rb/);
++      assert.match(run.stdout, /3 files, 1 errors/);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
+   // ---- P2: AST features ----
+ 
+   const TREE_SRC = [
+@@ -924,6 +941,52 @@ describe("the opal-language-server command", () => {
+     client.send({ jsonrpc: "2.0", method: "exit" });
+   });
+ 
++  // ---- the x-string JavaScript gate (ACORN.md) ----
++
++  test("didOpen parses the x-string JavaScript of a backtick_javascript file", async () => {
++    const client = await handshake();
++    const published = await openDoc(client, "file:///xs_gate.rb",
++      "# backtick_javascript: true\nmodule M\n  def m\n    %x{ var a = ( }\n  end\nend\n");
++    const xs = published.params.diagnostics.filter((d) => d.code.startsWith("xstring-"));
++    assert.equal(xs.length, 1); // one diagnostic per broken body
++    assert.deepEqual(xs[0], {
++      range: { start: { line: 3, character: 17 }, end: { line: 3, character: 18 } },
++      severity: 1,
++      source: "opal",
++      code: "xstring-syntax",
++      message: "Unexpected token (in x-string JavaScript)",
++    });
++
++    // the pull report answers the same set (the gate belongs to every gate path)
++    const pull = await request(client, 94, "textDocument/diagnostic", { textDocument: { uri: "file:///xs_gate.rb" } });
++    assert.deepEqual(pull.result.items.filter((d) => d.code.startsWith("xstring-")).map((d) => d.code),
++      ["xstring-syntax"]);
++
++    // an edit is re-checked on the keystroke: fixing the body clears it
++    const fixed = await changeDoc(client, "file:///xs_gate.rb", 2,
++      [{ range: { start: { line: 3, character: 4 }, end: { line: 3, character: 18 } },
++        text: "%x{ var a = (1) }" }]);
++    assert.equal(fixed.method, "textDocument/publishDiagnostics");
++    assert.deepEqual(fixed.params.diagnostics.filter((d) => d.code.startsWith("xstring-")), []);
++    client.send({ jsonrpc: "2.0", method: "exit" });
++  });
++
++  test("the x-string gate is off without the magic comment and quiet on valid JS", async () => {
++    const client = await handshake();
++    // no `# backtick_javascript: true`: the body is a shell command at run
++    // time (stdlib/irb/command/irb_info.rb), so JavaScript rules do not apply
++    await openDoc(client, "file:///xs_shell.rb", "x = `def(`.b\n");
++    const shell = await request(client, 95, "textDocument/diagnostic", { textDocument: { uri: "file:///xs_shell.rb" } });
++    assert.deepEqual(shell.result.items.filter((d) => d.code.startsWith("xstring-")), []);
++
++    // a real body of the kind this repository carries stays silent
++    await openDoc(client, "file:///xs_ok.rb",
++      "# backtick_javascript: true\ndef m\n  %x{\n    var out = [];\n    function h(x) { return x * 2 }\n    for (var i = 0; i < 3; i++) out.push(h(i));\n    return out\n  }\nend\n");
++    const ok = await request(client, 96, "textDocument/diagnostic", { textDocument: { uri: "file:///xs_ok.rb" } });
++    assert.deepEqual(ok.result.items.filter((d) => d.code.startsWith("xstring-")), []);
++    client.send({ jsonrpc: "2.0", method: "exit" });
++  });
++
+   // ---- P7: formatter delegation ----
+ 
+   test("formatting delegates to a configured formatter and stays silent without one", async () => {
+diff --git a/spec/lib/lsp/xstring_lint.test.mjs b/spec/lib/lsp/xstring_lint.test.mjs
+index 4de460f2dd3af2bf3f44ccd6fdc3f3bd6d3a1edd..cb2e998b077da9d4a04a9060590b6b30ca177c8b 100644
+--- a/spec/lib/lsp/xstring_lint.test.mjs
++++ b/spec/lib/lsp/xstring_lint.test.mjs
+@@ -161,6 +161,15 @@ describe("broken JavaScript is reported once per body, at its position", () => {
+     assert.match(flag.message, /Invalid regular expression flag/);
+   });
+ 
++  test("acorn's own wrapper coordinates never reach the message", () => {
++    // acorn ends its message with `(line:col)` in the synthetic wrapper's
++    // frame; the diagnostic's range is the position, so that suffix would
++    // only read as a number matching nothing on screen.
++    const d = first(JS + "def m\n  %x{ var a = ( }\nend\n");
++    assert.equal(d.message, "Unexpected token (in x-string JavaScript)");
++    assert.doesNotMatch(d.message, /\(\d+:\d+\)/);
++  });
++
+   test("each broken body answers its own diagnostic", () => {
+     const src = JS + "%x{ foo( }\ny = 1\n%x{ bar( }\n";
+     const list = diags(src);
+@@ -174,6 +183,23 @@ describe("broken JavaScript is reported once per body, at its position", () => {
+     assert.equal(list.length, 1);
+     assert.equal(list[0].range.start.line, 5);
+   });
++
++  test("a body re-edited in place keeps being re-checked", () => {
++    // the verdict memo keys on the body text, so an edit must not leave a
++    // stale verdict behind: break a body, fix it, break it differently
++    const doc = new Document({ uri: "file:///m.rb", source: JS + "%x{ var a = 1 }\n" });
++    const rewrite = (line) => doc.pushEdits([{ range: { start: { line: 1, character: 0 },
++      end: { line: 1, character: 200 } }, text: line }]); // the offset clamps to the line end
++    assert.equal(xstringDiagnostics(doc).length, 0);
++    rewrite("%x{ var a = ( }");
++    const broken = xstringDiagnostics(doc);
++    assert.equal(broken.length, 1);
++    assert.equal(broken[0].code, "xstring-syntax");
++    rewrite("%x{ var a = (1) }");
++    assert.equal(xstringDiagnostics(doc).length, 0);
++    rewrite("%x{ var a = * }");
++    assert.equal(xstringDiagnostics(doc).length, 1);
++  });
+ });
+ 
+ describe("xstringBody: the extracted text and its offset", () => {

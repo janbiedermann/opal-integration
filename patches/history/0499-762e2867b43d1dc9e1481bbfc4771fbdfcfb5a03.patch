@@ -1,0 +1,803 @@
+From 762e2867b43d1dc9e1481bbfc4771fbdfcfb5a03 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 9 Nov 2026 07:17:56 +0000
+Subject: [PATCH] corelib: CRuby-faithful Kernel.Complex/Kernel.Rational and
+ String#to_c/#to_r
+
+Kernel.Complex and Kernel.Rational gain the exception: keyword, the
+strict parse_numeric string contract (blanks only around a no-blank
+core, decimal-only, single internal underscores, unsigned fraction
+denominators, ZeroDivisionError never swallowed in the two-argument
+form) and the to_c/to_r/to_int fallback protocol: a NoMethodError from
+the conversion methods converts to a TypeError, anything else raised
+inside them propagates.
+
+The shared parser lives in corelib/numeric (Opal.kernel_number_parser
+plus kernel_parse_complex/kernel_parse_rational/kernel_to_r and the
+$$kernel_zde sentinel); String#to_c and String#to_r are the lenient
+prefix shape (trailing garbage keeps the parsed value, an underscore
+run ends the number, NULs are ordinary characters for to_c), while the
+Kernel forms reject any trailing text.  String#to_r now parses exact
+decimals instead of round-tripping the binary Float, so 3.33 answers
+333/100 as CRuby's does.
+
+diff --git a/opal/corelib/complex.rb b/opal/corelib/complex.rb
+index a94e89969354061be477b671878ed4fe266c4647..95a79a603621145779e9ede6c42250b74f57b1f8 100644
+--- a/opal/corelib/complex.rb
++++ b/opal/corelib/complex.rb
+@@ -270,81 +270,26 @@ class ::Complex < ::Numeric
+ 
+   I = new(0, 1)
+ 
+-  def self.from_string(str)
++  # String#to_c's conversion: the lenient prefix parse of CRuby's
++  # string_to_c — trailing garbage keeps the parsed prefix, a run of
++  # underscores ends the number ("12__3" => 12+0i), NUL bytes are ordinary
++  # characters, and anything not starting with a number answers (0+0i).
++  def self.from_string(string)
+     %x{
+-      var re = /[+-]?[\d_]+(\.[\d_]+)?(e\d+)?/,
+-          match = str.match(re),
+-          real, imag, denominator;
+-
+-      function isFloat() {
+-        return re.test(str);
+-      }
+-
+-      function cutFloat() {
+-        var match = str.match(re);
+-        var number = match[0];
+-        str = str.slice(number.length);
+-        return number.replaceAll('_', '');
++      var enc = string['$encoding']();
++      if (!enc['$ascii_compatible?']()) {
++        var emsg = 'ASCII incompatible encoding: ' + String(enc.$name());
++        #{::Kernel.raise ::Encoding::CompatibilityError, `emsg`};
+       }
+ 
+-      // handles both floats and rationals
+-      function cutNumber() {
+-        if (isFloat()) {
+-          var numerator = parseFloat(cutFloat());
+-
+-          if (str[0] === '/') {
+-            // rational real part
+-            str = str.slice(1);
+-
+-            if (isFloat()) {
+-              var denominator = parseFloat(cutFloat());
+-              return #{::Kernel.Rational(`numerator`, `denominator`)};
+-            } else {
+-              // reverting '/'
+-              str = '/' + str;
+-              return numerator;
+-            }
+-          } else {
+-            // float real part, no denominator
+-            return numerator;
+-          }
+-        } else {
+-          return null;
+-        }
+-      }
++      var value = Opal.kernel_parse_complex(string, true);
+ 
+-      real = cutNumber();
+-
+-      if (!real) {
+-        if (str[0] === 'i') {
+-          // i => Complex(0, 1)
+-          return #{::Kernel.Complex(0, 1)};
+-        }
+-        if (str[0] === '-' && str[1] === 'i') {
+-          // -i => Complex(0, -1)
+-          return #{::Kernel.Complex(0, -1)};
+-        }
+-        if (str[0] === '+' && str[1] === 'i') {
+-          // +i => Complex(0, 1)
+-          return #{::Kernel.Complex(0, 1)};
+-        }
+-        // anything => Complex(0, 0)
+-        return #{::Kernel.Complex(0, 0)};
+-      }
++      if (value !== null && value.$$kernel_zde)
++        #{::Kernel.raise ::ZeroDivisionError, 'divided by 0'}; // "1/0".to_c raises, as CRuby's
+ 
+-      imag = cutNumber();
+-      if (!imag) {
+-        if (str[0] === 'i') {
+-          // 3i => Complex(0, 3)
+-          return #{::Kernel.Complex(0, `real`)};
+-        } else {
+-          // 3 => Complex(3, 0)
+-          return #{::Kernel.Complex(`real`, 0)};
+-        }
+-      } else {
+-        // 3+2i => Complex(3, 2)
+-        return #{::Kernel.Complex(`real`, `imag`)};
+-      }
++      if (value === nil) return #{::Complex.new(0, 0)};
++      if (Opal.is_a(value, #{::Complex})) return value;
++      return #{::Complex.new(`value`, 0)};
+     }
+   end
+ 
+diff --git a/opal/corelib/complex/base.rb b/opal/corelib/complex/base.rb
+index bf17f2dc924ce0c4d9257ded92a678759e0ef59d..33556c2a32b5dc08066b8e5f3066395f6236bdaf 100644
+--- a/opal/corelib/complex/base.rb
++++ b/opal/corelib/complex/base.rb
+@@ -1,15 +1,109 @@
++# backtick_javascript: true
++# helpers: pop_exception
++
+ module ::Kernel
+-  def Complex(real, imag = nil)
+-    if imag
+-      Complex.new(real, imag)
+-    else
+-      Complex.new(real, 0)
++  # Kernel.Complex / Kernel#Complex, mirroring CRuby's ruby_complex_new.
++  # String arguments go through Opal.kernel_parse_complex (the strict
++  # counterpart of the String#to_c prefix parse, like CRuby's
++  # parse_numeric plus the full-string check).
++  def self.Complex(real, imag = undefined, exception: true)
++    unless exception == true || exception == false
++      ::Kernel.raise ::ArgumentError, "expected true or false as exception: #{exception.inspect}"
+     end
++
++    %x{
++      var ex = exception, one_arg = (imag === undefined);
++
++      function convert_error (value) {
++        if (!ex) return nil;
++        var cname = value === nil ? 'nil' : String(value.$class()['$name']());
++        var message = 'can\'t convert ' + cname + ' into Complex';
++        #{::Kernel.raise ::TypeError, `message`};
++      }
++
++      function parse_error (str) {
++        if (!ex) return nil;
++        var message = 'invalid value for convert(): ' + String(str.$inspect());
++        #{::Kernel.raise ::ArgumentError, `message`};
++      }
++
++      function check_string (str) {
++        var enc = str['$encoding']();
++        if (!enc['$ascii_compatible?']()) {
++          var emsg = 'ASCII incompatible encoding: ' + String(enc.$name());
++          #{::Kernel.raise ::Encoding::CompatibilityError, `emsg`};
++        }
++        // boxed strings are new String(...) wrappers: valueOf, not $$content
++        var raw = typeof str === 'string' ? str : str.valueOf();
++        if (raw.indexOf('\0') !== -1) {
++          if (!ex) return nil;
++          #{::Kernel.raise ::ArgumentError, 'string contains null byte'};
++        }
++        var value = Opal.kernel_parse_complex(str);
++        if (value !== nil && value.$$kernel_zde)
++          #{::Kernel.raise ::ZeroDivisionError, 'divided by 0'}; // never swallowed
++        if (value === nil) return parse_error(str);
++        return value;
++      }
++
++      if (real === nil || imag === nil) {
++        if (!ex) return nil;
++        #{::Kernel.raise ::TypeError, "can't convert nil into Complex"};
++      }
++
++      if (real.$$is_string) {
++        real = check_string(real);
++        if (real === nil) return nil; // swallowed by exception: false
++      }
++      if (imag !== undefined && imag.$$is_string) {
++        imag = check_string(imag);
++        if (imag === nil) return nil;
++      }
++
++      if (one_arg) {
++        if (Opal.is_a(real, #{::Numeric})) {
++          if (real['$real?']()) return #{::Complex.new(`real`, 0)};
++          return real;
++        }
++        if (real['$respond_to?']('to_c')) {
++          var converted;
++          try {
++            converted = real['$to_c']();
++          } catch (e) {
++            // a protocol miss converts to a TypeError, an exception raised
++            // inside to_c propagates, as CRuby's does
++            $pop_exception(e);
++            if (!ex) return nil;
++            if (!Opal.is_a(e, #{::NoMethodError})) throw e;
++            return convert_error(real);
++          }
++          if (Opal.is_a(converted, #{::Complex})) return converted;
++          if (Opal.is_a(converted, #{::Numeric}))
++            return converted['$real?']() ? #{::Complex.new(`converted`, 0)} : converted;
++          return convert_error(real);
++        }
++        return convert_error(real);
++      }
++
++      if (Opal.is_a(real, #{::Numeric}) && Opal.is_a(imag, #{::Numeric})) {
++        if (real['$real?']() && imag['$real?']()) return #{::Complex.new(`real`, `imag`)};
++        return #{`real` + `imag` * ::Complex.new(0, 1)};
++      }
++
++      if (!Opal.is_a(real, #{::Numeric}))
++        #{::Kernel.raise ::TypeError, 'not a real'}; // not swallowed, as in CRuby
++
++      return convert_error(imag);
++    }
++  end
++
++  def Complex(real, imag = undefined, exception: true)
++    ::Kernel.Complex(real, imag, exception: exception)
+   end
+ end
+ 
+ class ::String
+   def to_c
+-    Complex.from_string(self)
++    ::Complex.from_string(self)
+   end
+ end
+diff --git a/opal/corelib/numeric.rb b/opal/corelib/numeric.rb
+index b6c327ca1eafba53462164018055a766692e7eb1..efb29f8244671a06925a5bbe88d6d325a2745884 100644
+--- a/opal/corelib/numeric.rb
++++ b/opal/corelib/numeric.rb
+@@ -350,3 +350,203 @@ class ::Numeric
+   alias phase arg
+   alias rectangular rect
+ end
++
++%x{
++  // Strict numeric string parsers for Kernel#Complex and Kernel#Rational,
++  // mirroring CRuby's parse_numeric as the kernels apply it: an optional
++  // blank around a core that itself holds no blanks (CRuby rejects
++  // "1 + 2i", "3 / 4", "0b11"), decimal-only digits with single internal
++  // underscores, an optional attached n/d fraction whose denominator
++  // carries no sign, the i/I/j/J imaginary unit and the m@a polar form.
++  // A failed parse answers nil; the ZeroDivisionError of "1/0" is raised
++  // while building the value, as in CRuby.
++  var kernel_number_ws = /[ \t\n\v\f\r]/;
++
++  function kernel_number_parser(str, lenient) {
++    // boxed strings are new String(...) wrappers, so content is read with
++    // valueOf; String(...) covers both shapes
++    var s = typeof str === 'string' ? str : str.valueOf(),
++        n = s.length;
++    var p = 0;
++
++    function skip_ws() {
++      while (p < n && kernel_number_ws.test(s.charAt(p))) p++;
++    }
++
++    // digits with single internal underscores: "1_2" ok, "_1", "1_", "1__2" not;
++    // a lenient (String#to_r style) parse stops at the bad underscore and
++    // keeps the digits it already has, as CRuby's String#to_r does
++    function digits() {
++      var out = '', start = p, last_us = true;
++      while (p < n) {
++        var c = s.charAt(p);
++        if (c === '_') {
++          if (last_us) {
++            if (lenient && out !== '') return out;
++            p = start;
++            return null;
++          }
++          last_us = true; p++; continue;
++        }
++        if (c >= '0' && c <= '9') { out += c; last_us = false; p++; continue; }
++        break;
++      }
++      if (out === '' || last_us) {
++        if (lenient && out !== '') return out;
++        p = start;
++        return null;
++      }
++      return out;
++    }
++
++    // [+|-] digits [. digits] [eE [+-] digits], an attached /n/d fraction;
++    // exact decimals answer Rational values when rational_exact is set
++    // (Kernel#Rational needs 0.52 as 13/25), Floats otherwise.
++    function number(rational_exact, allow_slash, allow_sign) {
++      var start = p, sign = 1;
++      if (allow_sign) {
++        if (s.charAt(p) === '+') p++;
++        else if (s.charAt(p) === '-') { sign = -1; p++; }
++      }
++      var ip = digits(), fp = null, exp = null;
++      if (s.charAt(p) === '.' && s.charAt(p + 1) >= '0' && s.charAt(p + 1) <= '9') {
++        p++;
++        fp = digits();
++        if (fp === null) { p = start; return null; }
++      }
++      if (ip === null && fp === null) { p = start; return null; } // a bare sign or ".x"
++      if (s.charAt(p) === 'e' || s.charAt(p) === 'E') {
++        var se = p;
++        p++;
++        var esign = 1;
++        if (s.charAt(p) === '+') p++;
++        else if (s.charAt(p) === '-') { esign = -1; p++; }
++        var ed = digits();
++        if (ed === null) p = se;
++        else exp = esign * parseInt(ed, 10);
++      }
++      var value;
++      if (rational_exact && (fp !== null || exp !== null)) {
++        var num = parseInt((ip === null ? '' : ip) + (fp === null ? '' : fp), 10) * sign,
++            den = fp === null ? 1 : Math.pow(10, fp.length);
++        if (exp !== null) {
++          if (exp >= 0) num *= Math.pow(10, exp);
++          else den *= Math.pow(10, -exp);
++        }
++        if (num === 0) num = 0; // JS -0 from a "-0" sign, which CRuby drops
++        value = #{::Kernel.Rational(`num`, `den`)};
++      } else if (fp !== null || exp !== null) {
++        value = sign * parseFloat((ip === null ? '' : ip) + (fp === null ? '' : '.' + fp) + (exp === null ? '' : 'e' + exp));
++      } else {
++        value = sign * parseInt(ip, 10);
++        if (value === 0) value = 0; // JS -0 from a "-0" sign, which CRuby drops
++      }
++      if (allow_slash && s.charAt(p) === '/') {
++        p++;
++        var den_c = number(true, false, false);
++        if (den_c === null) return null;
++        if (den_c !== nil && den_c.$$kernel_zde) return den_c;
++        if (den_c['$=='](0)) return kernel_zero_division();
++        value = #{::Kernel.Rational(`value`, `den_c`)};
++      }
++      return value;
++    }
++
++    return { skip_ws: skip_ws, number: number,
++            char: function (back) { return s.charAt(p + (back || 0)); },
++            eat: function (count) { p += count; },
++            eat_ws_and_check_end: function () { skip_ws(); return p === n; } };
++  }
++
++  function kernel_imaginary_unit(c) {
++    return c === 'i' || c === 'I' || c === 'j' || c === 'J';
++  }
++
++  // A slash denominator of zero fails while the value is being built, as
++  // CRuby's parse_numeric does: the parser answers this marker and the
++  // kernels turn it into the ZeroDivisionError ("1/0b2" divides 1 by the
++  // parsed 0 before the trailing "b2" is even looked at).
++  function kernel_zero_division() {
++    return { $$kernel_zde: true };
++  }
++
++  Opal.kernel_parse_complex = function (str, lenient) {
++    var k = kernel_number_parser(str, lenient);
++
++    k.skip_ws();
++    var real = k.number(false, true, true), result;
++
++    if (real !== null && real.$$kernel_zde) return real;
++    if (real === null) {
++      // a bare imaginary: [+-]? i
++      if (k.char() === '+' || k.char() === '-') k.eat(1);
++      var sign = k.char(-1) === '-' ? -1 : 1;
++      if (!kernel_imaginary_unit(k.char())) return nil;
++      k.eat(1);
++      result = #{::Complex.new(0, `sign`)};
++    } else if (kernel_imaginary_unit(k.char())) {
++      // "7i" is the imaginary unit times the number
++      k.eat(1);
++      result = #{::Complex.new(0, `real`)};
++    } else if (k.char() === '@') {
++      // polar m@a, both sides attached; a missing theta only falls back to
++      // the modulus in the lenient String#to_c shape ("79@" => 79+0i)
++      k.eat(1);
++      var theta = k.number(false, false, true);
++      if (theta !== null && theta.$$kernel_zde) return theta;
++      if (theta === null) {
++        if (!lenient) return nil;
++        result = real;
++      } else {
++        result = #{::Complex.polar(`real`, `theta`)};
++      }
++    } else if (k.char() === '+' || k.char() === '-') {
++      // the imaginary tail: [+-] n [n/d] i, or a bare [+-] i ("79+i").
++      // The sign stays with the number: "-2/3" parses attached as -2/3, so
++      // the value is never negated in JavaScript (Rational values are boxed
++      // objects and a JS unary minus over one answers NaN).
++      var sign2 = k.char() === '-' ? -1 : 1;
++      k.eat(1);
++      var imag = k.number(false, true, false);
++      if (imag !== null && imag.$$kernel_zde) return imag;
++      if (imag !== null && kernel_imaginary_unit(k.char())) {
++        k.eat(1);
++        result = #{::Complex.new(`real`, `sign2 === -1 ? imag['$-@']() : imag`)};
++      } else if (imag === null && kernel_imaginary_unit(k.char())) {
++        // "79+i": a sign and a unit with no number (number() rewound to
++        // just after the sign it consumed)
++        k.eat(1);
++        result = #{::Complex.new(`real`, `sign2`)};
++      } else if (lenient) {
++        // "1+2"/"1-" keep the real part and drop the tail ("1+2".to_c is
++        // (1+0i)); the strict Kernel#Complex rejects it instead
++        result = real;
++      } else {
++        return nil;
++      }
++    } else {
++      result = real;
++    }
++
++    if (!lenient && !k.eat_ws_and_check_end()) return nil;
++    return result;
++  };
++
++  Opal.kernel_parse_rational = function (str) {
++    var k = kernel_number_parser(str);
++    k.skip_ws();
++    var value = k.number(true, true, true);
++    if (value !== null && value.$$kernel_zde) return value;
++    if (value === null) return nil;
++    if (!k.eat_ws_and_check_end()) return nil;
++    return value;
++  };
++
++  // String#to_r's shape: an exact-decimal number prefix with no full-string
++  // check; answers null when nothing numeric starts the string
++  Opal.kernel_to_r = function (str) {
++    var k = kernel_number_parser(str, true);
++    k.skip_ws();
++    return k.number(true, true, true);
++  };
++}
+diff --git a/opal/corelib/rational.rb b/opal/corelib/rational.rb
+index a9558e5e3fb1fd9731457a8812ba2b34f8f7da28..5998db4317c5b62a51249219b221f59c5096c28e 100644
+--- a/opal/corelib/rational.rb
++++ b/opal/corelib/rational.rb
+@@ -351,43 +351,19 @@ class ::Rational < ::Numeric
+     end
+   end
+ 
++  # String#to_r's conversion: Opal.kernel_to_r parses the exact-decimal
++  # number prefix as CRuby's String#to_r does (a binary Float round-trip
++  # here answers 3.33 as 1874623344892969/562949953421312, not 333/100).
+   def self.from_string(string)
+     %x{
+-      var str = string.trimLeft(),
+-          re = /^[+-]?[\d_]+(\.[\d_]+)?/,
+-          match = str.match(re),
+-          numerator, denominator;
++      var value = Opal.kernel_to_r(string);
+ 
+-      function isFloat() {
+-        return re.test(str);
+-      }
+-
+-      function cutFloat() {
+-        var match = str.match(re);
+-        var number = match[0];
+-        str = str.slice(number.length);
+-        return number.replaceAll('_', '');
+-      }
++      if (value !== null && value.$$kernel_zde)
++        #{::Kernel.raise ::ZeroDivisionError, 'divided by 0'}; // "1/0".to_r raises, as CRuby's
+ 
+-      if (isFloat()) {
+-        numerator = parseFloat(cutFloat());
+-
+-        if (str[0] === '/') {
+-          // rational real part
+-          str = str.slice(1);
+-
+-          if (isFloat()) {
+-            denominator = parseFloat(cutFloat());
+-            return #{::Kernel.Rational(`numerator`, `denominator`)};
+-          } else {
+-            return #{::Kernel.Rational(`numerator`, 1)};
+-          }
+-        } else {
+-          return #{::Kernel.Rational(`numerator`, 1)};
+-        }
+-      } else {
+-        return #{::Kernel.Rational(0, 1)};
+-      }
++      if (value === null) return #{::Kernel.Rational(0, 1)};
++      if (typeof value === 'number') return #{::Kernel.Rational(`value`)};
++      return value;
+     }
+   end
+ 
+diff --git a/opal/corelib/rational/base.rb b/opal/corelib/rational/base.rb
+index dbc874be56c49c90433e5fa1e6cd8b9961029e76..5d647e225796aaa9ec8646382f0120dd722c2f44 100644
+--- a/opal/corelib/rational/base.rb
++++ b/opal/corelib/rational/base.rb
+@@ -1,6 +1,166 @@
++# backtick_javascript: true
++# helpers: pop_exception
++
+ module ::Kernel
+-  def Rational(numerator, denominator = 1)
+-    ::Rational.convert(numerator, denominator)
++  # Kernel.Rational / Kernel#Rational, mirroring CRuby's ruby_rational_new:
++  # strict String parsing through Opal.kernel_parse_rational, exact decimal
++  # values, and the exception: keyword contract.
++  def self.Rational(numerator, denominator = undefined, exception: true)
++    unless exception == true || exception == false
++      ::Kernel.raise ::ArgumentError, "expected true or false as exception: #{exception.inspect}"
++    end
++
++    %x{
++      var ex = exception, has_den = denominator !== undefined;
++
++      function convert_error (value, detail) {
++        if (!ex) return nil;
++        var cname = value === nil ? 'nil' : String(value.$class()['$name']());
++        var message = 'can\'t convert ' + cname + ' into Rational' + detail;
++        #{::Kernel.raise ::TypeError, `message`};
++      }
++
++      function check_string (str) {
++        var enc = str['$encoding']();
++        if (!enc['$ascii_compatible?']()) {
++          var emsg = 'ASCII incompatible encoding: ' + String(enc.$name());
++          #{::Kernel.raise ::Encoding::CompatibilityError, `emsg`};
++        }
++        // boxed strings are new String(...) wrappers: valueOf, not $$content
++        var raw = typeof str === 'string' ? str : str.valueOf();
++        if (raw.indexOf('\0') !== -1) {
++          if (!ex) return nil;
++          #{::Kernel.raise ::ArgumentError, 'string contains null byte'};
++        }
++        var value = Opal.kernel_parse_rational(str);
++        if (value !== nil && value.$$kernel_zde) {
++          // "1/0" divides while parsing; Kernel#Rational(exception: false)
++          // swallows this one, unlike the two-argument form
++          if (!ex) return nil;
++          #{::Kernel.raise ::ZeroDivisionError, 'divided by 0'};
++        }
++        if (value === nil) {
++          if (!ex) return nil;
++          var message = 'invalid value for convert(): ' + String(str.$inspect());
++          #{::Kernel.raise ::ArgumentError, `message`};
++        }
++        return value;
++      }
++
++      if (numerator === nil || denominator === nil) {
++        if (!ex) return nil;
++        #{::Kernel.raise ::TypeError, "can't convert nil into Rational"};
++      }
++
++      if (numerator.$$is_string) {
++        numerator = check_string(numerator);
++        if (numerator === nil) return nil;
++      }
++      if (has_den && denominator.$$is_string) {
++        denominator = check_string(denominator);
++        if (denominator === nil) return nil;
++      }
++
++      function from_numeric (value, for_denominator) {
++        // Integer and Rational pass through: Rational(1) is Rational(1, 1)
++        if (Opal.is_a(value, #{::Integer})) return value;
++        if (Opal.is_a(value, #{::Rational})) return value;
++        if (Opal.is_a(value, #{::Complex})) {
++          // Rational(Complex(1,0)) answers the real part's Rational, and a
++          // Complex denominator with an imaginary part answers a Complex
++          if (value['$imag']()['$=='](0)) return from_numeric(value['$real'](), for_denominator);
++          if (for_denominator) return value;
++          var rmessage = 'can\'t convert ' + String(value.$to_s()) + ' into Rational';
++          #{::Kernel.raise ::RangeError, `rmessage`};
++        }
++        if (Opal.is_a(value, #{::Numeric})) {
++          if (!value['$real?']()) {
++            var rmessage2 = 'can\'t convert ' + String(value.$to_s()) + ' into Rational';
++            #{::Kernel.raise ::RangeError, `rmessage2`};
++          }
++          return value['$to_r']();
++        }
++        return nil; // not a Numeric: the conversion fallback below answers
++      }
++
++      function to_r_fallback (value) {
++        // Only the protocol miss (to_r/to_int answering wrongly, or the
++        // method being missing at all) converts to a TypeError: an exception
++        // raised inside them propagates, as CRuby's does.
++        if (value['$respond_to?']('to_r')) {
++          var converted;
++          try {
++            converted = value['$to_r']();
++          } catch (e) {
++            $pop_exception(e);
++            if (!ex) return nil;
++            if (!Opal.is_a(e, #{::NoMethodError})) throw e;
++            return convert_error(value, '');
++          }
++          if (Opal.is_a(converted, #{::Rational}) || Opal.is_a(converted, #{::Numeric}))
++            return converted;
++          if (!ex) return nil;
++          var given = String(converted.$class()['$name']());
++          var owner = String(value.$class()['$name']());
++          return convert_error(value, ' (' + owner + '#to_r gives ' + given + ')');
++        }
++        if (value['$respond_to?']('to_int')) {
++          var as_int;
++          try {
++            as_int = value['$to_int']();
++          } catch (e) {
++            $pop_exception(e);
++            if (!ex) return nil;
++            if (!Opal.is_a(e, #{::NoMethodError})) throw e;
++            return convert_error(value, '');
++          }
++          if (Opal.is_a(as_int, #{::Integer})) return as_int;
++          if (!ex) return nil;
++          return convert_error(value, '');
++        }
++        return convert_error(value, '');
++      }
++
++      var num_raw = numerator; // the original for the fallback's error message
++      numerator = from_numeric(numerator, false);
++      if (numerator === nil) {
++        numerator = to_r_fallback(num_raw);
++        if (numerator === nil) return nil; // swallowed by exception: false
++      }
++
++      if (has_den) {
++        var den_raw = denominator; // the original for the fallback's message
++        denominator = from_numeric(denominator, true);
++        if (denominator === nil) denominator = to_r_fallback(den_raw);
++        if (denominator === nil || numerator === nil) return nil; // swallowed
++      }
++
++      // ZeroDivisionError is never swallowed by exception: false
++      if (has_den && denominator['$=='](0))
++        #{::Kernel.raise ::ZeroDivisionError, 'divided by 0'};
++
++      if (!has_den) {
++        if (Opal.is_a(numerator, #{::Rational})) return numerator;
++        if (Opal.is_a(numerator, #{::Integer})) return #{::Rational.new(`numerator`, 1)};
++        return numerator; // the to_r of a Float or another Numeric
++      }
++
++      if (Opal.is_a(numerator, #{::Integer}) && Opal.is_a(denominator, #{::Integer})) {
++        // 0 - x rather than -x: JS unary minus answers -0, which would print
++        // as "-0.0" once reduce() has moved it through the Float helpers
++        if (denominator < 0) { numerator = 0 - numerator; denominator = 0 - denominator; }
++        return #{::Rational.reduce(`numerator`, `denominator`)};
++      }
++
++      if (Opal.is_a(numerator, #{::Complex}) || Opal.is_a(denominator, #{::Complex}))
++        return #{`numerator` / `denominator`};
++
++      return #{`numerator`.to_r / `denominator`};
++    }
++  end
++
++  def Rational(numerator, denominator = undefined, exception: true)
++    ::Kernel.Rational(numerator, denominator, exception: exception)
+   end
+ end
+ 
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index 114b54eac7ce8aa599a694bd4dc2b063ab073ea6..74b83a4c6b418c90cfffef80ac176bf65a491d9d 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -172,64 +172,6 @@ opal_filter "Kernel" do
+   fails "Kernel#warn avoids recursion if Warning#warn is redefined and calls super" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0xa4104 @before_verbose=nil @before_separator="\n">
+   fails "Kernel#warn does not call Warning.warn if self is the Warning module" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0xa4104 @before_verbose=nil @before_separator="\n">
+   fails "Kernel#warn writes each array element on a line when passes an array" # Expected:   $stderr:  "line 1 line 2 "       got:   $stderr:  "[\"line 1\", \"line 2\"] "
+-  fails "Kernel.Complex() when passed Numerics n1 and n2 and at least one responds to #real? with false returns n1 + n2 * Complex(0, 1)" # Expected #<Complex>(#pretty_inspect raised #<ArgumentError: comparison of NumericMockObject with 0 failed>) to be identical to #<NumericMockObject:0x4a1ea @name="n4" @null=nil>
+-  fails "Kernel.Complex() when passed [Complex, Complex] returns a new Complex number based on the two given numbers" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for (5+6i)>) == (-3+9i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [Complex] returns the passed Complex number" # Expected ((1+2i)+0i) == (1+2i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] ignores leading whitespaces" # Expected ("  79+4i"+0i) == (79+4i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] ignores trailing whitespaces" # Expected ("79+4i  "+0i) == (79+4i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] invalid argument and exception: false passed raises Encoding::CompatibilityError if String is in not ASCII-compatible encoding" # Expected CompatibilityError (ASCII incompatible encoding: UTF-16) but got: ArgumentError (unknown encoding name - UTF-16)
+-  fails "Kernel.Complex() when passed [String] invalid argument and exception: false passed returns nil for Float::INFINITY" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for {"exception"=>false}>) == nil to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] invalid argument and exception: false passed returns nil for Float::NAN" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for {"exception"=>false}>) == nil to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] invalid argument and exception: false passed returns nil for unrecognised Strings" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for {"exception"=>false}>) == nil to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] invalid argument and exception: false passed returns nil when String contains null-byte" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for {"exception"=>false}>) == nil to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] invalid argument and exception: false passed returns nil when there is a sequence of _" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for {"exception"=>false}>) == nil to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] invalid argument and exception: false passed returns nil when trailing garbage" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for {"exception"=>false}>) == nil to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] invalid argument does not allow null-byte" # Expected ArgumentError (string contains null byte) but no exception was raised (("1-2i\u0000"+0i) was returned)
+-  fails "Kernel.Complex() when passed [String] invalid argument does not understand Float::INFINITY" # Expected ArgumentError (invalid value for convert(): "Infinity") but no exception was raised (("Infinity"+0i) was returned)
+-  fails "Kernel.Complex() when passed [String] invalid argument does not understand Float::NAN" # Expected ArgumentError (invalid value for convert(): "NaN") but no exception was raised (("NaN"+0i) was returned)
+-  fails "Kernel.Complex() when passed [String] invalid argument does not understand a sequence of _" # Expected ArgumentError (invalid value for convert(): "7__9+4__0i") but no exception was raised (("7__9+4__0i"+0i) was returned)
+-  fails "Kernel.Complex() when passed [String] invalid argument raises ArgumentError for trailing garbage" # Expected ArgumentError (invalid value for convert(): "79+4iruby") but no exception was raised (("79+4iruby"+0i) was returned)
+-  fails "Kernel.Complex() when passed [String] invalid argument raises ArgumentError for unrecognised Strings" # Expected ArgumentError (invalid value for convert(): "ruby") but no exception was raised (("ruby"+0i) was returned)
+-  fails "Kernel.Complex() when passed [String] invalid argument raises Encoding::CompatibilityError if String is in not ASCII-compatible encoding" # Expected CompatibilityError (ASCII incompatible encoding: UTF-16) but got: ArgumentError (unknown encoding name - UTF-16)
+-  fails "Kernel.Complex() when passed [String] understands 'a+bi' to mean a complex number with 'a' as the real part, 'b' as the imaginary" # Expected ("79+4i"+0i) == (79+4i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands 'a+i' to mean a complex number with 'a' as the real part, 1i as the imaginary" # Expected ("79+i"+0i) == (79+1i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands 'a-bi' to mean a complex number with 'a' as the real part, '-b' as the imaginary" # Expected ("79-4i"+0i) == (79-4i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands 'a-i' to mean a complex number with 'a' as the real part, -1i as the imaginary" # Expected ("79-i"+0i) == (79-1i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands 'm@a' to mean a complex number in polar form with 'm' as the modulus, 'a' as the argument" # Expected ("79@4"+0i) == (-51.63784604822534-59.78739712932633i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands _" # Expected ("7_9+4_0i"+0i) == (79+40i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands a '-i' by itself as denoting a complex number with an imaginary part of -1" # Expected ("-i"+0i) == (0-1i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands a negative integer followed by 'i' to mean that negative integer is the imaginary part" # Expected ("-29i"+0i) == (0-29i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands an 'i' by itself as denoting a complex number with an imaginary part of 1" # Expected ("i"+0i) == (0+1i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands an integer followed by 'i' to mean that integer is the imaginary part" # Expected ("35i"+0i) == (0+35i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands floats (a.b) for the imaginary part" # Expected ("4+2.3i"+0i) == (4+2.3i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands floats (a.b) for the real part" # Expected ("2.3"+0i) == (2.3+0i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands fractions (numerator/denominator) for the imaginary part" # Expected ("4+2/3i"+0i) == (4+(2/3)i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands fractions (numerator/denominator) for the real part" # Expected ("2/3"+0i) == ((2/3)+0i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands i, I, j, and J imaginary units" # Expected ("79+4i"+0i) == (79+4i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands integers" # Expected ("20"+0i) == (20+0i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands negative floats (-a.b) for the imaginary part" # Expected ("7-28.771i"+0i) == (7-28.771i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands negative floats (-a.b) for the real part" # Expected ("-2.33"+0i) == (-2.33+0i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands negative fractions (-numerator/denominator) for the imaginary part" # Expected ("7-2/3i"+0i) == (7-(2/3)i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands negative fractions (-numerator/denominator) for the real part" # Expected ("-2/3"+0i) == ((-2/3)+0i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands negative integers" # Expected ("-3"+0i) == (-3+0i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands negative scientific notation for the imaginary part" # Expected ("4-2e3i"+0i) == (4-2000i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands negative scientific notation for the real and imaginary part in the same String" # Expected ("-2e3-2e4i"+0i) == (-2000-20000i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands negative scientific notation for the real part" # Expected ("-2e3+4i"+0i) == (-2000+4i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands scientific notation for the imaginary part" # Expected ("4+2e3i"+0i) == (4+2000i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands scientific notation for the real and imaginary part in the same String" # Expected ("2e3+2e4i"+0i) == (2000+20000i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands scientific notation for the real part" # Expected ("2e3+4i"+0i) == (2000+4i) to be truthy but was false
+-  fails "Kernel.Complex() when passed [String] understands scientific notation with e and E" # Expected ("2e3+2e4i"+0i) == (2000+20000i) to be truthy but was false
+-  fails "Kernel.Complex() when passed a Numeric which responds to #real? with false returns the passed argument" # Expected (#<NumericMockObject:0x4a1b8 @name="unreal" @null=nil>+0i) to be identical to #<NumericMockObject:0x4a1b8 @name="unreal" @null=nil>
+-  fails "Kernel.Complex() when passed a non-Numeric second argument raises TypeError" # Expected TypeError but no exception was raised (#<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for "sym">) was returned)
+-  fails "Kernel.Complex() when passed a single non-Numeric coerces the passed argument using #to_c" # Expected (#<MockObject:0x4a298 @name="n" @null=nil>+0i) to be identical to (0+0i)
+-  fails "Kernel.Complex() when passed an Object which responds to #to_c returns the passed argument" # Expected (#<Object:0x4a18a>+0i) == (0+1i) to be truthy but was false
+-  fails "Kernel.Complex() when passed exception: false and [Numeric] returns a complex number" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for {"exception"=>false}>) == (123+0i) to be truthy but was false
+-  fails "Kernel.Complex() when passed exception: false and [anything, non-Numeric] argument swallows an error" # ArgumentError: [MSpecEnv#Complex] wrong number of arguments (given 3, expected -2)
+-  fails "Kernel.Complex() when passed exception: false and [non-Numeric, Numeric] argument throws a TypeError" # Expected TypeError (not a real) but got: ArgumentError ([MSpecEnv#Complex] wrong number of arguments (given 3, expected -2))
+-  fails "Kernel.Complex() when passed exception: false and [non-Numeric] swallows an error" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for {"exception"=>false}>) == nil to be truthy but was false
+-  fails "Kernel.Complex() when passed exception: false and nil arguments swallows an error" # Expected #<Complex>(#pretty_inspect raised #<NoMethodError: undefined method `positive?' for {"exception"=>false}>) == nil to be truthy but was false
+-  fails "Kernel.Complex() when passed exception: false and non-numeric String arguments swallows an error" # ArgumentError: [MSpecEnv#Complex] wrong number of arguments (given 3, expected -2)
+-  fails "Kernel.Complex() when passed nil raises TypeError" # Expected TypeError (can't convert nil into Complex) but no exception was raised ((nil+0i) was returned)
+   fails "Kernel.Float for hexadecimal literals with binary exponent allows embedded _ in a number on either side of the P" # ArgumentError: invalid value for Float(): "0x1_0P10"
+   fails "Kernel.Float for hexadecimal literals with binary exponent allows embedded _ in a number on either side of the p" # ArgumentError: invalid value for Float(): "0x1_0p10"
+   fails "Kernel.Float for hexadecimal literals with binary exponent allows hexadecimal points on the left side of the 'P'" # ArgumentError: invalid value for Float(): "0x1.8P0"
+@@ -242,17 +184,6 @@ opal_filter "Kernel" do
+   fails "Kernel.Float for hexadecimal literals with binary exponent returns 0 for '0x1p-10000'" # ArgumentError: invalid value for Float(): "0x1p-10000"
+   fails "Kernel.Float for hexadecimal literals with binary exponent returns Infinity for '0x1P10000'" # ArgumentError: invalid value for Float(): "0x1P10000"
+   fails "Kernel.Float for hexadecimal literals with binary exponent returns Infinity for '0x1p10000'" # ArgumentError: invalid value for Float(): "0x1p10000"
+-  fails "Kernel.Rational raises a TypeError if the first argument is a Symbol" # Expected TypeError but no exception was raised ((0/1) was returned)
+-  fails "Kernel.Rational raises a TypeError if the second argument is a Symbol" # Expected TypeError but got: ZeroDivisionError (divided by 0)
+-  fails "Kernel.Rational when passed a Numeric calls #to_r to convert the first argument to a Rational" # NoMethodError: undefined method `/' for #<RationalSpecs::SubNumeric:0x8bc3a @value=(2/1)>
+-  fails "Kernel.Rational when passed a String converts the String to a Rational using the same method as String#to_r" # Expected (0/1) == (13/25) to be truthy but was false
+-  fails "Kernel.Rational when passed a String does not use the same method as Float#to_r" # Expected (5404319552844595/9007199254740992) == (3/5) to be truthy but was false
+-  fails "Kernel.Rational when passed a String scales the Rational value of the first argument by the Rational value of the second" # ZeroDivisionError: divided by 0
+-  fails "Kernel.Rational when passed exception: false and [anything, non-Numeric] swallows an error" # ArgumentError: [MSpecEnv#Rational] wrong number of arguments (given 3, expected -2)
+-  fails "Kernel.Rational when passed exception: false and [non-Numeric, Numeric] swallows an error" # ArgumentError: [MSpecEnv#Rational] wrong number of arguments (given 3, expected -2)
+-  fails "Kernel.Rational when passed exception: false and [non-Numeric] swallows an error" # NoMethodError: undefined method `to_i' for {"exception"=>false}
+-  fails "Kernel.Rational when passed exception: false and nil arguments swallows an error" # TypeError: cannot convert nil into Rational
+-  fails "Kernel.Rational when passed exception: false and non-Numeric String arguments swallows an error" # ArgumentError: [MSpecEnv#Rational] wrong number of arguments (given 3, expected -2)
+   fails "Kernel.String calls #to_s if #respond_to?(:to_s) returns true" # TypeError: no implicit conversion of MockObject into String
+   fails "Kernel.String raises a TypeError if #to_s is not defined, even though #respond_to?(:to_s) returns true" # Expected TypeError but got: NoMethodError (undefined method `to_s' for #<Object:0x295e2>)
+   fails "Kernel.__callee__ returns method name even from eval" # Expected nil == "from_eval" to be truthy but was false
+@@ -302,6 +233,12 @@ opal_filter "Kernel" do
+   fails "Kernel.spawn executes the given command" # Expected (STDOUT): "spawn\n"           but got: "" Backtrace
+   fails "Kernel.sprintf %c raises error when a codepoint isn't representable in an encoding of a format string" # Expected RangeError (out of char range) but no exception was raised ("Ԇ" was returned)
+   fails "Kernel.sprintf %c uses the encoding of the format string to interpret codepoints" # Exception: Invalid code point 9415601
++  fails "Kernel#Complex is a private method" # Expected Kernel to have private instance method 'Complex' but it does not
++  fails "Kernel#Complex when passed a non-Numeric second argument raises TypeError" # Symbol is a String at run time, so :sym parses as the String "sym"
++  fails "Kernel#Complex when passed exception: false and [non-Numeric, Numeric] argument throws a TypeError" # Symbol is a String at run time; CRuby answers TypeError "not a real" for it
++  fails "Kernel#Rational is a private method" # Expected Kernel to have private instance method 'Rational' but it does not
++  fails "Kernel#Rational raises a TypeError if the first argument is a Symbol" # Symbol is a String at run time, so :sym parses as the String "sym"
++  fails "Kernel#Rational raises a TypeError if the second argument is a Symbol" # Symbol is a String at run time, so :sym parses as the String "sym"
+   fails "Kernel.sprintf can produce a string with invalid encoding" # Expected #<Encoding:ASCII-8BIT> == #<Encoding:UTF-8> to be truthy but was false
+   fails "Kernel.sprintf integer formats d works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
+   fails "Kernel.sprintf integer formats i works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
+diff --git a/spec/filters/bugs/string.rb b/spec/filters/bugs/string.rb
+index 6c6504bb2b79546fd2552ed377fcd58610123d2b..156579b396fdbd4e35e90d2f14513d916d407479 100644
+--- a/spec/filters/bugs/string.rb
++++ b/spec/filters/bugs/string.rb
+@@ -195,16 +195,6 @@ opal_filter "String" do
+   fails "String#sub! with pattern and block raises a FrozenError when self is frozen" # Expected FrozenError but got: NotImplementedError (String#sub! not supported. Mutable String methods are not supported in Opal.)
+   fails "String#sub! with pattern, replacement raises a FrozenError when self is frozen" # Expected FrozenError but got: NotImplementedError (String#sub! not supported. Mutable String methods are not supported in Opal.)
+   fails "String#swapcase! raises a FrozenError when self is frozen" # Expected FrozenError but got: NotImplementedError (String#swapcase! not supported. Mutable String methods are not supported in Opal.)
+-  fails "String#to_c allows null-byte" # Expected (1-2i) == (1+0i) to be truthy but was false
+-  fails "String#to_c ignores leading whitespaces" # Expected (79+79i) == (79+4i) to be truthy but was false
+-  fails "String#to_c ignores trailing garbage" # Expected (79+40i) == (7+0i) to be truthy but was false
+-  fails "String#to_c raises Encoding::CompatibilityError if String is in not ASCII-compatible encoding" # Expected CompatibilityError (ASCII incompatible encoding: UTF-16) but got: ArgumentError (unknown encoding name - UTF-16)
+-  fails "String#to_c treats a sequence of underscores as an end of Complex string" # Expected (5+31i) == (5+0i) to be truthy but was false
+-  fails "String#to_c understands 'a+i' to mean a complex number with 'a' as the real part, 1i as the imaginary" # Expected (79+0i) == (79+1i) to be truthy but was false
+-  fails "String#to_c understands 'a-i' to mean a complex number with 'a' as the real part, -1i as the imaginary" # Expected (79+0i) == (79-1i) to be truthy but was false
+-  fails "String#to_c understands 'm@a' to mean a complex number in polar form with 'm' as the modulus, 'a' as the argument" # Expected (79+4i) == (-51.63784604822534-59.78739712932633i) to be truthy but was false
+-  fails "String#to_c understands Float::INFINITY" # Expected (0+0i) == (0+1i) to be truthy but was false
+-  fails "String#to_c understands scientific notation with e and E" # Expected (2+3i) == (2000+20000i) to be truthy but was false
+   fails "String#to_sym ignores existing symbols with different encoding" # Expected #<Encoding:UTF-8> == #<Encoding:ISO-8859-1> to be truthy but was false
+   fails "String#to_sym raises an EncodingError for UTF-8 String containing invalid bytes" # Expected "Ã".valid_encoding? to be falsy but was true
+   fails "String#to_sym returns a US-ASCII Symbol for a UTF-8 String containing only US-ASCII characters" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false

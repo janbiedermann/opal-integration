@@ -1,0 +1,1204 @@
+From 892a96b1b0f4305f2d63a27311d70f6d43b0159e Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 30 Nov 2026 00:21:47 +0000
+Subject: [PATCH] corelib: follow CRuby through the Kernel family
+
+
+diff --git a/opal/corelib/class.rb b/opal/corelib/class.rb
+index 85a440f5a4698558703a857561f5c45055392b2f..b13cdc690eaca5266006ff56abb3ae7967fba900 100644
+--- a/opal/corelib/class.rb
++++ b/opal/corelib/class.rb
+@@ -34,7 +34,7 @@ class ::Class
+ 
+   def clone(freeze: nil)
+     unless freeze.nil? || freeze == true || freeze == false
+-      raise ArgumentError, "unexpected value for freeze: #{freeze.class}"
++      raise ArgumentError, "unexpected value for freeze: #{::Opal.class_name_of(freeze)}"
+     end
+ 
+     copy = `Opal.allocate_class(nil, self.$$super)`
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index 4f20e238b4b7646facd992ed24e4b29322ce7731..ced4ff9d4b730dc2729c98c71ef18e14adc065f2 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -92,7 +92,9 @@ module ::Kernel
+   end
+ 
+   def ===(other)
+-    object_id == other.object_id || self == other
++    # CRuby's case equality is rb_obj_equal: the identity test first, then the
++    # #== dispatch - it never sends #object_id or #equal? to the receiver.
++    `self === other || $send(self, "==", [other])`
+   end
+ 
+   def <=>(other)
+@@ -373,7 +375,35 @@ module ::Kernel
+   # Rational - is in corelib/rational/base.rb
+ 
+   def String(str)
+-    `$coerce_to_or_nil(str, Opal.String, "to_str")` || `$coerce_to_or_raise(str, Opal.String, "to_s")`
++    %x{
++      // CRuby 4's Kernel#String (rb_String, object.c) over rb_check_funcall:
++      // a String (subclass included) answers as-is with NO send; else
++      // #to_str (rb_check_string_type) then #to_s (rb_convert_type_with_id),
++      // each through Opal.$check_funcall (the respond_to? gate, and only the
++      // NoMethodError of a missing-method dispatch rescued). A String answer
++      // is taken; a non-String non-nil #to_str answer raises the mismatch
++      // form and falls to #to_s; a non-String #to_s answer (nil included,
++      // which names NilClass) raises it outright; no conversion at all raises
++      // "can't convert X into String" (to_s is past the IMPLICIT_CONVERSIONS
++      // index, so NOT the implicit wording).
++      if (typeof str === 'string' || str.$$is_string) return str;
++      var cname = Opal.$class_name_of(str);
++      function mismatch (method, r) {
++        Opal.$raise(Opal.TypeError, "can't convert " + cname + " to String (" + cname + "#" + method +
++          " gives " + Opal.$class_name_of(r) + ")");
++      }
++      var r = Opal.$check_funcall(str, 'to_str');
++      if (r !== undefined) {
++        if (typeof r === 'string' || r.$$is_string) return r;
++        if (r !== nil) mismatch('to_str', r);
++      }
++      r = Opal.$check_funcall(str, 'to_s');
++      if (r !== undefined) {
++        if (typeof r === 'string' || r.$$is_string) return r;
++        mismatch('to_s', r);
++      }
++      Opal.$raise(Opal.TypeError, "can't convert " + cname + " into String");
++    }
+   end
+ 
+   # URI - is not implemented yet
+@@ -400,7 +430,20 @@ module ::Kernel
+ 
+   # binding - is in corelib/binding.rb
+ 
+-  # block_given? - is handled by the compiler
++  # block_given? - the compiler special-forms every plain and self-form
++  # call (nodes/call_specials.mjs reads the enclosing frame's block slot at
++  # compile time); this slot only exists for the Kernel.block_given?
++  # singleton pin, send(:block_given?) and the visibility listings, so it
++  # answers whether its OWN call carried a block. The kernel_fun pin marks
++  # it private and copies it to the Kernel singleton.
++
++  def block_given?(&block)
++    block != nil
++  end
++
++  # CRuby's eval.c aliases iterator? to the same C body (the Method ==
++  # pair holds), and the kernel_fun pin lists it too.
++  alias iterator? block_given?
+ 
+   # callcc - is obsolete and we don't have a 'continuation' module
+ 
+@@ -417,6 +460,17 @@ module ::Kernel
+     `Opal.current_method === undefined ? nil : Opal.current_method`
+   end
+ 
++  # CRuby has a real __dir__ method as well: the compiler expands a bare call
++  # site (the special form), while the shapes that reach this body
++  # (Kernel.__dir__, send) read the calling frame's file and take its real
++  # directory. An eval frame ("(eval)" or "(eval at FILE:LINE)") has no file
++  # and answers nil, as CRuby does.
++  def __dir__
++    frame = caller(1, 1)
++    return nil if frame.nil? || frame.empty?
++    ::Opal.dir_of_file(frame[0].sub(/:(-?\d+)(:in .*)?\z/, ''))
++  end
++
+   def caller(start = 1, length = nil)
+     # Returns the current execution stack—an array containing strings in the form file:line or file:line: in `method'.
+     %x{
+@@ -536,10 +590,13 @@ module ::Kernel
+   def clone(freeze: nil)
+     # Produces a shallow copy of obj—the instance variables of obj are copied, but not the objects they reference.
+     unless freeze.nil? || freeze == true || freeze == false
+-      raise ArgumentError, "unexpected value for freeze: #{freeze.class}"
++      raise ArgumentError, "unexpected value for freeze: #{::Opal.class_name_of(freeze)}"
+     end
+ 
+-    copy = self.class.allocate
++    # CRuby's dup/clone allocate through the C-level allocator: a
++    # user-level `def self.allocate` on the class is never consulted, so
++    # neither may these (the internal factory of the class only).
++    copy = ::Opal.internal_copy_allocate(self)
+ 
+     copy.copy_instance_variables(self)
+     copy.copy_singleton_methods(self)
+@@ -671,10 +728,29 @@ module ::Kernel
+     elsif obj.is_a?(Numeric)
+       raise TypeError
+     else
++      # CRuby's rb_f_open counts POSITIONAL arguments before dispatching
++      # File.new: rb_io_s_open passes them through rb_class_new_instance_kw,
++      # so the keyword-FORM hash leaves the count while a positional one
++      # stays in it (the arity message counts the path, hence 1..3).
++      pos = args.length
++      pos -= 1 if `pos > 0 && args[pos - 1] != null && args[pos - 1].$$is_hash && args[pos - 1].$$is_kwargs`
++      if `pos + 1 > 3`
++        raise ArgumentError, "wrong number of arguments (given #{pos + 1}, expected 1..3)"
++      end
+       ::File.open(obj, *args, &block)
+     end
+   end
+ 
++  def pp(*objs)
++    # CRuby's Kernel#pp lazy-requires 'pp', and pp.rb then replaces this
++    # definition with the real pretty-printer. The require runs through
++    # Opal.require in an x-string: a Ruby-level `require` (even with a
++    # computed name) would either pull the pretty printer into every
++    # build or print a "Cannot handle dynamic require" warning.
++    %x{ Opal.require('pp'); }
++    pp(*objs)
++  end
++
+   def p(*args)
+     # For each object obj, executes: $stdout.write(obj.inspect, "\n")
+     # (CRuby's rb_p_write: the write goes to $stdout's #write - one send
+@@ -800,16 +876,17 @@ module ::Kernel
+   def raise(*args)
+     # Raises an exception
+     %x{
+-      // Opal gives no runtime marker that tells a trailing positional Hash
+-      // from keyword arguments, and CRuby's raise cares about keywords only
+-      // for the :cause key, so the trailing hash is inspected here. Only a
+-      // hash that actually carries :cause is pulled out, keeping
++      // CRuby's extract_raise_options runs rb_scan_args("*:"), which in 3.x+
++      // only captures a trailing Hash written in KEYWORD form (the $$is_kwargs
++      // mark the call site stamps). So `raise("message", cause: e)` sets the
++      // cause and answers the RuntimeError, while the positional literal
++      // `raise("message", {cause: e})` stays an argument: make_exception then
++      // misses #exception on the String and answers "exception class/object
++      // expected". Only a flagged hash is pulled out here, which also keeps
+       // `raise(data_error, {data: 42})` a positional message hash for
+-      // #initialize. (A positional `{cause: ...}` literal is then treated
+-      // as the keyword too - CRuby answers "exception class/object
+-      // expected" for that one example, filtered in spec/filters.)
++      // #initialize.
+       var cause = Opal.$$cause_absent, last = args.length > 0 ? args[args.length - 1] : null;
+-      if (last != null && last.$$is_hash && !last.$$is_exception) {
++      if (last != null && last.$$is_hash && last.$$is_kwargs && !last.$$is_exception) {
+         var got = Opal.hash_get(last, 'cause');
+         if (got !== undefined) {
+           cause = got;
+@@ -1183,25 +1260,65 @@ module ::Kernel
+     # Otherwise, converts each of the messages to strings,
+     # appends a newline character to the string if the string does not end in a newline,
+     # and calls Warning.warn with the string.
+-    if uplevel
++    #
++    # CRuby 4's shape (the built-in warning.rb + rb_warn_m in error.c):
++    # the category is converted and gated FIRST (an unknown category
++    # raises even with $VERBOSE nil), then the messages are joined
++    # puts-style into ONE string - Array elements (and to_ary answers)
++    # flatten, nil prints a bare newline, each line gains a newline
++    # unless it ends in one - and the uplevel prefix sits once at the
++    # head. A lone message that already ends in a newline skips the
++    # join outright. The one string goes to Warning.warn in the shape
++    # rb_warn_category picks from that method's arity (arity 1 gets one
++    # argument, anything else takes the category: keyword), and a
++    # receiver that IS the Warning module writes $stderr directly
++    # (rb_warn_m's self == rb_mWarning arm - the guard that keeps a
++    # `def Warning.warn` override from recursing).
++    if category != nil
++      # both layers gate: Kernel#warn skips the call outright for a
++      # disabled category (Ruby >= 3.4) and Warning.warn gates standalone
++      return nil unless Warning[category]
++    end
++
++    return nil if `$gvars.VERBOSE === nil || $gvars.VERBOSE === undefined || strs.length === 0`
++
++    if uplevel != nil
+       uplevel = `$coerce_to_or_raise(uplevel, Opal.Integer, "to_int")`
+       ::Kernel.raise ::ArgumentError, "negative level (#{uplevel})" if uplevel < 0
+       # caller answers nil for a level past the stack, and warn then simply
+-      # prepends nothing (CRuby's rb_warn with an out-of-range uplevel)
++      # prepends the bare "warning: " (CRuby's rb_warn_m without a path)
+       location = caller(uplevel + 1, 1)&.first&.split(':in ')&.first
+-      location = "#{location}: " if location
+-      strs = strs.map { |s| "#{location}warning: #{s}" }
++      prefix = location ? "#{location}: warning: " : 'warning: '
+     end
+ 
+-    return nil if `$gvars.VERBOSE === nil || $gvars.VERBOSE === undefined`
+-
+-    # both layers gate: Kernel#warn skips the call outright for a
+-    # disabled category (Ruby >= 3.4) and Warning.warn gates standalone
+-    return unless Warning[category] if category
++    str = nil
++    %x{
++      var s0 = strs[0];
++      if (prefix === undefined && strs.length === 1 &&
++          (typeof s0 === 'string' || (s0 && s0.$$is_string)) &&
++          s0.length > 0 && s0.charAt(s0.length - 1) === '\n') {
++        str = s0;
++      } else {
++        str = prefix === undefined ? '' : prefix;
++        var flat = strs.$flatten(), i, s;
++        for (i = 0; i < flat.length; i++) {
++          var v = flat[i];
++          s = (v === nil || v === undefined) ? '' : v.$to_s();
++          str += s;
++          if (s.length === 0 || s.charAt(s.length - 1) !== '\n') str += '\n';
++        }
++      }
++      var slot = Opal.Warning['$warn'];
++      var one_arg = slot !== undefined && slot !== null &&
++        (slot.$$arity !== undefined ? slot.$$arity === 1 : slot.length === 1);
++    }
+ 
+-    strs.each do |str|
+-      str = str.to_s
+-      Warning.warn(str.end_with?("\n") ? str : "#{str}\n", category: category)
++    if `self === Opal.Warning`
++      `$gvars.stderr.$write(str)`
++    elsif `one_arg`
++      Warning.warn(str)
++    else
++      Warning.warn(str, category: category)
+     end
+     nil
+   end
+@@ -1232,7 +1349,9 @@ module ::Kernel
+ 
+   def dup
+     # Produces a shallow copy of obj—the instance variables of obj are copied, but not the objects they reference.
+-    copy = self.class.allocate
++    # (the internal allocator, as clone: a user-level `def self.allocate` is
++    # never consulted)
++    copy = ::Opal.internal_copy_allocate(self)
+ 
+     copy.copy_instance_variables(self)
+     copy.initialize_dup(self)
+@@ -1256,23 +1375,26 @@ module ::Kernel
+ 
+       $deny_frozen_access(self);
+ 
+-      var singleton = #{singleton_class};
+-
+-      for (var i = mods.length - 1; i >= 0; i--) {
+-        var mod = mods[i];
+-
++      // CRuby's rb_obj_extend (eval.c): every argument is type-checked
++      // (and refusal of a refinement named) in a first pass, then each
++      // module gets extend_object and extended in reverse order. The
++      // default Module#extend_object does the singleton inclusion itself -
++      // append_features is NOT part of the extend chain.
++      var i, mod;
++      for (i = 0; i < mods.length; i++) {
++        mod = mods[i];
+         if (!mod.$$is_module) {
+           #{::Kernel.raise ::TypeError, "wrong argument type #{`mod`.class} (expected Module)"};
+         }
+-
+         // CRuby names this one too, and it runs before extend_object
+         if (mod.$$is_refinement) {
+           #{::Kernel.raise ::TypeError, 'Cannot extend object with refinement'}
+         }
++      }
+ 
+-        #{`mod`.append_features `singleton`};
+-        #{`mod`.extend_object self};
+-        #{`mod`.extended self};
++      for (i = mods.length - 1; i >= 0; i--) {
++        #{`mods[i]`.extend_object self};
++        #{`mods[i]`.extended self};
+       }
+     }
+ 
+@@ -1379,9 +1501,10 @@ module ::Kernel
+ 
+   def instance_variable_set(name, value)
+     # Sets the instance variable named by symbol to the given object.
+-    `$deny_frozen_access(self)`
+-
++    # CRuby checks the name before the frozen state: a bad name on a frozen
++    # object answers NameError, a good one FrozenError.
+     name = ::Opal.instance_variable_name!(name)
++    `$deny_frozen_access(self)`
+ 
+     `self[Opal.ivar(name.slice(1))] = value`
+   end
+@@ -1428,6 +1551,7 @@ module ::Kernel
+ 
+   def method(name)
+     # Looks up the named method as a receiver in obj, returning a Method object (or raising NameError).
++    name = ::Opal.method_name!(name)
+     %x{
+       var meth = self[$jsid(name)];
+ 
+@@ -1454,6 +1578,29 @@ module ::Kernel
+     }
+   end
+ 
++  def public_method(name)
++    # Like #method, but refusing a method that isn't publicly reachable:
++    # CRuby answers NameError naming the visibility (the mark tables the
++    # respond_to? family reads).
++    name = ::Opal.method_name!(name)
++    %x{
++      var jsid = $jsid(name),
++          body = self[jsid];
++      if (body && !body.$$stub) {
++        var vis = Opal.receiver_visibility(self, jsid);
++        if (vis === 'private' || vis === 'protected')
++          Opal.$raise(Opal.NameError, "method '" + name + "' for class '" + String(self.$$class.$to_s()) +
++            "' is " + vis);
++      } else if (!$truthy(self['$respond_to?'](name, false))) {
++        // the respond_to_missing? hook answers no public method here (CRuby
++        // asks respond_to? with include_all false, then falls to #method)
++        Opal.$raise(Opal.NameError,
++          "undefined method '" + name + "' for class '" + String(self.$$class.$to_s()) + "'");
++      }
++      return self['$method'](name);
++    }
++  end
++
+   def methods(all = true)
+     # Returns a list of the names of public and protected methods of obj.
+     %x{
+@@ -1473,13 +1620,13 @@ module ::Kernel
+   alias object_id __id__ # Returns an integer identifier for obj.
+ 
+   def public_methods(all = true)
+-    # Returns the list of public methods accessible to obj.
++    # The list of public methods accessible to obj: the methods() list minus
++    # what the receiver resolves protected (the same shape
++    # Module#public_instance_methods uses; private names never enter it).
+     %x{
+-      if ($truthy(#{all})) {
+-        return Opal.methods(self);
+-      } else {
+-        return Opal.receiver_methods(self);
+-      }
++      var list = $truthy(all) ? Opal.methods(self) : Opal.receiver_methods(self),
++          prot = Opal.receiver_visibility_methods(self, 'protected', all);
++      return list.filter(function (n) { return prot.indexOf(n) === -1; });
+     }
+   end
+ 
+@@ -1510,6 +1657,9 @@ module ::Kernel
+   def remove_instance_variable(name)
+     # Removes the named instance variable from obj, returning that variable’s value.
+     name = ::Opal.instance_variable_name!(name)
++    # CRuby refuses on a frozen receiver before looking the name up, so a
++    # frozen object answers FrozenError even for an uninitialized variable.
++    `$deny_frozen_access(self)`
+ 
+     %x{
+       var key = Opal.ivar(name.slice(1)),
+@@ -1527,6 +1677,9 @@ module ::Kernel
+   def respond_to?(name, include_all = false)
+     # Returns true if obj responds to the given method.
+     # Private and protected methods are included in the search only if the optional second parameter evaluates to true.
++    # CRuby converts the name first: an object answering #to_str is a legal
++    # name, anything else answers TypeError.
++    name = ::Opal.method_name!(name) if `typeof name !== 'string' && !(name && name.$$is_string)`
+     %x{
+       var jsid = $jsid(name);
+       var body = self[jsid];
+@@ -1656,6 +1809,22 @@ module ::Kernel
+   end
+ 
+   def initialize_copy(other)
++    %x{
++      // CRuby's rb_obj_initialize_copy: identity answers self (before any
++      // frozen check, so a frozen receiver copying itself is fine), a
++      // frozen receiver (primitives included) answers FrozenError, a
++      // different class answers the named TypeError, then the ivars ride.
++      if (self === other) return self;
++      $deny_frozen_access(self);
++      if (self.$$class !== other.$$class)
++        Opal.$raise(Opal.TypeError, "initialize_copy should take same class object");
++      var keys = Object.keys(other), i, ii, name;
++      for (i = 0, ii = keys.length; i < ii; i++) {
++        name = keys[i];
++        if (name[0] !== '$') self[name] = other[name];
++      }
++      return self;
++    }
+   end
+ 
+   def initialize_dup(other)
+diff --git a/opal/corelib/main.rb b/opal/corelib/main.rb
+index dae26296dfb48ec2f02b29136fe12410d8de3187..06bf774e6943ac8a1a6d9ea49841871080db84d4 100644
+--- a/opal/corelib/main.rb
++++ b/opal/corelib/main.rb
+@@ -25,46 +25,26 @@ class << self
+ end
+ 
+ # CRuby's Kernel#autoload/#autoload? are private Kernel instance functions
+-# that work on the toplevel constant table (Object); corelib/kernel.rb's
+-# kernel_fun names mark them private and pin that visibility through the
+-# redefinitions below. The Kernel module's singleton pair redirects to
+-# Object as the instance forms do (Module's inherited entry would run
+-# against Kernel's own constant table).
++# that work on the cref; the compiler rewrites bare and self-qualified
++# calls to the lexical nesting, so these slots answer only explicit
++# non-self receivers and older compiled code - they redirect to Object like
++# CRuby's toplevel cref. (Binding Module's entries through Object's chain
++# would find *these* Kernel slots and recurse forever.) The Kernel
++# module's singleton pair redirects to Object too: Module's inherited
++# entry would run against Kernel's own constant table.
+ module ::Kernel
+   def autoload(const, path, file = nil, line = nil)
+-    ::Object.instance_method(:autoload).bind_call(::Object, const, path, file, line)
+-  end
+-
+-  def autoload?(const)
+-    ::Object.instance_method(:autoload?).bind_call(::Object, const)
+-  end
+-
+-  def self.autoload(const, path, file = nil, line = nil)
+     ::Object.autoload(const, path, file, line)
+   end
+ 
+-  def self.autoload?(const)
+-    ::Object.autoload?(const)
+-  end
+-end
+-
+-# CRuby's Kernel#autoload/#autoload? are private Kernel instance functions
+-# that work on the toplevel constant table (Object); the Kernel module's own
+-# singleton answer comes through Module. These bodies serve instance-form
+-# calls, and corelib/kernel.rb's kernel_fun marks them private; the slot is
+-# found at the Object entry the same way CRuby's containment reaches it.
+-module ::Kernel
+-  def autoload(const, path, file = nil, line = nil)
+-    ::Object.instance_method(:autoload).bind_call(::Object, const, path, file, line)
+-  end
+-
+   def autoload?(const)
+-    ::Object.instance_method(:autoload?).bind_call(::Object, const)
++    ::Object.autoload?(const)
+   end
+ 
+   # CRuby's Kernel.singleton_methods(false) names autoload/autoload? in the
+-  # module's own singleton table; Module's inherited entry would run against
+-  # Kernel's own table, so these redirect to Object as the instance forms do.
++  # module's own singleton table; Module's inherited entry would run
++  # against Kernel's own table, so these redirect to Object as the
++  # instance forms do.
+   def self.autoload(const, path, file = nil, line = nil)
+     ::Object.autoload(const, path, file, line)
+   end
+diff --git a/opal/corelib/module.rb b/opal/corelib/module.rb
+index 2be2f77e91fde4f1458e9e9da790ad112ff2b490..5fbd054199d035fc049fc0c80875c1387f36adee 100644
+--- a/opal/corelib/module.rb
++++ b/opal/corelib/module.rb
+@@ -347,6 +347,24 @@ class ::Module
+         #{::Kernel.raise ::NameError, "autoload must be constant name: #{const}"}
+       }
+ 
++      // CRuby's rb_get_path on the file argument: #to_path first, #to_str
++      // as the fall-back, Opal.type_error naming the class otherwise.
++      // (Primitives carry stub entries for both - guard $$stub.)
++      if (typeof path !== 'string') {
++        var to_path = path['$to_path'], to_str = path['$to_str'], coerced;
++        if (to_path && !to_path.$$stub) {
++          coerced = path['$to_path']();
++          if (typeof coerced === 'string' || coerced.$$is_string) path = coerced;
++          else Opal.type_error(path, 'String', 'to_path', coerced);
++        } else if (to_str && !to_str.$$stub) {
++          coerced = path['$to_str']();
++          if (typeof coerced === 'string' || coerced.$$is_string) path = coerced;
++          else Opal.type_error(path, 'String', 'to_str', coerced);
++        } else {
++          Opal.type_error(path, 'String');
++        }
++      }
++
+       if (path == "") {
+         #{::Kernel.raise ::ArgumentError, 'empty file name'}
+       }
+@@ -359,7 +377,7 @@ class ::Module
+         // the compiler stamps the call site (the trailing optional args)
+         // so const_source_location can answer the autoload location while
+         // the entry is unresolved
+-        self.$$autoload[#{const}] = { path: #{path}, loaded: false, required: false, success: false, exception: false,
++        self.$$autoload[#{const}] = { path: #{path}, loaded: false, required: false, exception: false,
+           loc: typeof file === 'string' && !Opal.opal_core_file(file) ? [file, line] : null };
+ 
+         if (self.$const_added && !self.$const_added.$$pristine) {
+@@ -375,14 +393,19 @@ class ::Module
+       // same toplevel-table redirect as autoload itself
+       if (self === Opal.Kernel) self = Opal.Object;
+ 
+-      if (self.$$autoload && self.$$autoload[#{const}] && !self.$$autoload[#{const}].required && !self.$$autoload[#{const}].success) {
++      // CRuby's rb_autoload: the entry is spent once the constant exists
++      // (a direct require of the autoload file satisfies it), and the
++      // lookup reports nothing.
++      if (self.$$const && self.$$const[#{const}] != null) return nil;
++
++      if (self.$$autoload && self.$$autoload[#{const}] && !self.$$autoload[#{const}].required) {
+         return self.$$autoload[#{const}].path;
+       }
+ 
+       var ancestors = self.$ancestors();
+ 
+       for (var i = 0, length = ancestors.length; i < length; i++) {
+-        if (ancestors[i].$$autoload && ancestors[i].$$autoload[#{const}] && !ancestors[i].$$autoload[#{const}].required && !ancestors[i].$$autoload[#{const}].success) {
++        if (ancestors[i].$$autoload && ancestors[i].$$autoload[#{const}] && !ancestors[i].$$autoload[#{const}].required) {
+           return ancestors[i].$$autoload[#{const}].path;
+         }
+       }
+@@ -486,12 +509,7 @@ class ::Module
+       for (i = 0, ii = modules.length; i < ii; i++) {
+         module = modules[i];
+         if (module.$$const[#{name}] != null) { return true; }
+-        if (
+-          module.$$autoload &&
+-          module.$$autoload[#{name}] &&
+-          !module.$$autoload[#{name}].required &&
+-          !module.$$autoload[#{name}].success
+-        ) {
++        if (module.$$autoload && module.$$autoload[#{name}] && !module.$$autoload[#{name}].required) {
+           return true;
+         }
+       }
+@@ -863,7 +881,14 @@ class ::Module
+   end
+ 
+   def extend_object(object)
++    # CRuby's default extend_object (the C-level arm of rb_obj_extend)
++    # is where the extend chain actually splices the module in: the
++    # singleton inclusion happens here, through the same machinery as
++    # include but WITHOUT dispatching append_features (that hook belongs
++    # to Module#include only). An override that never calls super leaves
++    # the object unchanged, as in CRuby.
+     `$deny_frozen_access(object)`
++    `Opal.append_features(self, #{object.singleton_class})`
+     nil
+   end
+ 
+diff --git a/opal/corelib/random/formatter.rb b/opal/corelib/random/formatter.rb
+index ea4491ef328751c3d48456202cf01c9f5e4be5bd..f3d93b42031b3fe00b30ef2c665715d8ae4200a3 100644
+--- a/opal/corelib/random/formatter.rb
++++ b/opal/corelib/random/formatter.rb
+@@ -51,6 +51,63 @@ class ::Random
+       (num & 0x7fffffff) / 0x80000000
+     end
+ 
++    # CRuby's rand_range (random.c): the Range arm sends #- to the end,
++    # takes #to_int (or #to_float) on the length, draws an integer or a
++    # float, then adds the begin back at Ruby level - so a custom element
++    # class answers its own type (the rand_spec "supports custom object
++    # types" pin) and a Float length takes the continuous float path.
++    def random_range(limit)
++      min = limit.begin
++      max = limit.end
++      return nil if min.nil? || max.nil?
++      excl = limit.exclude_end?
++
++      vmax = max - min
++      vmax = vmax.to_int if !vmax.is_a?(Float) && vmax.respond_to?(:to_int)
++
++      v = nil
++      if vmax.is_a?(Integer)
++        m = vmax - (excl ? 1 : 0)
++        v = random_int_upto(m + 1) if m >= 0
++      elsif (f = vmax.is_a?(Float) ? vmax : (vmax.to_float if vmax.respond_to?(:to_float)))
++        if f.infinite?
++          # the CRuby infinite-range shape: scale the draw onto the
++          # begin..end mid-point
++          minf = Float(min) / 2.0
++          maxf = Float(max) / 2.0
++          mid = maxf + minf
++          f = maxf - minf
++          scale = 2
++        else
++          raise ArgumentError, 'invalid argument' if f.nan?
++          mid = 0.5
++          scale = 1
++        end
++        if f > 0
++          r = random_float
++          v = scale > 1 ? ((r - 0.5) * f) * scale + mid : r * f
++        elsif f == 0 && !excl
++          v = 0.0
++        end
++      end
++
++      return nil if v.nil?
++      if v.is_a?(Float)
++        # CRuby's T_FLOAT arm adds the two floats directly when the begin
++        # is a number (rb_check_to_float answers for primitives; a custom
++        # begin is only converted when it has #to_float), and only else
++        # sends #+ to the begin
++        return v + min if min.is_a?(Numeric)
++        return v + min.to_float if min.respond_to?(:to_float)
++      end
++      min + v
++    end
++
++    # Uniform integer in [0, n - 1] - CRuby's random_ulong_limited(n - 1).
++    def random_int_upto(n)
++      `var v = Math.floor(#{random_float} * n); return v < n ? v : n - 1`
++    end
++
+     def random_number(limit = undefined)
+       %x{
+         function randomFloat() {
+@@ -66,28 +123,7 @@ class ::Random
+         }
+ 
+         function randomRange() {
+-          var min = limit.begin,
+-              max = limit.end;
+-
+-          if (min === nil || max === nil) {
+-            return nil;
+-          }
+-
+-          var length = max - min;
+-
+-          if (length < 0) {
+-            return nil;
+-          }
+-
+-          if (length === 0) {
+-            return min;
+-          }
+-
+-          if (max % 1 === 0 && min % 1 === 0 && !limit.excl) {
+-            length++;
+-          }
+-
+-          return randomInt(length) + min;
++          return #{self.random_range(limit)};
+         }
+ 
+         if (limit == null) {
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index 900603735e2c8a8aff610abe6f97bd7113dc16e6..27432af586a97b3d9978b09f676ac25afb9288f5 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -1774,7 +1774,7 @@ class ::String < `String`
+       #{
+         def clone(freeze: nil)
+           unless freeze.nil? || freeze == true || freeze == false
+-            raise ArgumentError, "unexpected value for freeze: #{freeze.class}"
++            raise ArgumentError, "unexpected value for freeze: #{::Opal.class_name_of(freeze)}"
+           end
+ 
+           copy = `$str(self)`
+diff --git a/opal/corelib/time.rb b/opal/corelib/time.rb
+index 0bf56285ce204eb76d82339fa8b7eb6033e90dfe..cef9da5284169a843f3d836f2767135be1203f1b 100644
+--- a/opal/corelib/time.rb
++++ b/opal/corelib/time.rb
+@@ -1073,10 +1073,14 @@ class ::Time < `Date`
+     copy = `new Date(self.getTime())`
+ 
+     `time_copy_tag(copy, self)`
++    # the subclass tag rides before initialize_dup: CRuby allocates the copy
++    # with the receiver's class, and Kernel#initialize_copy refuses a copy of
++    # another class (Time.dup makes a bridged subclass, whose instance must
++    # already answer that class when the copy hook runs)
++    `time_retag(copy, self.$class())`
+     copy.copy_instance_variables(self)
+     copy.initialize_dup(self)
+ 
+-    `time_retag(copy, self.$class())`
+     copy
+   end
+ 
+diff --git a/opal/corelib/variables.rb b/opal/corelib/variables.rb
+index 3084feebabcd4b1eb07183f983ca54f82b871c12..a9ed7d3dfd7b14adc1bf8caa9a99ea08eb4f74d5 100644
+--- a/opal/corelib/variables.rb
++++ b/opal/corelib/variables.rb
+@@ -316,18 +316,37 @@
+ # the cache by the normalized name, which is what the deleted path stands
+ # for once the leading "/" and the extension are dropped; the list holds
+ # that same normalized name, so an absolute path deletes both.
++%x{
++  // the entries dropped from the list also lose their require_table mark
++  // ($LOADED_FEATURES.delete and #replace both run this)
++  Opal.loaded_features_dropped = function (paths) {
++    for (const item of paths) {
++      var name = Opal.normalize(String(item));
++      delete Opal.require_table[name];
++      if (name !== String(item)) {
++        for (var i = Opal.loaded_features.length - 1; i >= 0; i--) {
++          if (Opal.loaded_features[i] === name) Opal.loaded_features.splice(i, 1);
++        }
++      }
++    }
++  };
++}
+ def $LOADED_FEATURES.delete(item)
+   out = super
++  %x{ Opal.loaded_features_dropped([item]); }
++  out
++end
++# #replace is the other hand mspec uses to rewind the list (the autoload
++# "satisfied by require" specs): the features the replace removed lose their
++# require_table entry too, so a later require of one re-runs the file.
++def $LOADED_FEATURES.replace(other)
+   %x{
+-    var name = Opal.normalize(String(item));
+-    delete Opal.require_table[name];
+-    if (name !== String(item)) {
+-      for (var i = self.length - 1; i >= 0; i--) {
+-        if (self[i] === name) self.splice(i, 1);
+-      }
+-    }
++    var kept = new Set(other);
++    var removed = Opal.loaded_features.filter(function (f) { return !kept.has(f); });
++    Opal.loaded_features_dropped(removed);
+   }
+-  out
++  super
++  self
+ end
+ # $:, $LOAD_PATH and $-I name one array (CRuby's load_path feature); the
+ # variables themselves are read-only, the array is mutable.
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index 86edea87a840788b2e85b136771274a1188d841c..3655e7eea813b33de956db1df1831eebd334d7d8 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -310,6 +310,12 @@
+ 
+     if (name in cref.$$const || ("$$autoload" in cref && name in cref.$$autoload)) {
+       new_const = false;
++      // CRuby's rb_const_set over an autoload placeholder drops the
++      // pending entry (variable.c autoload_delete): a direct require of
++      // the autoload file satisfies the constant and the entry is gone
++      // afterwards - autoload? answers nil, and a later autoload call
++      // registers fresh.
++      if (cref.$$autoload && name in cref.$$autoload) delete cref.$$autoload[name];
+     }
+ 
+     cref.$$const[name] = value;
+diff --git a/opal/runtime/const.rb b/opal/runtime/const.rb
+index 76ec4a9bad1501a1f45c3d415c84fe36cfa6c176..08302a74f7e5204ba0ac014c95e4319d201abc2f 100644
+--- a/opal/runtime/const.rb
++++ b/opal/runtime/const.rb
+@@ -1,7 +1,7 @@
+ # backtick_javascript: true
+ # use_strict: true
+ # opal_runtime_mode: true
+-# helpers: prop, raise, Object, has_own
++# helpers: prop, raise, Object, has_own, gvars
+ 
+ module ::Opal
+   # Walk up the nesting array looking for the constant
+@@ -156,21 +156,43 @@ module ::Opal
+ 
+   def self.handle_autoload(cref, name)
+     %x{
+-      if (!cref.$$autoload[name].loaded) {
+-        cref.$$autoload[name].loaded = true;
++      // CRuby's rb_autoload_load: the entry (and its placeholder
++      // constant) is dropped the moment the load defines the constant
++      // ($const_set's autoload_delete above) or when the loaded file
++      // failed to define it (rb_const_remove + the "Expected ... to
++      // define ..." warning); a failed require leaves the entry armed so
++      // the next read retries.
++      var entry = cref.$$autoload && cref.$$autoload[name];
++      if (!entry || entry.loaded && !entry.required) {
++        if (entry && entry.exception) { throw entry.exception; }
++        return;
++      }
++      if (!entry.loaded) {
++        entry.loaded = true;
+         try {
+-          Opal.Kernel.$require(cref.$$autoload[name].path);
++          // CRuby fires the autoload through main.require (the mspec mock
++          // of main.require pins it); Opal.top's chain reaches Kernel#require
++          // the same way, and a mock on the main singleton wins first.
++          Opal.top.$require(entry.path);
+         } catch (e) {
+-          cref.$$autoload[name].exception = e;
++          entry.exception = e;
+           throw e;
+         }
+-        cref.$$autoload[name].required = true;
++        entry.required = true;
+         if (cref.$$const[name] != null) {
+-          cref.$$autoload[name].success = true;
++          // the load defined the constant: $const_set already dropped the
++          // entry (CRuby's rb_const_set runs autoload_delete over a
++          // pending one); the return just hands the constant over
+           return cref.$$const[name];
+         }
+-      } else if (cref.$$autoload[name].loaded && !cref.$$autoload[name].required) {
+-        if (cref.$$autoload[name].exception) { throw cref.$$autoload[name].exception; }
++        // the file loaded without defining the constant: CRuby removes the
++        // placeholder and the entry, warns, and the read falls through to
++        // const_missing (a later autoload call registers fresh)
++        delete cref.$$autoload[name];
++        if ($gvars.VERBOSE === true) {
++          var label = cref === $Object ? '' : cref.$name() + '::';
++          Opal.Kernel.$warn('Expected ' + entry.path + ' to define ' + label + name + " but it didn't\n");
++        }
+       }
+     }
+   end
+@@ -367,7 +389,7 @@ module ::Opal
+         return nil;
+       }
+ 
+-      $raise(Opal.NameError, "constant "+cref+"::"+cref.$name()+" not defined");
++      $raise(Opal.NameError, "constant "+cref+"::"+name+" not defined");
+     }
+   end
+ 
+diff --git a/opal/runtime/freeze.rb b/opal/runtime/freeze.rb
+index bae0573864345ba90bc114009ac36891b916a3c0..d90dc6acc701b9d33c0e3706ffd6d3958f0b6bde 100644
+--- a/opal/runtime/freeze.rb
++++ b/opal/runtime/freeze.rb
+@@ -73,7 +73,7 @@ module ::Opal
+       // primitive carries no $$frozen flag, so name them here - without this a
+       // write to one dies with a bare JS TypeError ("Cannot create property...")
+       // that escapes every Ruby rescue.
+-      if (obj.$$frozen || typeof obj === 'boolean' || typeof obj === 'number') {
++      if (obj.$$frozen || obj === nil || typeof obj === 'boolean' || typeof obj === 'number') {
+         var $cls = typeof obj === 'number' ? (Number.isInteger(obj) ? 'Integer' : 'Float') : obj.$class();
+         // CRuby names the class and renders the receiver with #inspect; when
+         // that raises or answers a non-String it writes "..." instead (the
+diff --git a/opal/runtime/helpers.rb b/opal/runtime/helpers.rb
+index ab54248b3f8a2cfde23852a2bf151ca97a5e36cc..e78ba13621449b2c19d581cc09cf90b37a09640a 100644
+--- a/opal/runtime/helpers.rb
++++ b/opal/runtime/helpers.rb
+@@ -59,13 +59,89 @@ module ::Opal
+   def self.instance_variable_name!(name)
+     name = `$coerce_to_or_raise(#{name}, Opal.String, "to_str")`
+ 
+-    unless `/^@[a-zA-Z_][a-zA-Z0-9_]*?$/.test(name)`
++    # CRuby's is_ident_char: an @ (not @@) followed by ASCII word characters
++    # or any non-ASCII one (a "💙" is a name character there), no leading digit
++    unless `(function () { var n = #{name}; if (n.charCodeAt(0) !== 64) return false; var t = n.slice(1); return t.length > 0 && t.charCodeAt(0) !== 64 && !/^\d/.test(t) && /^[\w\u0080-\uffff]+$/.test(t) })()`
+       ::Kernel.raise ::NameError.new("'#{name}' is not allowed as an instance variable name", name)
+     end
+ 
+     name
+   end
+ 
++  # CRuby's rb_check_funcall (vm_eval.c), the shape every implicit-conversion
++  # probe uses (Kernel#String's to_str/to_s, rb_to_id's to_str, ...): an
++  # overridden respond_to? (or respond_to_missing?) gates the call, the
++  # default one is never consulted (vm_respond_to answers "considered
++  # responded", so an object whose only answer is method_missing still gets
++  # the send). A real method body's raises ride out untouched; only the
++  # NoMethodError of a missing-method dispatch is rescued, exactly as
++  # check_funcall_missing wraps method_missing in rb_rescue2 - and the raw
++  # JavaScript catch must pair it with $pop_exception or $! leaks and a later
++  # bare raise re-throws this very object (mspec reports it under a foreign
++  # example's name). Answers JavaScript undefined when nothing ran.
++  def self.check_funcall(obj, name)
++    %x{
++      var slot = obj['$' + name],
++          rt = obj['$respond_to?'],
++          rtm = obj['$respond_to_missing?'];
++      // CRuby's vm_respond_to: when neither respond_to? nor respond_to_missing?
++      // is redefined it answers "considered responded" without any send, so the
++      // call goes out even though respond_to? would say false (an object whose
++      // only answer is method_missing - the mspec mock pins).
++      var basic = (rt === undefined || rt.$$stub || rt.$$pristine === true) &&
++        (rtm === undefined || rtm.$$stub || rtm.$$pristine === true);
++      if (!basic && !Opal.truthy(Opal.send(obj, 'respond_to?', [name, true]))) return undefined;
++      if (slot !== undefined && !slot.$$stub) return Opal.send(obj, slot, []);
++      try {
++        // name dispatch: the method_missing stub of the missing name answers
++        // the miss (a non-function argument to Opal.send would be a silent no-op)
++        return Opal.send(obj, name, []);
++      } catch (e) {
++        if (e && e.$$is_exception && e.$$class && Opal.is_a(e, Opal.NoMethodError)) {
++          // $pop_exception pairs the raise only when this JavaScript catch
++          // swallows the error; a re-throw leaves that bookkeeping to the
++          // compiled rescue that will handle it (popping before re-throwing
++          // leaves the outer handler with an empty $! stack)
++          $pop_exception(e);
++          return undefined;
++        }
++        throw e;
++      }
++    }
++  end
++
++  # The class name a conversion message prints. Opal has no Integer/Float
++  # class names to print (both are the bridged Number), so those answer their
++  # own names by shape.
++  def self.class_name_of(obj)
++    %x{
++      if (obj && obj.$$is_number) return Number.isInteger(obj) ? "Integer" : "Float";
++      return String(obj.$$class ? obj.$$class.$to_s() : typeof obj);
++    }
++  end
++
++  # CRuby's rb_to_id, the name check of the method-name family (Kernel#method,
++  # #public_method, #respond_to?, Module#instance_method, ...): a
++  # String/Symbol passes, anything answering #to_str through the
++  # rb_check_funcall shape is converted (a non-String answer names both
++  # classes, an overridden respond_to? veto answers the inspect form, and a
++  # nil answer counts as no conversion), and anything else answers
++  # "X is not a symbol nor a string".
++  def self.method_name!(name)
++    return name if `typeof name === 'string' || (name && name.$$is_string)`
++    %x{
++      // (the runtime-mode slot answers as Opal.$class_name_of, the jsid form)
++      var cname = Opal.$class_name_of(name),
++          n = Opal.$check_funcall(name, 'to_str');
++      if (n !== undefined && n !== nil) {
++        if (typeof n === 'string' || (n && n.$$is_string)) return n;
++        $raise(Opal.TypeError, "can't convert " + cname + " to String (" +
++          cname + "#to_str gives " + Opal.$class_name_of(n) + ")");
++      }
++      $raise(Opal.TypeError, Opal.$inspect(name) + ' is not a symbol nor a string');
++    }
++  end
++
+   def self.class_variable_name!(name)
+     name = `$coerce_to_or_raise(#{name}, Opal.String, "to_str")`
+ 
+diff --git a/opal/runtime/method.rb b/opal/runtime/method.rb
+index 4a2ba46d907313cdfdcdd4536fb16787b6208f29..75597d0fe94ab56386964536aabcc9ae73c6cdd0 100644
+--- a/opal/runtime/method.rb
++++ b/opal/runtime/method.rb
+@@ -689,12 +689,17 @@ module ::Opal
+           if (rv !== null && rv[1] === kind) names.push(n);
+         }
+       };
+-      var singleton = obj.$$meta || Opal.get_singleton_class(obj);
++      // A primitive (Integer/String/true/false/nil) can have no singleton
++      // class: its lists come from its own class, never a materialized meta.
++      var prim = typeof obj === 'number' || typeof obj === 'string' ||
++        obj === true || obj === false || obj === nil;
++      var singleton = obj.$$meta || (prim ? obj.$$class : Opal.get_singleton_class(obj));
+       if (Opal.truthy(#{all})) {
+         var mods = singleton.$ancestors();
+         for (var m = 0; m < mods.length; m++) collect(mods[m]);
+       } else {
+         collect(singleton);
++        if (prim) return names;
+         // CRuby (probed 4.0.9): a class object's all=false list walks the
+         // whole singleton superclass chain - a superclass' singleton marks
+         // show on the subclass (ReflectSpecs' ds_pri pins it) - and ends on
+@@ -863,6 +868,49 @@ module ::Opal
+     }
+   end
+ 
++  # The Kernel#__dir__ target (CRuby's f_current_dirname with
++  # rb_current_realfilepath): the dirname of the file the calling code was
++  # compiled from, expanded to a real path. An eval frame has no real file:
++  # "(eval)" and the implicit "(eval at FILE:LINE)" marker answer nil, and
++  # a caller-given filename (eval "...", nil, "foo.rb") stays as written,
++  # dirname and all. A loaded file takes its realpath - and since a
++  # requirable name has no extension, the .rb is put back for the probe.
++  def self.dir_of_file(path, loaded = true)
++    return nil if path == "(eval)"
++    return nil if path.start_with?("(eval ") && path.end_with?(")")
++
++    unless loaded
++      return ::File.dirname(path)
++    end
++
++    real =
++      begin
++        ::File.realpath(path)
++      rescue ::SystemCallError
++        begin
++          # (the JS concatenation, not "…#{}…" : this file boots before
++          # runtime/string defines Opal.dstr, so the helper line here would
++          # capture an undefined $dstr for the whole process)
++          ::File.realpath(`String(#{path}) + ".rb"`)
++        rescue ::SystemCallError
++          ::File.expand_path(path)
++        end
++      end
++    ::File.dirname(real)
++  end
++
++  # The allocator CRuby's clone/dup use (rb_obj_alloc): the receiver's class
++  # own internal factory, never a user-level `def self.allocate`. A
++  # module-ish object takes Module's factory, which builds the JavaScript
++  # constructor that carries its method prototype; Class#clone/#dup have
++  # their own paths for class objects.
++  def self.internal_copy_allocate(obj)
++    %x{
++      var body = obj.$$is_a_module ? Opal.Module['$allocate'] : Opal.Class.$$prototype['$allocate'];
++      return body.call(obj.$$class);
++    }
++  end
++
+   def self.apply_blockopts(block, blockopts)
+     %x{
+       if (typeof(blockopts) === 'number') {
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index 67571d40b219312706417e6286178292bdff7a44..5be75dcea234b27f38680b9eac49bc33b94fb9e1 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -500,6 +500,36 @@ if (Opal.platform.name == "node") {
+     // Opal corelib Arrays are real JS arrays ($$is_array marks them too),
+     // so only a non-array second argument (the [cmd, argv0] rename form)
+     // keeps node's raw join.
++    // CRuby's process_args_cmd: a single-string command line runs WITHOUT
++    // the shell when it carries none of these metacharacters (and its first
++    // token is not a shell reserved word). Same list as process.c's strchr
++    // test: *?{}[]<>()~&|\$;'`"# and newline, plus '=' before the first
++    // blank (an assignment preceding the command name).
++    function spawn_shell_needed(cmd) {
++      const prog = String(cmd);
++      const sh_cmds = [
++        "if", "then", "else", "elif", "fi", "case", "esac", "for", "in",
++        "do", "done", "while", "until", "function", "time", "select",
++      ];
++      let first = -1,
++        firstLen = 0;
++      for (let i = 0; i < prog.length; i++) {
++        const ch = prog[i];
++        if (ch === " " || ch === "\t") {
++          if (first >= 0 && !firstLen) firstLen = i - first;
++        } else if (first < 0) {
++          first = i;
++        }
++        if ("*?{}[]<>()~&|\\$;'`\"\n#".includes(ch)) return true;
++        if (ch === "=" && !firstLen) return true;
++      }
++      if (first >= 0) {
++        if (!firstLen) firstLen = prog.length - first;
++        if (sh_cmds.includes(prog.slice(first, first + firstLen))) return true;
++      }
++      return false;
++    }
++
+     function shell_join_call(cmd, args) {
+       if (!args) return [cmd, args];
+       if (Array.isArray(args)) {
+@@ -717,12 +747,44 @@ if (Opal.platform.name == "node") {
+       if (platform.windows) opts.windowsHide = true;
+       else opts.shell = "sh";
+       if (wait) {
+-        if (!platform.windows) {
++        if (platform.windows) {
+           let [c, a] = shell_join_call(arguments[0], arguments[1]);
+           arguments[0] = c;
+           arguments[1] = a;
++        } else if (spawn_shell_needed(arguments[0])) {
++          let [c, a] = shell_join_call(arguments[0], arguments[1]);
++          arguments[0] = c;
++          arguments[1] = a;
++        } else {
++          // CRuby's process_args_cmd bypasses the shell for a command line
++          // with no shell metacharacter (and splits it on blanks) - so an
++          // unfindable command dies silently, without sh's "not found"
++          // landing on $stderr
++          opts.shell = false;
++          const toks = String(arguments[0]).trim().split(/[ \t]+/);
++          arguments[0] = toks[0];
++          arguments[1] = toks.slice(1).concat(arguments[1] || []);
+         }
+         res = child_process.spawnSync.apply(null, arguments);
++        if (!platform.windows && res.status === null && res.error) {
++          // a failed exec answers CRuby's shell-style status: 127
++          // (ENOENT) / 126 (EACCES); ENOEXEC retries through the shell,
++          // as CRuby's spawn does when the kernel refuses the binary
++          const code = res.error.code || "EINVAL";
++          if (code === "ENOEXEC") {
++            opts.shell = "sh";
++            let [c, a] = shell_join_call(arguments[0], arguments[1]);
++            res = child_process.spawnSync(c, a, opts);
++          } else {
++            return {
++              status: code === "EACCES" || code === "EPERM" ? 126 : 127,
++              pid: res.pid,
++              error: code,
++              stdout: res.stdout ? res.stdout.toString() : null,
++              stderr: res.stderr ? res.stderr.toString() : null,
++            };
++          }
++        }
+         return {
+           status: res.status,
+           pid: res.pid,
+diff --git a/stdlib/opal-parser.rb b/stdlib/opal-parser.rb
+index a2ba84ee83b0733e9daf47b88ee8e67bd225c572..695606a33458d42cb60fe9a83f346670ae134d5e 100644
+--- a/stdlib/opal-parser.rb
++++ b/stdlib/opal-parser.rb
+@@ -75,6 +75,9 @@ module Opal
+               // CRuby's SyntaxError#path names the source the parser
+               // failed on; Opal's ivar is the plain JS property (path)
+               if (e.file != null) error.path = e.file;
++              // the raw line in the source handed to compile(), for the
++              // Kernel#eval bridge's file:line message prefix
++              error.$$js_line = e.line;
+               throw error;
+             }
+             throw e;
+@@ -171,6 +174,14 @@ end
+ module Kernel
+   def eval(str, binding = nil, file = nil, line = nil)
+     str = `Opal.coerce_to_or_raise(#{str}, Opal.String, "to_str")`
++    # CRuby's eval type-checks the binding argument before anything else
++    # ("wrong argument type proc (expected binding)" - the builtin class
++    # names print lowercase for Proc).
++    unless binding.nil? || Opal.is_a(binding, ::Binding)
++      tname = `#{binding.class.name}`
++      tname = "proc" if tname == "Proc"
++      ::Kernel.raise ::TypeError, "wrong argument type #{tname} (expected binding)"
++    end
+     if binding && binding.irb_vars
+       # The irb bridge (TOPLEVEL_BINDING and dups): compile with the
+       # compiler's irb: option so top-level locals live in Opal.irb_vars
+@@ -182,12 +193,16 @@ module Kernel
+       # and the source shift moves the line table the same way (backtraces
+       # included).
+       source = line && line > 1 ? ("\n" * (line - 1)) + str : str
+-      compiling_options = __OPAL_COMPILER_CONFIG__.merge(file: file || '(eval)', irb: true)
++      fname = file || '(eval)'
++      compiling_options = __OPAL_COMPILER_CONFIG__.merge(file: fname, irb: true)
+       compiler = Opal::Compiler.new(source, compiling_options)
+-      code = compiler.compile
++      code = begin
++        compiler.compile
++      rescue ::Opal::SyntaxError => e
++        `throw Opal.eval_syntax_error(e, fname, #{line})`
++      end
+       code += compiler.source_map.to_data_uri_comment unless compiling_options[:no_source_map]
+       recv = binding.receiver
+-      fname = file || '(eval)'
+       # sourceURL names the Function frames `(irb):N` in backtraces like
+       # CRuby eval does; the sourceMappingURL comment above is for tooling.
+       %x{
+@@ -213,7 +228,11 @@ module Kernel
+     # the code can use and assign the binding's local variables
+     compiling_options[:scope_variables] = binding.local_variables.map(&:to_s) if binding
+     compiler = Opal::Compiler.new(source, compiling_options)
+-    code = compiler.compile
++    code = begin
++      compiler.compile
++    rescue ::Opal::SyntaxError => e
++      `throw Opal.eval_syntax_error(e, #{file}, #{line})`
++    end
+     code += compiler.source_map.to_data_uri_comment unless compiling_options[:no_source_map]
+     if binding
+       binding.js_eval(`code.toString()`)
+@@ -240,6 +259,28 @@ end
+ # refresh the Kernel singleton onto this real body.
+ %x{ Opal.kernel_function('eval') }
+ 
++%x{
++  Opal.eval_syntax_error = function (e, file, line) {
++    // CRuby reports an eval syntax error with a "file:line: " message
++    // prefix, the line offset by eval's line-number argument. The bridge
++    // pads the source when the line is above 1, so the compiler's line is
++    // already offset; a zero, negative or absent line is applied here.
++    // (Ruby nil reaches this as an object: test it, never <=.)
++    if (line === Opal.nil) line = null;
++    var l = e.$$js_line, msg;
++    if (typeof l === 'number') {
++      if (line != null && line <= 1) l += line - 1;
++      msg = file + ':' + l + ': ' + e.message;
++    } else {
++      msg = file + ': ' + e.message;
++    }
++    var err = Opal.Opal.SyntaxError.$new(msg);
++    err.path = e.path;
++    err.$set_backtrace(e.$backtrace());
++    return err;
++  };
++}
++
+ %x{
+   Opal.compile = function(str, options) {
+     try {

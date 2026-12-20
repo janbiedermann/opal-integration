@@ -1,0 +1,288 @@
+From d667dfb55c029202e1db8b86192a61120925c3dd Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 4 Dec 2026 15:36:36 +0000
+Subject: [PATCH] corelib: Ruby 4.1 Proc#refined
+
+Proc#refined copies the proc with the given modules' refinements active
+while its body runs. Opal's refinement dispatch is compile-time (the
+refined_send shape at a using file's call sites), so the runtime
+activation rides a dynamic Opal.refinement_stack: the refined wrapper
+pushes one group per call and BasicObject#method_missing consults
+Opal.refinement_lookup before NoMethodError. Refinements of slots the
+receiver already has stay out of reach (the call never consults them) -
+the refined_basic_operations example stays filtered as that model gap.
+
+Chained refined() keeps one wrapper over the original body with the
+accumulated modules (applied-last precedence, like nested using);
+dup/clone keep the activation; the copy is not == to its source and
+stays a stable Hash key; lambda-ness, arity and a Proc subclass class
+are preserved. Symbol#to_proc/Method#to_proc procs carry
+$$refine_forbidden (no Ruby block to refine); define_method and
+define_singleton_method refuse a Proc with refinements; and the
+compiler's using special form gains a runtime guard inside iter bodies
+- CRuby's RuntimeError 'Module#using is not permitted in a proc with
+refinements' fires exactly when a refined proc is running.
+
+diff --git a/lib/opal/compiler/nodes/call.mjs b/lib/opal/compiler/nodes/call.mjs
+index 1487c5c0d1de0ccbc0784fdfce80c708cd9d0498..e52e53fc9cc1f104b78708f97f483dfec050b3e0 100644
+--- a/lib/opal/compiler/nodes/call.mjs
++++ b/lib/opal/compiler/nodes/call.mjs
+@@ -395,10 +395,23 @@ addSpecial("using", function (compileDefault) {
+   if (this.scope.acceptsUsing() && this.arglist.length === 1) {
+     const arg = this.arglist[0];
+     const [prev, curr] = this.scope.refinementsTemp();
++    // Ruby 4.1: a Proc called with refinements (Proc#refined) refuses
++    // `using` in its body - CRuby's "Module#using is not permitted in a
++    // proc with refinements". The refined-proc activation rides the
++    // runtime Opal.refinement_stack, so the guard reads it (an ordinary
++    // block never holds one).
++    let inIter = false;
++    for (let scope = this.scope; scope; scope = scope.parent) {
++      if (scope.scopeType === "iter") { inIter = true; break; }
++    }
++    const guard = inIter
++      ? '(Opal.refinement_stack.length && Opal.$raise(Opal.RuntimeError, ' +
++        '"Module#using is not permitted in a proc with refinements"), '
++      : '(';
+     if (prev) {
+-      this.push(`(${curr} = ${prev}.slice(), ${curr}.push(`, this.expr(arg), `), ${this.scope.getSelf()})`);
++      this.push(`${guard}${curr} = ${prev}.slice(), ${curr}.push(`, this.expr(arg), `), ${this.scope.getSelf()})`);
+     } else {
+-      this.push(`(${curr} = [`, this.expr(arg), `], ${this.scope.getSelf()})`);
++      this.push(`${guard}${curr} = [`, this.expr(arg), `], ${this.scope.getSelf()})`);
+     }
+   } else {
+     compileDefault();
+diff --git a/opal/corelib/basic_object.rb b/opal/corelib/basic_object.rb
+index 05d772d643766cbe68b85ea6010ed9115f28375e..937d1743d0607bc8a9b86eef158ad3768504ff16 100644
+--- a/opal/corelib/basic_object.rb
++++ b/opal/corelib/basic_object.rb
+@@ -147,6 +147,15 @@ class ::BasicObject
+   end
+ 
+   def method_missing(symbol, *args, &block)
++    # Ruby 4.1 Proc#refined: while a refined proc runs, a call to a name the
++    # receiver lacks resolves against the refinements on the dynamic stack
++    # (see Opal.refinement_lookup); NoMethodError only when none answers.
++    if `Opal.refinement_stack.length > 0`
++      body = `Opal.refinement_lookup(self, symbol)`
++      if `body !== undefined`
++        return `Opal.send2(self, body, symbol, args, block, nil)`
++      end
++    end
+     ::Kernel.raise ::NoMethodError.new(
+       nil, symbol, args, receiver: self
+     ), nil, ::Kernel.caller(1)
+diff --git a/opal/corelib/method.rb b/opal/corelib/method.rb
+index 116bdb7813b1a24869ba4ee84d9852fab5db63e9..0c242a414e7c402cd885103355467fd42eb86643 100644
+--- a/opal/corelib/method.rb
++++ b/opal/corelib/method.rb
+@@ -177,6 +177,9 @@ class ::Method
+       // tag as the builtin marker and skip it, exactly as CRuby's nil does.
+       var msl = #{@method}.$$source_location;
+       if (msl && !/^</.test(String(msl[0]))) proc.$$source_location = msl;
++      // CRuby's Proc#refined refuses a Method proc: no Ruby block to run
++      // with refinements ($$refine_forbidden, see corelib/proc.rb)
++      proc.$$refine_forbidden = true;
+       return proc;
+     }
+   end
+diff --git a/opal/corelib/module.rb b/opal/corelib/module.rb
+index 776c1d69566d8abd605247ea68c4b8d47bf19a7c..b752bfc292c5b10db913ee6778f8b23b41ae15d9 100644
+--- a/opal/corelib/module.rb
++++ b/opal/corelib/module.rb
+@@ -760,6 +760,12 @@ class ::Module
+       if (method === undefined && block === nil)
+         #{::Kernel.raise ::ArgumentError, 'tried to create a Proc object without a block'}
+ 
++      // Ruby 4.1: a Proc carrying refinements can't be a method body - the
++      // activation rides the proc's call frame, not the method's
++      if ((method !== undefined && method.$$refined_mods) ||
++          (block !== nil && block.$$refined_mods))
++        #{::Kernel.raise ::ArgumentError, "can't define a method from a Proc with refinements"}
++
+       name = ensure_symbol_or_string(name);
+     }
+ 
+diff --git a/opal/corelib/proc.rb b/opal/corelib/proc.rb
+index 4df636fc251a22d48531dd4470b47d1ceff0ab9b..ad77b00b125b6662bcd86a11bb3c18f9fb8ff4ba 100644
+--- a/opal/corelib/proc.rb
++++ b/opal/corelib/proc.rb
+@@ -148,6 +148,66 @@ class ::Proc < `Function`
+     `!!self.$$is_lambda`
+   end
+ 
++  # Ruby 4.1: a copy of self that activates the given modules' refinements
++  # while its body runs (the method-missing seam Opal.refinement_lookup
++  # reaches them). A chained refined() keeps ONE wrapper over the original
++  # body with the accumulated modules, so the applied-last module wins;
++  # dup/clone keep the activation because they copy the wrapper, and a
++  # refined Proc cannot become a method body (the define_method guard).
++  # Symbol#to_proc/Method#to_proc procs have no Ruby block to refine (the
++  # $$refine_forbidden stamp those factories leave).
++  def refined(*mods)
++    if `self.$$refine_forbidden`
++      ::Kernel.raise ::ArgumentError, "can't apply refinements to a Proc without a Ruby block"
++    end
++    mods.each do |mod|
++      unless `mod.$$is_module && !mod.$$is_class`
++        ::Kernel.raise ::TypeError, "wrong argument type #{mod.class} (expected Module)"
++      end
++    end
++    %x{
++      if (mods.length === 0) return self;
++
++      var target = self.$$refined_target || self,
++          all = (self.$$refined_mods || []).concat(mods),
++          wrapper = function () {
++            Opal.refinement_stack.push(all);
++            try {
++              return target.apply(this, arguments);
++            } finally {
++              Opal.refinement_stack.pop();
++            }
++          };
++
++      wrapper.$$refined_mods = all;
++      wrapper.$$refined_target = target;
++      wrapper.$$is_proc = true;
++      wrapper.$$is_lambda = !!target.$$is_lambda;
++      // the call convention hands the block through the function's $$p
++      // slot: forward it to the body
++      Object.defineProperty(wrapper, '$$p', {
++        get: function () { return target.$$p; },
++        set: function (v) { target.$$p = v; },
++        configurable: true,
++      });
++      if (target.$$arity != null) { wrapper.$$arity = target.$$arity; }
++      if (target.$$parameters) { wrapper.$$parameters = target.$$parameters; }
++      if (target.$$source_location) { wrapper.$$source_location = target.$$source_location; }
++      if (target.$$s) { wrapper.$$s = target.$$s; }
++      if (target.$$brk) { wrapper.$$brk = target.$$brk; }
++      if (target.$$ret) { wrapper.$$ret = target.$$ret; }
++      // the wrapper takes 0 declared params; keep the body's arity visible
++      Object.defineProperty(wrapper, 'length', { value: target.length, configurable: true });
++      // deliberately NO $$original_proc: Proc#== answers the block identity,
++      // and a refined Proc is not equal to its source
++      if (target.$$class && target.$$class !== Opal.Proc) {
++        wrapper.$$class = target.$$class;
++        Object.setPrototypeOf(wrapper, target.$$class.$$prototype);
++      }
++      return wrapper;
++    }
++  end
++
+   def arity
+     %x{
+       if (self.$$is_curried) {
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index ef3236a3145f7570ca46890adcacd46aa2d94b2b..46f8859eca7a618195c801f75c82e43f1b68110f 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -3932,6 +3932,9 @@ class ::String < `String`
+     end
+ 
+     `proc.$$source_location = nil`
++    # CRuby's Proc#refined refuses these: a Symbol/Method proc has no Ruby
++    # block to run with refinements ($$refine_forbidden, see corelib/proc.rb)
++    `proc.$$refine_forbidden = true`
+     # CRuby's Proc#to_s prints '(&:name)' for Symbol procs, glued to the id
+     `proc.$$desc = '(&:' + #{method_name} + ')'`
+ 
+diff --git a/opal/runtime/send.rb b/opal/runtime/send.rb
+index 3714d1586baf8744c7082a198527c79f57344527..fd11165d7cb03bed1a9ad4db3525880ea9ba9fad 100644
+--- a/opal/runtime/send.rb
++++ b/opal/runtime/send.rb
+@@ -122,6 +122,53 @@ module ::Opal
+       return Opal.send(recv, method, args, block, blockopts);
+     }
+   end
++
++  # Ruby 4.1 Proc#refined: while a refined proc runs, its refinement modules
++  # ride this stack (the Proc#refined wrapper pushes/pops one group per call).
++  # Opal's refinement dispatch is otherwise compile-time (refined_send at the
++  # call sites of a `using` file), so a refined proc's ordinary call sites only
++  # reach the refinements through the method-missing path: a name the receiver
++  # lacks looks its body up here before NoMethodError. Refinements overriding
++  # an EXISTING slot stay out of reach (the call never consults them) - the
++  # documented model gap of runtime refinement activation.
++  `Opal.refinement_stack = []`
++
++  # The same ancestor/group walk as refined_send, lookup only: the innermost
++  # refined proc's group first, and within a group the last given module
++  # first (the applied-last precedence the Proc#refined specs pin).
++  def self.refinement_lookup(recv, method)
++    %x{
++      var stack = Opal.refinement_stack,
++          i, j, k, ancestors, ancestor, refinements, refinement,
++          refine_modules, refine_module, body;
++
++      if (stack.length === 0) return undefined;
++
++      ancestors = $get_ancestors(recv);
++
++      for (i = 0; i < ancestors.length; i++) {
++        ancestor = Opal.id(ancestors[i]);
++
++        for (j = stack.length - 1; j >= 0; j--) {
++          refinements = stack[j];
++
++          for (k = refinements.length - 1; k >= 0; k--) {
++            refinement = refinements[k];
++            if (refinement.$$refine_modules === undefined) continue;
++
++            refine_modules = refinement.$$refine_modules;
++            if (refine_modules[ancestor] === undefined) continue;
++            refine_module = refine_modules[ancestor];
++
++            body = refine_module.$$prototype[$jsid(method)];
++            if (body !== undefined) return body;
++          }
++        }
++      }
++
++      return undefined;
++    }
++  end
+ end
+ 
+ ::Opal
+diff --git a/spec/filters/bugs/proc.rb b/spec/filters/bugs/proc.rb
+index 239fbf1fb0060130db8d26abd6335b1f3ddf5049..d28c6ba481c8827d1400186a4802d14e7bcbff2c 100644
+--- a/spec/filters/bugs/proc.rb
++++ b/spec/filters/bugs/proc.rb
+@@ -21,33 +21,7 @@ opal_filter "Proc" do
+   fails "Proc#curry with arity argument returns Procs with arities of -1 regardless of the value of _arity_" # ArgumentError: wrong number of arguments (3 for 1)
+   fails "Proc#curry with arity argument returns a Proc if called on a lambda that requires fewer than _arity_ arguments but may take more" # ArgumentError: wrong number of arguments (4 for 5)
+   fails "Proc#dup copies the finalizer" # ObjectSpace.define_finalizer + GC-at-exit finalization of Proc objects is not ported
+-  fails "Proc#refined activates the refinements of all the given modules when chained" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined activates the refinements of all the given modules" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined allows calling refine inside the body" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined applies the refinements to Symbol#to_proc blocks created inside the body" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined applies the refinements to operators and element access" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined does not change the receiver" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined does not copy singleton methods of the receiver" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined gives precedence to the module applied last for the same refined method, as with nested using" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined gives precedence to the module applied last when chained" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined keeps its hash and equality when first called, so it stays usable as a Hash key" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined keeps the refinements active in a class body opened with the class keyword inside the body" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined keeps the refinements active in blocks nested inside the body" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined keeps the refinements active in instance methods defined inside the body" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined keeps the refinements active in methods defined inside the body" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined keeps the refinements active when called via instance_eval, instance_exec and class_eval" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined keeps the refinements on dup and clone" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined preserves lambda-ness and arity" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined preserves the class of a Proc subclass instance" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined raises ArgumentError for a Proc not created from a Ruby block" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined raises ArgumentError when the result is passed to define_method" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined raises RuntimeError when the body calls using" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined raises TypeError when called with a non-Module argument" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined returns Procs that are not equal for different modules" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined returns a Proc that is not equal to the receiver" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined returns a new Proc with the refinements of the given module activated inside its body" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined returns the receiver when called with no modules" # B7 pending: Ruby 4.1 Proc#refined
+-  fails "Proc#refined shares the closure environment with the receiver" # B7 pending: Ruby 4.1 Proc#refined
++  fails "Proc#refined applies the refinements to operators and element access" # runtime refinement activation rides the method-missing seam; Opal compiles calls to slots the receiver already has (Integer#+, Array#[], Hash#[]) directly, so a runtime-refined proc never consults refinements for them
+   fails "Proc#source_location sets the first value to the path of the file in which the proc was defined" # Opal identifies files by their requirable name: source_location carries it, as __FILE__ does; CRuby loads a require_relative'd fixture by its real path, so this realpath expectation is the foreign spelling
+   fails "Proc.new with a block argument called indirectly from a subclass returns the passed proc created from a block" # Expected Proc == ProcSpecs::MyProc to be truthy but was false
+   fails "Proc.new with a block argument called indirectly from a subclass returns the passed proc created from a method" # Expected Proc == ProcSpecs::MyProc to be truthy but was false

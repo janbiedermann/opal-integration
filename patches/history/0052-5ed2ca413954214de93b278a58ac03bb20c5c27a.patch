@@ -1,0 +1,289 @@
+From 5ed2ca413954214de93b278a58ac03bb20c5c27a Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Tue, 6 Oct 2026 07:20:40 +0000
+Subject: [PATCH] cli: npm packages and open-uri in Node.js executables
+
+In a single executable application only Node's own modules can be
+required:
+
+- The npm packages a program requires (`require('name')` in its
+  JavaScript, e.g. picomatch for Dir.glob) are bundled into the
+  executable (npm_bundler.mjs): CommonJS packages found from the current
+  directory, Opal's stdlib/nodejs and NODE_PATH, with the files their
+  static relative requires reach (.js, .json). The program runs with a
+  `require` that serves them and passes the rest to Node's. A package
+  that isn't found gets a warning.
+- A worker thread can't load Node's net module in a process started from
+  a snapshot (Node aborts: shutdown_wrap_template_.IsEmpty(); also Node
+  24), so open-uri's request (a worker thread elsewhere) is made by
+  running the executable again as a helper (Opal.sync_http_get, with the
+  URL in OPAL_EXE_HTTP_GET), which writes the result as JSON instead of
+  running the program.
+
+An executable using Dir.glob and open-uri (text, PNG, 404, a refused
+connection) works like the same program run with opal.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/docs/getting_started.md b/docs/getting_started.md
+index c4436439185f98478af4604440313376886f0758..a765c13b3923c076a8da159dda23be6286852f46 100644
+--- a/docs/getting_started.md
++++ b/docs/getting_started.md
+@@ -79,8 +79,11 @@ platform's per-process state is set again at start
+ which must have the single executable application fuse: the official builds
+ have it, some Linux distributions' builds don't (`opal` checks this before
+ compiling and says so, exiting with status 69). `postject` comes from npm
+-(`npx`). In an executable only Node's own modules can be required, so
+-`Dir.glob` (picomatch) and `open-uri` (unxhr) aren't available in one.
++(`npx`). In an executable only Node's own modules can be required: the npm
++packages the program requires (CommonJS ones, found from the current
++directory, Opal's `stdlib/nodejs` and `NODE_PATH`; e.g. picomatch for
++`Dir.glob`) are bundled into it, and `open-uri` makes its requests by
++running the executable again as a helper.
+ 
+ ## FAQ
+ 
+diff --git a/lib/opal/compiler/cli/exe_compiler.mjs b/lib/opal/compiler/cli/exe_compiler.mjs
+index 0212b98ac026714c720828bed7175a664f497dc8..6d0f76262947d7a18c2da2b52a6584d6d39c1619 100644
+--- a/lib/opal/compiler/cli/exe_compiler.mjs
++++ b/lib/opal/compiler/cli/exe_compiler.mjs
+@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, writeFileSync, unlinkSync, chmodSync, copyFi
+ import { tmpdir, platform } from "node:os";
+ import { join, basename } from "node:path";
+ import { EXE_RUNTIMES } from "./runners/index.mjs";
++import { bundleNpmPackages } from "./npm_bundler.mjs";
+ 
+ const isWindows = platform() === "win32";
+ const isMacos = platform() === "darwin";
+@@ -63,6 +64,33 @@ export function seaConfig(main, { snapshot = false } = {}) {
+ // load).
+ const SNAPSHOT_CUT = 'Opal.queue(()=>{ Opal.load_normalized("nodejs") });\n';
+ 
++// Synchronous HTTP GETs (open-uri) in an executable with a startup
++// snapshot: a worker thread can't load Node's net module in a process
++// started from a snapshot (Node aborts: shutdown_wrap_template_.IsEmpty()),
++// so Opal.sync_http_get runs the executable again as a helper
++// (OPAL_EXE_HTTP_GET: the URL), which makes the request and writes the
++// result as JSON instead of running the program.
++const HTTP_GET_HELPER = `if (process.env.OPAL_EXE_HTTP_GET !== undefined) {
++  var url = new URL(process.env.OPAL_EXE_HTTP_GET);
++  var done = function(result) { process.stdout.write(JSON.stringify(result)); };
++  var message = function(error) { return error.message || error.code || String(error); };
++  require(url.protocol === "https:" ? "https" : "http").get(url, function(res) {
++    var chunks = [];
++    res.on("data", function(chunk) { chunks.push(chunk); });
++    res.on("end", function() { done({ status: res.statusCode, statusText: res.statusMessage, headers: res.headers, body: Buffer.concat(chunks).toString("base64") }); });
++    res.on("error", function(error) { done({ error: message(error) }); });
++  }).on("error", function(error) { done({ error: message(error) }); });
++  return;
++}
++Opal.sync_http_get = function(uri) {
++  var env = Object.assign({}, process.env, { OPAL_EXE_HTTP_GET: uri });
++  var run = require("child_process").spawnSync(process.execPath, process.execArgv, { env: env, maxBuffer: 1 << 30 });
++  if (run.error || run.status !== 0) return { error: run.error ? run.error.message : String(run.stderr) };
++  var result = JSON.parse(run.stdout.toString("utf8"));
++  if (result.body !== undefined) result.body = Buffer.from(result.body, "base64");
++  return result;
++};`;
++
+ // The main script of an executable with a startup snapshot (made of the
+ // compiled program `source`), or null if the program has no place to cut.
+ // At start it runs Opal.process_start_hooks (ARGV), then the rest.
+@@ -77,6 +105,7 @@ export function snapshotEntry(source) {
+     "var __opal_stack_trace_limit__ = Error.stackTraceLimit; delete Error.stackTraceLimit;",
+     'require("v8").startupSnapshot.setDeserializeMainFunction(function() {',
+     "Error.stackTraceLimit = __opal_stack_trace_limit__;",
++    HTTP_GET_HELPER,
+     "(Opal.process_start_hooks || []).forEach(function(hook) { hook(); });",
+     rest,
+     "});",
+@@ -109,9 +138,12 @@ export function compileExe(type, srcPath, out = (s) => process.stdout.write(s))
+         const run = (cmd, args) => system(cmd, args, { cwd: dir });
+         const node = join(dir, "node_copy.exe");
+         // (a startup snapshot of the booted corelib and platform, when the
+-        // program has them)
+-        const entry = snapshotEntry(readFileSync(src, "utf8"));
+-        if (entry) writeFileSync(src, entry);
++        // program has them; the npm packages it requires bundled in)
++        const program = readFileSync(src, "utf8");
++        const entry = snapshotEntry(program);
++        const npm = bundleNpmPackages(program);
++        for (const name of npm.missing) out(`opal: warning: the npm package ${name}, which the program requires, wasn't found; the executable can't load it\n`);
++        writeFileSync(src, npm.prelude + npm.wrap(entry || program));
+         writeFileSync(join(dir, "sea-config.json"), JSON.stringify(seaConfig(src, { snapshot: !!entry })));
+         res = run(process.execPath, ["--experimental-sea-config", "sea-config.json"]);
+         if (res) {
+diff --git a/lib/opal/compiler/cli/npm_bundler.mjs b/lib/opal/compiler/cli/npm_bundler.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..34078d5c21d79745c1d128921219ba6825fe233f
+--- /dev/null
++++ b/lib/opal/compiler/cli/npm_bundler.mjs
+@@ -0,0 +1,89 @@
++// Bundles the npm packages a compiled program requires (`require('name')`
++// in its JavaScript, e.g. picomatch in nodejs/dir) into it, for a Node.js
++// single executable application, where only Node's own modules can be
++// required. Packages are CommonJS modules (.js and .json files) found from
++// the current directory, Opal's stdlib/nodejs and NODE_PATH; their files
++// are the ones reached by static relative requires.
++import { readFileSync } from "node:fs";
++import { createRequire, isBuiltin } from "node:module";
++import { delimiter, join, relative } from "node:path";
++import { OPAL_ROOT } from "../paths.mjs";
++
++// (Node's require, not Opal's: Opal.require(...), self.$require(...))
++const NPM_REQUIRE = /(?<![.$\w])require\(\s*(['"])((?![./])[^'"]+)\1\s*\)/g;
++const RELATIVE_REQUIRE = /(?<![.$\w])require\(\s*(['"])(\.{1,2}\/[^'"]*|\.{1,2})\1\s*\)/g;
++
++// The names of the npm packages `source` requires.
++export function npmRequires(source) {
++  const names = new Set();
++  for (const m of source.matchAll(NPM_REQUIRE)) {
++    if (!isBuiltin(m[2])) names.add(m[2]);
++  }
++  return [...names];
++}
++
++// Returns { prelude, wrap(code), missing }: `prelude` defines the bundled
++// packages, and wrap(code) runs `code` with a `require` that serves them
++// (anything else goes to Node's require). `missing` are the packages that
++// weren't found (left out).
++export function bundleNpmPackages(source, { cwd = process.cwd(), nodePath = process.env.NODE_PATH } = {}) {
++  const names = npmRequires(source);
++  const paths = [cwd, join(OPAL_ROOT, "stdlib", "nodejs"), ...(nodePath || "").split(delimiter).filter(Boolean)];
++  const resolver = createRequire(join(cwd, "__opal_exe__.js"));
++  const files = new Map(); // path -> { id, code, deps: { spec: id } }
++  const entries = {}; // package name -> id of its main file
++  const missing = [];
++  const root = (path) => relative(cwd, path).split("\\").join("/");
++
++  const add = (path) => {
++    if (files.has(path)) return files.get(path).id;
++    const entry = { id: root(path), code: readFileSync(path, "utf8"), deps: {} };
++    files.set(path, entry);
++    if (path.endsWith(".js") || path.endsWith(".cjs")) {
++      const fileRequire = createRequire(path);
++      for (const m of entry.code.matchAll(RELATIVE_REQUIRE)) {
++        entry.deps[m[2]] = add(fileRequire.resolve(m[2]));
++      }
++    }
++    return entry.id;
++  };
++
++  for (const name of names) {
++    try {
++      entries[name] = add(resolver.resolve(name, { paths }));
++    } catch {
++      missing.push(name);
++    }
++  }
++
++  const definitions = [...files.values()].map(({ id, code, deps }) => {
++    const body = id.endsWith(".json") ? `module.exports = ${code.trim()};` : code;
++    return `${JSON.stringify(id)}: [function(module, exports, require, __filename, __dirname) {\n${body}\n}, ${JSON.stringify(deps)}]`;
++  });
++  const prelude = [
++    "var __opal_npm_require__ = (function(nodeRequire) {",
++    `  var modules = {\n${definitions.join(",\n")}\n  };`,
++    `  var entries = ${JSON.stringify(entries)};`,
++    "  var cache = {};",
++    "  function load(id) {",
++    "    if (cache[id]) return cache[id].exports;",
++    "    var module = cache[id] = { exports: {} }, definition = modules[id];",
++    "    var dir = id.indexOf('/') === -1 ? '.' : id.slice(0, id.lastIndexOf('/'));",
++    "    definition[0].call(module.exports, module, module.exports, function(spec) {",
++    "      return definition[1][spec] !== undefined ? load(definition[1][spec]) : bundledRequire(spec);",
++    "    }, id, dir);",
++    "    return module.exports;",
++    "  }",
++    "  function bundledRequire(spec) {",
++    "    return entries[spec] !== undefined ? load(entries[spec]) : nodeRequire(spec);",
++    "  }",
++    "  return bundledRequire;",
++    "})(require);",
++  ].join("\n");
++  return {
++    prelude: files.size ? prelude : "",
++    wrap: (code) => files.size ? `(function(require) {\n${code}\n})(__opal_npm_require__);\n` : code,
++    missing,
++    packages: Object.keys(entries),
++  };
++}
+diff --git a/spec/lib/compiler/cli.test.mjs b/spec/lib/compiler/cli.test.mjs
+index 1d93a44d6deee2196e43cc4f9a31c9f5ef3cd1e7..c82c9bb36f45d81c6c9c655cbc7fcb9553ff9a40 100644
+--- a/spec/lib/compiler/cli.test.mjs
++++ b/spec/lib/compiler/cli.test.mjs
+@@ -17,6 +17,7 @@ import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
+ import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+ import { VERSION } from "../../../lib/opal/compiler/version.mjs";
+ import { seaConfig, seaUnsupported, snapshotEntry } from "../../../lib/opal/compiler/cli/exe_compiler.mjs";
++import { npmRequires, bundleNpmPackages } from "../../../lib/opal/compiler/cli/npm_bundler.mjs";
+ 
+ const FIXTURES = resolve(OPAL_ROOT, "spec", "lib", "fixtures");
+ const FILE = join(FIXTURES, "opal_file.rb");
+@@ -104,6 +105,50 @@ describe("CLI", () => {
+     }
+   });
+ 
++  test("a Node.js executable has the npm packages the program requires", () => {
++    assert.deepEqual(npmRequires('require("picomatch"); Opal.require("corelib/x"); self.$require("y"); require("fs"); require("node:path"); require("./z")'), ["picomatch"]);
++    const dir = mkdtempSync(join(tmpdir(), "opal-npm-"));
++    try {
++      writeFileSync(join(dir, "a.rb"), "");
++      writeFileSync(join(dir, "b.txt"), "");
++      const program = join(dir, "program.js");
++      const build = spawnSync(process.execPath, [EXE, "-rnodejs", "--no-source-map", "-c", "-o", program, "-e", 'p Dir.glob("*.{rb,txt}").sort'], { encoding: "utf8" });
++      assert.equal(build.status, 0, build.stderr);
++      const npm = bundleNpmPackages(readFileSync(program, "utf8"), { cwd: dir, nodePath: "" });
++      assert.deepEqual([npm.packages, npm.missing], [["picomatch"], []]);
++      writeFileSync(join(dir, "bundled.js"), npm.prelude + npm.wrap(readFileSync(program, "utf8")));
++      // (without NODE_PATH, where picomatch can't be found)
++      const env = { ...process.env };
++      delete env.NODE_PATH;
++      const run = spawnSync(process.execPath, ["bundled.js"], { cwd: dir, encoding: "utf8", env });
++      assert.equal(run.stdout, '["a.rb", "b.txt"]\n', run.stderr);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("open-uri works in a Node.js executable's startup snapshot", () => {
++    // (a worker thread can't load net there; the executable runs itself
++    // as a helper for the request)
++    const dir = mkdtempSync(join(tmpdir(), "opal-snapshot-http-"));
++    try {
++      const program = join(dir, "program.js");
++      const source = 'require "open-uri"; begin; open("http://127.0.0.1:1/"); rescue OpenURI::HTTPError => e; puts "error: #{e.message}"; end';
++      const build = spawnSync(process.execPath, [EXE, "-rnodejs", "--no-source-map", "-c", "-o", program, "-e", source], { encoding: "utf8" });
++      assert.equal(build.status, 0, build.stderr);
++      const code = readFileSync(program, "utf8");
++      const npm = bundleNpmPackages(code, { cwd: dir, nodePath: "" });
++      writeFileSync(join(dir, "entry.js"), npm.prelude + npm.wrap(snapshotEntry(code)));
++      const blob = join(dir, "snapshot.blob");
++      const snapshot = spawnSync(process.execPath, ["--snapshot-blob", blob, "--build-snapshot", "entry.js"], { cwd: dir, encoding: "utf8" });
++      assert.equal(snapshot.status, 0, snapshot.stderr);
++      const run = spawnSync(process.execPath, ["--snapshot-blob", blob, "app"], { cwd: dir, encoding: "utf8" });
++      assert.match(run.stdout, /^error: 0 .*ECONNREFUSED/, run.stderr);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
+   test("a program with Node.js's platform needs npm packages only when it uses them", () => {
+     // (as in a single executable application, where only Node's own
+     // modules can be required)
+diff --git a/stdlib/nodejs/open-uri.rb b/stdlib/nodejs/open-uri.rb
+index 2d5bc4940005226aa0fc7803fbc468a5dc9d14de..a2fa087df5d5488ce11c79cb64f1cebdf375b524 100644
+--- a/stdlib/nodejs/open-uri.rb
++++ b/stdlib/nodejs/open-uri.rb
+@@ -42,7 +42,9 @@ module OpenURI
+ 
+   def self.request(uri)
+     %x{
+-      var result = __sync_get__(uri);
++      // (an executable with a startup snapshot has its own, see
++      // lib/opal/compiler/cli/exe_compiler.mjs)
++      var result = (Opal.sync_http_get || __sync_get__)(uri);
+       if (result.error !== undefined) {
+         // (as unxhr had it: status 0, the error in statusText.errno)
+         // (no responseText: open-uri takes a status 0 with one for a success)

@@ -1,0 +1,543 @@
+From 7412606e0a33266232bb1a30a16f28d5c0142733 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 26 Oct 2026 14:20:37 +0000
+Subject: [PATCH] tasks/drill: the exe/drill bundle and its exe/drill.exe SEA
+
+exe/drill is built like exe/ruby: tasks/drill{,_exe}.mjs +
+tasks/drill/bundle.mjs, npm build-drill / build-drill-exe joined into
+the build chain, gitignored like the other bundles. The bundle boots
+opal, opal/full and thread for the Ruby entry and links the drill
+graph behind drill.rb's require 'opal/drill/index.mjs'. No checkout
+path is baked: lib/opal/drill/paths.mjs resolves the tree beside the
+running exe (the harness and dev probes compile the working tree,
+edits included, with no rebuild), OPAL_COMPILER_KEY keys the Builder's
+FileCache without the compiler files on disk, and the node/chrome
+runners resolve NODE_PATH, OPAL_HOME, the source-map shims and the
+CDP/BiDi interface scripts from that tree - a lone exe/drill.exe skips
+them and answers the browser runners with a pointer to the checkout.
+Relocatable mode: the bundle embeds opal/ and stdlib/ as gzip'd
+sources, unpacked to ~/.cache/opal-drill/sources-<key> - Ruby sources,
+so the Builder keeps its build-time handling of autoloads and ERB.
+exe_compiler.mjs assembles the SEA fuse at run time: a payload
+carrying the literal makes --build-sea see the sentinel twice.
+
+diff --git a/.gitignore b/.gitignore
+index 6edc40397fa9cad13b5a407fdb2ebb8d34bf728a..bfedfad3878aafecac40b5935f8611486a629fcb 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -29,6 +29,7 @@ spec/rubyspec
+ /exe/bundler
+ /exe/lsp
+ /exe/irb
++/exe/drill
+ /lib/opal/parser/parser.mjs
+ /lib/opal/parser/convert.mjs
+ /lib/opal/parser/field_order.mjs
+diff --git a/lib/opal/compiler/builder/cache.mjs b/lib/opal/compiler/builder/cache.mjs
+index abcd118fffd58719dec050a2543409d72f31c3da..63d557d8e7400eeb760666d704fe766e85b1b624 100644
+--- a/lib/opal/compiler/builder/cache.mjs
++++ b/lib/opal/compiler/builder/cache.mjs
+@@ -38,10 +38,14 @@ function runtimeKey() {
+ }
+ 
+ export class FileCache {
+-  constructor({ dir = null, maxSize = 32 * 1024 * 1024 } = {}) {
++  // compilerKey: the digest a bundle stamps for the compiler it embeds
++  // (tasks/ruby/bundle.mjs's compilerKey): inside a bundle the compiler's
++  // files aren't on disk to digest, and the baked OPAL_ROOT names the
++  // machine that built it.
++  constructor({ dir = null, maxSize = 32 * 1024 * 1024, compilerKey = null } = {}) {
+     this.dir = dir || FileCache.findDir();
+     this.maxSize = maxSize;
+-    this.runtimeKey = runtimeKey();
++    this.runtimeKey = compilerKey || runtimeKey();
+     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+     this.tidyUp();
+   }
+diff --git a/lib/opal/compiler/cli/cli.mjs b/lib/opal/compiler/cli/cli.mjs
+index 9bc2a520da764d5893de2943baca3609135db4c5..600491ac1ddf7547fccdacfe8b6f5276e378a0c2 100644
+--- a/lib/opal/compiler/cli/cli.mjs
++++ b/lib/opal/compiler/cli/cli.mjs
+@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
+ import { resolve } from "node:path";
+ import { pathToFileURL } from "node:url";
+ import { Builder } from "../builder/builder.mjs";
+-import { NullCache } from "../builder/cache.mjs";
++import { FileCache, NullCache } from "../builder/cache.mjs";
+ import { gemLoadPaths } from "../builder/gem_paths.mjs";
+ import { decodeSource } from "../builder/path_reader.mjs";
+ import { Compiler } from "../compiler.mjs";
+@@ -55,6 +55,11 @@ export class CLI {
+     this.debug = take("debug", false);
+     this.requires = [...take("requires", [])];
+     this.noCache = take("no_cache", false);
++    // A runner exe (drill) that may run without the checkout beside it
++    // passes its Builder's load paths and cache key (lib/opal/drill/paths.mjs
++    // resolves both at run time); the CLI's own defaults come from the tree.
++    this.builderPaths = take("builder_paths", null);
++    this.compilerKey = take("compiler_key", null);
+     this.plugins = take("plugins", []);
+     this.dce = take("dce", false);
+     this.exeType = take("exe_type");
+@@ -161,8 +166,9 @@ export class CLI {
+       compilerOptions: this.compilerOptions,
+       missingRequireSeverity: this.missingRequireSeverity,
+       dce: this.dce,
+-      cache: this.noCache ? new NullCache() : null,
++      cache: this.noCache ? new NullCache() : (this.compilerKey ? new FileCache({ compilerKey: this.compilerKey }) : null),
+       warn: (msg) => this.stderr.write(msg + "\n"),
++      ...(this.builderPaths ? { paths: this.builderPaths } : {}),
+     });
+ 
+     // --include
+diff --git a/lib/opal/compiler/cli/exe_compiler.mjs b/lib/opal/compiler/cli/exe_compiler.mjs
+index 099751b59836571e5d09a6006e7cff5789e7f175..b7080fd909f6eb436eb307cb4dd4181a19691498 100644
+--- a/lib/opal/compiler/cli/exe_compiler.mjs
++++ b/lib/opal/compiler/cli/exe_compiler.mjs
+@@ -14,7 +14,12 @@ function system(cmd, args, opts = {}) {
+   return spawnSync(cmd, args, { stdio: "inherit", ...opts }).status === 0;
+ }
+ 
+-const SEA_FUSE = "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2";
++// The Node.js fuse sentinel, assembled at run time: a bundle that carries
++// this module (exe/drill links it through the CLI) must not contain the
++// literal - `--build-sea` requires the fuse to occur exactly once in the
++// executable, and a copy in the JS payload would make it two. The
++// concatenation survives terser mangle-only (no compress pass to fold it).
++const SEA_FUSE = "NODE_SEA_" + "FUSE_" + "fce680ab2cc467b6e072b8b5df1996b2";
+ 
+ // Whether the Node.js binary at `path` can be made into a single executable
+ // application: null if it can, else why not. It needs Node.js 20 or later
+@@ -167,7 +172,7 @@ export function compileExe(type, srcPath, out = (s) => process.stdout.write(s))
+           else if (isWindows) res = run("signtool", ["remove", "/s", "node_copy.exe"]);
+         }
+         if (res) {
+-          const postject = ["postject", "node_copy.exe", "NODE_SEA_BLOB", "sea-prep.blob", "--sentinel-fuse", "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2"];
++          const postject = ["postject", "node_copy.exe", "NODE_SEA_BLOB", "sea-prep.blob", "--sentinel-fuse", SEA_FUSE];
+           if (isMacos) postject.push("--macho-segment-name", "NODE_SEA");
+           res = run("npx", ["--yes", ...postject]);
+           if (!res) out(`${seaUnsupported() || `opal: postject couldn't inject the application into a copy of ${process.execPath}`}\n`);
+diff --git a/lib/opal/drill/cli.mjs b/lib/opal/drill/cli.mjs
+index e386435efa75685784937474cd87f427ea9d4760..16f34d59bff02626f10f374f388911a6a22622f5 100644
+--- a/lib/opal/drill/cli.mjs
++++ b/lib/opal/drill/cli.mjs
+@@ -10,6 +10,7 @@ import { parseOptions, InvalidOption } from "../compiler/cli/options.mjs";
+ import { DRILL_OPTIONS } from "./options.mjs";
+ import { RUNNERS } from "./runners/index.mjs";
+ import { RunnerError } from "./runners/system.mjs";
++import { builderPaths, compilerKey } from "./paths.mjs";
+ 
+ // exe/opal owns these; drill answers a lost one with the pointer instead of
+ // a bare "invalid option" (the parse itself would reject them anyway - they
+@@ -87,7 +88,18 @@ export async function main(args = process.argv.slice(2), io = {}) {
+   const options = parsed.options;
+   options.argv = parsed.argv;
+   try {
+-    const cli = new CLI({ ...options, runners: RUNNERS, stdout, stderr, stdin: io.stdin });
++    // The load paths and the cache key answer where the *running* drill is
++    // (tree next to the exe, embedded sources, or the tree it was imported
++    // from) - a bundle bakes no checkout path.
++    const cli = new CLI({
++      ...options,
++      runners: RUNNERS,
++      stdout,
++      stderr,
++      stdin: io.stdin,
++      builder_paths: builderPaths(),
++      compiler_key: compilerKey(),
++    });
+     const status = await cli.run();
+     return status || 0;
+   } catch (e) {
+diff --git a/lib/opal/drill/paths.mjs b/lib/opal/drill/paths.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b98eb2753b495c96fd1e06956c964f19864a6cc5
+--- /dev/null
++++ b/lib/opal/drill/paths.mjs
+@@ -0,0 +1,98 @@
++// Where a running drill finds Opal's tree. exe/drill and exe/drill.exe are
++// bundles: their linked graph bakes no checkout path (import.meta.url inside
++// a bundle names the machine that built it - AGENTS), so the runners and the
++// builder ask this module instead: the checkout *next to the running exe*
++// (found by walking up from argv[1]/execPath looking for a directory with
++// both opal/ and stdlib/), else OPAL_ROOT (the import-based root: correct
++// when drill's modules are imported from the tree itself - dev runs and
++// specs), else nothing - and a standalone exe/drill.exe falls back to the
++// source tree the bundle embeds, unpacked to a cache directory.
++import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
++import { gunzipSync } from "node:zlib";
++import { homedir } from "node:os";
++import { dirname, join } from "node:path";
++import { OPAL_ROOT } from "../compiler/paths.mjs";
++
++function looksLikeTree(dir) {
++  try {
++    return statSync(join(dir, "opal")).isDirectory() && statSync(join(dir, "stdlib")).isDirectory();
++  } catch {
++    return false;
++  }
++}
++
++let home; // undefined: not asked yet; null: no tree next to the exe
++export function drillHome() {
++  if (home !== undefined) return home;
++  // execPath first: in a single-file executable it is the exe (argv[1] is the
++  // first program argument, and a user argument that happens to sit in some
++  // other checkout must not pick that tree). A node-launched bundle walks up
++  // from node's own directory, finds nothing, and answers from argv[1].
++  for (const start of [process.execPath, process.argv[1]]) {
++    if (!start) continue;
++    let dir = start;
++    for (let up = 0; up < 4; up++) {
++      dir = dirname(dir);
++      if (looksLikeTree(dir)) {
++        home = dir;
++        return home;
++      }
++    }
++  }
++  home = looksLikeTree(OPAL_ROOT) ? OPAL_ROOT : null;
++  return home;
++}
++
++// The Builder's load paths for a program drill builds: the tree next to the
++// exe (so harness runs and probes compile the *working tree*, edits and all,
++// without rebuilding drill), else the unpacked copy of the sources the
++// bundle embeds. null leaves the Builder's own defaults (the tree the tool
++// was imported from).
++export function builderPaths() {
++  const tree = drillHome();
++  if (tree) return [join(tree, "opal"), join(tree, "stdlib"), join(tree, "lib")];
++  return unpackedSources();
++}
++
++// The Builder's file-cache key override: bundles stamp OPAL_COMPILER_KEY (a
++// content digest of the compiler and parser, the one tasks/ruby/bundle.mjs
++// stamps too); outside a bundle the FileCache digests those files' mtimes
++// itself.
++export function compilerKey() {
++  return globalThis.OPAL_COMPILER_KEY || null;
++}
++
++// Relocatable mode: the bundle embeds Opal's Ruby sources as gzip'd JSON
++// (see tasks/drill/bundle.mjs); with no tree beside it, drill unpacks them
++// once into the cache directory and builds from there. Sources, not compiled
++// JS: the Builder then sees the same .rb/.mjs files it sees in a checkout -
++// the autoloads, ERB templates and require trees keep their build-time
++// handling. The unpacked copy lives under a key of its own, so a rebuilt
++// drill writes a fresh directory; it is as fresh as the build that embedded
++// it (the contract exe/ruby's baked stdlib already lives by).
++let unpacked;
++export function unpackedSources() {
++  if (unpacked !== undefined) return unpacked;
++  const packed = globalThis.OPAL_DRILL_SOURCES;
++  if (!packed) {
++    unpacked = null;
++    return unpacked;
++  }
++  const sources = JSON.parse(gunzipSync(Buffer.from(packed, "base64")).toString("utf8"));
++  const key = globalThis.OPAL_DRILL_SOURCES_KEY || "unknown";
++  const cacheDir = process.env.OPAL_CACHE_DIR || join(homedir(), ".cache");
++  const dir = join(cacheDir, "opal-drill", `sources-${key}`);
++  const marker = join(dir, ".complete");
++  if (!existsSync(marker)) {
++    for (const [name, source] of Object.entries(sources)) {
++      const out = join(dir, name);
++      mkdirSync(dirname(out), { recursive: true });
++      const tmp = `${out}.${process.pid}.tmp`;
++      writeFileSync(tmp, source);
++      renameSync(tmp, out);
++    }
++    writeFileSync(marker, "");
++  }
++  unpacked = [join(dir, "opal"), join(dir, "stdlib")];
++  return unpacked;
++}
+diff --git a/lib/opal/drill/runners/browsers.mjs b/lib/opal/drill/runners/browsers.mjs
+index 490e9091e60bfc53f2337f4cb765631bafbebc84..8f31041683745a1c1a32fd6a04c87b076acf068d 100644
+--- a/lib/opal/drill/runners/browsers.mjs
++++ b/lib/opal/drill/runners/browsers.mjs
+@@ -7,12 +7,28 @@ import { createServer, request } from "node:http";
+ import { connect } from "node:net";
+ import { tmpdir, platform } from "node:os";
+ import { join } from "node:path";
+-import { OPAL_ROOT } from "../../compiler/paths.mjs";
+ import { RunnerError, shellwords } from "./system.mjs";
++import { drillHome } from "../paths.mjs";
++
++// The interface scripts and Opal's JS dependencies come from the tree: next
++// to this file when drill runs from the checkout, else next to the running
++// exe (a bundle's import URL names the machine that built it). A standalone
++// exe/drill.exe has neither - the browser runners explain that they need a
++// checkout beside them (their drills are in-tree work anyway).
++function dependenciesDir(why) {
++  const home = drillHome();
++  if (!home) throw new RunnerError(`this browser runner needs the Opal checkout next to drill (${why})`);
++  return join(home, "lib", "opal", "dependencies");
++}
++
++function runnerInterface(name, why) {
++  const local = new URL(`./${name}`, import.meta.url).pathname;
++  if (existsSync(local)) return local;
++  const home = drillHome();
++  if (home) return join(home, "lib", "opal", "drill", "runners", name);
++  throw new RunnerError(`this browser runner needs the Opal checkout next to drill (${why})`);
++}
+ 
+-const DEPENDENCIES_DIR = join(OPAL_ROOT, "lib", "opal", "dependencies");
+-const CDP_INTERFACE = new URL("./cdp_interface.mjs", import.meta.url).pathname;
+-const BIDI_INTERFACE = new URL("./bidi_interface.mjs", import.meta.url).pathname;
+ const isWindows = platform() === "win32";
+ const isMacos = platform() === "darwin";
+ 
+@@ -75,26 +91,30 @@ function warnArgv(data, name) {
+ 
+ // Runs cdp_interface.mjs on the prepared directory; returns its exit status.
+ function runCdpInterface(dir, host, port, ext) {
++  const deps = dependenciesDir("the chrome runner's vendored dependencies and source-map shim");
++  const iface = runnerInterface("cdp_interface.mjs", "the CDP interface and its vendored chrome-remote-interface");
+   const env = {
+     ...process.env,
+     OPAL_CDP_HOST: host,
+     OPAL_CDP_PORT: String(port),
+     OPAL_CDP_EXT: ext,
+-    NODE_PATH: join(DEPENDENCIES_DIR, "node_modules"),
++    NODE_PATH: join(deps, "node_modules"),
+   };
+-  const result = spawnSync(process.execPath, ["--require", join(DEPENDENCIES_DIR, "source-map-support-node"), CDP_INTERFACE, dir], { env, stdio: "inherit" });
++  const result = spawnSync(process.execPath, ["--require", join(deps, "source-map-support-node"), iface, dir], { env, stdio: "inherit" });
+   if (result.error) throw result.error;
+   return result.status === null ? 1 : result.status;
+ }
+ 
+ // Runs bidi_interface.mjs on the prepared directory; returns its exit status.
+ function runBidiInterface(dir, host, port) {
++  const deps = dependenciesDir("the firefox runner's source-map shim and BiDi interface");
++  const iface = runnerInterface("bidi_interface.mjs", "the WebDriver BiDi interface");
+   const env = {
+     ...process.env,
+     OPAL_BIDI_HOST: host,
+     OPAL_BIDI_PORT: String(port),
+   };
+-  const result = spawnSync(process.execPath, ["--require", join(DEPENDENCIES_DIR, "source-map-support-node"), BIDI_INTERFACE, dir], { env, stdio: "inherit" });
++  const result = spawnSync(process.execPath, ["--require", join(deps, "source-map-support-node"), iface, dir], { env, stdio: "inherit" });
+   if (result.error) throw result.error;
+   return result.status === null ? 1 : result.status;
+ }
+@@ -223,7 +243,7 @@ export async function chrome(data) {
+ function prepareChromeFiles(builder, dir) {
+   const js = builder.toString();
+   const map = JSON.stringify(builder.sourceMap.map());
+-  const stack = readFileSync(join(DEPENDENCIES_DIR, "source-map-support-browser.js"));
++  const stack = readFileSync(join(dependenciesDir("the chrome runner's source-map stack for the page"), "source-map-support-browser.js"));
+   const ext = builder.outputExtension;
+   const moduleType = builder.isEsm ? ' type="module"' : "";
+   // Some maps may contain `</script>` fragment (eg. in strings) which would close our
+diff --git a/lib/opal/drill/runners/nodejs.mjs b/lib/opal/drill/runners/nodejs.mjs
+index ce1863b95cdeb52a8c6d9d844fd78973a3da1bc7..5db08f89e5236b6e3902458570a1d7c58c9eff1a 100644
+--- a/lib/opal/drill/runners/nodejs.mjs
++++ b/lib/opal/drill/runners/nodejs.mjs
+@@ -1,29 +1,42 @@
+ // Runs the program with Node.js (lib/opal/cli_runners/nodejs.rb).
+ import { delimiter, join } from "node:path";
+-import { OPAL_ROOT } from "../../compiler/paths.mjs";
+ import { systemRunner, shellwords } from "./system.mjs";
++import { drillHome } from "../paths.mjs";
+ 
+-export const NODE_PATH = join(OPAL_ROOT, "stdlib", "nodejs", "node_modules");
+-const DIR = join(OPAL_ROOT, "lib", "opal", "dependencies");
+-
+-// NODE_PATH with stdlib's node_modules in it
++// NODE_PATH with stdlib's node_modules in it - the npm packages a program
++// may require. Without a tree (a standalone exe/drill.exe) the program
++// answers its npm requires from its own cwd and the inherited NODE_PATH.
+ export function nodeModules() {
+   const paths = (process.env.NODE_PATH || "").split(delimiter).filter(Boolean);
+-  if (!paths.includes(NODE_PATH)) paths.push(NODE_PATH);
++  const home = drillHome();
++  if (home) {
++    const stdlibModules = join(home, "stdlib", "nodejs", "node_modules");
++    if (!paths.includes(stdlibModules)) paths.push(stdlibModules);
++  }
+   return paths.join(delimiter);
+ }
+ 
+ export function nodejs(data) {
+-  // OPAL_HOME names this checkout to the program that runs: the gem port reads
++  const home = drillHome();
++  // OPAL_HOME names the checkout to the program that runs: the gem port reads
+   // its HTTP transport (lib/opal/gems/http.cjs) from the tree through it -
+-  // the compiled bundles embed the transport instead and ignore this.
+-  data.options = { ...(data.options || {}), env: { NODE_PATH: nodeModules(), OPAL_HOME: OPAL_ROOT } };
++  // compiled bundles embed the transport instead and ignore this. NODE_PATH
++  // and the source-map shim go the same way: both come from the tree, and
++  // node --require fails hard on a path a standalone exe can't have.
++  const env = {};
++  if (home) {
++    env.NODE_PATH = nodeModules();
++    env.OPAL_HOME = home;
++  }
++  data.options = { ...(data.options || {}), env };
+   const argv = [...(data.argv || [])];
+   if (argv.length) argv.unshift("--");
+   const opts = shellwords(process.env.NODE_OPTS);
+   const exe = process.env.NODE_EXE || "node";
+   return systemRunner(data, (path) => {
+-    const args = [exe, "--require", `${DIR}/source-map-support-node`, ...opts, path, ...argv];
++    const args = [exe];
++    if (home) args.push("--require", join(home, "lib", "opal", "dependencies", "source-map-support-node"));
++    args.push(...opts, path, ...argv);
+     if (process.env.NODE_FLAME) args.unshift("0x", "--");
+     return args;
+   }, { missing: process.env.NODE_EXE ? `${process.env.NODE_EXE} (from NODE_EXE) not found` : "Please install Node.js to be able to run Opal scripts." });
+diff --git a/package.json b/package.json
+index f0f35ba02677d0870725a0c4abfa4b497a021ebc..a1786b512ffd6c61364b382da362a058c6c6086d 100644
+--- a/package.json
++++ b/package.json
+@@ -3,9 +3,11 @@
+   "private": true,
+   "scripts": {
+     "bench": "node tasks/bench.mjs",
+-    "build": "npm run build-parser && npm run compiler-gen-fixtures && npm run lsp-gen-index-sources && npm run build-ruby && npm run build-gem && npm run build-bundler && npm run build-lsp && npm run build-irb && npm run build-ruby-exe && npm run build-gem-exe && npm run build-bundler-exe && npm run build-lsp-exe && npm run build-irb-exe",
++    "build": "npm run build-parser && npm run compiler-gen-fixtures && npm run lsp-gen-index-sources && npm run build-ruby && npm run build-gem && npm run build-bundler && npm run build-lsp && npm run build-irb && npm run build-drill && npm run build-ruby-exe && npm run build-gem-exe && npm run build-bundler-exe && npm run build-lsp-exe && npm run build-irb-exe && npm run build-drill-exe",
+     "build-bundler": "node tasks/bundler.mjs",
+     "build-bundler-exe": "node tasks/bundler_exe.mjs",
++    "build-drill": "node tasks/drill.mjs",
++    "build-drill-exe": "node tasks/drill_exe.mjs",
+     "build-gem": "node tasks/gem.mjs",
+     "build-gem-exe": "node tasks/gem_exe.mjs",
+     "build-irb": "node tasks/irb.mjs",
+diff --git a/tasks/drill.mjs b/tasks/drill.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..384a97d4f21ec1f88b404c275fa754cf1519e58b
+--- /dev/null
++++ b/tasks/drill.mjs
+@@ -0,0 +1,15 @@
++#!/usr/bin/env node
++// Builds the `drill` command (lib/opal/exe/drill.rb) into exe/drill (or OUT):
++// a standalone Node.js program that builds and runs Opal programs on the
++// runners (the test matrix's tool). See tasks/drill/bundle.mjs for the
++// bundle's contents.
++import { writeFileSync, chmodSync, mkdirSync } from "node:fs";
++import { dirname, join } from "node:path";
++import { ROOT } from "./testing/common.mjs";
++import { buildDrillBundle } from "./drill/bundle.mjs";
++
++const out = join(ROOT, process.env.OUT || "exe/drill");
++mkdirSync(dirname(out), { recursive: true });
++writeFileSync(out, `#!/usr/bin/env node\n${await buildDrillBundle()}`);
++chmodSync(out, 0o755);
++console.log(`built ${out}`);
+diff --git a/tasks/drill/bundle.mjs b/tasks/drill/bundle.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..773e36de212cf4b8b2c08e4b4746a64e148e33f3
+--- /dev/null
++++ b/tasks/drill/bundle.mjs
+@@ -0,0 +1,85 @@
++// The JS bundle of the `drill` command, shared by tasks/drill.mjs (exe/drill)
++// and tasks/drill_exe.mjs (exe/drill.exe): the corelib boot the Ruby entry
++// needs (opal, opal/full, thread), the drill toolchain graph (lib/opal/drill:
++// its option table, runners, and through them the Builder, Compiler and the
++// vendored parser - linked by the builder's esm recipe, the way
++// stdlib/opal-parser.rb reaches the compiler), the OPAL_PROGRAM and
++// OPAL_COMPILER_KEY constants, a copy of Opal's Ruby sources for relocatable
++// mode, and lib/opal/exe/drill.rb, minified with terser.
++//
++// No checkout path is baked, as in every other bundle: the runners and the
++// Builder resolve the tree *beside the running exe* at run time
++// (lib/opal/drill/paths.mjs), so an exe/drill inside a checkout compiles the
++// working tree - edits included, with no rebuild - which is what the test
++// harness and dev probes need.
++//
++// Relocatable mode (a lone exe/drill.exe): the bundle embeds opal/ and
++// stdlib/ as gzip'd source, which drill unpacks to its cache directory and
++// builds from. Sources, not precompiled JS: the Builder then does exactly
++// what it does in a checkout - autoloads, ERB and require trees keep their
++// build-time handling. The lib/ tree is not embedded: a relocatable drill
++// builds programs, not toolchains, so programs that require 'opal-parser'
++// (or opal-builder) into their own runtime need a checkout beside the exe.
++import { createHash } from "node:crypto";
++import { gzipSync } from "node:zlib";
++import { readdirSync, readFileSync } from "node:fs";
++import { join } from "node:path";
++import { Builder } from "../../lib/opal/compiler/builder/builder.mjs";
++import { minifyJs } from "../../lib/opal/compiler/cli/minify.mjs";
++import { ROOT } from "../testing/common.mjs";
++import { compilerKey } from "../ruby/bundle.mjs";
++
++// The tree beside the exe wins (lib/opal/drill/paths.mjs); this map only
++// answers when no tree is found. node_modules stays out: stdlib/nodejs's
++// vendored npm packages are JavaScript dependencies, not Ruby sources.
++function drillSources() {
++  const sources = {};
++  const walk = (dir, rel) => {
++    const entries = readdirSync(join(ROOT, dir), { withFileTypes: true });
++    entries.sort((a, b) => a.name.localeCompare(b.name));
++    for (const entry of entries) {
++      if (entry.name === "node_modules") continue;
++      if (entry.isDirectory()) walk(`${dir}/${entry.name}`, `${rel}${entry.name}/`);
++      else if (/\.(rb|mjs|js)$/.test(entry.name)) sources[`${rel}${entry.name}`] = readFileSync(join(ROOT, dir, entry.name), "utf8");
++    }
++  };
++  for (const dir of ["opal", "stdlib"]) walk(dir, `${dir}/`);
++  return sources;
++}
++
++export async function buildDrillBundle() {
++  // dynamic_require_severity: the program's dynamic requires are the
++  // harness's business, the warning would only be noise (as in exe/ruby's).
++  const builder = new Builder({ compilerOptions: { dynamic_require_severity: "ignore" }, warn: (msg) => process.stderr.write(msg + "\n") });
++  // The entry's own runtime: opal + opal/full + thread, booted like exe/ruby's.
++  // The program drill *runs* never joins this boot - the runners build and
++  // spawn it separately.
++  builder.build("opal", { requirable: true, load: true });
++  builder.build("opal/full", { requirable: true, load: true });
++  builder.build("thread", { requirable: true, load: true });
++  // What the program is, with no path in it (the family's stamp).
++  builder.buildStr("OPAL_PROGRAM = \"drill\"\n", "(opal-program)", { no_export: true });
++  // lib/opal/exe/drill.rb pulls the JS core in (require 'opal/drill/index.mjs'),
++  // and the builder links its whole static graph behind that one require.
++  builder.buildStr(readFileSync(join(ROOT, "lib", "opal", "exe", "drill.rb"), "utf8"), "lib/opal/exe/drill.rb");
++  // No trailing ::Kernel.exit (exe/ruby's bundle has one): the runners are
++  // async - the server and browser drills live on the event loop - and
++  // process.exitCode carries the status out.
++
++  // The stamps the JS core reads at run time (lib/opal/drill/paths.mjs):
++  // OPAL_COMPILER_KEY lets the Builder's FileCache key its entries without
++  // the compiler files on disk (the one digest tasks/ruby/bundle.mjs
++  // stamps); the sources map is gzip'd JSON with its own content key, so a
++  // rebuilt drill unpacks a fresh cache directory and an old one is stale by
++  // name, not by surprise.
++  const sources = JSON.stringify(drillSources());
++  const sourcesKey = createHash("sha256").update(sources).digest("base64url").slice(0, 32);
++  const stamps = [
++    `globalThis.OPAL_COMPILER_KEY=${JSON.stringify(compilerKey())};`,
++    `globalThis.OPAL_DRILL_SOURCES_KEY=${JSON.stringify(sourcesKey)};`,
++    `globalThis.OPAL_DRILL_SOURCES=${JSON.stringify(gzipSync(Buffer.from(sources, "utf8")).toString("base64"))};`,
++  ].join("");
++
++  // terser mangle-only: the compress pass doubles the build for ~5% of size
++  return minifyJs(`${stamps}${builder}`, { mangle: true });
++}
+diff --git a/tasks/drill_exe.mjs b/tasks/drill_exe.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d87de2fda092ad6d49f032534fe96174a0c8a5e1
+--- /dev/null
++++ b/tasks/drill_exe.mjs
+@@ -0,0 +1,16 @@
++#!/usr/bin/env node
++// Builds exe/drill.exe (or OUT): the `drill` command as a Node.js single
++// executable application, the way `opal --compile-to-exe node` does. The
++// executable embeds a copy of the Node.js that made it, and the re-run under
++// the SEA-capable Node.js is the shared half of tasks/sea_exe.mjs. Note that
++// drill's node runner still spawns a node from the host (NODE_EXE/PATH): the
++// embed is drill's own runtime, not the program's substrate.
++import { buildSeaExecutable } from "./sea_exe.mjs";
++import { buildDrillBundle } from "./drill/bundle.mjs";
++
++process.exitCode = await buildSeaExecutable({
++  bundle: buildDrillBundle,
++  task: new URL(import.meta.url).pathname,
++  envFlag: "OPAL_DRILL_EXE_NODE",
++  out: "exe/drill.exe",
++});

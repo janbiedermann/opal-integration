@@ -1,0 +1,239 @@
+From e2b373c797b23a191ae6ef20efa1e6fbfa3b0b42 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 12 Oct 2026 18:53:02 +0000
+Subject: [PATCH] corelib: take the bytes of a String over an index
+
+Two costs made #bytes, #each_byte and #sum slow. Array#push is a Ruby
+method, so pushing in a generated loop costs what filling a
+preallocated array by index does not. And a property of a method's
+self is a megamorphic access, so the loops run over self.valueOf()
+instead.
+
+String#sum adds the bytes of the string, computed for UTF-8 without
+building the array of them, where it added the UTF-16 code units of
+the string, which is not what a checksum of the bytes is.
+
+diff --git a/opal/corelib/string.rb b/opal/corelib/string.rb
+index 73cbe82e332bc69d1bf8ea47ea42ae46a02830b3..3857567813352f332e3802221324f49541739e18 100644
+--- a/opal/corelib/string.rb
++++ b/opal/corelib/string.rb
+@@ -95,6 +95,14 @@ class ::String < `String`
+       return boxed;
+     }
+ 
++    let UTF8_ENCODING; // the Encoding::UTF-8 object, taken on first use
++
++    // Whether a string is UTF-8 encoded, which is what its bytes follow.
++    function is_utf8_encoded(string) {
++      if (UTF8_ENCODING === undefined) UTF8_ENCODING = #{::Encoding::UTF_8};
++      return string.binary_encoding === UTF8_ENCODING;
++    }
++
+     // The whitespace of the default separator of String#split.
+     function is_whitespace(code) {
+       return code === 32 || code === 0xa0 || (code >= 9 && code <= 13);
+@@ -2334,12 +2342,47 @@ class ::String < `String`
+     %x{
+       n = $coerce_to(n, Opal.Integer, 'to_int');
+ 
+-      var result = 0,
+-          length = self.length,
+-          i = 0;
++      const string = self.valueOf(), length = string.length;
++      let result = 0, i = 0;
+ 
++      // The ASCII run, where the characters are the bytes of the string.
+       for (; i < length; i++) {
+-        result += self.charCodeAt(i);
++        const code = string.charCodeAt(i);
++        if (code > 0x7f) break;
++        result += code;
++      }
++
++      if (i < length) {
++        if (is_utf8_encoded(self)) {
++          // The UTF-8 bytes, summed without building the array of them.
++          let code_point;
++          for (; i < length; i++) {
++            code_point = string.charCodeAt(i);
++            if (code_point >= 0xD800 && code_point <= 0xDBFF) {
++              code_point = string.codePointAt(i);
++              if (code_point > 0xFFFF) i++;
++            }
++            if (code_point < 0x80) {
++              result += code_point;
++            } else if (code_point < 0x800) {
++              result += (code_point >> 0x6 | 0xC0) + (code_point & 0x3F | 0x80);
++            } else if (code_point < 0xD800) {
++              result += (code_point >> 0xC | 0xE0) + (code_point >> 0x6 & 0x3F | 0x80) + (code_point & 0x3F | 0x80);
++            } else if (code_point < 0xE000) {
++              result += 0xEF + 0xBF + 0xBD;
++            } else if (code_point < 0x10000) {
++              result += (code_point >> 0xC | 0xE0) + (code_point >> 0x6 & 0x3F | 0x80) + (code_point & 0x3F | 0x80);
++            } else {
++              result += (code_point >> 0x12 | 0xF0) + (code_point >> 0xC & 0x3F | 0x80) + (code_point >> 0x6 & 0x3F | 0x80) + (code_point & 0x3F | 0x80);
++            }
++          }
++        } else {
++          result = 0;
++          const bytes = #{binary_encoding.bytes(self)};
++          for (let j = 0, bytes_length = bytes.length; j < bytes_length; j++) {
++            result += bytes[j];
++          }
++        }
+       }
+ 
+       if (n <= 0) {
+diff --git a/opal/corelib/string/encoding.rb b/opal/corelib/string/encoding.rb
+index 1e243e72ff0512015a2cb5e74565e3cefa550cfa..8b933da56a75c74f97f2e9ccd54f35da5d7ee213 100644
+--- a/opal/corelib/string/encoding.rb
++++ b/opal/corelib/string/encoding.rb
+@@ -193,37 +193,49 @@ end
+ 
+ ::Encoding.register 'UTF-8', aliases: ['CP65001'], ascii: true do
+   def bytes(str)
+-    res = []
+     %x{
+-      let code_point;
+-      for (const c of str) {
+-        code_point = c.codePointAt(0);
++      const string = str.valueOf(), length = string.length;
++      // Array#push is a Ruby method, so the arrays are filled by index here.
++      if (!/[\u0080-\uFFFF]/.test(string)) {
++        // Every character of the string is one byte.
++        const bytes = new Array(length);
++        for (let i = 0; i < length; i++) bytes[i] = string.charCodeAt(i);
++        return bytes;
++      }
++      const bytes = [];
++      let count = 0, code_point;
++      for (let i = 0; i < length; i++) {
++        code_point = string.charCodeAt(i);
++        if (code_point >= 0xD800 && code_point <= 0xDBFF) {
++          code_point = string.codePointAt(i);
++          if (code_point > 0xFFFF) i++;
++        }
+         if (code_point < 0x80) {
+-          res.push(code_point);
++          bytes[count++] = code_point;
+         } else if (code_point < 0x800) {
+-          res.push(code_point >> 0x6 | 0xC0);
+-          res.push(code_point & 0x3F | 0x80);
++          bytes[count++] = code_point >> 0x6 | 0xC0;
++          bytes[count++] = code_point & 0x3F | 0x80;
+         } else if (code_point < 0xD800) {
+-          res.push(code_point >> 0xC | 0xE0);
+-          res.push(code_point >> 0x6 & 0x3F | 0x80);
+-          res.push(code_point & 0x3F | 0x80);
++          bytes[count++] = code_point >> 0xC | 0xE0;
++          bytes[count++] = code_point >> 0x6 & 0x3F | 0x80;
++          bytes[count++] = code_point & 0x3F | 0x80;
+         } else if (code_point < 0xE000) {
+-          res.push(0xEF);
+-          res.push(0xBF);
+-          res.push(0xBD);
++          bytes[count++] = 0xEF;
++          bytes[count++] = 0xBF;
++          bytes[count++] = 0xBD;
+         } else if (code_point < 0x10000) {
+-          res.push(code_point >> 0xC | 0xE0);
+-          res.push(code_point >> 0x6 & 0x3F | 0x80);
+-          res.push(code_point & 0x3F | 0x80);
+-        } else if (code_point < 0x110000) {
+-          res.push(code_point >> 0x12 | 0xF0);
+-          res.push(code_point >> 0xC & 0x3F | 0x80);
+-          res.push(code_point >> 0x6 & 0x3F | 0x80);
+-          res.push(code_point & 0x3F | 0x80);
++          bytes[count++] = code_point >> 0xC | 0xE0;
++          bytes[count++] = code_point >> 0x6 & 0x3F | 0x80;
++          bytes[count++] = code_point & 0x3F | 0x80;
++        } else {
++          bytes[count++] = code_point >> 0x12 | 0xF0;
++          bytes[count++] = code_point >> 0xC & 0x3F | 0x80;
++          bytes[count++] = code_point >> 0x6 & 0x3F | 0x80;
++          bytes[count++] = code_point & 0x3F | 0x80;
+         }
+       }
++      return bytes;
+     }
+-    res
+   end
+ 
+   def bytesize(str, index)
+@@ -358,9 +370,21 @@ end
+ 
+   def each_byte(str)
+     %x{
+-      let code_point;
+-      for (const c of str) {
+-        code_point = c.codePointAt(0);
++      const string = str.valueOf(), length = string.length;
++      let i = 0, code_point;
++      // The ASCII run, where every character is one byte.
++      for (; i < length; i++) {
++        code_point = string.charCodeAt(i);
++        if (code_point > 0x7f) break;
++        #{yield `code_point`};
++      }
++      if (i === length) return;
++      for (; i < length; i++) {
++        code_point = string.charCodeAt(i);
++        if (code_point >= 0xD800 && code_point <= 0xDBFF) {
++          code_point = string.codePointAt(i);
++          if (code_point > 0xFFFF) i++;
++        }
+         if (code_point < 0x80) {
+           #{yield `code_point`};
+         } else if (code_point < 0x800) {
+@@ -378,7 +402,7 @@ end
+           #{yield `code_point >> 0xC | 0xE0`};
+           #{yield `code_point >> 0x6 & 0x3F | 0x80`};
+           #{yield `code_point & 0x3F | 0x80`};
+-        } else if (code_point < 0x110000) {
++        } else {
+           #{yield `code_point >> 0x12 | 0xF0`};
+           #{yield `code_point >> 0xC & 0x3F | 0x80`};
+           #{yield `code_point >> 0x6 & 0x3F | 0x80`};
+@@ -929,15 +953,24 @@ end
+ 
+ ::Encoding.register 'ASCII-8BIT', aliases: ['BINARY'], ascii: true do
+   def bytes(str)
+-    res = []
+     %x{
+-      for (let char_code, i = 0, length = str.length; i < length; i++) {
+-        char_code = str.charCodeAt(i);
+-        if (char_code > 0xff) res.push(char_code >> 8);
+-        res.push(char_code & 0xff);
++      const string = str.valueOf(), length = string.length;
++      if (!/[\u0100-\uFFFF]/.test(string)) {
++        // Every character of the string is one byte, and Array#push is a Ruby
++        // method, so the array is filled by index.
++        const bytes = new Array(length);
++        for (let i = 0; i < length; i++) bytes[i] = string.charCodeAt(i);
++        return bytes;
++      }
++      const bytes = [];
++      let count = 0, char_code;
++      for (let i = 0; i < length; i++) {
++        char_code = string.charCodeAt(i);
++        if (char_code > 0xff) bytes[count++] = char_code >> 8;
++        bytes[count++] = char_code & 0xff;
+       }
++      return bytes;
+     }
+-    res
+   end
+ 
+   def bytesize(str, index)
+@@ -987,8 +1020,9 @@ end
+ 
+   def each_byte(str)
+     %x{
+-      for (let char_code, i = 0, length = str.length; i < length; i++) {
+-        char_code = str.charCodeAt(i);
++      const string = str.valueOf();
++      for (let char_code, i = 0, length = string.length; i < length; i++) {
++        char_code = string.charCodeAt(i);
+         if (char_code > 0xff) #{yield `char_code >> 8`};
+         #{yield `char_code & 0xff`};
+       }

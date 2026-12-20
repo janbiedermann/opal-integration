@@ -1,0 +1,473 @@
+From 54b21aa13efe120e83db179eaf6236e26f4edff2 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 3 Dec 2026 23:47:33 +0000
+Subject: [PATCH] compiler: parse and compile at Ruby 4.1
+
+Flip the Compiler's parse version 4.0 -> 4.1, the first batch that
+changes what valid programs may look like:
+
+- `&nil` parameters: the parser creates the new NoBlockParameterNode
+  at version >= 4.1 (below it `&nil` keeps the 4.0 forwarding
+  BlockParameterNode shape, probe-matched at both versions), and the
+  compiler maps it to a "noblock" arg type. The definition refuses
+  every block with ArgumentError 'no block accepted' - the guard
+  consumes the $$p slot before the arity check (a raised arity error
+  would otherwise leave the block in the slot for the next call) and
+  raises after it, pinning CRuby's keyword-arity-block order probed on
+  preview1; Scope#prepareBlock binds the block temp straight to nil so
+  the var-line extraction cannot steal the slot from the guard.
+  `proc { |&nil| }` refuses explicit block-passes too, and
+  Method/UnboundMethod/Proc#parameters answers [[:noblock]].
+- trailing comma in def signatures (`def foo(a,)`) accepted at 4.1
+  (bug #19107), still rejected after `...`;
+  `END { break/next/redo }` rejected at 4.1 (bug #20409): POSTEXE left
+  the block-exit good-context set with a version test.
+- the pre-4.1 trailing-comma error fixture moved to the 3.3-4.0 range
+  directory; the stdlib/prism `def f(a,` fixture drops the now-absent
+  wild-loose-comma error.
+
+Gates: parser 8470/0, the compiler and drill specs, mspec_opal (new
+spec/opal/core/no_block_parameter_spec.rb 9/0 pins the semantics the
+ruby/spec 4.1 guards only activate at the version stamp), the full
+matrix, lint, and a byte-identical corpus+corelib compile vs the
+4.0-mode tree.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index db781422022827bc53608a1cc74b91f336171c69..e4e15a86d5d5cb3a6695642e9b4d0878c4f746dd 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -2422,7 +2422,11 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+ - MSpec in `spec/opal`: expect `-> { }.should raise_error(X)` (space, not
+   `.should.raise`); `start_with` and `be_truthy` matchers do not exist there;
+   a predicate that answers an object (`Gem::SourceList#include?` finds and
+-  returns) needs a `.nil?` assertion.
++  returns) needs a `.nil?` assertion; a `def` written directly inside a
++  `describe` block lands on the per-example receiver's SINGLETON (the bare
++  call works but `self.class.instance_method` raises NameError) - specs that
++  reflect on methods (`instance_method`, `#parameters`) need an explicit
++  class at the file top instead.
+ - Opal has `Symbol = String` (`opal/corelib/string.rb`, at the end), so
+   `Symbol === x` and `x.is_a?(Symbol)` are true of *every* String and a Symbol
+   cannot be told from one at run time. Upstream Ruby that branches on a Symbol
+diff --git a/lib/opal/compiler/compiler.mjs b/lib/opal/compiler/compiler.mjs
+index 7fccad62bed952d289de1de9629817dc7fe8fc8e..fddbfcdfa2d0915a6d9984d9b2f7e1693156caa4 100644
+--- a/lib/opal/compiler/compiler.mjs
++++ b/lib/opal/compiler/compiler.mjs
+@@ -302,7 +302,7 @@ export class Compiler {
+   parse() {
+     const options = {};
+     pm_options_filepath_set(options, this.file);
+-    pm_options_version_set(options, "4.0", 3);
++    pm_options_version_set(options, "4.1", 3);
+ 
+     const envelope = parseWithMetadata(this.source, options);
+     this.envelope = envelope;
+diff --git a/lib/opal/compiler/nodes/args.mjs b/lib/opal/compiler/nodes/args.mjs
+index cc4a25ed82e7f63adfb20f3c91f97ce5b00760f5..ef6609f4b79072bc3a0b874b6db84e8fb233701d 100644
+--- a/lib/opal/compiler/nodes/args.mjs
++++ b/lib/opal/compiler/nodes/args.mjs
+@@ -81,7 +81,11 @@ export function argList(parameters) {
+       else if (kwrest.type === "NoKeywordsParameterNode") list.push({ argType: "kwnilarg", location: kwrest.location });
+       else if (kwrest.type === "ForwardingParameterNode") forwarding = true;
+     }
+-    if (params.block) list.push(descriptor(params.block, "blockarg", params.block.name));
++    if (params.block) {
++      // `&nil` (Ruby 4.1): the method accepts no block at all.
++      if (params.block.type === "NoBlockParameterNode") list.push({ argType: "noblock", location: params.block.location });
++      else list.push(descriptor(params.block, "blockarg", params.block.name));
++    }
+     if (forwarding) {
+       // def m(...): ForwardArgs adds *$fwd_rest and &$fwd_block; the
+       // parameters metadata also shows the implicit ** (CRuby's three)
+@@ -105,7 +109,7 @@ function finish(list) {
+       arg.children.forEach(fix);
+       return;
+     }
+-    if (arg.argType === "kwnilarg") return;
++    if (arg.argType === "kwnilarg" || arg.argType === "noblock") return;
+ 
+     // ForwardArgs: anonymous *, ** and & are named for forwarding
+     if (arg.name == null) {
+@@ -150,6 +154,7 @@ export class Arguments {
+     this.kwoptargs = [];
+     this.kwrestarg = null;
+     this.kwnilarg = false;
++    this.noblock = false;
+     this.shadowargs = [];
+     this.blockarg = null;
+ 
+@@ -174,6 +179,9 @@ export class Arguments {
+         case "kwnilarg":
+           this.kwnilarg = true;
+           break;
++        case "noblock":
++          this.noblock = true;
++          break;
+         case "kwrestarg":
+           this.kwrestarg = arg;
+           break;
+@@ -649,6 +657,9 @@ export function parametersCode(args) {
+       case "kwnilarg":
+         parts.push("['nokey']");
+         break;
++      case "noblock":
++        parts.push("['noblock']");
++        break;
+     }
+   }
+   return `[${parts.join(", ")}]`;
+diff --git a/lib/opal/compiler/nodes/def.mjs b/lib/opal/compiler/nodes/def.mjs
+index ada1d54ad8be44c684f18c5c065467f22fe49965..5a299e8af7cefbd1b09192a1421123c0a89123f9 100644
+--- a/lib/opal/compiler/nodes/def.mjs
++++ b/lib/opal/compiler/nodes/def.mjs
+@@ -161,6 +161,9 @@ export class NodeWithArgs extends ScopeNode {
+     // A `**nil` declaration needs the real function prologue (the keyword
+     // guard in ArityCheckNode), so it is excluded from the body shortcuts
+     this.kwnilarg = this.originalArgs.some((a) => a.argType === "kwnilarg");
++    // `&nil` (Ruby 4.1) likewise: the "no block accepted" guard lives there too
++    this.noblock = this.originalArgs.some((a) => a.argType === "noblock");
++    if (this.noblock) this.scope.noblock = true;
+ 
+     // MlhsArgs and InlineArgs prepend their initialization to the body
+     let body = this.bodyNode;
+@@ -193,7 +196,7 @@ export class NodeWithArgs extends ScopeNode {
+     // The shortcuts don't check arity. If we want to check arity,
+     // we can't use them. A reflective body also needs the real function,
+     // which carries the frame-slot stamp around the body.
+-    if (this.compiler.isArityCheck || this.reflective || this.kwnilarg) return this.compileBody();
++    if (this.compiler.isArityCheck || this.reflective || this.kwnilarg || this.noblock) return this.compileBody();
+ 
+     for (const [name, appliesTo, when, compile] of SHORTCUTS) {
+       if ((appliesTo === nodeType || appliesTo === "*") && when(this)) {
+@@ -528,37 +531,53 @@ export class ArityCheckNode extends Base {
+       this.line(`  if ($kwnil$ != null && $kwnil$.$$is_kwargs && $kwnil$.size > 0) { $raise(Opal.ArgumentError, "no keywords accepted"); } }`);
+     }
+ 
+-    if (!this.compiler.isArityCheck) return;
+-
+-    const checks = this.arityChecks();
+-    if (checks.length === 0) return;
+-
+-    if (!this.node.iter) {
+-      this.helper("ac");
+-      const meth = rubyInspect(String(this.scope.mid));
+-      this.line("var $arity = arguments.length;");
+-      this.push(` if (${checks.join(" || ")}) { $ac($arity, ${this.arity()}, this, ${meth}); }`);
+-      return;
++    // `&nil` (Ruby 4.1): the definition accepts no block at all. Consume the
++    // $$p slot *before* the arity check (a raised ArgumentError would leave
++    // the block in the slot for the next call) and complain after it - CRuby
++    // orders keyword, then arity (`a(1, &p)` names the arity), then block.
++    // CRuby's probe also pins that `m(&nil)` passes: a nil slot is no block.
++    if (this.a.noblock) {
++      const identity = this.scope.identity;
++      this.scope.identityUsed = true;
++      // def bodies keep nil in the slot (Opal.defn), block bodies null
++      this.line(`var $nb$ = ${identity}.$$p; ${identity}.$$p = ${this.node.iter ? "null" : "nil"};`);
+     }
+ 
+-    let parentScope = this.scope;
+-    while (!(parentScope.isDef() || parentScope.isClassScope() || parentScope.isTop())) parentScope = parentScope.parent;
+-
+-    let context;
+-    if (parentScope.isTop()) context = "'<main>'";
+-    else if (parentScope.isDef()) context = `'${parentScope.mid}'`;
+-    else if (parentScope.isClass()) context = `'<class:${parentScope.name}>'`;
+-    else if (parentScope.isModule()) context = `'<module:${parentScope.name}>'`;
+-
+-    const identity = this.scope.identity;
+-    this.scope.identityUsed = true;
+-
+-    this.helper("block_ac");
++    if (this.compiler.isArityCheck) {
++      const checks = this.arityChecks();
++      if (checks.length > 0) {
++        if (!this.node.iter) {
++          this.helper("ac");
++          const meth = rubyInspect(String(this.scope.mid));
++          this.line("var $arity = arguments.length;");
++          this.push(` if (${checks.join(" || ")}) { $ac($arity, ${this.arity()}, this, ${meth}); }`);
++        } else {
++          let parentScope = this.scope;
++          while (!(parentScope.isDef() || parentScope.isClassScope() || parentScope.isTop())) parentScope = parentScope.parent;
++
++          let context;
++          if (parentScope.isTop()) context = "'<main>'";
++          else if (parentScope.isDef()) context = `'${parentScope.mid}'`;
++          else if (parentScope.isClass()) context = `'<class:${parentScope.name}>'`;
++          else if (parentScope.isModule()) context = `'<module:${parentScope.name}>'`;
++
++          const identity = this.scope.identity;
++          this.scope.identityUsed = true;
++
++          this.helper("block_ac");
++
++          this.line(`if (${identity}.$$is_lambda || ${identity}.$$define_meth) {`);
++          this.line("  var $arity = arguments.length;");
++          this.line(`  if (${checks.join(" || ")}) { $block_ac($arity, ${this.arity()}, ${context}); }`);
++          this.line("}");
++        }
++      }
++    }
+ 
+-    this.line(`if (${identity}.$$is_lambda || ${identity}.$$define_meth) {`);
+-    this.line("  var $arity = arguments.length;");
+-    this.line(`  if (${checks.join(" || ")}) { $block_ac($arity, ${this.arity()}, ${context}); }`);
+-    this.line("}");
++    if (this.a.noblock) {
++      this.helper("raise");
++      this.line(`if ($nb$ != null && $nb$ !== nil) { $raise(Opal.ArgumentError, "no block accepted"); }`);
++    }
+   }
+ 
+   // Returns an array of JS conditions for raising and argument
+diff --git a/lib/opal/compiler/nodes/scope.mjs b/lib/opal/compiler/nodes/scope.mjs
+index eba088a219c16d37732024360345ed363f828fe3..4ad56f56155bd6005a6e0a0a740a670a75c88cb8 100644
+--- a/lib/opal/compiler/nodes/scope.mjs
++++ b/lib/opal/compiler/nodes/scope.mjs
+@@ -521,6 +521,15 @@ export class ScopeNode extends Base {
+ 
+     this.identityUsed = true;
+ 
++    // `&nil` (Ruby 4.1): the slot is consumed (and refused) by the body's
++    // noblock guard, which runs before the body statements; a block here is
++    // always nil. Reading $$p in the var line would steal it from the guard.
++    if (this.noblock) {
++      this.addTemp(`${this.blockName} = nil`);
++      this.blockPrepared = true;
++      return;
++    }
++
+     // Method bodies get '$$p = nil' from Opal.defn, block bodies don't.
+     const isDef = this.mid != null;
+ 
+diff --git a/lib/opal/parser/parts/parser_part2.mjs b/lib/opal/parser/parts/parser_part2.mjs
+index 67566bb2cd03aa4d6197a5c67ea7c720e0790bbc..f2ffbabd46fd58882309b340cd4569a1f08cbc0f 100644
+--- a/lib/opal/parser/parts/parser_part2.mjs
++++ b/lib/opal/parser/parts/parser_part2.mjs
+@@ -3338,6 +3338,24 @@ function pm_nil_node_create(parser, token) {
+     return node;
+ }
+ 
++/**
++ * Allocate and initialize a new NoBlockParameterNode node.
++ */
++function pm_no_block_parameter_node_create(parser, operator, keyword) {
++    // assert(operator.type === PM_TOKEN_AMPERSAND || operator.type === PM_TOKEN_UAMPERSAND);
++    // assert(keyword.type === PM_TOKEN_KEYWORD_NIL);
++    const node = {
++        type: PM_NO_BLOCK_PARAMETER_NODE,
++        flags: 0,
++        node_id: ++parser.node_id,
++        // PM_NODE_INIT_TOKENS(operator, keyword)
++        location: { start: operator.start, end: keyword.end },
++        operator_loc: PM_LOCATION_TOKEN_VALUE(operator),
++        keyword_loc: PM_LOCATION_TOKEN_VALUE(keyword),
++    };
++    return node;
++}
++
+ /**
+  * Allocate and initialize a new NoKeywordsParameterNode node.
+  */
+diff --git a/lib/opal/parser/parts/parser_part5.mjs b/lib/opal/parser/parts/parser_part5.mjs
+index b6b57a8af3d2f3a6ef470d2b9230e08c452640cb..957e52930184e418831c82681f4eda388caa1728 100644
+--- a/lib/opal/parser/parts/parser_part5.mjs
++++ b/lib/opal/parser/parts/parser_part5.mjs
+@@ -1763,22 +1763,29 @@ function parse_parameters(
+                 parser_lex(parser);
+ 
+                 const operator = copyToken(parser.previous);
+-                let name;
++                let param;
+ 
+-                let repeated = false;
+-                if (accept1(parser, PM_TOKEN_IDENTIFIER)) {
+-                    name = copyToken(parser.previous);
+-                    repeated = pm_parser_parameter_name_check(parser, name);
+-                    pm_parser_local_add_token(parser, name, 1);
++                if (parser.version >= PM_OPTIONS_VERSION_CRUBY_4_1 && accept1(parser, PM_TOKEN_KEYWORD_NIL)) {
++                    param = pm_no_block_parameter_node_create(parser, operator, parser.previous);
+                 } else {
+-                    name = not_provided(parser);
+-                    parser.current_scope.parameters |= PM_SCOPE_PARAMETERS_FORWARDING_BLOCK;
+-                }
++                    let name;
+ 
+-                const param = pm_block_parameter_node_create(parser, name, operator);
+-                if (repeated) {
+-                    pm_node_flag_set_repeated_parameter(param);
++                    let repeated = false;
++                    if (accept1(parser, PM_TOKEN_IDENTIFIER)) {
++                        name = copyToken(parser.previous);
++                        repeated = pm_parser_parameter_name_check(parser, name);
++                        pm_parser_local_add_token(parser, name, 1);
++                    } else {
++                        name = not_provided(parser);
++                        parser.current_scope.parameters |= PM_SCOPE_PARAMETERS_FORWARDING_BLOCK;
++                    }
++
++                    param = pm_block_parameter_node_create(parser, name, operator);
++                    if (repeated) {
++                        pm_node_flag_set_repeated_parameter(param);
++                    }
+                 }
++
+                 if (params.block === null) {
+                     pm_parameters_node_block_set(params, param);
+                 } else {
+@@ -2078,6 +2085,13 @@ function parse_parameters(
+                             pm_parser_err_node(parser, param, PM_ERR_PARAMETER_SPLAT_MULTI);
+                             pm_parameters_node_posts_append(params, param);
+                         }
++                    } else if (!in_block) {
++                        // 4.1 allows a trailing comma in a parenthesized def
++                        // signature (`def foo(a,)`), as long as it is not after
++                        // a forwarding parameter (`def foo(...,)`).
++                        if (parser.version < PM_OPTIONS_VERSION_CRUBY_4_1 || order === PM_PARAMETERS_ORDER_NOTHING_AFTER) {
++                            pm_parser_err_previous(parser, PM_ERR_PARAMETER_WILD_LOOSE_COMMA);
++                        }
+                     } else {
+                         pm_parser_err_previous(parser, PM_ERR_PARAMETER_WILD_LOOSE_COMMA);
+                     }
+@@ -2838,7 +2852,7 @@ const PARSE_BLOCK_EXIT_CONTEXTS_GOOD = new Set([
+     PM_CONTEXT_BLOCK_BRACES, PM_CONTEXT_BLOCK_KEYWORDS, PM_CONTEXT_BLOCK_ELSE, PM_CONTEXT_BLOCK_ENSURE,
+     PM_CONTEXT_BLOCK_PARAMETERS, PM_CONTEXT_BLOCK_RESCUE, PM_CONTEXT_DEFINED, PM_CONTEXT_FOR,
+     PM_CONTEXT_LAMBDA_BRACES, PM_CONTEXT_LAMBDA_DO_END, PM_CONTEXT_LAMBDA_ELSE, PM_CONTEXT_LAMBDA_ENSURE,
+-    PM_CONTEXT_LAMBDA_RESCUE, PM_CONTEXT_LOOP_PREDICATE, PM_CONTEXT_POSTEXE, PM_CONTEXT_UNTIL, PM_CONTEXT_WHILE
++    PM_CONTEXT_LAMBDA_RESCUE, PM_CONTEXT_LOOP_PREDICATE, PM_CONTEXT_UNTIL, PM_CONTEXT_WHILE
+ ]);
+ 
+ // A block exit is not allowed in these contexts - at least not yet; it could
+@@ -2861,6 +2875,9 @@ function parse_block_exit(parser, node) {
+         const context = context_node.context;
+ 
+         if (PARSE_BLOCK_EXIT_CONTEXTS_GOOD.has(context)) return;
++        // Ruby 4.1 rejects block exits in an END { } block (bugs.ruby-lang.org
++        // #20409); before that version the POSTEXE context was in the good set.
++        if (context === PM_CONTEXT_POSTEXE && parser.version < PM_OPTIONS_VERSION_CRUBY_4_1) return;
+         if (PARSE_BLOCK_EXIT_CONTEXTS_BAD.has(context)) {
+             // If we get here, then we're about to mark this block exit
+             // as invalid. However, it could later _become_ valid if we
+diff --git a/spec/lib/fixtures/parser_errors/3.3-4.0/do_not_allow_trailing_commas_in_method_parameters.txt b/spec/lib/fixtures/parser_errors/3.3-4.0/do_not_allow_trailing_commas_in_method_parameters.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0fec0c7048a0c3ea2a83ab5109e765bc0f1ce61
+--- /dev/null
++++ b/spec/lib/fixtures/parser_errors/3.3-4.0/do_not_allow_trailing_commas_in_method_parameters.txt
+@@ -0,0 +1,3 @@
++def foo(a,b,c,);end
++             ^ unexpected `,` in parameters
++
+diff --git a/spec/lib/fixtures/parser_errors/do_not_allow_trailing_commas_in_method_parameters.txt b/spec/lib/fixtures/parser_errors/do_not_allow_trailing_commas_in_method_parameters.txt
+deleted file mode 100644
+index c0fec0c7048a0c3ea2a83ab5109e765bc0f1ce61..0000000000000000000000000000000000000000
+--- a/spec/lib/fixtures/parser_errors/do_not_allow_trailing_commas_in_method_parameters.txt
++++ /dev/null
+@@ -1,3 +0,0 @@
+-def foo(a,b,c,);end
+-             ^ unexpected `,` in parameters
+-
+diff --git a/spec/opal/core/no_block_parameter_spec.rb b/spec/opal/core/no_block_parameter_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ba176378fe34e3fd5272ea40a3b5d85c4e0e90c
+--- /dev/null
++++ b/spec/opal/core/no_block_parameter_spec.rb
+@@ -0,0 +1,83 @@
++# Ruby 4.1's `&nil` parameter: the definition accepts no block at all.
++# The ruby/spec pins (language/method_spec.rb, core/{method,proc}/parameters_spec.rb)
++# only register under RUBY_VERSION 4.1, so these cover the compiler and runtime
++# behavior at every version. The arity check is the -A one mspec compiles with.
++class NoBlockParameterSpecs
++  def self.with_block(&blk)
++    blk.call
++  end
++
++  def no_block(&nil)
++  end
++
++  def one_arg(x, &nil)
++    x
++  end
++
++  def yielding(&nil)
++    yield
++  end
++
++  def probe_block_given(&nil)
++    block_given?
++  end
++end
++
++describe 'Method#def with &nil' do
++  it 'answers nil and runs the body when no block is passed' do
++    o = NoBlockParameterSpecs.new
++    o.no_block.should == nil
++    o.one_arg(5).should == 5
++  end
++
++  it 'accepts an explicit &nil block-pass' do
++    NoBlockParameterSpecs.new.no_block(&nil).should == nil
++  end
++
++  it 'raises ArgumentError when a block is passed' do
++    o = NoBlockParameterSpecs.new
++    -> { o.one_arg(1) {} }.should raise_error(ArgumentError, 'no block accepted')
++    -> { o.no_block(&proc {}) }.should raise_error(ArgumentError, 'no block accepted')
++    -> { o.yielding(&method(:puts)) }.should raise_error(ArgumentError, 'no block accepted')
++  end
++
++  it 'checks arity before the block' do
++    -> { NoBlockParameterSpecs.new.no_block(1, &proc {}) }.should raise_error(ArgumentError)
++  end
++
++  it 'does not keep the refused block for the next call' do
++    o = NoBlockParameterSpecs.new
++    -> { o.no_block(&proc {}) }.should raise_error(ArgumentError)
++    o.no_block.should == nil
++  end
++
++  it 'leaves block_given? false and yield raising LocalJumpError' do
++    o = NoBlockParameterSpecs.new
++    o.probe_block_given.should == false
++    -> { o.yielding }.should raise_error(LocalJumpError)
++  end
++
++  it 'reports [[:noblock]] in the parameters metadata' do
++    m = NoBlockParameterSpecs.instance_method(:no_block)
++    m.parameters.should == [[:noblock]]
++    m.arity.should == 0
++    NoBlockParameterSpecs.instance_method(:one_arg).parameters.should == [[:req, :x], [:noblock]]
++  end
++end
++
++describe 'Proc with an &nil parameter' do
++  it 'runs when called without a block' do
++    np = proc { |x, &nil| x }
++    np.call(:a).should == :a
++    np.parameters.should == [[:opt, :x], [:noblock]]
++
++    l = -> (x, &nil) { x }
++    l.(2).should == 2
++  end
++
++  it 'raises when the call passes an explicit block' do
++    np = proc { |&nil| }
++    -> { np.call(&proc {}) }.should raise_error(ArgumentError, 'no block accepted')
++    -> { NoBlockParameterSpecs.with_block { np.call {} } }.should raise_error(ArgumentError, 'no block accepted')
++  end
++end
+diff --git a/spec/opal/stdlib/prism/fixtures.rb b/spec/opal/stdlib/prism/fixtures.rb
+index ff8316dc9a0cf511facf8cc6bc5c244dabce3f2c..09e64a41dd3dc6063138ee108acaf9e3b5c20bad 100644
+--- a/spec/opal/stdlib/prism/fixtures.rb
++++ b/spec/opal/stdlib/prism/fixtures.rb
+@@ -851,7 +851,9 @@ PRISM_FIXTURES = [
+       ["EOF", "", 1, 8, 1, 8, 8, 8],
+     ],
+     errors: [
+-      ["parameter_wild_loose_comma", "unexpected `,` in parameters", "syntax", 1, 7, 1, 8, 7, 8],
++      # No `parameter_wild_loose_comma` here: at the 4.1 parse version a
++      # trailing comma in a def signature is accepted, so only the missing
++      # `)`/`end` errors remain (Ruby 4.1, bugs.ruby-lang.org #19107).
+       ["def_params_term_paren", "unexpected end-of-input; expected a `)` to close the parameters", "syntax", 1, 8, 1, 8, 8, 8],
+       ["unexpected_token_close_context", "unexpected end-of-input, assuming it is closing the parent top level context", "syntax", 1, 8, 1, 8, 8, 8],
+       ["def_term", "expected an `end` to close the `def` statement", "syntax", 1, 0, 1, 3, 0, 3],

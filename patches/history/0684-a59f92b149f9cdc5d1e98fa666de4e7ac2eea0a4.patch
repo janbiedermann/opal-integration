@@ -1,0 +1,158 @@
+From a59f92b149f9cdc5d1e98fa666de4e7ac2eea0a4 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 26 Nov 2026 17:34:22 +0000
+Subject: [PATCH] runtime: report raw JavaScript throws as Ruby errors at the
+ top level
+
+An uncaught throw of a non-Error JavaScript value (an x-string bridge, a
+JS library) reached the shutdown machinery as-is: run_end_procs_and_exit
+sends .nil? to it and $! parks it, so a bare string died inside the
+error handler with "Cannot create property '$$at_exit_reported' on
+string" instead of reporting the program. $uncaught_exception now wraps
+such a value in a RuntimeError; raw JS Errors need nothing because
+Exception is bridged to Error, so Error.prototype carries
+$$is_exception and #backtrace reads the JS .stack.
+
+The node platform loader raised a bare JS Error when a source cannot be
+compiled (no opal-parser); it now raises LoadError, the class CRuby uses
+for a load failure.
+
+diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
+index 5aa7e3b30ac40ed5341b4ddb7f1accceb6a7c33f..9060fe2b09b48a7dff652d70cc026a8c89bffecd 100644
+--- a/opal/runtime/boot.js
++++ b/opal/runtime/boot.js
+@@ -700,6 +700,30 @@
+       // its status (as the former Ruby CLI did).
+       return Opal.run_end_procs_and_exit(error);
+     }
++    if (!(error && error.$$is_exception)) {
++      // A raw JS throw of a non-Error value (an x-string bridge or a JS
++      // library throwing a string or a plain object): the shutdown machinery
++      // sends .nil? to this argument and parks it in $!, so it must be
++      // Ruby-shaped - `uncaught.$nil? is not a function` died inside the
++      // error handler instead of reporting the program's death. Raw JS
++      // Errors need nothing here: Exception is bridged to Error, so
++      // Error.prototype already carries $$is_exception and #backtrace reads
++      // the JS .stack.
++      var message = error && error.message !== undefined && error.message !== null
++        ? String(error.message)
++        : String(error);
++      var klass = Opal.RuntimeError || Opal.Exception;
++      if (klass) {
++        error = klass.$new(message);
++      } else {
++        // Too early for corelib to have loaded: report the JS error (its own
++        // stack is the useful trace) and still end with status 1.
++        Opal.print_uncaught_exception(error);
++        Opal.promise_unhandled_exception = true;
++        Opal.recorded_exit_status = 1;
++        return;
++      }
++    }
+     if (Opal.uncaught_exception_listener) {
+       return Opal.uncaught_exception_listener(error);
+     }
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index 1398a30c3ae59877b86f87610e661c8e644face9..9f2e2d422fe4a40c3d6a78f0754f08de1b5952af 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -1420,7 +1420,11 @@ if (Opal.platform.name == "node") {
+     // stdlib/nodejs/require did. It could or should however respect LOAD_PATH, but thats for the future.
+     platform.load_file = function (normalized_path) {
+       if (!Opal.Opal.Compiler) {
+-        throw new Error("file '" + normalized_path + "' cannot be loaded, please require 'opal-parser' first");
++        // A load failure is a LoadError in CRuby; a raw JS Error here would
++        // escape every Ruby rescue and reach the uncaught handler as an
++        // object with no .nil?, so raise the Ruby class (the missing-file
++        // branch below already does).
++        Opal.raise(Opal.LoadError, "file '" + normalized_path + "' cannot be loaded, please require 'opal-parser' first");
+       }
+       // Opal.normalize dropped the leading "/" of an absolute require path
+       // (runtime_loader's search does the same dance): read the rooted file
+diff --git a/spec/lib/drill/uncaught_exception.test.mjs b/spec/lib/drill/uncaught_exception.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4102514de122fe893274a13da23ac4f54505ead9
+--- /dev/null
++++ b/spec/lib/drill/uncaught_exception.test.mjs
+@@ -0,0 +1,81 @@
++// What exe/drill answers when the program dies outside the Ruby exception
++// model: a raw JavaScript throw (an x-string bridge, a JS library) and a
++// require the platform loader cannot answer.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++// exe/drill is a build output: rebuild it once per spec file, into a private
++// tmp/ OUT (two rebuilds must not truncate one tracked exe).
++const EXE = (() => {
++  const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "drill.mjs")], { encoding: "utf8", env: { ...process.env, OUT: `tmp/opal-drill-uncaught-${process.pid}` } });
++  assert.equal(build.status, 0, build.stderr);
++  return join(OPAL_ROOT, `tmp/opal-drill-uncaught-${process.pid}`);
++})();
++
++// Writes the files to a temporary directory and runs the first one; the
++// report is the point of these cases, so stderr comes back as it is.
++function run(files, args = []) {
++  const dir = mkdtempSync(join(tmpdir(), "opal-uncaught-"));
++  try {
++    for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source);
++    return spawnSync(process.execPath, [EXE, "--no-source-map", "-I", dir, ...args, join(dir, Object.keys(files)[0])], { encoding: "utf8", env: { ...process.env } });
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++}
++
++test("a raw JavaScript throw reports as a Ruby error", () => {
++  const result = run({
++    "main.rb": '# backtick_javascript: true\nputs "before"\n%x{\n  throw "boom-string"\n}\nputs "after"\n',
++  });
++  assert.equal(result.status, 1);
++  assert.equal(result.stdout, "before\n");
++  assert.match(result.stderr, /boom-string \(RuntimeError\)/);
++  // The handler used to die on its own bookkeeping instead of reporting.
++  assert.doesNotMatch(result.stderr, /Cannot create property|\$nil\? is not a function/);
++});
++
++test("$! carries the wrapped error to the at_exit blocks", () => {
++  const result = run({
++    "main.rb": '# backtick_javascript: true\nat_exit { p $!.class; p $!.message; p $!.is_a?(StandardError) }\n%x{\n  throw "boom-string"\n}\n',
++  });
++  assert.equal(result.status, 1);
++  assert.equal(result.stdout, "RuntimeError\n\"boom-string\"\ntrue\n");
++});
++
++test("a raw JavaScript Error keeps the Ruby exception shape", () => {
++  // Exception is bridged to Error, so a JS error answers $$is_exception and
++  // its .stack is the backtrace; only the class stays the generic one.
++  const result = run({
++    "main.rb": '# backtick_javascript: true\nputs "before"\n%x{\n  throw new TypeError("raw boom")\n}\nputs "after"\n',
++  });
++  assert.equal(result.status, 1);
++  assert.equal(result.stdout, "before\n");
++  assert.match(result.stderr, /raw boom/);
++  assert.doesNotMatch(result.stderr, /is not a function|Cannot create property/);
++});
++
++test("the platform loader raises LoadError for a source it cannot compile", () => {
++  // No opal-parser in this program, so Kernel#eval cannot compile: CRuby
++  // answers LoadError for a load failure, not a bare JavaScript Error.
++  const result = run({ "main.rb": 'p eval("1")\n' });
++  assert.equal(result.status, 1);
++  assert.match(result.stderr, /\(LoadError\)/);
++  assert.match(result.stderr, /please require 'opal-parser' first/);
++});
++
++test("a method ending in a statement x-string still runs", () => {
++  // The tail position asks the x-string for a value; prepending a return to
++  // the spliced `throw` made the whole program a JavaScript SyntaxError.
++  const result = run({
++    "main.rb": '# backtick_javascript: true\nclass C\n  def self.boom\n    %x{\n      throw "tail-boom"\n    }\n  end\nend\nputs "before"\nC.boom\n',
++  });
++  assert.equal(result.status, 1);
++  assert.equal(result.stdout, "before\n");
++  assert.match(result.stderr, /tail-boom \(RuntimeError\)/);
++});

@@ -1,0 +1,297 @@
+From 31322010e0b4288f57b8e5a3ee9f7e0ffbc003aa Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 2 Dec 2026 07:42:57 +0000
+Subject: [PATCH] corelib: the Process rlimit, priority and process-group
+ family
+
+New node seams, and the corelib guards they activate:
+- getrlimit reads /proc/self/limits (the same table the syscall reads);
+  'unlimited' answers null through the seam and the corelib substitutes
+  RLIM_INFINITY as a Ruby Integer, so the 2**64 rounding never shows.
+- setrlimit runs prlimit(1) with --pid=728738 (the syscall, no command);
+  success answers nil, an id past the prlimit table answers EINVAL.
+- getpgid reads field 4 of /proc/<pid>/stat (after the last ')': the
+  comm field can hold spaces), raising ESRCH for a dead pid.
+- sysconf answers NGROUPS_MAX from /proc/sys/kernel, PAGE_SIZE,
+  NPROCESSORS_ONLN and CLK_TCK - which lights the maxgroups pair.
+- getpriority/setpriority map 0 onto the real pid (node's os module
+  has no 0-means-self convention) and setpriority answers 0 as CRuby
+  does; getpriority coerces through Integer.
+
+The shared rlimit_resource helper follows CRuby's coercion order
+(Integer, the RLIMIT_ name, #to_str then #to_int) and names unknown
+resources with CRuby's 'invalid resource name: X' ArgumentError. The
+Linux ids 10..15 (LOCKS..RTTIME) join the platform constants.
+
+diff --git a/opal/corelib/process.rb b/opal/corelib/process.rb
+index d4e18729ea28316764eeae14d69816a5e283be45..845eaf951659938711239f1342cc017fa58fbfe1 100644
+--- a/opal/corelib/process.rb
++++ b/opal/corelib/process.rb
+@@ -262,7 +262,7 @@ module ::Process
+       def getpgid(pid)
+         # Returns the process group ID for the given process ID pid
+         pid = `$coerce_to_or_raise(pid, Opal.Integer, "to_int")`
+-        `$platform.getpgid(pid)`
++        Integer(`$platform.getpgid(pid)`)
+       end
+ 
+       def getpgrp
+@@ -279,29 +279,52 @@ module ::Process
+         # Returns the scheduling priority for specified process, process group, or user.
+         kind = `$coerce_to_or_raise(kind, Opal.Integer, "to_int")`
+         id = `$coerce_to_or_raise(id, Opal.Integer, "to_int")`
+-        `$platform.getpriority(kind, id)`
++        Integer(`$platform.getpriority(kind, id)`)
+       end
+     else
+       alias getpriority __not_implemented__
+     end
+ 
++    %x{
++      // (an Opal x-string temp read of a JS null compiles to `v ??= nil`
++      // first, so the null check has to stay inside the JavaScript)
++      function $rlimit_or_inf(v, inf) { return v == null ? inf : v; }
++    }
++
++    def rlimit_resource(resource)
++      # CRuby's rlimit id argument: an Integer, a String/Symbol name (the
++      # RLIMIT_ prefix is implicit), or an object going through #to_str
++      # first and #to_int only when that misses.
++      return resource if resource.is_a?(::Integer)
++      name = nil
++      %x{
++        if (resource.$$is_string) {
++          name = resource;
++        } else {
++          var s = $coerce_to_or_nil(resource, Opal.String, 'to_str');
++          if (s != null && s !== nil) name = s;
++        }
++      }
++      unless name
++        return `$coerce_to_or_raise(resource, Opal.Integer, "to_int")`
++      end
++      id = `Opal.Process["RLIMIT_" + name.toString()]`
++      raise(::ArgumentError, "invalid resource name: #{name}") if `id === undefined`
++      id
++    end
++
+     if `$platform.getrlimit`
+       def getrlimit(resource)
+         # Returns a 2-element array of the current (soft) limit and
+-        # maximum (hard) limit for the given resource.
+-        rsrc = if resource.is_a?(::Integer)
+-                 resource
+-               elsif resource.is_a?(::String) || resource.is_a?(::Symbol)
+-                 resource = resource.to_s
+-                 `$platform["RLIMIT_" + resource.toString()]`
+-               else
+-                 `$coerce_to_or_nil(resource, Opal.String, "to_str")` || `$coerce_to_or_raise(resource, Opal.Integer, "to_int")`
+-               end
+-        raise(::ArgumentError, 'unknown resource') unless rsrc
++        # maximum (hard) limit for the given resource. CRuby's message
++        # for an unknown name is 'invalid resource name: NAME'.
++        rsrc = rlimit_resource(resource)
+         result = `$platform.getrlimit(rsrc)`
+-        # TODO: remove the Number() below when BigInt support has been merged
+-        # The Number() causes rounding errors
+-        [`Number(result.cur)`, `Number(result.max)`]
++        raise(::Errno::EINVAL, 'invalid resource') if `result == null`
++        inf = (1 << 64) - 1
++        # the seam answers null for "unlimited"; RLIM_INFINITY as a Ruby
++        # Integer (the JS number would round to 2**64)
++        [`$rlimit_or_inf(result.cur, inf)`, `$rlimit_or_inf(result.max, inf)`]
+       end
+     else
+       alias getrlimit __not_implemented__
+@@ -513,18 +536,11 @@ module ::Process
+       def setrlimit(resource, cur, max = nil)
+         # Sets limits for the current process for the given resource
+         # to cur_limit (soft limit) and max_limit (hard limit); returns nil.
+-        rsrc = if resource.is_a?(::Integer)
+-                 resource
+-               elsif resource.is_a?(::String) || resource.is_a?(::Symbol)
+-                 resource = resource.to_s
+-                 `$platform["RLIMIT_" + resource.toString()]`
+-               else
+-                 `$coerce_to_or_nil(resource, Opal.String, "to_str")` || `$coerce_to_or_raise(resource, Opal.Integer, "to_int")`
+-               end
+-        raise(::ArgumentError, 'unknown resource') unless rsrc
++        rsrc = rlimit_resource(resource)
+         cur = `$coerce_to_or_raise(cur, Opal.Integer, "to_int")`
+-        max = max ? `$coerce_to_or_raise(max, Opal.Integer, "to_int")` : cur
+-        `$platform.setrlimit(rsrc, BigInt(cur), BigInt(max))`
++        max = max.nil? ? cur : `$coerce_to_or_raise(max, Opal.Integer, "to_int")`
++        res = `$platform.setrlimit(rsrc, cur, max)`
++        raise(::Errno::EINVAL, 'invalid resource') if `res === false`
+         nil
+       end
+     else
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index ce03ce08860d6cf48f1158a5967df5649d9ccd97..4a1f2c6c4cefdd2bedb483c5d4f2a585e7ffe98f 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -157,6 +157,12 @@ if (Opal.platform.name == "node") {
+       platform.RLIMIT_NOFILE = 7;
+       platform.RLIMIT_MEMLOCK = 8;
+       platform.RLIMIT_AS = 9;
++      platform.RLIMIT_LOCKS = 10;
++      platform.RLIMIT_SIGPENDING = 11;
++      platform.RLIMIT_MSGQUEUE = 12;
++      platform.RLIMIT_NICE = 13;
++      platform.RLIMIT_RTPRIO = 14;
++      platform.RLIMIT_RTTIME = 15;
+     }
+ 
+     // Syscalls
+@@ -177,6 +183,132 @@ if (Opal.platform.name == "node") {
+     platform.getgroups = typeof process.getgroups === "function" ? process.getgroups : () => [];
+     platform.getpid = () => process.pid;
+     platform.getppid = () => process.ppid;
++    // Process.getpgid: node has no getpgid(2); /proc/<pid>/stat answers the
++    // same field POSIX does. "0" means this process, and a dead pid answers
++    // ESRCH like the syscall. The comm field can hold spaces and parens, so
++    // the numeric tail is read after the last ")".
++    platform.getpgid = (pid) => {
++      const target = pid === 0 ? process.pid : pid;
++      let stat;
++      try {
++        stat = fs.readFileSync("/proc/" + target + "/stat", "utf8");
++      } catch (e) {
++        if (e.code === "ENOENT") Opal.Kernel.$raise(Opal.Errno.ESRCH.$new());
++        return null;
++      }
++      const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
++      const pgid = parseInt(rest[2], 10);
++      return Number.isNaN(pgid) ? null : pgid;
++    };
++    // Process.getrlimit: /proc/self/limits carries the same table the
++    // syscall reads; "unlimited" answers null and the corelib substitutes
++    // RLIM_INFINITY.
++    platform.getrlimit = (resource) => {
++      const RLIMIT_NAMES = [
++        "cpu time",
++        "file size",
++        "data size",
++        "stack size",
++        "core file size",
++        "resident set",
++        "processes",
++        "open files",
++        "locked memory",
++        "address space",
++        "file locks",
++        "pending signals",
++        "msgqueue size",
++        "nice priority",
++        "realtime priority",
++        "realtime timeout",
++      ];
++      const name = RLIMIT_NAMES[resource];
++      if (name === undefined) return null;
++      let table;
++      try {
++        table = fs.readFileSync("/proc/self/limits", "utf8");
++      } catch (e) {
++        return null;
++      }
++      // the label holds single spaces and the columns are padded: the two
++      // value fields are the first numeric/"unlimited" word run, the units
++      // word follows them (and "Max nice priority" has no units word)
++      const isValue = (w) => w === "unlimited" || /^\d+$/.test(w);
++      for (const line of table.split("\n")) {
++        const fields = line.trim().split(/\s+/);
++        if (fields[0] !== "Max" || fields.length < 4) continue;
++        let i = 1;
++        while (i < fields.length && !isValue(fields[i])) i++;
++        if (fields.length - i < 2) continue;
++        const label = fields.slice(1, i).join(" ");
++        if (label === name) {
++          // "unlimited" answers null here: 2**64-1 does not survive JS
++          // numbers, and the corelib substitutes RLIM_INFINITY as a Ruby
++          // Integer
++          const val = (s) => (s === "unlimited" ? null : parseInt(s, 10));
++          return { cur: val(fields[i]), max: val(fields[i + 1]) };
++        }
++      }
++      return null;
++    };
++    // Process.setrlimit: prlimit(1) with no command is the syscall; it
++    // runs synchronously, so the transient change is invisible.
++    platform.setrlimit = (resource, cur, max) => {
++      const RLIMIT_OPTS = [
++        "--cpu",
++        "--fsize",
++        "--data",
++        "--stack",
++        "--core",
++        "--rss",
++        "--nproc",
++        "--nofile",
++        "--memlock",
++        "--as",
++        "--locks",
++        "--sigpending",
++        "--msgqueue",
++        "--nice",
++        "--rtprio",
++        "--rttime",
++      ];
++      const opt = RLIMIT_OPTS[resource];
++      if (opt === undefined) return false;
++      const fmt = (v) => (v >= 2 ** 64 - 1 || v < 0 ? "unlimited" : String(v));
++      try {
++        child_process.execFileSync(
++          "/usr/bin/prlimit",
++          [opt + "=" + fmt(cur) + ":" + fmt(max), "--pid=" + process.pid],
++          { stdio: "ignore" },
++        );
++      } catch (e) {
++        Opal.Kernel.$raise(Opal.SystemCallError, "prlimit failed: " + (e.message || e));
++      }
++      return true; // success: the corelib answers nil
++    };
++    // Process.sysconf: the handful of names reachable without a libc call.
++    platform.SC_NGROUPS_MAX = "NGROUPS_MAX";
++    platform.SC_PAGE_SIZE = "PAGE_SIZE";
++    platform.SC_NPROCESSORS_ONLN = "NPROCESSORS_ONLN";
++    platform.SC_CLK_TCK = "CLK_TCK";
++    platform.sysconf = (name) => {
++      switch (name) {
++        case "NGROUPS_MAX":
++          try {
++            return parseInt(fs.readFileSync("/proc/sys/kernel/ngroups_max", "utf8"), 10);
++          } catch {
++            return 65536;
++          }
++        case "PAGE_SIZE":
++          return (os.pageSizes && os.pageSizes[0]) || 4096;
++        case "NPROCESSORS_ONLN":
++          return os.cpus().length;
++        case "CLK_TCK":
++          return 100;
++        default:
++          return null;
++      }
++    };
+     // CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID: process.cpuUsage
+     // counts from process boot, as CRuby's getrusage(2)-based clocks do;
+     // microseconds -> the millisecond unit the clock table uses. Opal runs
+@@ -185,7 +317,7 @@ if (Opal.platform.name == "node") {
+       const u = process.cpuUsage();
+       return (u.user + u.system) / 1000;
+     };
+-    platform.getpriority = (_kind, pid) => os.getPriority(pid);
++    platform.getpriority = (kind, pid) => os.getPriority(pid === 0 || pid === process.pid ? process.pid : pid);
+     platform.getuid = typeof process.getuid === "function" ? process.getuid : () => -1;
+     platform.initgroups =
+       typeof process.initgroups === "function" ? (user, gid) => action(process.initgroups, user, gid) : () => [];
+@@ -236,7 +368,8 @@ if (Opal.platform.name == "node") {
+       if (typeof process.setgroups === "function") return action(process.setgroups, grps);
+       return [];
+     };
+-    platform.setpriority = (_kind, pid, prio) => action(os.setPriority, pid, prio);
++    platform.setpriority = (_kind, pid, prio) =>
++      action((p) => (os.setPriority(pid === 0 ? process.pid : pid, p), 0), prio);
+     platform.setproctitle = (title) => {
+       process.title = title;
+     };

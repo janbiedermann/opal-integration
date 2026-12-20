@@ -1,0 +1,897 @@
+From 7d6fe0cb62cada8a677b14b9586c2fb5cf3979df Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 5 Dec 2026 16:45:24 +0000
+Subject: [PATCH] vscode: T1 run and compile - terminals, the compiler-option
+ settings, the examples e2e
+
+Run File / Run Selection (-e) / Run Again / Run in Chrome/Firefox (with the
+PATH presence check the runners would otherwise answer late), Compile File
+(inline map), Compile App (sidecar -P, the command mkdirs the directory the
+CLI opens as given), Watch File (one terminal) and Show Compiler
+S-Expression. Spawns are dedicated terminals: resolved Node as shell, argv
+through shellArgs untouched, the S12 env plus the opal.browser.* ->
+GOOGLE_CHROME_BINARY/MOZILLA_FIREFOX_BINARY map; program arguments cross
+the parser behind ``.
+
+opal.compiler.{arityCheck,await,sourceLocation,dynamicRequire,missingRequire,
+gems} feed run and compile alike (drill keeps what changes the program);
+opal.compile.{minify,mangle,dce,esm,library,noOpal,outputDirectory} and
+opal.run.arguments join. The mapping is a fourth vscode-API-free module
+(client/toolchain.js), pinned by argv probes; e2e.test.mjs drives the
+vendored payloads over examples/exe/simple.rb both ways - run (with $0 and
+ARGV), -e, compile to runnable JavaScript, sidecar map, sexp.
+
+exe/drill's vendor copy becomes opal-run.cjs, load-bearing: the bundle is
+CommonJS (spliced runtime JavaScript with raw require) and a .mjs rename
+dies at boot. --dce/--esm stay argv-pinned: their compiled output boots
+broken on node (pre-existing, unmasked as Opal.rescue on undefined - in
+AGENTS.md now). 51 cases in the vscode leg; full matrix green; the headless
+install gate re-passes with the 17-command manifest.
+
+diff --git a/tasks/vscode.mjs b/tasks/vscode.mjs
+index fe3dd721ffbcf2761e9a940ab5998309f57e56fa..6a98d2ecc5b890c046165c9f92d1f7f32c45ae68 100644
+--- a/tasks/vscode.mjs
++++ b/tasks/vscode.mjs
+@@ -13,10 +13,14 @@ const EXT = join(ROOT, "vscode");
+ const VENDOR = join(EXT, "vendor");
+ 
+ // M2 ships the three bundles the editor needs; M6 adds the gem/bundler/up/irb
+-// ones for the terminal commands.
++// ones for the terminal commands. The extension preserves each bundle's
++// module format: exe/lsp and exe/opal-bundle are ESM (.mjs), exe/drill is
++// CommonJS - it splices runtime JavaScript with raw `require`, and renaming
++// it .mjs would answer "require is not defined" at boot (the repo's
++// extensionless exe/* parse as CJS for want of a package.json "type").
+ const BUNDLES = [
+   ["exe/lsp", "opal-lsp.mjs"],
+-  ["exe/drill", "opal-run.mjs"],
++  ["exe/drill", "opal-run.cjs"],
+   ["exe/opal-bundle", "opal-build.mjs"],
+ ];
+ 
+diff --git a/vscode/README.md b/vscode/README.md
+index ab4658950776cd59fba0475aa34a6af2e1ed394d..700e5b5472d4922d33c054bde0473feaa7cdca7e 100644
+--- a/vscode/README.md
++++ b/vscode/README.md
+@@ -41,9 +41,12 @@ inherited by toolchain processes; `opal.gemPaths` sets what Opal searches.
+ `Opal: Show Syntax Tree` and `Opal: Compile to JavaScript` answer for the
+ active Ruby file (editor context menu too); `Opal: Lint Workspace` runs the
+ same parse + x-string JavaScript gate the editor uses over a whole folder and
+-fills the Problems view. `Opal: Enable for this workspace`, `Opal: Disable`,
+-`Opal: Restart Language Server` and `Opal: Menu` (the status-bar item) manage
+-the choice.
++fills the Problems view. `Opal: Run File`, `Run Selection`, `Run Again`, `Run
++in Chrome`, `Run in Firefox`, `Compile File`, `Compile App`, `Watch File` and
++`Show Compiler S-Expression` drive the bundled toolchain in editor terminals
++with the right environment and `$0`. `Opal: Enable for this workspace`,
++`Opal: Disable`, `Opal: Restart Language Server` and `Opal: Menu` (the
++status-bar item) manage the choice.
+ 
+ ## Settings
+ 
+@@ -56,6 +59,10 @@ the choice.
+ | `opal.node.path` | the Node.js that runs the toolchain |
+ | `opal.node.download` | `ask` / `always` / `never` for the official-Node offer |
+ | `opal.gemPaths` | gem directories searched (`GEM_PATH`) |
++| `opal.compiler.*` | run/compile options: `arityCheck`, `await`, `sourceLocation`, `dynamicRequire`, `missingRequire`, `gems` |
++| `opal.compile.*` | output shaping: `minify`, `mangle`, `dce`, `esm`, `library`, `noOpal`, `outputDirectory` (Compile App) |
++| `opal.run.arguments` | ARGV for Run File |
++| `opal.browser.chrome` / `.firefox` | browser binaries for the `-R` runners (empty searches PATH, as the runners do) |
+ 
+ ## Building and running from the repository
+ 
+diff --git a/vscode/client/extension.js b/vscode/client/extension.js
+index 103751fedc76080db1bfad016a92cc2bc30a3e8e..d41df36c5dda51461128d9362effea8ee276cb16 100644
+--- a/vscode/client/extension.js
++++ b/vscode/client/extension.js
+@@ -11,13 +11,16 @@ const fs = require("node:fs");
+ const path = require("node:path");
+ const { execFile } = require("node:child_process");
+ const { LanguageClient, Trace } = require("vscode-languageclient/node");
+-const { nodeHost, toolchainEnv } = require("./host.js");
++const { nodeHost, toolchainEnv, whichExecutable } = require("./host.js");
+ const {
+   effectiveChoice, shouldAskFirstRun, NOTICE_ACTIONS, COMPATIBILITY_TEXT, detectOpalHome, statusText, statusTooltip,
+ } = require("./state.js");
+ const {
+   syntaxTreeDocument, compileToJsDocument, lintCheckArgs, parseLintPayload, lintEntries, lintSummaryText,
+ } = require("./features.js");
++const {
++  runArgv, compileArgv, sexpArgv, compiledPath, browserFound, BROWSER_ENV,
++} = require("./toolchain.js");
+ 
+ const ENABLED_KEY = "opal.server.enabled";
+ const ASKED_KEY = "opal.firstRunAsked";
+@@ -26,6 +29,9 @@ let client = null;
+ let status = null;
+ let output = null;
+ let lintCollection = null; // the `Opal: Lint Workspace` findings
++let lastRun = null; // the last Run command's spawn, for Run Again
++let watchTerminal = null; // one watch at a time
++let extensionContext = null; // activate()'s context, for the vendored bundles
+ let restarting = null; // the in-flight restart, so settings bursts restart once
+ 
+ function config() {
+@@ -70,17 +76,63 @@ function resolveHost(settings) {
+   return host;
+ }
+ 
+-function bundledServer(context) {
+-  const bundle = context.asAbsolutePath(path.join("vendor", "opal-lsp.mjs"));
++function bundledTool(context, name) {
++  const bundle = context.asAbsolutePath(path.join("vendor", name));
+   if (!fs.existsSync(bundle)) {
+     vscode.window.showWarningMessage(
+-      "Opal: the language server payload is missing (vendor/opal-lsp.mjs). In a development checkout, build it with `npm run build-vscode`.",
++      `Opal: the toolchain payload is missing (vendor/${name}). In a development checkout, build it with \`npm run build-vscode\`.`,
+     );
+     return null;
+   }
+   return bundle;
+ }
+ 
++function bundledServer(context) {
++  return bundledTool(context, "opal-lsp.mjs");
++}
++
++// The opal.compiler.* / opal.compile.* / opal.run.* / opal.browser.* settings
++// as one flat record for toolchain.js (the argv mapping itself is pure and
++// unit-tested there).
++function toolchainSettings() {
++  const get = (key) => config().get(key);
++  return {
++    arityCheck: !!get("opal.compiler.arityCheck"),
++    await: !!get("opal.compiler.await"),
++    sourceLocation: !!get("opal.compiler.sourceLocation"),
++    dynamicRequire: get("opal.compiler.dynamicRequire") || "error",
++    missingRequire: get("opal.compiler.missingRequire") || "error",
++    gems: get("opal.compiler.gems") || [],
++    minify: !!get("opal.compile.minify"),
++    mangle: !!get("opal.compile.mangle"),
++    dce: !!get("opal.compile.dce"),
++    esm: !!get("opal.compile.esm"),
++    library: !!get("opal.compile.library"),
++    noOpal: !!get("opal.compile.noOpal"),
++    outputDirectory: get("opal.compile.outputDirectory") || "build",
++    runArguments: get("opal.run.arguments") || [],
++    browserChrome: get("opal.browser.chrome") || "",
++    browserFirefox: get("opal.browser.firefox") || "",
++  };
++}
++
++// opal.browser.* answer the runner's own env seams (AGENTS.md: the browser
++// runners find the system binary in PATH, these vars point elsewhere).
++function browserEnv(settings) {
++  const env = {};
++  if (settings.browserChrome) env[BROWSER_ENV.chrome] = settings.browserChrome;
++  if (settings.browserFirefox) env[BROWSER_ENV.firefox] = settings.browserFirefox;
++  return env;
++}
++
++function toolchainEnvFor(settings, host) {
++  return toolchainEnv(host, {
++    gemPaths: settings.gemPaths,
++    nodeDownload: settings.nodeDownload,
++    extra: browserEnv(settings),
++  });
++}
++
+ function updateSetting(key, value, target) {
+   return config().update(key, value, target);
+ }
+@@ -339,7 +391,144 @@ async function lintWorkspace(context) {
+   }
+ }
+ 
++// ---- T1 commands (M4): run, compile, watch, over the vendored bundles ----
++
++function workspaceCwd(file) {
++  const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
++  return folder ? folder.uri.fsPath : path.dirname(file);
++}
++
++function activeRubyDocument() {
++  const editor = rubyEditor();
++  if (!editor) { vscode.window.showInformationMessage("Opal: open a Ruby file first."); return null; }
++  const doc = editor.document;
++  if (doc.isUntitled() || doc.uri.scheme !== "file") {
++    vscode.window.showInformationMessage("Opal: save the file before running or compiling it.");
++    return null;
++  }
++  return doc;
++}
++
++// Run a toolchain command in a dedicated terminal: the editor binary (or the
++// configured Node) is the shell, argv goes through shellArgs untouched (no
++// quoting layer), and the env is the S12 policy.
++function spawnToolTerminal(label, argv, cwd) {
++  const settings = serverSettings();
++  const host = resolveHost(settings);
++  if (!host) return null;
++  const terminal = vscode.window.createTerminal({
++    name: label, shell: host.command, shellArgs: argv, cwd, env: toolchainEnvFor(settings, host),
++  });
++  terminal.show(true);
++  return { label, argv, cwd, terminal };
++}
++
++function runFile(runner = null) {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-run.cjs");
++  if (!bundle) return;
++  const settings = toolchainSettings();
++  if (runner && !browserFound(runner, { env: browserEnv(settings), which: whichExecutable })) {
++    vscode.window.showWarningMessage(
++      `Opal: no ${runner} browser found to run the program - install it or point opal.browser.${runner} at it.`,
++    );
++    return;
++  }
++  const label = `Opal: run${runner ? ` (${runner})` : ""} ${path.basename(doc.uri.fsPath)}`;
++  lastRun = spawnToolTerminal(label,
++    runArgv({ bundle, runner, file: doc.uri.fsPath, args: settings.runArguments, settings }),
++    workspaceCwd(doc.uri.fsPath));
++}
++
++function runSelection() {
++  const editor = rubyEditor();
++  if (!editor) { vscode.window.showInformationMessage("Opal: open a Ruby file first."); return; }
++  const code = editor.document.getText(editor.selection);
++  if (!code) { vscode.window.showInformationMessage("Opal: select the code to run."); return; }
++  const bundle = bundledTool(extensionContext, "opal-run.cjs");
++  if (!bundle) return;
++  const file = editor.document.uri.scheme === "file" ? editor.document.uri.fsPath : null;
++  lastRun = spawnToolTerminal("Opal: run selection",
++    runArgv({ bundle, code, settings: toolchainSettings() }),
++    file ? workspaceCwd(file) : undefined);
++}
++
++function runAgain() {
++  if (!lastRun) { vscode.window.showInformationMessage("Opal: nothing to run again yet."); return; }
++  lastRun = spawnToolTerminal(lastRun.label, lastRun.argv, lastRun.cwd);
++}
++
++function compileFile() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return;
++  const settings = toolchainSettings();
++  const file = doc.uri.fsPath;
++  lastRun = spawnToolTerminal(`Opal: compile ${path.basename(file)}`,
++    compileArgv({ bundle, file, out: compiledPath(file), settings }), workspaceCwd(file));
++}
++
++function compileApp() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return;
++  const settings = toolchainSettings();
++  const file = doc.uri.fsPath;
++  const root = path.isAbsolute(settings.outputDirectory)
++    ? settings.outputDirectory
++    : path.join(workspaceCwd(file), settings.outputDirectory);
++  fs.mkdirSync(root, { recursive: true }); // the CLI opens the output path as given
++  lastRun = spawnToolTerminal(`Opal: compile app ${path.basename(file)}`,
++    compileArgv({
++      bundle, file,
++      out: compiledPath(file, { dir: root }),
++      mapFile: compiledPath(file, { dir: root, extension: ".js.map" }),
++      settings,
++    }), workspaceCwd(file));
++}
++
++function watchFile() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return;
++  const settings = toolchainSettings();
++  const file = doc.uri.fsPath;
++  if (watchTerminal) watchTerminal.dispose(); // one watch at a time
++  const run = spawnToolTerminal(`Opal: watch ${path.basename(file)}`,
++    compileArgv({ bundle, file, out: compiledPath(file), watch: true, settings }), workspaceCwd(file));
++  watchTerminal = run ? run.terminal : null;
++}
++
++async function showSexp() {
++  const doc = activeRubyDocument();
++  if (!doc) return;
++  const bundle = bundledTool(extensionContext, "opal-build.mjs");
++  if (!bundle) return;
++  const settings = serverSettings();
++  const host = resolveHost(settings);
++  if (!host) return;
++  try {
++    let stdout;
++    try {
++      stdout = (await execFileP(host.command, sexpArgv({ bundle, file: doc.uri.fsPath }),
++        { env: toolchainEnvFor(settings, host), maxBuffer: 32 * 1024 * 1024 })).stdout;
++    } catch (e) {
++      if (!e.stdout) throw e; // the tree prints even when the parse has errors
++      stdout = e.stdout;
++    }
++    const opened = await vscode.workspace.openTextDocument({ language: "plaintext", content: stdout });
++    await vscode.window.showTextDocument(opened, { preview: true });
++  } catch (e) {
++    vscode.window.showErrorMessage(`Opal: the s-expression view failed: ${messageOf(e)}`);
++  }
++}
++
+ function activate(context) {
++  extensionContext = context;
+   status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
+   status.command = "opal.menu";
+   context.subscriptions.push(status);
+@@ -356,6 +545,15 @@ function activate(context) {
+     vscode.commands.registerCommand("opal.syntaxTree", showSyntaxTree),
+     vscode.commands.registerCommand("opal.compileToJs", compileToJs),
+     vscode.commands.registerCommand("opal.lintWorkspace", () => lintWorkspace(context)),
++    vscode.commands.registerCommand("opal.runFile", () => runFile()),
++    vscode.commands.registerCommand("opal.runSelection", runSelection),
++    vscode.commands.registerCommand("opal.runAgain", runAgain),
++    vscode.commands.registerCommand("opal.runChrome", () => runFile("chrome")),
++    vscode.commands.registerCommand("opal.runFirefox", () => runFile("firefox")),
++    vscode.commands.registerCommand("opal.compileFile", compileFile),
++    vscode.commands.registerCommand("opal.compileApp", compileApp),
++    vscode.commands.registerCommand("opal.watchFile", watchFile),
++    vscode.commands.registerCommand("opal.showSexp", showSexp),
+   );
+ 
+   // The server never reads workspace/didChangeConfiguration (it is a stdio
+diff --git a/vscode/client/host.js b/vscode/client/host.js
+index a507aca70dced12a12a2b4e26053f347bdb12dff..520c5ad2b3964bd5eefcb81067b947dcc82013ab 100644
+--- a/vscode/client/host.js
++++ b/vscode/client/host.js
+@@ -23,8 +23,9 @@ function defaultExists(path) {
+   }
+ }
+ 
+-// A bare `node` on PATH: probe the PATH directories for an executable.
+-function defaultWhich(name) {
++// A bare program name on PATH: probe the PATH directories for an executable.
++// Exported for the browser-presence check (toolchain.js#browserFound).
++function whichExecutable(name) {
+   const { delimiter, sep } = require("node:path");
+   const dirs = (process.env.PATH || "").split(delimiter);
+   const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE;.CMD;.BAT").split(";") : [""];
+@@ -40,7 +41,7 @@ function defaultWhich(name) {
+ 
+ // Answer {kind, command, args, env} for spawning a bundle file, or null.
+ // `file` is the vendor bundle path (argv after the binary).
+-function nodeHost({ setting = "", execPath = process.execPath, versions = process.versions, platform = process.platform, exists = defaultExists, which = defaultWhich } = {}) {
++function nodeHost({ setting = "", execPath = process.execPath, versions = process.versions, platform = process.platform, exists = defaultExists, which = whichExecutable } = {}) {
+   if (setting) {
+     // (an explicit setting wins even if it is wrong, so the error lands on it)
+     return { kind: exists(setting) ? "setting" : "setting-missing", command: setting, env: {} };
+@@ -73,4 +74,4 @@ function toolchainEnv(host, { base = process.env, gemPaths = [], nodeDownload =
+   return env;
+ }
+ 
+-module.exports = { nodeHost, toolchainEnv, EDITOR_NODE_ENV };
++module.exports = { nodeHost, toolchainEnv, whichExecutable, EDITOR_NODE_ENV };
+diff --git a/vscode/client/toolchain.js b/vscode/client/toolchain.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..15f14f161c8354d2d8237575176007e38dfbdced
+--- /dev/null
++++ b/vscode/client/toolchain.js
+@@ -0,0 +1,106 @@
++// The pure half of the T1 run/compile commands (VS CODE.md §5): settings ->
++// argv for the two vendored bundles (opal-run.cjs = exe/drill, opal-build.mjs
++// = exe/opal-bundle), and the browser-presence probe the -R chrome/firefox
++// runners would otherwise answer at run time. The flag spellings mirror
++// lib/opal/compiler/cli/options.mjs and lib/opal/drill/options.mjs; keeping
++// the mapping here (no vscode API) is what makes every shape unit-testable.
++"use strict";
++
++// The -D / --missing-require levels (cli/options.mjs SEVERITIES).
++const LEVELS = ["error", "warning", "ignore"];
++
++function level(value, key) {
++  if (!LEVELS.includes(value)) throw new Error(`${key} must be one of ${LEVELS.join(", ")}, got ${JSON.stringify(value)}`);
++  return value;
++}
++
++// The compiler-option settings both CLIs take (the run side keeps what
++// changes the program: drill's table carries -A/-D/--missing-require/
++// --enable-source-location/--await/-g too).
++function compilerFlags(settings) {
++  const argv = [];
++  if (settings.arityCheck) argv.push("-A");
++  argv.push("-D", level(settings.dynamicRequire || "error", "opal.compiler.dynamicRequire"));
++  argv.push("--missing-require", level(settings.missingRequire || "error", "opal.compiler.missingRequire"));
++  if (settings.sourceLocation) argv.push("--enable-source-location");
++  if (settings.await) argv.push("--await");
++  for (const gem of settings.gems || []) argv.push("-g", gem);
++  return argv;
++}
++
++// The output-shaping switches, compile side only (--minify --mangle --dce
++// --esm --library --no-opal live in opal's table; drill answers them with
++// the "use exe/opal" pointer).
++function compileFlags(settings) {
++  const argv = compilerFlags(settings);
++  if (settings.minify) argv.push("--minify");
++  if (settings.mangle) argv.push("--mangle");
++  if (settings.dce) argv.push("--dce");
++  if (settings.esm) argv.push("--esm");
++  if (settings.library) argv.push("--library");
++  if (settings.noOpal) argv.push("--no-opal");
++  return argv;
++}
++
++// Program arguments ride after `--`: the CLI parser otherwise reads a `-x`
++// program argument as its own option (parseOptions ends option parsing at
++// the `--` and the rest reaches the program's ARGV).
++function programSeparator(args) {
++  return args.length ? ["--", ...args] : [];
++}
++
++// `Opal: Run File` (the default nodejs runner), `Run in Chrome/Firefox`, and
++// `Run Selection` (-e, which drill owns).
++function runArgv({ bundle, runner = null, file = null, code = null, args = [], settings = {} }) {
++  const argv = [bundle];
++  if (runner && runner !== "nodejs") argv.push("-R", runner);
++  argv.push(...compilerFlags(settings));
++  if (code !== null) argv.push("-e", code);
++  if (file) argv.push(file, ...programSeparator(args));
++  return argv;
++}
++
++// Compile File (-o, the inline source-map comment stays by default), Compile
++// App (external map with -P) and Watch (--watch keeps the terminal alive).
++// --minify/--mangle drop source maps (the CLI says so), so -P goes only when
++// the answer can carry one.
++function compileArgv({ bundle, file, out, mapFile = null, watch = false, settings = {} }) {
++  const argv = [bundle, ...compileFlags(settings)];
++  if (watch) argv.push("--watch");
++  argv.push("-o", out);
++  if (mapFile && !settings.minify && !settings.mangle) argv.push("-P", mapFile);
++  argv.push(file);
++  return argv;
++}
++
++// The `--sexp` view: the compiler's syntax tree on stdout, no -o.
++function sexpArgv({ bundle, file }) {
++  return [bundle, "--sexp", file];
++}
++
++// answer.rb -> build/app.js / app.js.map, the compiled output beside its
++// source for Compile File, under the output directory for Compile App.
++function compiledPath(file, { dir = null, extension = ".js" } = {}) {
++  const path = require("node:path");
++  const base = path.basename(file).replace(/\.rb$/, extension);
++  return path.join(dir || path.dirname(file), base);
++}
++
++// The browser-presence check: the drill runners find the system browser by
++// these names in PATH (AGENTS.md), and GOOGLE_CHROME_BINARY /
++// MOZILLA_FIREFOX_BINARY point them at another one - the opal.browser.*
++// settings become exactly those environment entries.
++const BROWSER_ENV = { chrome: "GOOGLE_CHROME_BINARY", firefox: "MOZILLA_FIREFOX_BINARY" };
++const BROWSER_NAMES = {
++  chrome: ["google-chrome-stable", "chromium", "chromium-freeworld", "chromium-browser"],
++  firefox: ["firefox", "firefox-esr"],
++};
++
++// Answers the found binary path, or null: the command then says so *before*
++// starting a terminal that would die at the runner's own error.
++function browserFound(runner, { env = {}, which = () => null } = {}) {
++  if (env[BROWSER_ENV[runner]]) return env[BROWSER_ENV[runner]];
++  return BROWSER_NAMES[runner].map(which).find(Boolean) || null;
++}
++
++module.exports = { compilerFlags, compileFlags, runArgv, compileArgv, sexpArgv, compiledPath, browserFound, BROWSER_ENV, LEVELS };
+diff --git a/vscode/package.json b/vscode/package.json
+index 11452f0706b3480f770a940cec91029148600a8e..c3326a2c7a79a3ece8554f0ccaa43bd5433bcd7e 100644
+--- a/vscode/package.json
++++ b/vscode/package.json
+@@ -74,16 +74,62 @@
+       {
+         "command": "opal.lintWorkspace",
+         "title": "Opal: Lint Workspace"
++      },
++      {
++        "command": "opal.runFile",
++        "title": "Opal: Run File"
++      },
++      {
++        "command": "opal.runSelection",
++        "title": "Opal: Run Selection"
++      },
++      {
++        "command": "opal.runAgain",
++        "title": "Opal: Run Again"
++      },
++      {
++        "command": "opal.runChrome",
++        "title": "Opal: Run in Chrome"
++      },
++      {
++        "command": "opal.runFirefox",
++        "title": "Opal: Run in Firefox"
++      },
++      {
++        "command": "opal.compileFile",
++        "title": "Opal: Compile File"
++      },
++      {
++        "command": "opal.compileApp",
++        "title": "Opal: Compile App"
++      },
++      {
++        "command": "opal.watchFile",
++        "title": "Opal: Watch File"
++      },
++      {
++        "command": "opal.showSexp",
++        "title": "Opal: Show Compiler S-Expression"
+       }
+     ],
+     "menus": {
+       "commandPalette": [
+         { "command": "opal.syntaxTree", "when": "editorLangId == ruby" },
+-        { "command": "opal.compileToJs", "when": "editorLangId == ruby" }
++        { "command": "opal.compileToJs", "when": "editorLangId == ruby" },
++        { "command": "opal.runFile", "when": "editorLangId == ruby" },
++        { "command": "opal.runSelection", "when": "editorLangId == ruby && editorHasSelection" },
++        { "command": "opal.runChrome", "when": "editorLangId == ruby" },
++        { "command": "opal.runFirefox", "when": "editorLangId == ruby" },
++        { "command": "opal.compileFile", "when": "editorLangId == ruby" },
++        { "command": "opal.compileApp", "when": "editorLangId == ruby" },
++        { "command": "opal.watchFile", "when": "editorLangId == ruby" },
++        { "command": "opal.showSexp", "when": "editorLangId == ruby" }
+       ],
+       "editor/context": [
+         { "command": "opal.syntaxTree", "when": "editorLangId == ruby", "group": "opal@1" },
+-        { "command": "opal.compileToJs", "when": "editorLangId == ruby", "group": "opal@2" }
++        { "command": "opal.compileToJs", "when": "editorLangId == ruby", "group": "opal@2" },
++        { "command": "opal.runFile", "when": "editorLangId == ruby", "group": "opal@3" },
++        { "command": "opal.runSelection", "when": "editorLangId == ruby && editorHasSelection", "group": "opal@4" }
+       ]
+     },
+     "configuration": {
+@@ -128,6 +174,94 @@
+           },
+           "default": [],
+           "description": "Gem directories the toolchain searches (GEM_PATH). Empty uses Opal's own gem directory; the Ruby gem directories of the machine are never inherited."
++        },
++        "opal.compiler.arityCheck": {
++          "type": "boolean",
++          "default": false,
++          "description": "Compile with -A (method arity checks)."
++        },
++        "opal.compiler.await": {
++          "type": "boolean",
++          "default": false,
++          "description": "Compile with --await (async/await support)."
++        },
++        "opal.compiler.sourceLocation": {
++          "type": "boolean",
++          "default": false,
++          "description": "Compile with --enable-source-location (Method#source_location for defs)."
++        },
++        "opal.compiler.dynamicRequire": {
++          "type": "string",
++          "enum": ["error", "warning", "ignore"],
++          "default": "error",
++          "description": "Severity for dynamic requires (-D)."
++        },
++        "opal.compiler.missingRequire": {
++          "type": "string",
++          "enum": ["error", "warning", "ignore"],
++          "default": "error",
++          "description": "Severity for missing requires (--missing-require)."
++        },
++        "opal.compiler.gems": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          },
++          "default": [],
++          "description": "Gems to activate when running or compiling (-g per name)."
++        },
++        "opal.compile.minify": {
++          "type": "boolean",
++          "default": false,
++          "description": "Compress the compiled JavaScript (--minify; source maps are dropped)."
++        },
++        "opal.compile.mangle": {
++          "type": "boolean",
++          "default": false,
++          "description": "Mangle names in the compiled JavaScript (--mangle; source maps are dropped)."
++        },
++        "opal.compile.dce": {
++          "type": "boolean",
++          "default": false,
++          "description": "Dead code elimination (--dce, experimental)."
++        },
++        "opal.compile.esm": {
++          "type": "boolean",
++          "default": false,
++          "description": "Wrap the compiled bundle as an ES module (--esm)."
++        },
++        "opal.compile.library": {
++          "type": "boolean",
++          "default": false,
++          "description": "Compile only the required libraries, no program boot (-L; Compile App shape)."
++        },
++        "opal.compile.noOpal": {
++          "type": "boolean",
++          "default": false,
++          "description": "Skip the implicit require \"opal\" (-O)."
++        },
++        "opal.compile.outputDirectory": {
++          "type": "string",
++          "default": "build",
++          "description": "Where Compile App writes (relative to the workspace folder, or absolute)."
++        },
++        "opal.run.arguments": {
++          "type": "array",
++          "items": {
++            "type": "string"
++          },
++          "default": [],
++          "description": "ARGV for Run File (passed after -- so flags survive)."
++        },
++        "opal.browser.chrome": {
++          "type": "string",
++          "default": "",
++          "description": "Chrome binary for Opal: Run in Chrome (GOOGLE_CHROME_BINARY). Empty searches google-chrome-stable, chromium, chromium-freeworld, chromium-browser."
++        },
++        "opal.browser.firefox": {
++          "type": "string",
++          "default": "",
++          "description": "Firefox binary for Opal: Run in Firefox (MOZILLA_FIREFOX_BINARY). Empty searches firefox and firefox-esr."
+         }
+       }
+     }
+diff --git a/vscode/test/argv.test.mjs b/vscode/test/argv.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..005eec9741645939a2cd216e0c1f18b15f3e5402
+--- /dev/null
++++ b/vscode/test/argv.test.mjs
+@@ -0,0 +1,112 @@
++// The T1 settings -> argv mapping (client/toolchain.js) and the
++// browser-presence probe. Pure module, so the CLI spellings every command
++// spawns with are pinned without terminals.
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { createRequire } from "node:module";
++import { join } from "node:path";
++
++const require = createRequire(import.meta.url);
++const {
++  compilerFlags, compileFlags, runArgv, compileArgv, sexpArgv, compiledPath, browserFound, BROWSER_ENV,
++} = require("../client/toolchain.js");
++
++const OFF = { dynamicRequire: "error", missingRequire: "error" };
++
++describe("the compiler options -> argv", () => {
++  test("defaults carry the two severity flags", () => {
++    assert.deepEqual(compilerFlags(OFF), ["-D", "error", "--missing-require", "error"]);
++  });
++
++  test("toggles and gems follow the CLI spellings", () => {
++    assert.deepEqual(
++      compilerFlags({ ...OFF, arityCheck: true, await: true, sourceLocation: true, gems: ["rack", "sinatra"] }),
++      ["-A", "-D", "error", "--missing-require", "error", "--enable-source-location", "--await", "-g", "rack", "-g", "sinatra"]);
++  });
++
++  test("a bad severity names the setting", () => {
++    assert.throws(() => compilerFlags({ dynamicRequire: "loud" }), /opal\.compiler\.dynamicRequire/);
++    assert.throws(() => compilerFlags({ ...OFF, missingRequire: "loud" }), /opal\.compiler\.missingRequire/);
++  });
++
++  test("the output switches extend the compiler flags (opal's table only)", () => {
++    assert.deepEqual(
++      compileFlags({ ...OFF, minify: true, mangle: true, dce: true, esm: true, library: true, noOpal: true }),
++      ["-D", "error", "--missing-require", "error", "--minify", "--mangle", "--dce", "--esm", "--library", "--no-opal"]);
++  });
++});
++
++describe("run argv (the vendored exe/drill)", () => {
++  test("run file: bundle, flags, file", () => {
++    assert.deepEqual(runArgv({ bundle: "/v/opal-run.cjs", file: "/p/app.rb", settings: OFF }),
++      ["/v/opal-run.cjs", "-D", "error", "--missing-require", "error", "/p/app.rb"]);
++  });
++
++  test("program arguments cross the parser behind --", () => {
++    assert.deepEqual(runArgv({ bundle: "b", file: "f.rb", args: ["-n", "x"], settings: OFF }).slice(-4),
++      ["f.rb", "--", "-n", "x"]);
++    assert.ok(!runArgv({ bundle: "b", file: "f.rb", settings: OFF }).includes("--")); // no empty separator
++  });
++
++  test("the browser runners arrive as -R", () => {
++    assert.deepEqual(runArgv({ bundle: "b", runner: "chrome", file: "f.rb", settings: OFF }).slice(0, 3),
++      ["b", "-R", "chrome"]);
++    // nodejs is the default: no -R noise
++    assert.ok(!runArgv({ bundle: "b", runner: "nodejs", file: "f.rb", settings: OFF }).includes("-R"));
++  });
++
++  test("run selection is one raw -e chunk", () => {
++    assert.deepEqual(runArgv({ bundle: "b", code: "puts 1\nputs 2", settings: OFF }).slice(-2),
++      ["-e", "puts 1\nputs 2"]);
++  });
++});
++
++describe("compile argv (the vendored exe/opal-bundle)", () => {
++  test("Compile File keeps the inline source-map default", () => {
++    assert.deepEqual(compileArgv({ bundle: "b", file: "/p/a.rb", out: "/p/a.js", settings: OFF }),
++      ["b", "-D", "error", "--missing-require", "error", "-o", "/p/a.js", "/p/a.rb"]);
++  });
++
++  test("Compile App adds the external map", () => {
++    const argv = compileArgv({ bundle: "b", file: "/p/a.rb", out: "/ws/build/a.js", mapFile: "/ws/build/a.js.map", settings: OFF });
++    assert.deepEqual(argv.slice(-5), ["-o", "/ws/build/a.js", "-P", "/ws/build/a.js.map", "/p/a.rb"]);
++  });
++
++  test("minify/mangle drop the -P: those runs cannot carry a map", () => {
++    for (const shape of [{ minify: true }, { mangle: true }]) {
++      const argv = compileArgv({ bundle: "b", file: "a.rb", out: "a.js", mapFile: "a.js.map", settings: { ...OFF, ...shape } });
++      assert.ok(!argv.includes("-P"));
++    }
++  });
++
++  test("watch precedes the output flags", () => {
++    const argv = compileArgv({ bundle: "b", file: "a.rb", out: "a.js", watch: true, settings: OFF });
++    assert.ok(argv.indexOf("--watch") < argv.indexOf("-o"));
++  });
++
++  test("the s-expression view is just --sexp plus the file", () => {
++    assert.deepEqual(sexpArgv({ bundle: "b", file: "a.rb" }), ["b", "--sexp", "a.rb"]);
++  });
++
++  test("output paths: beside the source, or in the app directory", () => {
++    assert.equal(compiledPath("/p/a.rb"), "/p/a.js");
++    assert.equal(compiledPath("/p/a.rb", { dir: "/ws/build" }), join("/ws/build", "a.js"));
++    assert.equal(compiledPath("/p/a.rb", { dir: "/b", extension: ".js.map" }), join("/b", "a.js.map"));
++  });
++});
++
++describe("the browser presence probe", () => {
++  test("the env override comes first", () => {
++    assert.equal(browserFound("chrome", { env: { [BROWSER_ENV.chrome]: "/opt/chrome" }, which: () => "/usr/bin/chromium" }), "/opt/chrome");
++  });
++
++  test("the PATH search follows the runner's name order", () => {
++    const which = (n) => (n === "chromium" ? "/usr/bin/chromium" : null);
++    assert.equal(browserFound("chrome", { which }), "/usr/bin/chromium");
++    assert.equal(browserFound("firefox", { which: (n) => (n === "firefox-esr" ? "/usr/bin/firefox-esr" : null) }), "/usr/bin/firefox-esr");
++  });
++
++  test("nothing found answers null - the command reports before spawning", () => {
++    assert.equal(browserFound("chrome", { which: () => null }), null);
++  });
++});
+diff --git a/vscode/test/e2e.test.mjs b/vscode/test/e2e.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcd639dc8607bc7c0f5ff244dce90799a1b0ec8c
+--- /dev/null
++++ b/vscode/test/e2e.test.mjs
+@@ -0,0 +1,111 @@
++// The M4 exit gate - "e2e on an examples/ fixture app, run and compiled both
++// ways" - at the process level over the *vendored* payloads and the argv the
++// commands build (client/toolchain.js). Terminal plumbing around them is
++// thin; the editor legs join the M7 UI suite.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { spawn } from "node:child_process";
++import { createRequire } from "node:module";
++import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++
++const require = createRequire(import.meta.url);
++const { runArgv, compileArgv, sexpArgv } = require("../client/toolchain.js");
++const { toolchainEnv } = require("../client/host.js");
++
++const HERE = import.meta.dirname;
++const RUN = join(HERE, "..", "vendor", "opal-run.cjs");
++const BUILD = join(HERE, "..", "vendor", "opal-build.mjs");
++const FIXTURE = join(HERE, "..", "..", "examples", "exe", "simple.rb");
++const skip = existsSync(RUN) && existsSync(BUILD) ? false : "vendor payload missing: npm run build-vscode -- --assemble-only";
++
++// The same env policy the terminals get (S12), over this process.
++const env = toolchainEnv({ kind: "path", command: process.execPath, env: {} }, { base: process.env });
++
++function spawnP(argv) {
++  return new Promise((resolve) => {
++    const child = spawn(process.execPath, argv, { env });
++    let stdout = "";
++    let stderr = "";
++    child.stdout.on("data", (c) => { stdout += c; });
++    child.stderr.on("data", (c) => { stderr += c; });
++    child.on("close", (code) => resolve({ code, stdout, stderr }));
++  });
++}
++
++const OFF = { dynamicRequire: "error", missingRequire: "error" };
++
++test("Run File executes the fixture app through the vendored runner", { skip }, async () => {
++  const run = await spawnP(runArgv({ bundle: RUN, file: FIXTURE, args: ["--not-a-flag", "two"], settings: OFF }));
++  assert.equal(run.code, 0, run.stderr);
++  assert.match(run.stdout, /It works! Very cool app!/);
++});
++
++test("Run File hands $0 and ARGV to the program", { skip }, async () => {
++  const dir = mkdtempSync(join(tmpdir(), "opal-vscode-run-"));
++  try {
++    const app = join(dir, "probe.rb");
++    writeFileSync(app, 'puts "dollar0=#{$0}"\nputs "argv=#{ARGV.inspect}"\n');
++    const run = await spawnP(runArgv({ bundle: RUN, file: app, args: ["-n", "x"], settings: OFF }));
++    assert.equal(run.code, 0, run.stderr);
++    const esc = app.replace(/[.*+?^${}()|[\]\\]/g, (m) => `\\${m}`);
++    assert.match(run.stdout, new RegExp(`dollar0=${esc}`));
++    assert.match(run.stdout, /argv=\["-n", "x"\]/); // behind `--` the flags reach ARGV
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test("Run Selection evaluates the selection with -e", { skip }, async () => {
++  const run = await spawnP(runArgv({ bundle: RUN, code: 'puts "selected: #{1 + 41}"', settings: OFF }));
++  assert.equal(run.code, 0, run.stderr);
++  assert.match(run.stdout, /selected: 42/);
++});
++
++test("Compile File writes runnable JavaScript with an inline source map", { skip }, async () => {
++  const dir = mkdtempSync(join(tmpdir(), "opal-vscode-compile-"));
++  try {
++    const out = join(dir, "simple.js");
++    const compiled = await spawnP(compileArgv({ bundle: BUILD, file: FIXTURE, out, settings: OFF }));
++    assert.equal(compiled.code, 0, compiled.stderr);
++    const js = readFileSync(out, "utf8");
++    assert.match(js, /sourceMappingURL=data:/); // the default map rides inline
++    const run = await spawnP([out]);
++    assert.equal(run.code, 0, run.stderr);
++    assert.match(run.stdout, /It works! Very cool app!/);
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++// The --minify/--mangle/--dce/--esm switches are pinned at the argv level
++// (argv.test.mjs): running the --dce or --esm output on node hits
++// pre-existing toolchain boot gaps (the experimental shapes are not covered
++// by the repository's runtime matrix), which the extension is not in a
++// position to paper over.
++test("Compile App writes the external map and runs", { skip }, async () => {
++  const dir = mkdtempSync(join(tmpdir(), "opal-vscode-app-"));
++  try {
++    const out = join(dir, "build", "simple.js");
++    const map = join(dir, "build", "simple.js.map");
++    mkdirSync(join(dir, "build")); // the command mkdirs the app directory; the CLI does not
++    const compiled = await spawnP(compileArgv({ bundle: BUILD, file: FIXTURE, out, mapFile: map, settings: OFF }));
++    assert.equal(compiled.code, 0, compiled.stderr);
++    // the CLI shape: -P writes the sidecar, and the compiled file also keeps
++    // its inline data-URI map (--no-source-map would drop BOTH)
++    assert.match(readFileSync(out, "utf8"), /sourceMappingURL=data:/);
++    assert.match(readFileSync(map, "utf8"), /"mappings"/);
++    const run = await spawnP([out]);
++    assert.match(run.stdout, /It works! Very cool app!/);
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test("the s-expression view answers the compiler tree", { skip }, async () => {
++  const run = await spawnP(sexpArgv({ bundle: BUILD, file: FIXTURE }));
++  assert.equal(run.code, 0, run.stderr);
++  assert.match(run.stdout, /\(program/);
++  assert.match(run.stdout, /\(call\s+name: "puts"/);
++});
+diff --git a/vscode/test/manifest.test.mjs b/vscode/test/manifest.test.mjs
+index e2b1e589d28bb6da2ff88775fe013ad7e44c3308..3991f7b0b9632c947c2770eade2f0eb276ff9584 100644
+--- a/vscode/test/manifest.test.mjs
++++ b/vscode/test/manifest.test.mjs
+@@ -33,7 +33,7 @@ describe("the manifest", () => {
+ 
+   test("every opal.* key the client reads is declared", () => {
+     const declared = Object.keys(manifest.contributes.configuration.properties).sort();
+-    const read = new Set([...extensionSource.matchAll(/"(opal\.(?:server|node)\.[a-zA-Z]+|opal\.gemPaths)"/g)].map((m) => m[1]));
++    const read = new Set([...extensionSource.matchAll(/"(opal\.(?:server|node|compiler|compile|run|browser)\.[a-zA-Z]+|opal\.gemPaths)"/g)].map((m) => m[1]));
+     // ENABLED_KEY is read through a constant: include what it names
+     read.add("opal.server.enabled");
+     assert.deepEqual([...read].sort(), declared);

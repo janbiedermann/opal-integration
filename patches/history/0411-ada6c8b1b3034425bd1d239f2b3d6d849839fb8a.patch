@@ -1,0 +1,641 @@
+From ada6c8b1b3034425bd1d239f2b3d6d849839fb8a Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 31 Oct 2026 18:59:26 +0000
+Subject: [PATCH] runtime: drop the legacy IRB console stack, keep eval
+ provisioning
+
+opal/corelib/irb.rb (Binding#irb, Opal::IRB), opal/runtime/irb.rb
+(Opal.irb) and stdlib/opal-replutils.rb are unreachable in this repo:
+the vendored IRB port (stdlib/irb.rb) evals through opal-parser and
+Binding#irb_vars, and nothing else referenced these. ensure_loaded's
+CDN fetch (cdn.opalrb.com) serves no Opal 2 bundles, and its failure
+mode recursed into the eval stub forever.
+
+opal/runtime/eval.rb keeps Opal.eval / Opal.compile / Opal.load_parser
+without any IRB dependency: load_parser dynamically requires
+opal-parser (the name is only a string, so bundles that never eval
+don't carry the compiler) and raises LoadError where the library is
+unreachable. The require joins the runtime manifest next to
+runtime/helpers, so every runtime gets it.
+
+Also an AGENTS.md trap: an opal_runtime_mode file whose top level is a
+lone module emits its module-body return around the whole spliced
+body, which ASI reads as a bare return - the file's defs go silently
+dead; the trailing top-level ::Opal prevents that.
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 0ce2e060853ea3db4cc240a4e3db1a10c8f28476..c24d932d489af8ec6471439a1bc599d3f2399783 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -752,6 +752,13 @@ Opal needs only Node.js (22 or later), git and npm; no Ruby.
+   forwarding to `new(io, level = ...)` handed it the empty Hash, which then
+   reached node:zlib as the compression level. Guard with
+   `kwargs.empty? ? new(*args) : new(*args, **kwargs)`.
++- A `# opal_runtime_mode: true` file must end with a top-level expression
++  *outside* its `module ::Opal` block (the `::Opal` idiom in
++  `opal/runtime/*.rb`): if the file's top level is a lone module node, the
++  module-body `return` wraps the whole spliced body - `return` + newline is
++  a bare JS return by ASI and every def/assignment in the file goes silently
++  dead (typeof Opal.load_parser answered undefined; the module marked
++  loaded, its function never run).
+ - An x-string cannot sit in assignment position, in either direction:
+   `x = %x{ var t = 1; t }` splices the body into an expression (`(self.b = var t
+   = 1; t)` - SyntaxError), and a statement x-string under a memoized `begin`
+diff --git a/opal/corelib/irb.rb b/opal/corelib/irb.rb
+deleted file mode 100644
+index 3b53b300bfb4ec13178eb93a82dbc7631b563e63..0000000000000000000000000000000000000000
+--- a/opal/corelib/irb.rb
++++ /dev/null
+@@ -1,169 +0,0 @@
+-# backtick_javascript: true
+-# helpers: platform
+-
+-# Debug is a helper module that allows us to conduct some debugging on
+-# a live codebase. It goes with an assumption, that opal-parser or
+-# opal-replutils will not be loaded, in which case we will do what we can
+-# to provision it.
+-
+-require 'runtime/irb'
+-
+-module Opal
+-  module IRB
+-    def self.ensure_loaded(library)
+-      return if `Opal.loaded_features`.include? library
+-
+-      version = if RUBY_ENGINE_VERSION.include? 'dev'
+-                  'master'
+-                else
+-                  RUBY_ENGINE_VERSION
+-                end
+-
+-      url = "https://cdn.opalrb.com/opal/#{version}/#{library}.js"
+-
+-      %x{
+-        var libcode;
+-
+-        if (typeof XMLHttpRequest !== 'undefined') { // Browser
+-          var r = new XMLHttpRequest();
+-          r.open("GET", url, false);
+-          r.send('');
+-          libcode = r.responseText;
+-        }
+-        else {
+-          #{::Kernel.raise "You need to provision #{library} yourself in this environment"}
+-        }
+-
+-        (new Function('Opal', libcode))(Opal);
+-
+-        Opal.require(library);
+-      }
+-
+-      ::Kernel.raise "Could not load #{library} for some reason" unless `Opal.loaded_features`.include? library
+-    end
+-
+-    singleton_class.attr_accessor :output
+-
+-    def self.prepare_console(&block)
+-      self.output = ''
+-
+-      original = {
+-        $stdout => ->(i) { $stdout = i },
+-        $stderr => ->(i) { $stderr = i },
+-      }
+-
+-      # Prepare a better prompt experience for a browser
+-      if browser?
+-        original.each do |pipe, pipe_setter|
+-          new_pipe = pipe.dup
+-          new_pipe.write_proc = proc do |str|
+-            self.output += str
+-            self.output = output.split("\n").last(30).join("\n")
+-            self.output += "\n" if str.end_with? "\n"
+-
+-            pipe.write_proc.call(str)
+-          end
+-          new_pipe.tty = false
+-          pipe_setter.call(new_pipe)
+-        end
+-
+-      end
+-
+-      yield
+-    ensure
+-      original.each do |pipe, pipe_setter|
+-        pipe_setter.call(pipe)
+-      end
+-      self.output = ''
+-    end
+-
+-    def self.browser?
+-      `Opal.platform.is_browser`
+-    end
+-
+-    LINEBREAKS = [
+-      'unexpected token $end',
+-      'unterminated string meets end of file'
+-    ].freeze
+-
+-    class Silencer
+-      def initialize
+-        @stderr = $stderr
+-      end
+-
+-      def silence
+-        @collector = ::StringIO.new
+-        $stderr = @collector
+-        yield
+-      ensure
+-        $stderr = @stderr
+-      end
+-
+-      def warnings
+-        @collector.string
+-      end
+-    end
+-  end
+-end
+-
+-class ::Binding
+-  def irb
+-    ::Opal::IRB.ensure_loaded('opal-replutils')
+-
+-    silencer = ::Opal::IRB::Silencer.new
+-
+-    ::Opal::IRB.prepare_console do
+-      loop do
+-        print '>> '
+-        line = gets
+-        break unless line
+-        code = ''
+-
+-        puts line if ::Opal::IRB.browser?
+-
+-        if line.start_with? 'ls '
+-          code = line[3..-1]
+-          mode = :ls
+-        elsif line == "ls\n"
+-          code = 'self'
+-          mode = :ls
+-        elsif line.start_with? 'show '
+-          code = line[5..-1]
+-          mode = :show
+-        else
+-          code = line
+-          mode = :inspect
+-        end
+-
+-        js_code = nil
+-
+-        begin
+-          silencer.silence do
+-            js_code = `Opal.compile(code, {irb: true})`
+-          end
+-        rescue SyntaxError => e
+-          if ::Opal::IRB::LINEBREAKS.include?(e.message)
+-            print '.. '
+-            line = gets
+-            return unless line
+-            puts line if ::Opal::IRB.browser?
+-            code += line
+-            retry
+-          elsif silencer.warnings.empty?
+-            warn e.full_message
+-          else
+-            # Most likely a parser error
+-            warn silencer.warnings
+-          end
+-        end
+-
+-        if mode == :show
+-          puts js_code
+-          return
+-        end
+-
+-        puts ::REPLUtils.eval_and_print(js_code, mode, false, self).__await__
+-      end
+-    end
+-  end
+-end
+diff --git a/opal/opal.rb b/opal/opal.rb
+index 7c41029abd94a83d1604d0e16f343fbef67d3ee1..508e74ade1262dc1aeab8268a4b41ab8c3657247 100644
+--- a/opal/opal.rb
++++ b/opal/opal.rb
+@@ -19,4 +19,3 @@
+ ::Object.require 'corelib/unsupported'
+ 
+ ::Object.require 'corelib/binding'
+-::Object.require 'corelib/irb'
+diff --git a/opal/runtime/eval.rb b/opal/runtime/eval.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..6407f2e819ce91c3cbcab74bcfa29099e38a42ba
+--- /dev/null
++++ b/opal/runtime/eval.rb
+@@ -0,0 +1,48 @@
++# backtick_javascript: true
++# use_strict: true
++# opal_runtime_mode: true
++
++module ::Opal
++  # Opal.eval and Opal.compile for programs that did not `require
++  # 'opal-parser'` themselves: calling either provisions the parser here.
++  # The require is dynamic (the name only exists as a string), so bundles
++  # that never eval don't carry the compiler, and where the library cannot
++  # load the call raises instead of looping back into the stub below.
++  def self.load_parser
++    unless `Opal.loaded_features.includes('opal-parser')`
++      `Opal.require('opal-parser')`
++
++      if `!Opal.loaded_features.includes('opal-parser')`
++        ::Kernel.raise ::LoadError, "You need to provision opal-parser yourself in this environment"
++      end
++    end
++  end
++
++  %x{
++    if (Opal.eval === undefined) {
++      #{
++        def self.eval(str)
++          `Opal.load_parser()`
++          `Opal.eval(str)`
++        end
++      }
++    }
++  }
++
++  %x{
++    if (Opal.compile === undefined) {
++      #{
++        def self.compile(str, options)
++          `Opal.load_parser()`
++          `Opal.compile(str, options)`
++        end
++      }
++    }
++  }
++end
++
++# The trailing expression outside the module, as in the other runtime files:
++# a runtime-mode file whose top level is a lone module gets `return` wrapped
++# around the whole spliced module body, which JS reads as a bare return -
++# the entire module goes dead.
++::Opal
+diff --git a/opal/runtime/irb.rb b/opal/runtime/irb.rb
+deleted file mode 100644
+index 4f817e0baa02fae5ab23a48825ed12e954d13fae..0000000000000000000000000000000000000000
+--- a/opal/runtime/irb.rb
++++ /dev/null
+@@ -1,39 +0,0 @@
+-# backtick_javascript: true
+-# use_strict: true
+-# opal_runtime_mode: true
+-# helpers: raise, slice, splice, has_own
+-
+-module ::Opal
+-  # Run in WebTools console with: Opal.irb(c => eval(c))
+-  def self.irb(fun)
+-    ::Binding.new(fun).irb
+-  end
+-
+-  def self.load_parser
+-    ::Opal::IRB.ensure_loaded('opal-parser')
+-  end
+-
+-  %x{
+-    if (Opal.eval === undefined) {
+-      #{
+-        def self.eval(str)
+-          `Opal.load_parser()`
+-          `Opal.eval(str)`
+-        end
+-      }
+-    }
+-  }
+-
+-  %x{
+-    if (Opal.compile === undefined) {
+-      #{
+-        def self.compile(str, options)
+-          `Opal.load_parser()`
+-          `Opal.compile(str, options)`
+-        end
+-      }
+-    }
+-  }
+-end
+-
+-::Opal
+diff --git a/opal/runtime/runtime.rb b/opal/runtime/runtime.rb
+index 8531125d0d46a38bbda180fe76b4f21c0aa939b4..1a0e1c53a0e6fe292eb74e2294d73cc851e1920c 100644
+--- a/opal/runtime/runtime.rb
++++ b/opal/runtime/runtime.rb
+@@ -30,3 +30,4 @@ require 'runtime/misc'
+ require 'runtime/dir_file_io'
+ 
+ require 'runtime/helpers'
++require 'runtime/eval'
+diff --git a/stdlib/opal-replutils.rb b/stdlib/opal-replutils.rb
+deleted file mode 100644
+index d08bbde356cc86badc872954e4a70bd0c29da37c..0000000000000000000000000000000000000000
+--- a/stdlib/opal-replutils.rb
++++ /dev/null
+@@ -1,300 +0,0 @@
+-# backtick_javascript: true
+-# await: true
+-
+-require 'await'
+-require 'pp'
+-require 'stringio'
+-
+-
+-module REPLUtils
+-  module_function
+-
+-  def ls(object, colorize)
+-    methods = imethods = object.methods
+-    ancestors = object.class.ancestors
+-    constants = []
+-    ivs = object.instance_variables
+-    cvs = []
+-
+-    if [Class, Module].include? object.class
+-      imethods = object.instance_methods
+-      ancestors = object.ancestors
+-      constants = object.constants
+-      cvs = object.class_variables
+-    end
+-
+-    if colorize
+-      blue      = ->(i) { "\e[1;34m#{i}\e[0m" }
+-      dark_blue = ->(i) { "\e[34m#{i}\e[0m" }
+-    else
+-      blue = dark_blue = ->(i) { i }
+-    end
+-
+-    out = ''
+-    out = "#{blue['class variables']}: #{cvs.map { |i| dark_blue[i] }.sort.join('  ')}\n" + out unless cvs.empty?
+-    out = "#{blue['instance variables']}: #{ivs.map { |i| dark_blue[i] }.sort.join('  ')}\n" + out unless ivs.empty?
+-    ancestors.each do |a|
+-      im = a.instance_methods(false)
+-      meths = (im & imethods)
+-      methods -= meths
+-      imethods -= meths
+-      next if meths.empty? || [Object, BasicObject, Kernel, PP::ObjectMixin].include?(a)
+-      out = "#{blue["#{a.name}#methods"]}: #{meths.sort.join('  ')}\n" + out
+-    end
+-    methods &= object.methods(false)
+-    out = "#{blue['self.methods']}: #{methods.sort.join('  ')}\n" + out unless methods.empty?
+-    out = "#{blue['constants']}: #{constants.map { |i| dark_blue[i] }.sort.join('  ')}\n" + out unless constants.empty?
+-    out
+-  end
+-
+-  def eval_and_print(func, mode, colorize, binding = nil)
+-    printer = if colorize
+-                ->(i) do
+-                  ColorPrinter.default(i)
+-                rescue => e
+-                  ColorPrinter.colorize(Opal.inspect(i))
+-                end
+-              else
+-                ->(i) do
+-                  out = []
+-                  PP.pp(i, out)
+-                  out.join
+-                rescue
+-                  Opal.inspect(i)
+-                end
+-              end
+-
+-    %x{
+-      var $_result = binding === nil ? eval(func) : binding.$js_eval(func);
+-
+-      if (mode == 'silent') return nil;
+-
+-      if ($_result === null) {
+-        return "=> null";
+-      }
+-      else if (typeof $_result === 'undefined') {
+-        return "=> undefined";
+-      }
+-      else if (typeof $_result.$$class === 'undefined') {
+-        try {
+-          var json = JSON.stringify($_result, null, 2);
+-          if (!colorize) json = #{ColorPrinter.colorize(`json`)}
+-          return "=> " + $_result.toString() + " => " + json;
+-        }
+-        catch {
+-          return "=> " + $_result.toString();
+-        }
+-      }
+-      else {
+-        if (mode == 'ls') {
+-          return #{ls(`$_result`, colorize)};
+-        }
+-        else {
+-          var pretty = #{printer.call(`$_result`)};
+-          // Is it multiline? If yes, add a linebreak
+-          if (pretty.match(/\n.*?\n/)) pretty = "\n" + pretty;
+-          return "=> " + pretty;
+-        }
+-      }
+-    }
+-  rescue Exception => e # rubocop:disable Lint/RescueException
+-    e.full_message(highlight: true)
+-  end
+-
+-  def eval_and_print_async(func, mode, colorize, binding = nil)
+-    return eval_and_print(func, mode, colorize, binding)
+-    # bogus call to make this method async
+-    nil.__await__ # rubocop:disable Lint/UnreachableCode
+-  end
+-
+-  def js_repl
+-    while (line = gets)
+-      input = JSON.parse(line)
+-
+-      # This line, compile to `await( ...)` triggers a bug in Node which causes it to simply crash:
+-      # out = eval_and_print_async(input[:code], input[:mode], input[:colors]).__await__
+-      # so for the moment use the sync version:
+-      out = eval_and_print(input[:code], input[:mode], input[:colors])
+-      puts out if out
+-      puts '<<<ready>>>'
+-    end
+-  rescue JSON::ParserError
+-    # this can happen an Ctrl-D exit
+-    # nothing to do, just keep silent
+-  end
+-
+-  # Slightly based on Pry's implementation
+-  class ColorPrinter < ::PP
+-    # Taken from CodeRay
+-    TOKEN_COLORS = {
+-      debug: "\e[1;37;44m",
+-
+-      annotation: "\e[34m",
+-      attribute_name: "\e[35m",
+-      attribute_value: "\e[31m",
+-      binary: {
+-        self: "\e[31m",
+-        char: "\e[1;31m",
+-        delimiter: "\e[1;31m",
+-      },
+-      char: {
+-        self: "\e[35m",
+-        delimiter: "\e[1;35m"
+-      },
+-      class: "\e[1;35;4m",
+-      class_variable: "\e[36m",
+-      color: "\e[32m",
+-      comment: {
+-        self: "\e[1;30m",
+-        char: "\e[37m",
+-        delimiter: "\e[37m",
+-      },
+-      constant: "\e[1;34;4m",
+-      decorator: "\e[35m",
+-      definition: "\e[1;33m",
+-      directive: "\e[33m",
+-      docstring: "\e[31m",
+-      doctype: "\e[1;34m",
+-      done: "\e[1;30;2m",
+-      entity: "\e[31m",
+-      error: "\e[1;37;41m",
+-      exception: "\e[1;31m",
+-      float: "\e[1;35m",
+-      function: "\e[1;34m",
+-      global_variable: "\e[1;32m",
+-      hex: "\e[1;36m",
+-      id: "\e[1;34m",
+-      include: "\e[31m",
+-      integer: "\e[1;34m",
+-      imaginary: "\e[1;34m",
+-      important: "\e[1;31m",
+-      key: {
+-        self: "\e[35m",
+-        char: "\e[1;35m",
+-        delimiter: "\e[1;35m",
+-      },
+-      keyword: "\e[32m",
+-      label: "\e[1;33m",
+-      local_variable: "\e[33m",
+-      namespace: "\e[1;35m",
+-      octal: "\e[1;34m",
+-      predefined: "\e[36m",
+-      predefined_constant: "\e[1;36m",
+-      predefined_type: "\e[1;32m",
+-      preprocessor: "\e[1;36m",
+-      pseudo_class: "\e[1;34m",
+-      regexp: {
+-        self: "\e[35m",
+-        delimiter: "\e[1;35m",
+-        modifier: "\e[35m",
+-        char: "\e[1;35m",
+-      },
+-      reserved: "\e[32m",
+-      shell: {
+-        self: "\e[33m",
+-        char: "\e[1;33m",
+-        delimiter: "\e[1;33m",
+-        escape: "\e[1;33m",
+-      },
+-      string: {
+-        self: "\e[31m",
+-        modifier: "\e[1;31m",
+-        char: "\e[1;35m",
+-        delimiter: "\e[1;31m",
+-        escape: "\e[1;31m",
+-      },
+-      symbol: {
+-        self: "\e[33m",
+-        delimiter: "\e[1;33m",
+-      },
+-      tag: "\e[32m",
+-      type: "\e[1;34m",
+-      value: "\e[36m",
+-      variable: "\e[34m",
+-
+-      insert: {
+-        self: "\e[42m",
+-        insert: "\e[1;32;42m",
+-        eyecatcher: "\e[102m",
+-      },
+-      delete: {
+-        self: "\e[41m",
+-        delete: "\e[1;31;41m",
+-        eyecatcher: "\e[101m",
+-      },
+-      change: {
+-        self: "\e[44m",
+-        change: "\e[37;44m",
+-      },
+-      head: {
+-        self: "\e[45m",
+-        filename: "\e[37;45m",
+-      },
+-
+-      reset: "\e[0m",
+-    }
+-
+-    TOKEN_COLORS[:keyword] = TOKEN_COLORS[:reserved]
+-    TOKEN_COLORS[:method] = TOKEN_COLORS[:function]
+-    TOKEN_COLORS[:escape] = TOKEN_COLORS[:delimiter]
+-
+-    def self.default(obj, width = 79)
+-      pager = StringIO.new
+-      pp(obj, pager, width)
+-      pager.string
+-    end
+-
+-    def self.pp(obj, output = $DEFAULT_OUTPUT, max_width = 79)
+-      queue = ColorPrinter.new(output, max_width, "\n")
+-      queue.guard_inspect_key { queue.pp(obj) }
+-      queue.flush
+-      output << "\n"
+-    end
+-
+-    def text(str, max_width = str.length)
+-      super(ColorPrinter.colorize(str), max_width)
+-    end
+-
+-    def self.token(string, *name)
+-      TOKEN_COLORS.dig(*name) + string + TOKEN_COLORS[:reset]
+-    end
+-
+-    NUMBER = '[+-]?(?:0x[0-9a-fA-F]+|[0-9.]+(?:e[+-][0-9]+|i)?)'
+-    REGEXP = '/.*?/[iesu]*'
+-    STRING = '".*?"'
+-    TOKEN_REGEXP = /(\s+|=>|[@$:]?[a-z]\w+|[A-Z]\w+|#{NUMBER}|#{REGEXP}|#{STRING}|#<.*?[> ]|.)/
+-
+-    def self.tokenize(str)
+-      str.scan(TOKEN_REGEXP).map(&:first)
+-    end
+-
+-    def self.colorize(str)
+-      tokens = tokenize(str)
+-
+-      tokens.map do |tok|
+-        case tok
+-        when /^[0-9+-]/
+-          if /[.e]/ =~ tok
+-            token(tok, :float)
+-          else
+-            token(tok, :integer)
+-          end
+-        when /^"/
+-          token(tok, :string, :self)
+-        when /^:/
+-          token(tok, :symbol, :self)
+-        when /^[A-Z]/
+-          token(tok, :constant)
+-        when '<', '#', /^#</, '=', '>'
+-          token(tok, :keyword)
+-        when /^\/./
+-          token(tok, :regexp, :self)
+-        when 'true', 'false', 'nil'
+-          token(tok, :predefined_constant)
+-        else
+-          token(tok, :reset)
+-        end
+-      end.join
+-    end
+-  end
+-end
