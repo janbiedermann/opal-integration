@@ -47,3 +47,24 @@ compatibility test. Add or select substantive regression specs before
 proposing either feature against this base. The original `00497` message's
 claim about eight ruby/spec examples cannot be verified with this pinned
 version of the submodule.
+
+## `00493`: Class#descendants no longer flattens nested results
+
+**Issue:** The base implementation recursively flattens the results of
+calling each subclass's `descendants`. Patch `00493` appends only one level.
+On the base Ruby compiler with Node.js, run after applying that patch:
+
+```ruby
+parent = Class.new
+child = Class.new(parent)
+def child.descendants
+  [:marker, [:nested]]
+end
+p parent.descendants
+```
+
+The base returns an array ending in `:marker, :nested`; with the patch it
+ends in `:marker, [:nested]`. This is a demonstrated change for an overridden
+method, not proof of what upstream's intended contract should be. Decide
+whether that override behavior must be retained and add a regression spec
+before accepting this optimization. The patch itself adds no spec.
