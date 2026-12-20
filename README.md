@@ -26,8 +26,8 @@ It applies `.patch` files with `git am` and executes
 [`.patch.sh` scripts](docs/patches.md#script-patches) with Bash in the
 target checkout. Configure a Git committer identity there first.
 Script results are cached as patches in the gitignored `tmp/patch_sh/`
-directory. A changed script, input tree, or supporting file under `patches/`
-invalidates the cache. Remove `tmp/patch_sh/` to force regeneration.
+directory. Only the script's modification time controls reuse. Touch the
+script after changing its inputs, or remove `tmp/patch_sh/` to regenerate all.
 On a cache miss, vendoring scripts download pinned upstream archives over HTTPS;
 they require `curl`, `tar`, `sha256sum`, and network access. The archive
 checksums are verified before extraction.

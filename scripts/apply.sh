@@ -43,7 +43,7 @@ apply_mailbox() {
 }
 
 apply_script() {
-  local name=$1 path=$2 status before author email date subject cache_file cache_key key cached_key
+  local name=$1 path=$2 status before author email date subject cache_file
   status=$(git status --porcelain --untracked-files=normal)
   if [[ -n $status ]]; then
     echo "Cannot run $name: target checkout is not clean" >&2
@@ -52,28 +52,12 @@ apply_script() {
   before=$(git rev-parse HEAD)
   cache_file="$cache/${path#"$patches"/}"
   cache_file=${cache_file%.sh}
-  cache_key=$cache_file.key
-  mkdir -p "$(dirname "$cache_file")"
-  # Include every auxiliary input under patches/, not just the current file
-  # lists, so new script dependencies invalidate existing cached results.
-  key=$(
-    {
-      printf 'patch-sh-cache-v1\n%s\n' "$(git rev-parse HEAD^{tree})"
-      stat -c '%y' "$path"
-      sha256sum "$path"
-      find "$patches" -type f ! -name '*.patch' ! -name '*.patch.sh' -print0 |
-        LC_ALL=C sort -z | xargs -0 -r sha256sum
-    } | sha256sum | cut -d' ' -f1
-  )
-  if [[ -f $cache_file && -f $cache_key ]]; then
-    cached_key=$(cat "$cache_key")
-    cp "$cache_file" "$tmp/cached-input.patch"
-    if [[ $cached_key == "$key $(sha256sum "$tmp/cached-input.patch" | cut -d' ' -f1)" ]]; then
-      echo "Using cached patch: $name" >&2
-      git am --keep-cr "$tmp/cached-input.patch"
-      return
-    fi
+  if [[ -f $cache_file && ! $path -nt $cache_file && ! $path -ot $cache_file ]]; then
+    echo "Using cached patch: $name" >&2
+    git am --keep-cr "$cache_file"
+    return
   fi
+  touch -r "$path" "$tmp/script-mtime"
   echo "Running: $name" >&2
   bash "$path" </dev/null > "$tmp/metadata"
   if [[ $(git rev-parse HEAD) != "$before" ]]; then
@@ -100,12 +84,10 @@ apply_script() {
     printf '\n'
     git diff --binary --full-index --no-ext-diff --no-renames "$before" HEAD --
   } > "$tmp/cached.patch"
-  # Publish the content before its checksum; interrupted or concurrent writes
-  # are treated as misses rather than applying a mismatched patch.
+  mkdir -p "$(dirname "$cache_file")"
   cp "$tmp/cached.patch" "$cache_file.tmp.$$"
+  touch -r "$tmp/script-mtime" "$cache_file.tmp.$$"
   mv -f "$cache_file.tmp.$$" "$cache_file"
-  printf '%s %s\n' "$key" "$(sha256sum "$tmp/cached.patch" | cut -d' ' -f1)" > "$cache_key.tmp.$$"
-  mv -f "$cache_key.tmp.$$" "$cache_key"
 }
 
 # Each script needs the tree produced by all earlier patches.

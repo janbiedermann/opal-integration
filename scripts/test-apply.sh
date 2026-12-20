@@ -75,10 +75,12 @@ touch -d '2030-01-01 UTC' patches/a/00012-generate.patch.sh
 replay changed_script
 [[ $(wc -l < "$CACHE_RUNS") == 2 ]]
 
-# Auxiliary data and the earlier tree each participate in cache validation.
+# Only the script mtime matters, even when the script contents change.
+echo '# edited' >> patches/a/00012-generate.patch.sh
+touch -d '2030-01-01 UTC' patches/a/00012-generate.patch.sh
 echo input > patches/a/support.txt
 replay changed_support
-[[ $(wc -l < "$CACHE_RUNS") == 3 ]]
+[[ $(wc -l < "$CACHE_RUNS") == 2 ]]
 cat >> patches/z/0001-start.patch <<'EOF'
 diff --git a/earlier b/earlier
 new file mode 100644
@@ -88,12 +90,12 @@ new file mode 100644
 +different tree
 EOF
 replay changed_tree
-[[ $(wc -l < "$CACHE_RUNS") == 4 ]]
+[[ $(wc -l < "$CACHE_RUNS") == 2 ]]
 
-# A damaged cached patch must be regenerated rather than applied.
-echo damaged >> tmp/patch_sh/a/00012-generate.patch
-replay damaged_cache
-[[ $(wc -l < "$CACHE_RUNS") == 5 ]]
+# Restoring an older script timestamp also invalidates the cache.
+touch -d '2020-01-01 UTC' patches/a/00012-generate.patch.sh
+replay older_script
+[[ $(wc -l < "$CACHE_RUNS") == 3 ]]
 
 mkdir applied
 mv patches/{a,z} applied/
