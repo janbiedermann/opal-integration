@@ -189,3 +189,23 @@ with `@edges = {}` and uses it for the two-argument form; that ordinary
 Hash is the relevant staging-series implementation. The check does not
 establish which historical commit introduced the defect. Add a regression
 spec covering identity-distinct but equal elements.
+
+## Frozen Set iteration depends on prior iteration
+
+**Issue:** In the full staged tree, iterating a Set for the first time after
+freezing it fails while attempting to add an iteration counter to the frozen
+object. This also affects methods such as `flatten!` that call `each`.
+
+After building the parser and `exe/ruby` from the staged tree:
+
+```sh
+node exe/ruby -r set -e 's=Set[1].freeze; s.each { |x| p x }'
+```
+
+Opal terminates with `TypeError: Cannot add property $$iterating, object is
+not extensible`; CRuby 4.0.10 prints `1`. In the same staged build, iterating
+once before freezing, then iterating again after freezing, prints `1` twice.
+`patches/corelib/0061--13-of-14--core-classes.patch` adds the counter to
+`Set#each`; the observation does not establish when the behavior originated
+in the historical source. Add regression coverage for frozen Sets both with
+and without prior iteration.
