@@ -183,6 +183,9 @@ node exe/ruby -r set -e 's=Set.new.compare_by_identity; a=[1]; b=[1]; s << a << 
 Opal prints `[2, 1, [1]]`; CRuby 4.0.10 prints `[2, 2, [1, 1]]`.
 The one-argument form with `x.object_id` as classifier returned two
 one-element groups in the same Opal build. The `00614` patch modifies
-`opal/set.rb` to preserve identity flags in `divide`, but this check alone
-does not identify when the graph's loss was introduced. Trace that history
-and add a regression spec before attributing the defect to a specific patch.
+`opal/set.rb` to preserve identity flags in `divide`. The preceding
+`patches/corelib/0061--13-of-14--core-classes.patch` introduces `Set::Graph`
+with `@edges = {}` and uses it for the two-argument form; that ordinary
+Hash is the relevant staging-series implementation. The check does not
+establish which historical commit introduced the defect. Add a regression
+spec covering identity-distinct but equal elements.
