@@ -1,8 +1,8 @@
 # opal-integration
 
-Historical `handle_rack` patches, followed by a staging-specific reconciliation
-to the previously documented consolidated tree. First-parent changes are
-preserved in order, even where subsequently revised; merge diffs are linearized.
+Historical `handle_rack` first-parent patches, adapted to produce the
+previously documented consolidated tree. Changes remain in original order,
+including later revisions; merge diffs are linearized.
 
 - Base: `abf15821c36dbc0fbc04ad53226deeb156c669d8` (opal-js/opal master, 2026-05-01)
 - Result: exactly the tree of consolidated commit `f229426cc`
@@ -10,8 +10,8 @@ preserved in order, even where subsequently revised; merge diffs are linearized.
 
 ## Layout
 
-- `patches/history/` contains the recovered first-parent series and the
-  consolidated-tree reconciliation. See [original history](metadata/original-history.md).
+- `patches/history/` contains the adapted first-parent series.
+  See [original history](metadata/original-history.md).
 - `archive/consolidated/patches/` retains the previous topical series and its
   patch IDs for existing review findings and correspondence.
 - `scripts/` contains tools for working with the series.
@@ -24,7 +24,8 @@ at the base commit:
 
     ./scripts/apply.sh /path/to/opal-checkout
 
-The runner creates one commit per patch on the current Opal branch.
+The runner creates one commit per patch on the current Opal branch, including
+empty commits for historical entries whose changes were omitted.
 It applies `.patch` files with `git am` and executes
 [`.patch.sh` scripts](docs/patches.md#script-patches) with Bash in the
 target checkout. Configure a Git committer identity there first.

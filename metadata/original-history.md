@@ -6,10 +6,20 @@ from base `abf15821c36dbc0fbc04ad53226deeb156c669d8` through tip
 `207ee96d087d8516c97c256830563d9e55c91fd0`, not the consolidated staging
 tree described in the repository README.
 
-The active `patches/history/0001-*` through `0871-*` are the original
-first-parent changes, including changes later reverted or overwritten. The
-final `0872-consolidated-target.patch` reconciles the original tip to the
-previously documented consolidated staging tree.
+The active `patches/history/0001-*` through `0871-*` follow the original
+first-parent changes, including changes later reverted or overwritten. They
+are adapted to produce the previously documented consolidated staging tree:
+
+- Changes to the 12 documentation files absent from that tree are omitted.
+- Historical `AGENTS.md` changes are omitted; patch 0014 instead updates the
+  base file directly to the consolidated version. It therefore describes
+  some capabilities before their original historical introduction.
+- Patch 0802 omits the manifest test's requirement for the excluded VS Code
+  changelog. Entries left without a diff remain as explicitly marked empty
+  commits, preserving their original metadata and position.
+
+The filenames retain source commit IDs as provenance, not as claims that the
+adapted patches or replayed commits are identical to the originals.
 
 To regenerate the original first-parent changes, obtain the commits in an
 Opal Git repository and run:
@@ -23,7 +33,8 @@ The new directory contains `commits.txt` in chronological order and one
 numbered, binary-capable mail patch per first-parent commit. Each filename
 contains the full original commit ID. Apply the numbered patches in order
 with `git am --keep-cr --whitespace=nowarn` to a clean checkout of the base.
-This reproduces the original tip tree. The first-parent series contains
+This exported, unmodified series reproduces the original tip tree, not the
+consolidated staging tree. The first-parent series contains
 871 commits, including two merges represented by their complete first-parent
 diffs. Their second-parent histories are not reconstructed as independent
 commits in the linear replay; use the original Git history for the complete

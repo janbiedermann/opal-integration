@@ -38,7 +38,7 @@ normalize_mail() {
 
 apply_mailbox() {
   if [[ -s $mailbox ]]; then
-    git am --keep-cr "$mailbox"
+    git am --keep-cr --empty=keep "$mailbox"
     : > "$mailbox"
   fi
 }

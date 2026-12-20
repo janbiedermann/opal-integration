@@ -110,3 +110,19 @@ git -C target diff --cached --quiet
 result=0
 scripts/apply.sh target || result=$?
 [[ $result == 1 && -f target/partial ]]
+
+# A historical entry whose entire diff was omitted keeps its commit metadata.
+mkdir -p empty-series/patches
+cat > empty-series/patches/0001-empty.patch <<'EOF'
+From: Original Author <original@example.org>
+Date: Tue, 1 Dec 2026 10:00:00 +0000
+Subject: historical entry
+
+The original change was omitted.
+EOF
+git init -q empty-target
+git -C empty-target commit -qm base --allow-empty
+PATCHES_DIR="$tmp/empty-series/patches" scripts/apply.sh empty-target
+[[ $(git -C empty-target rev-parse HEAD^{tree}) == "$(git -C empty-target rev-parse HEAD~1^{tree})" ]]
+[[ $(git -C empty-target show -s --format='%an <%ae> %s' HEAD) == 'Original Author <original@example.org> historical entry' ]]
+[[ $(git -C empty-target show -s --format=%b HEAD) == 'The original change was omitted.' ]]
