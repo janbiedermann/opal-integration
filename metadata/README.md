@@ -35,6 +35,8 @@ Each entry records the full original commit ID, an extent and its evidence:
   entry omits other original paths, which the patch message identifies.
 - `recovered_original_filter_lines`: historical filter additions recovered as
   prerequisites for an associated fix; other original changes are omitted.
+- `recovered_original_path_diffs`: original path-level diffs recovered
+  together, including associated specs and filters where present.
 
 The original branch has merges; path-level evidence uses first-parent changes.
 Intermediate split content and changed final files are not fully traced.

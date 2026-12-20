@@ -1,0 +1,636 @@
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Sat, 5 Dec 2026 15:39:36 +0000
+Subject: compiler: SEA Node.js resolution with an offer to download the official build
+
+A fuseless Node.js no longer ends --compile-to-exe at exit 69:
+node_download.mjs walks OPAL_SEA_NODE, nvm's installs and
+~/.cache/opal-node, or (policy ask/always) fetches the nodejs.org
+index, verifies SHASUMS256 and unpacks atomically; the CLI then re-runs
+itself whole under that Node (the SEA blob and the embedded binary must
+share one V8; OPAL_SEA_NODE_RERUN guards the loop, an imported CLI keeps
+the exit-69 answer). tasks/sea_exe.mjs joins the same resolver. Spec
+pins candidate order, policy refusal and the re-run chain through
+OPAL_SEA_NODE; the download leg needs a fuseless CI box.
+
+Recovered from original commit 86a1815017f5720e4c7844aa4f2e39b1817fe4ca.
+
+diff --git a/lib/opal/compiler/cli/cli.mjs b/lib/opal/compiler/cli/cli.mjs
+index dc6d1b72d7510918464596412e7c73ff006a9a80..257e9b2731b365ee398ee4bf74e76bdb2c694772 100644
+--- a/lib/opal/compiler/cli/cli.mjs
++++ b/lib/opal/compiler/cli/cli.mjs
+@@ -4,12 +4,14 @@
+ // assembly is program.mjs's Program (drill builds through it too); this
+ // class is opal's output side: the debug views, the compiled JavaScript,
+ // minification, and the --compile-to-exe executable.
++import { spawnSync } from "node:child_process";
+ import { Compiler } from "../compiler.mjs";
+ import { parseWithMetadata } from "../../parser/index.mjs";
+ import { parseOptions, InvalidOption, movedOption, OPAL_OPTIONS } from "./options.mjs";
+ import { Program } from "./program.mjs";
+ import { compileProgram } from "./compile.mjs";
+ import { compileExe, seaUnsupported } from "./exe_compiler.mjs";
++import { seaNode } from "./node_download.mjs";
+ 
+ export class CLI extends Program {
+   // options: what Program consumes, plus this output side - where the
+@@ -44,6 +46,8 @@ export class CLI extends Program {
+     if (this.exeType === "node") {
+       const unsupported = seaUnsupported();
+       if (unsupported) {
++        const rerun = await this.rerunUnderSeaNode();
++        if (rerun !== null) return (this.exitStatus = rerun);
+         this.stderr.write(unsupported + "\n");
+         return (this.exitStatus = 69); // EX_UNAVAILABLE
+       }
+@@ -58,6 +62,32 @@ export class CLI extends Program {
+     return this.exitStatus;
+   }
+ 
++  // --compile-to-exe node on a Node.js without the SEA fuse: look for one
++  // that has it (OPAL_SEA_NODE, nvm, the download cache, or an offered
++  // official download - node_download.mjs) and re-run this whole CLI under
++  // it. The blob and the embedded binary must come from one Node.js, so
++  // switching mid-run would mismatch the startup snapshot / code cache.
++  // null means "no answer for this process": the caller keeps its exit-69
++  // message.
++  async rerunUnderSeaNode() {
++    const argv = typeof process === "object" && process ? process.argv : null;
++    // (only a standalone program can be re-run: an imported CLI - the spec
++    // harness, a library caller - has no command line to replay)
++    if (!argv || !argv[1] || argv[1].endsWith(".mjs")) return null;
++    const env = typeof process === "object" && process ? process.env : {};
++    if (env.OPAL_SEA_NODE_RERUN) return null; // (never loop)
++    const node = await seaNode({
++      env,
++      err: (s) => this.stderr.write(s),
++      stdin: this.stdin || (typeof process === "object" && process.stdin),
++      stdout: this.stdout,
++    });
++    if (!node || node === process.execPath) return null;
++    const run = spawnSync(node, [argv[1], ...argv.slice(2)],
++      { stdio: "inherit", env: { ...env, OPAL_SEA_NODE_RERUN: "1" } });
++    return run.status === null ? 1 : run.status;
++  }
++
+   // --sexp: the syntax tree, one node per line
+   showSexp() {
+     const source = this.source;
+diff --git a/lib/opal/compiler/cli/node_download.mjs b/lib/opal/compiler/cli/node_download.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..955b3f114cf9c04d0f3e1e06045a6a6313697902
+--- /dev/null
++++ b/lib/opal/compiler/cli/node_download.mjs
+@@ -0,0 +1,316 @@
++// Finding (or fetching) a Node.js that can build single-file executables.
++// `--compile-to-exe node` and the *_exe tasks need a Node.js with the SEA
++// fuse (seaUnsupported in ./exe_compiler.mjs), and Node.js 26 or later for
++// the one-step --build-sea path; many distribution packages fail that check.
++// Rather than telling the user to install one, the CLI (cli.mjs) and
++// tasks/sea_exe.mjs ask this module: it looks for a capable Node.js nearby
++// (OPAL_SEA_NODE, the nvm installs, a copy this module downloaded before) and,
++// when the policy allows, downloads the official Node.js 26 build from
++// nodejs.org, verified against the published SHASUMS256.txt, into a cached
++// directory. Nothing is installed or linked: the copy just runs from the cache
++// (the same model as the exe payloads' unpacked sources).
++import { spawnSync } from "node:child_process";
++import { createHash } from "node:crypto";
++import { existsSync, mkdirSync, readFileSync, readSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
++import { homedir, tmpdir } from "node:os";
++import { join } from "node:path";
++import { seaUnsupported } from "./exe_compiler.mjs";
++
++// The Node.js line a download follows: the one-step --build-sea path.
++export const SEA_NODE_MAJOR = 26;
++
++export const DIST_URL = "https://nodejs.org/dist";
++
++// The download's policy: OPAL_NODE_DOWNLOAD=ask|always|never. Default "ask":
++// ask on a terminal, refuse where nobody can answer (CI, pipes) with exit 69
++// kept, and say why.
++export function downloadPolicy({ env = process.env, tty = Boolean(process.stdin && process.stdin.isTTY) } = {}) {
++  const asked = (env.OPAL_NODE_DOWNLOAD || "ask").toLowerCase();
++  if (asked === "always") return "always";
++  if (asked === "never") return "never";
++  // "ask" (or an unknown value): a prompt only makes sense on a terminal
++  return tty ? "ask" : "never";
++}
++
++export function policyRefusedMessage(policy) {
++  if (policy === "never") {
++    return "opal: no Node.js with the single-executable-application fuse was found, and OPAL_NODE_DOWNLOAD=never refuses to fetch one. " +
++      "Install Node.js 26 or run without that setting (OPAL_NODE_DOWNLOAD=ask downloads an official build).";
++  }
++  return "opal: no Node.js with the single-executable-application fuse was found; this run cannot answer a prompt " +
++    "(OPAL_NODE_DOWNLOAD=always fetches an official Node.js build, =never refuses).";
++}
++
++// A usable SEA Node.js among `paths`: the first that answers seaUnsupported
++// with null, else null.
++export function pickSeaNode(paths) {
++  for (const path of paths) {
++    if (path && existsSync(path) && seaUnsupported(path) === null) return path;
++  }
++  return null;
++}
++
++// nvm's Node.js installs, newest first (nvm is a shell function, not a
++// program, so its versions directory is read directly).
++export function nvmNodePaths(env = process.env) {
++  const nvmDir = env.NVM_DIR || join(env.HOME || homedir(), ".nvm");
++  const dir = join(nvmDir, "versions", "node");
++  if (!existsSync(dir)) return [];
++  const binary = process.platform === "win32" ? "node.exe" : "node";
++  return readdirSync(dir).filter((v) => /^v\d+\./.test(v)).sort().reverse()
++    .map((v) => join(dir, v, "bin", binary));
++}
++
++// Where downloaded Node.js builds live (OPAL_NODE_CACHE overrides).
++export function nodeCacheDir(env = process.env) {
++  return env.OPAL_NODE_CACHE || join(env.XDG_CACHE_HOME || join(homedir(), ".cache"), "opal-node");
++}
++
++// "linux-x64" / "darwin-arm64" / "win-x64"...: nodejs.org's naming (their
++// Windows name is "win", not process.platform's "win32").
++export function distPlatform(platform = process.platform, arch = process.arch) {
++  return `${platform === "win32" ? "win" : platform}-${arch}`;
++}
++
++// The archive nodejs.org publishes for a version ("v26.12.1").
++export function archiveName(version, platform = process.platform, arch = process.arch) {
++  const base = `node-${version}-${distPlatform(platform, arch)}`;
++  return platform === "win32" ? `${base}.zip` : `${base}.tar.gz`;
++}
++
++// The newest release of `major` in a nodejs.org dist index (the JSON array;
++// pre-releases and lines other than `major` are skipped).
++export function pickVersion(index, major = SEA_NODE_MAJOR) {
++  const re = new RegExp(`^v${major}\\.\\d+\\.\\d+$`);
++  for (const entry of index) {
++    if (re.test(entry.version)) return entry.version;
++  }
++  return null;
++}
++
++// Whether a version is already in the cache, as a usable node path.
++export function cachedNodePath(version, { cacheDir = nodeCacheDir(), platform = process.platform } = {}) {
++  const dir = join(cacheDir, `${version}-${distPlatform(platform)}`);
++  const node = join(dir, platform === "win32" ? "node.exe" : "node");
++  return existsSync(node) ? node : null;
++}
++
++function sleepMs(ms) {
++  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
++}
++
++function mkdirSyncSafe(path) {
++  try {
++    mkdirSync(path);
++    return true;
++  } catch (e) {
++    return e.code === "EEXIST";
++  }
++}
++
++let mktempCounter = 0;
++function mktempSafe() {
++  for (;;) {
++    const path = join(tmpdir(), `opal-node-dl-${process.pid}-${(mktempCounter = (mktempCounter + 1) & 0xffff).toString(16)}`);
++    if (existsSync(path)) continue;
++    try {
++      mkdirSync(path);
++      return path;
++    } catch (e) {
++      if (e.code !== "EEXIST") throw e;
++    }
++  }
++}
++
++// GETs a url to a buffer, synchronously. fetch is asynchronous and this code
++// runs inside a synchronous CLI/task run (it cannot await the event loop: an
++// Opal queue may own it), so the transfer runs in a child Node.js process,
++// whose fetch answers https, redirects and certificates. `maxBytes` bounds a
++// broken answer.
++function downloadSync(url, { maxBytes = 256 * 1024 * 1024, timeout = 900_000 } = {}) {
++  const worker = [
++    "const fs = require('node:fs');",
++    `fetch(${JSON.stringify(url)}, { redirect: "follow" }).then(async (r) => {`,
++    `if (!r.ok) { console.error(${JSON.stringify(url)} + " answered " + r.status); process.exit(2); }`,
++    "const b = Buffer.from(await r.arrayBuffer());",
++    `if (b.length > ${maxBytes}) { console.error("too large: " + b.length); process.exit(3); }`,
++    `fs.writeFileSync("@@OUT@@", b);`,
++    "}).catch((e) => { console.error(String(e && e.message || e)); process.exit(1); });",
++  ].join(" ");
++  const out = mktempSafe();
++  const file = join(out, "body");
++  try {
++    const run = spawnSync(process.execPath, ["-e", worker.replace(/@@OUT@@/g, file)],
++      { encoding: "utf8", timeout });
++    if (run.status !== 0) {
++      const why = (run.stderr || "").trim() || `${url} could not be fetched (exit ${run.status ?? "timeout"})`;
++      throw new Error(why);
++    }
++    return readFileSync(file);
++  } finally {
++    rmSync(out, { recursive: true, force: true });
++  }
++}
++
++function fetchText(url, err) {
++  try {
++    return downloadSync(url, { maxBytes: 16 * 1024 * 1024 }).toString("utf8");
++  } catch (e) {
++    err(`opal: ${e.message}\n`);
++    return null;
++  }
++}
++
++function extract(archivePath, into, err) {
++  let ok;
++  if (process.platform === "win32") {
++    ok = spawnSync("powershell", ["-NoProfile", "-Command",
++      `Expand-Archive -LiteralPath '${archivePath}' -DestinationPath '${into}'`], { stdio: "inherit" }).status === 0;
++    if (!ok) err("opal: the downloaded archive could not be unpacked (Expand-Archive failed)\n");
++  } else {
++    ok = spawnSync("tar", ["xzf", archivePath, "-C", into], { stdio: "inherit" }).status === 0;
++    if (!ok) err("opal: the downloaded archive could not be unpacked (tar failed)\n");
++  }
++  return ok;
++}
++
++// A blocking yes/no on the terminal (the "ask" policy only prompts a TTY).
++// readSync, not readline: the question is asked from synchronous code, and
++// readline's question answers a promise nobody can await here.
++function askUser(question, { stdin = process.stdin, stdout = process.stdout } = {}) {
++  if (!stdin || !stdin.isTTY) return false;
++  stdout.write(`${question} [y/N] `);
++  const buffer = Buffer.alloc(256);
++  let text = "";
++  try {
++    for (;;) {
++      const fd = typeof stdin.fd === "number" ? stdin.fd : 0;
++      const read = readSync(fd, buffer, 0, buffer.length, null);
++      if (read === 0) break;
++      text += buffer.toString("utf8", 0, read);
++      if (text.includes("\n")) break;
++    }
++  } catch {
++    return false;
++  }
++  return /^y(es)?$/i.test(text.split("\n")[0].trim());
++}
++
++// Downloads and extracts `version` into the cache, atomically: the archive is
++// verified against the published SHASUMS256.txt, unpacked into a temporary
++// directory, and only the whole directory is moved into place (a reader that
++// finds it complete can trust it). A concurrent download of the same version
++// waits for the winner instead of racing it.
++function downloadNode(version, { cacheDir, err }) {
++  const target = join(cacheDir, `${version}-${distPlatform()}`);
++  const binary = process.platform === "win32" ? "node.exe" : "node";
++  const node = join(target, binary);
++  if (existsSync(node)) return node;
++  mkdirSync(cacheDir, { recursive: true });
++  const lock = `${target}.lock`;
++  if (!mkdirSyncSafe(lock)) {
++    for (let waited = 0; waited < 300_000; waited += 500) {
++      if (existsSync(node)) return node;
++      if (!existsSync(lock)) break;
++      sleepMs(500);
++    }
++    rmSync(lock, { recursive: true, force: true }); // a dead process's lock
++    if (!mkdirSyncSafe(lock)) return null;
++  }
++  const work = mktempSafe();
++  try {
++    const archive = archiveName(version);
++    err(`opal: downloading ${archive} from ${DIST_URL}/${version}/\n`);
++    let bytes;
++    try {
++      bytes = downloadSync(`${DIST_URL}/${version}/${archive}`);
++    } catch (e) {
++      err(`opal: ${e.message}\n`);
++      return null;
++    }
++    const shasums = fetchText(`${DIST_URL}/${version}/SHASUMS256.txt`, err);
++    if (shasums === null) return null;
++    const expected = shasums.split("\n")
++      .map((line) => line.trim().split(/\s+/))
++      .filter((parts) => parts[1] === archive)
++      .map((parts) => parts[0])[0];
++    const digest = createHash("sha256").update(bytes).digest("hex");
++    if (!expected || digest !== expected) {
++      err(`opal: the download of ${archive} did not match SHASUMS256.txt${expected ? ` (${digest} != ${expected})` : " (no entry for it)"}\n`);
++      return null;
++    }
++    const archivePath = join(work, archive);
++    writeFileSync(archivePath, bytes);
++    if (!extract(archivePath, work, err)) return null;
++    const inner = join(work, archive.replace(/\.(zip|tar\.gz)$/, ""));
++    if (!existsSync(join(inner, binary))) {
++      err(`opal: the downloaded archive has no node binary where expected (${inner})\n`);
++      return null;
++    }
++    try {
++      renameSync(inner, target);
++    } catch (e) {
++      // another process won the rename race; its copy is just as good
++      if (!existsSync(node)) throw e;
++    }
++    return existsSync(node) ? node : null;
++  } finally {
++    rmSync(work, { recursive: true, force: true });
++    rmSync(lock, { recursive: true, force: true });
++  }
++}
++
++// The whole search: the running Node.js, OPAL_SEA_NODE, nvm's installs and the
++// download cache; then, under the policy, an offer to fetch the official
++// Node.js 26 build. Answers the node path to build the executable with -
++// process.execPath when the running Node.js is capable, another binary when
++// found or downloaded (the caller then re-runs itself under it, because the
++// blob must be built by the Node.js that gets copied into the executable).
++export async function seaNode({
++  env = process.env,
++  err = (s) => process.stderr.write(s),
++  stdin = process.stdin,
++  stdout = process.stdout,
++  major = SEA_NODE_MAJOR,
++} = {}) {
++  if (seaUnsupported() === null) return process.execPath;
++  const candidates = [env.OPAL_SEA_NODE, ...nvmNodePaths(env), ...cachedNodes(env)];
++  const found = pickSeaNode(candidates);
++  if (found) return found;
++
++  const policy = downloadPolicy({ env, tty: Boolean(stdin && stdin.isTTY) });
++  if (policy === "never") {
++    err(policyRefusedMessage("never") + "\n");
++    return null;
++  }
++  let latest = null;
++  try {
++    const index = JSON.parse(fetchText(`${DIST_URL}/index.json`, err));
++    latest = pickVersion(Array.isArray(index) ? index : [], major);
++  } catch (e) {
++    err(`opal: ${DIST_URL}/index.json could not be read (${e.message})\n`);
++  }
++  if (!latest) {
++    err(`opal: no Node.js ${major} release could be found at ${DIST_URL}\n`);
++    return null;
++  }
++  const cacheDir = nodeCacheDir(env);
++  const cached = cachedNodePath(latest, { cacheDir });
++  if (cached && pickSeaNode([cached])) return cached;
++  if (policy === "ask" && !askUser(`opal: download the official Node.js ${latest} (about 50 MB) into ${cacheDir} to build the executable?`, { stdin, stdout })) {
++    err("opal: the download was declined, and no other Node.js with the single-executable-application fuse was found\n");
++    return null;
++  }
++  const node = downloadNode(latest, { cacheDir, err });
++  if (node && pickSeaNode([node])) return node;
++  if (node) err("opal: the downloaded Node.js could not be used for the executable\n");
++  return null;
++}
++
++function cachedNodes(env = process.env) {
++  const dir = nodeCacheDir(env);
++  if (!existsSync(dir)) return [];
++  const binary = process.platform === "win32" ? "node.exe" : "node";
++  return readdirSync(dir).filter((name) => /^v\d/.test(name)).sort().reverse()
++    .map((name) => join(dir, name, binary));
++}
+diff --git a/spec/lib/compiler/node_download.test.mjs b/spec/lib/compiler/node_download.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2d98bfde0e4947d926a92e9ee8a3a6629c79dcf
+--- /dev/null
++++ b/spec/lib/compiler/node_download.test.mjs
+@@ -0,0 +1,159 @@
++// Finding or fetching a SEA-capable Node.js (lib/opal/compiler/cli/
++// node_download.mjs): the resolver `opal --compile-to-exe node` and the
++// *_exe tasks run when the current Node.js has no application fuse. The
++// nodejs.org download is network work, so only its pure parts are pinned
++// here; the re-run through a found Node.js is pinned in cli.test.mjs.
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { existsSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++import { seaUnsupported } from "../../../lib/opal/compiler/cli/exe_compiler.mjs";
++import {
++  downloadPolicy, policyRefusedMessage, pickSeaNode, pickVersion, archiveName, distPlatform,
++  nvmNodePaths, nodeCacheDir, cachedNodePath, seaNode,
++} from "../../../lib/opal/compiler/cli/node_download.mjs";
++
++const EXE = join(OPAL_ROOT, "exe", "opal");
++
++describe("the download's policy", () => {
++  const sandbox = { ...process.env };
++  delete sandbox.OPAL_NODE_DOWNLOAD; // (a developer's own setting must not steer the spec)
++
++  test("OPAL_NODE_DOWNLOAD decides, and asks only where a human can answer", () => {
++    assert.equal(downloadPolicy({ env: sandbox, tty: true }), "ask");
++    // CI, pipes: nobody can answer the prompt, so the old refusal (exit 69) stays
++    assert.equal(downloadPolicy({ env: sandbox, tty: false }), "never");
++    assert.equal(downloadPolicy({ env: { OPAL_NODE_DOWNLOAD: "always" }, tty: false }), "always");
++    assert.equal(downloadPolicy({ env: { OPAL_NODE_DOWNLOAD: "NEVER" }, tty: true }), "never");
++    assert.equal(downloadPolicy({ env: { OPAL_NODE_DOWNLOAD: "ask" }, tty: true }), "ask");
++    // an unknown value falls back to the default ask (which a non-TTY run
++    // still refuses)
++    assert.equal(downloadPolicy({ env: { OPAL_NODE_DOWNLOAD: "maybe" }, tty: false }), "never");
++    assert.equal(downloadPolicy({ env: { OPAL_NODE_DOWNLOAD: "maybe" }, tty: true }), "ask");
++  });
++
++  test("a refusal says what to set", () => {
++    assert.match(policyRefusedMessage("never"), /OPAL_NODE_DOWNLOAD=never/);
++    assert.match(policyRefusedMessage("ask"), /cannot answer a prompt/);
++  });
++});
++
++describe("finding a Node.js nearby", () => {
++  const dir = join(tmpdir(), `opal-node-download-${process.pid}`);
++
++  test("a fuse-capable Node.js answers pickSeaNode, in order", () => {
++    mkdirSync(dir, { recursive: true });
++    try {
++      const fused = join(dir, "node-fused");
++      const plain = join(dir, "node-plain");
++      writeFileSync(fused, Buffer.concat([Buffer.alloc(4096), Buffer.from("NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2"), Buffer.alloc(64)]));
++      writeFileSync(plain, Buffer.alloc(4096));
++      assert.equal(pickSeaNode([null, plain, fused]), fused); // the first usable one
++      assert.equal(pickSeaNode([plain, join(dir, "missing")]), null);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("seaNode answers the running Node.js when it is capable, else OPAL_SEA_NODE", async () => {
++    if (seaUnsupported() === null) {
++      assert.equal(await seaNode(), process.execPath);
++      return;
++    }
++    const nvm = nvmNodePaths().find((path) => existsSync(path) && seaUnsupported(path) === null);
++    if (nvm) assert.equal(await seaNode({ env: { OPAL_NODE_DOWNLOAD: "never" } }), nvm);
++    mkdirSync(dir, { recursive: true });
++    try {
++      const fused = join(dir, "node-fused");
++      writeFileSync(fused, Buffer.concat([Buffer.alloc(4096), Buffer.from("NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2"), Buffer.alloc(64)]));
++      assert.equal(await seaNode({ env: { OPAL_NODE_DOWNLOAD: "never", OPAL_SEA_NODE: fused } }), fused);
++      // with nothing to find and the download refused, null (the callers keep exit 69)
++      const errors = [];
++      assert.equal(await seaNode({ env: { OPAL_NODE_DOWNLOAD: "never", OPAL_SEA_NODE: join(dir, "missing"), NVM_DIR: join(dir, "no-nvm") }, err: (s) => errors.push(s) }), null);
++      assert.match(errors.join(""), /OPAL_NODE_DOWNLOAD=never/);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("the nvm search reads the versions directory newest first", () => {
++    mkdirSync(join(dir, "versions", "node", "v22.1.0"), { recursive: true });
++    mkdirSync(join(dir, "versions", "node", "v26.12.1"), { recursive: true });
++    try {
++      const paths = nvmNodePaths({ NVM_DIR: dir });
++      assert.match(paths[0], /v26\.12\.1/);
++      assert.equal(paths.length, 2);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++
++  test("a downloaded copy in the cache is found as a plain path", () => {
++    mkdirSync(dir, { recursive: true });
++    try {
++      const version = "v99.0.0";
++      const node = join(dir, `node-download-${process.pid}`, `${version}-${distPlatform()}`);
++      mkdirSync(node, { recursive: true });
++      writeFileSync(join(node, process.platform === "win32" ? "node.exe" : "node"), "");
++      assert.equal(cachedNodePath(version, { cacheDir: join(dir, `node-download-${process.pid}`) }), join(node, process.platform === "win32" ? "node.exe" : "node"));
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
++
++describe("the official download", () => {
++  test("nodejs.org's naming, per platform", () => {
++    assert.equal(distPlatform("linux", "x64"), "linux-x64");
++    assert.equal(archiveName("v26.12.1", "darwin", "arm64"), "node-v26.12.1-darwin-arm64.tar.gz");
++    assert.equal(archiveName("v26.12.1", "win32", "x64"), "node-v26.12.1-win-x64.zip");
++  });
++
++  test("the dist index answers the newest release of the SEA line", () => {
++    const index = [
++      { version: "v27.0.0-nightly20260101" },
++      { version: "v26.12.1" },
++      { version: "v26.11.0" },
++      { version: "v24.9.0" },
++    ];
++    assert.equal(pickVersion(index), "v26.12.1");
++    assert.equal(pickVersion(index, 24), "v24.9.0");
++    assert.equal(pickVersion(index, 21), null);
++  });
++
++  test("the cache lives under OPAL_NODE_CACHE", () => {
++    assert.equal(nodeCacheDir({ OPAL_NODE_CACHE: "/tmp/node-cache" }), "/tmp/node-cache");
++    assert.match(nodeCacheDir({ HOME: "/home/u" }), /\/\.cache\/opal-node$/);
++  });
++});
++
++describe("the CLI hands the executable to a capable Node.js", () => {
++  // (the nvm case only: the download itself is the same chain through
++  // OPAL_SEA_NODE above, and the spec must not fetch 50 MB)
++  const capable = nvmNodePaths().find((path) => existsSync(path) && seaUnsupported(path) === null);
++
++  test("--compile-to-exe node builds through OPAL_SEA_NODE and the answer runs", (t) => {
++    if (seaUnsupported() === null) t.skip(); // the running Node.js builds it directly
++    if (!capable) t.skip(); // no SEA-capable Node.js beside nvm to point at
++    const dir = join(tmpdir(), `opal-sea-rerun-${process.pid}`);
++    mkdirSync(dir, { recursive: true });
++    try {
++      const script = join(dir, "app.rb");
++      writeFileSync(script, 'puts "sea rerun ok"\n');
++      const app = join(dir, "app");
++      const build = spawnSync(process.execPath, [EXE, "--compile-to-exe", "node", "-o", app, script], {
++        encoding: "utf8", timeout: 300000,
++        env: { ...process.env, OPAL_SEA_NODE: capable, OPAL_NODE_DOWNLOAD: "never" },
++      });
++      assert.equal(build.status, 0, build.stderr);
++      assert.match(build.stdout, /Done\.\n/);
++      const run = spawnSync(app, [], { encoding: "utf8", timeout: 60000 });
++      assert.match(run.stdout, /sea rerun ok\n/, run.stderr);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});
+diff --git a/tasks/sea_exe.mjs b/tasks/sea_exe.mjs
+index 6f2412b9dc35df0acf27b745c0ca02c249ea8dd8..0ec4805c108e4f13aad1f86747704f5450a9f907 100644
+--- a/tasks/sea_exe.mjs
++++ b/tasks/sea_exe.mjs
+@@ -1,34 +1,22 @@
+ #!/usr/bin/env node
+ // The half the single-file executable tasks share (tasks/ruby_exe.mjs and
+-// tasks/gem_exe.mjs): Node's --build-sea needs a Node.js built with the SEA
+-// fuse, and many distributions build Node.js without one, so the task re-runs
+-// itself under the nvm Node.js 26 (an official build that has the fuse), whose
+-// own binary is the one the executable then embeds.
++// the other *_exe tasks): Node's --build-sea needs a Node.js built with the
++// SEA fuse, and many distributions build Node.js without one, so the task
++// re-runs itself under a SEA-capable Node.js (an official build that has the
++// fuse), whose own binary is the one the executable then embeds. Finding that
++// Node.js - OPAL_SEA_NODE, nvm, a previous download, or an offered official
++// download - is the compiler-side machinery in lib/opal/compiler/cli/
++// node_download.mjs, shared with `opal --compile-to-exe node`.
+ import { spawnSync } from "node:child_process";
+-import { readdirSync, writeFileSync, existsSync } from "node:fs";
++import { writeFileSync } from "node:fs";
+ import { join } from "node:path";
+ import { ROOT } from "./testing/common.mjs";
+ import { compileExe, seaUnsupported } from "../lib/opal/compiler/cli/exe_compiler.mjs";
+-
+-// The nvm Node.js 26: `nvm which 26` through nvm.sh, else its versions
+-// directory (nvm is a shell function, not a program).
+-function findNvmNode26() {
+-  const nvmDir = process.env.NVM_DIR || join(process.env.HOME, ".nvm");
+-  const which = spawnSync("bash", ["-c", `source '${join(nvmDir, "nvm.sh")}' >/dev/null 2>&1 && nvm which 26`], { encoding: "utf8" });
+-  if (which.status === 0 && which.stdout.trim()) return which.stdout.trim();
+-  const dir = join(nvmDir, "versions", "node");
+-  if (!existsSync(dir)) return null;
+-  const v26 = readdirSync(dir).filter((v) => /^v26\./.test(v)).sort().reverse();
+-  for (const v of v26) {
+-    const node = join(dir, v, "bin", "node");
+-    if (existsSync(node)) return node;
+-  }
+-  return null;
+-}
++import { seaNode } from "../lib/opal/compiler/cli/node_download.mjs";
+ 
+ // Answers the exit status. BUNDLE answers the program's JavaScript; TASK is
+-// the module to re-run under the other Node.js, ENV_FLAG the variable telling
+-// it that it already runs under the SEA-capable one, and OUT the path of the
++// the module to re-run under the SEA-capable Node.js, ENV_FLAG the variable
++// telling it that it already runs under one, and OUT the path of the
+ // executable, relative to the repository (OUT of its own environment wins).
+ export async function buildSeaExecutable({ bundle, task, envFlag, out: defaultOut }) {
+   const out = join(ROOT, process.env.OUT || defaultOut);
+@@ -45,11 +33,18 @@ export async function buildSeaExecutable({ bundle, task, envFlag, out: defaultOu
+     return compileExe("node", out, (s) => process.stdout.write(s));
+   }
+ 
+-  const node = findNvmNode26();
++  // The bundle is written by *this* process; the re-run rebuilds it under
++  // the other Node.js (the blob and the embedded binary must match, so the
++  // compile itself cannot be split across the two).
++  const node = await seaNode();
+   if (!node) {
+-    process.stderr.write("opal: no nvm Node.js 26 found; install one with `nvm install 26`\n");
++    process.stderr.write("opal: no Node.js with the single-executable-application fuse was found\n");
+     return 69;
+   }
+-  const run = spawnSync(node, [task], { stdio: "inherit", env: { ...process.env, [envFlag]: node } });
++  if (node === process.execPath) {
++    writeFileSync(out, await bundle());
++    return compileExe("node", out, (s) => process.stdout.write(s));
++  }
++  const run = spawnSync(node, [task], { stdio: "inherit", env: { ...process.env, [envFlag]: "1" } });
+   return run.status === null ? 1 : run.status;
+ }
