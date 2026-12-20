@@ -108,3 +108,23 @@ The test simulates a runtime without WeakRef after Opal boot, before creating
 the classes. The patch message assumes an ES2024 target; evaluate the supported
 runtime policy before removing the fallback. This does not establish a failure
 on the full downstream tree or in environments that provide WeakRef.
+
+## `00532`: Parameter metadata fallback is not CRuby's actual result
+
+**Issue:** The patch returns `[]` for methods compiled without `-A` when
+`$$parameters` is absent. This prevents callers from receiving `undefined`,
+but `[]` does not describe the parameters of a method that takes arguments.
+
+On the base Ruby compiler with
+`patches/corelib/00532-method-parameters-without-metadata.patch` applied:
+
+```sh
+bundle exec ruby exe/opal -R nodejs -e 'def foo(a, b=1, *rest); end; p method(:foo).parameters'
+```
+
+The result is `[]`. With `-A`, Opal reports `req`, `opt` and `rest` entries;
+CRuby 4.0.10 also reports those entries without such a flag. The patch's
+description of this as “CRuby's empty list” is therefore accurate only as
+an array-shaped fallback, not as the general CRuby result. Document the
+loss of metadata and add coverage for both compilation modes before treating
+this as a compatibility fix.
