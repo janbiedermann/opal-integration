@@ -14,6 +14,31 @@ for the rest. Leave gaps: `000125` fits between `00012` and `00015`.
 Avoid ending an added suffix in `0`: nothing fits between `0001` and
 `00010`. To insert before `00011`, use `000105`. Leave other IDs intact.
 
+## Commit metadata
+
+Each patch becomes one commit. Missing fields default independently:
+
+- Author: `unknown <unkn@wn.local>`
+- Subject: the filename including `.patch`, without the directory
+- Author date: application time
+
+To supply metadata, replace the introductory comments with mail headers
+followed by a blank line. The optional message body goes before the diff:
+
+```text
+From: Example Author <author@example.org>
+Date: Tue, 1 Dec 2026 10:00:00 +0000
+Subject: tooling: add Node.js tasks
+
+Explain the change here.
+
+diff --git a/example b/example
+```
+
+`Author:` also works in place of `From:`. A single `git format-patch`
+message per file works directly. The committer is the person running
+the script, regardless of the patch author.
+
 ## Folders under `patches/`
 
 - `tooling/` - Node.js task runner, test harness, CI workflow

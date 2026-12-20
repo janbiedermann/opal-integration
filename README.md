@@ -21,7 +21,12 @@ at the base commit:
 
     ./scripts/apply.sh /path/to/opal-checkout
 
-Patches apply with `git apply --index` (submodule pointer changes need the
-index mode). Afterwards, in the Opal checkout, run `git submodule update --init` to sync the new
+The script uses `git am` to create one commit per patch on the current
+Opal branch. Configure a Git committer identity in that checkout first.
+See [patch metadata](docs/patches.md#commit-metadata) for author and message defaults.
+If a patch conflicts, resolve it in the Opal checkout, stage the resolution
+and run `git am --continue`, or use `git am --abort` to undo the series.
+
+Afterwards, in the Opal checkout, run `git submodule update --init` to sync the new
 `spec/ruby`/`spec/mspec` pointers (`test/cruby` is removed by the series),
 then verify with `git write-tree` against the hash above.
