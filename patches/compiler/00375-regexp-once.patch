@@ -1,0 +1,169 @@
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Sat, 31 Oct 2026 07:58:25 +0000
+Subject: compiler: evaluate regexp once literals once
+
+Recovered from original commit 35b8b650c9dde505808eb842161f6c2fc78c4838.
+
+diff --git a/lib/opal/compiler/nodes/regexp.mjs b/lib/opal/compiler/nodes/regexp.mjs
+index 12f98f51c8c61e26f7c088ce3801a1f9b6365e0f..0c2fb6404916b6d1ea4880c988d5960005237546 100644
+--- a/lib/opal/compiler/nodes/regexp.mjs
++++ b/lib/opal/compiler/nodes/regexp.mjs
+@@ -95,6 +95,13 @@ export class RegexpNode extends Base {
+   }
+ 
+   compile() {
++    // The once flag ("o") is not a JavaScript regexp flag: CRuby interpolates
++    // an /o literal the first time it is evaluated and reuses the Regexp from
++    // then on. We compile that as a memo slot (onceSlot), and the literal
++    // otherwise compiles as if the flag were not there.
++    this.once = this.flags.includes("o");
++    if (this.once) this.flags = this.flags.filter((flag) => flag !== "o");
++
+     this.flags = this.flags.filter((flag) => {
+       if (SUPPORTED_FLAGS.test(flag)) return true;
+       this.compiler.warning(`Skipping the '${flag}' Regexp flag as it's not widely supported by JavaScript vendors.`, this.compiler.lineOf(this.node));
+@@ -108,6 +115,22 @@ export class RegexpNode extends Base {
+     }
+   }
+ 
++  // CRuby keeps the interpolated Regexp of an /o literal in the compiled
++  // scope, so the interpolation (and its side effects) happen once and every
++  // evaluation gets the same object back. The slot must outlive the calls of
++  // the method or block whose body holds the literal, so it is declared as a
++  // temp of the nearest enclosing class/module/file scope: the def and iter
++  // scopes' functions (and their var lines) run again on every call.
++  onceSlot() {
++    if (this.slotName == null) {
++      let owner = this.scope;
++      while (owner && (owner.isDef() || owner.isIter())) owner = owner.parent;
++      this.slotName = this.compiler.uniqueTemp("rxo");
++      (owner ?? this.scope).addScopeTemp(this.slotName);
++    }
++    return this.slotName;
++  }
++
+   compileDynamicRegexp() {
+     this.helper("regexp");
+ 
+@@ -119,14 +142,15 @@ export class RegexpNode extends Base {
+     else if (value.type === "EmbeddedStatementsNode") parts = value.statements ? value.statements.body : [];
+     else parts = [value];
+ 
+-    this.push("$regexp([");
++    const slot = this.once ? this.onceSlot() : null;
++    this.push(slot ? `(${slot} ??= $regexp([` : "$regexp([");
+     parts.forEach((v, index) => {
+       if (index !== 0) this.push(", ");
+       this.push(this.expr(v));
+     });
+     this.push("]");
+     if (this.flags.length > 0) this.push(`, '${this.flags.join("")}'`);
+-    this.push(")");
++    this.push(slot ? "))" : ")");
+   }
+ 
+   compileStaticRegexp() {
+
+diff --git a/spec/lib/compiler/compiler.test.mjs b/spec/lib/compiler/compiler.test.mjs
+index bfb73581e25f164006376e1347573b092b829a2e..e1b5815d5fb60757ae0005a5c42eced068b5cf74 100644
+--- a/spec/lib/compiler/compiler.test.mjs
++++ b/spec/lib/compiler/compiler.test.mjs
+@@ -37,6 +37,43 @@ describe("regexp", () => {
+     includes("%r{^/{4,}$}", "/(?:^|(?<=\\n)(?!$))\\/{4,}(?:(?=\\n|$))/");
+     includes('/\\\\"/', '/\\\\"/');
+   });
++
++  test("interpolates an /o literal only once, without warning", () => {
++    const out = compiled("X = /#{pat}+\\z/o");
++    assert.match(out, /\(\$rxo\$\d+ \?\?= \$regexp\(\[self\.\$pat\(\), "\+\\\\z"\]\)\)/);
++    assert.match(out, /var [^\n]*\$rxo\$\d+/);
++    assert.ok(!/\$rxo\$\d+ = nil/.test(out)); // declared bare: nil would defeat ??=
++    assert.deepEqual(compiled.warnings, []);
++  });
++
++  test("the /o memo slot lives in the enclosing scope, not the method", () => {
++    const out = compiled("class Foo\n def m\n /#{x}/o\n end\nend");
++    assert.match(out, /\(\$rxo\$\d+ \?\?= \$regexp\(\[self\.\$x\(\)\]\)\)/);
++    // the slot sits in the class-body var line, which runs when the class
++    // body runs - not on every call of the method
++    const decl = out.match(/var [^\n]*\$rxo\$\d+/);
++    assert.ok(decl.index < out.indexOf("$x()"));
++    assert.deepEqual(compiled.warnings, []);
++  });
++
++  test("each /o literal gets its own slot", () => {
++    const out = compiled("X = /#{a}/o\nY = /#{b}/o");
++    const slots = new Set([...out.matchAll(/\((\$rxo\$\d+) \?\?=/g)].map((m) => m[1]));
++    assert.equal(slots.size, 2);
++  });
++
++  test("an /o literal without interpolation needs no memo", () => {
++    const out = compiled("X = /foo/o");
++    assert.ok(!out.includes("??="));
++    assert.match(out, /\/foo\/u/);
++    assert.deepEqual(compiled.warnings, []);
++  });
++
++  test("still warns for the flags it cannot compile, just not for /o", () => {
++    compiled("X = /foo/on");
++    assert.equal(compiled.warnings.length, 1);
++    assert.match(compiled.warnings[0], /Skipping the 'n' Regexp flag/);
++  });
+ });
+ 
+ test("requiring calls #require", () => includes("require 'pippo'", 'self.$require("pippo")'));
+
+diff --git a/spec/opal/core/regexp/once_spec.rb b/spec/opal/core/regexp/once_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b21f7aa13c8e0402925ff84e3bae140161a9019
+--- /dev/null
++++ b/spec/opal/core/regexp/once_spec.rb
+@@ -0,0 +1,48 @@
++describe 'Regexp /o flag' do
++  it 'interpolates the literal only once' do
++    i = 0
++    seen = []
++    2.times do
++      seen << /#{i}/o.source
++      i += 1
++    end
++    seen.should == ['0', '0']
++  end
++
++  it 'evaluates the interpolated expression only once' do
++    $regexp_once_to_s_calls = 0
++    o = Object.new
++    def o.to_s
++      $regexp_once_to_s_calls += 1
++      'x'
++    end
++    2.times { /#{o}/o }
++    $regexp_once_to_s_calls.should == 1
++  end
++
++  it 'answers the same Regexp object from every evaluation' do
++    def regexp_once_rx(re)
++      /#{re}/o
++    end
++    regexp_once_rx('b').should.equal?(regexp_once_rx('c'))
++    # the first call's value is kept: /b/, not /c/
++    regexp_once_rx('x').match?('abc').should == true
++    regexp_once_rx('y').match?('xyz').should == false
++  end
++
++  it 'keeps the literal other flags' do
++    s = 'a'
++    matched = []
++    2.times do
++      # one literal, evaluated twice: /a/i (the i flag working), memoized,
++      # so the second evaluation still tests against 'a'
++      matched << /#{s}/oi.match?(s.upcase)
++      s = 'b'
++    end
++    matched.should == [true, false]
++  end
++
++  it 'compiles a literal without interpolation as without the flag' do
++    /foo/o.should == /foo/
++  end
++end
