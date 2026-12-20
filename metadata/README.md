@@ -1,5 +1,8 @@
 # Patch correspondence
 
+[Review findings](review-findings.md) records reproduced issues and coverage
+gaps found while evaluating individual patches.
+
 `correspondence_to_the_original_patchset.json` maps each staging patch ID to
 candidate commits in `janbiedermann/opal`'s `handle_rack` history. The history
 was examined from base `abf15821c36dbc0fbc04ad53226deeb156c669d8` through
