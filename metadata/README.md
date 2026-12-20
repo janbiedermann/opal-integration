@@ -33,6 +33,8 @@ Each entry records the full original commit ID, an extent and its evidence:
 - `recovered_original_code_and_spec`: the original code diff and an identical
   added spec were extracted together from the staging series. A `partial`
   entry omits other original paths, which the patch message identifies.
+- `recovered_original_filter_lines`: historical filter additions recovered as
+  prerequisites for an associated fix; other original changes are omitted.
 
 The original branch has merges; path-level evidence uses first-parent changes.
 Intermediate split content and changed final files are not fully traced.
