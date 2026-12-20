@@ -91,6 +91,14 @@ Run `scripts/test-apply.sh` to check mixed series and failure handling.
 
 ## Notes
 
+- The RubyGems port starts with selected files from upstream commit
+  `fca2eb331a577c8061e257e9ba92fc120c0e9362`, followed by the local
+  adaptation patch. The revision was chosen by comparing changed-line
+  counts for the selected `lib/rubygems/` paths against 671 upstream
+  revisions touching RubyGems since 2026-03-01; it tied for the smallest
+  diff (6,296 added and deleted lines combined). Two Opal-only files have
+  no counterpart at that revision and are added by the adaptation patch.
+
 - Diffs use rename detection, so moved files (notably the vendored
   dependencies) appear as renames and stay small.
 - A few very large files are split into content-prefix chains
