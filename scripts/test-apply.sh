@@ -10,6 +10,7 @@ git init -q target
 export GIT_AUTHOR_NAME=Tester GIT_AUTHOR_EMAIL=test@example.org
 export GIT_COMMITTER_NAME=Tester GIT_COMMITTER_EMAIL=test@example.org
 git -C target commit -qm base --allow-empty
+export CACHE_RUNS="$tmp/runs"
 
 cat > patches/z/0001-start.patch <<'EOF'
 diff --git a/input b/input
@@ -21,6 +22,7 @@ new file mode 100644
 EOF
 cat > patches/a/00012-generate.patch.sh <<'EOF'
 set -eu
+echo run >> "$CACHE_RUNS"
 mv input output
 echo generated >> output
 echo 'generating output' >&2
@@ -52,6 +54,46 @@ EOF
 [[ $(git -C target show -s --format=%b HEAD~2) == 'Generated from input.' ]]
 [[ ! -e target/input && -f target/extra && $(tail -1 target/output) == end ]]
 [[ -z $(git -C target status --porcelain) ]]
+
+replay() {
+  local target=$1
+  git init -q "$target"
+  git -C "$target" fetch -q "$tmp/target" "$(git -C "$tmp/target" rev-parse HEAD~4)"
+  git -C "$target" checkout -q --detach FETCH_HEAD
+  scripts/apply.sh "$target"
+}
+
+replay cached
+[[ $(wc -l < "$CACHE_RUNS") == 1 ]]
+[[ $(git -C target rev-parse HEAD^{tree}) == "$(git -C cached rev-parse HEAD^{tree})" ]]
+[[ $(git -C cached show -s --format='%an <%ae> %ai %s%n%b' HEAD~2) == \
+   "$(git -C target show -s --format='%an <%ae> %ai %s%n%b' HEAD~2)" ]]
+[[ $(git -C cached show -s --format='%an <%ae> %s' HEAD~1) == 'unknown <unkn@wn.local> 00015-extra.patch.sh' ]]
+
+# A script mtime change invalidates even if its contents do not change.
+touch -d '2030-01-01 UTC' patches/a/00012-generate.patch.sh
+replay changed_script
+[[ $(wc -l < "$CACHE_RUNS") == 2 ]]
+
+# Auxiliary data and the earlier tree each participate in cache validation.
+echo input > patches/a/support.txt
+replay changed_support
+[[ $(wc -l < "$CACHE_RUNS") == 3 ]]
+cat >> patches/z/0001-start.patch <<'EOF'
+diff --git a/earlier b/earlier
+new file mode 100644
+--- /dev/null
++++ b/earlier
+@@ -0,0 +1 @@
++different tree
+EOF
+replay changed_tree
+[[ $(wc -l < "$CACHE_RUNS") == 4 ]]
+
+# A damaged cached patch must be regenerated rather than applied.
+echo damaged >> tmp/patch_sh/a/00012-generate.patch
+replay damaged_cache
+[[ $(wc -l < "$CACHE_RUNS") == 5 ]]
 
 mkdir applied
 mv patches/{a,z} applied/

@@ -62,6 +62,13 @@ to include. Keep temporary files outside the checkout and leave `HEAD` alone.
 If the script exits nonzero, the runner stops before committing its changes
 and leaves them available for inspection.
 
+Successful results are cached as patches under `tmp/patch_sh/`. The cache
+is valid only for the same script contents and modification time, preceding
+Git tree, and supporting files under `patches/`. Scripts must derive their
+results from these inputs, not commit history, environment, or external
+mutable state. Git patches preserve executable bits, not other filesystem
+permission bits. Remove the cache directory to force scripts to run again.
+
 Run `scripts/test-apply.sh` to check mixed series and failure handling.
 
 ## Folders under `patches/`
