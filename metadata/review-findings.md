@@ -182,7 +182,7 @@ node exe/ruby -r set -e 's=Set.new.compare_by_identity; a=[1]; b=[1]; s << a << 
 
 Opal prints `[2, 1, [1]]`; CRuby 4.0.10 prints `[2, 2, [1, 1]]`.
 The one-argument form with `x.object_id` as classifier returned two
-one-element groups in the same Opal build. The `00614` patch modifies
+one-element groups in the same Opal build. The `006143` patch modifies
 `opal/set.rb` to preserve identity flags in `divide`. The preceding
 `patches/corelib/0061--13-of-14--core-classes.patch` introduces `Set::Graph`
 with `@edges = {}` and uses it for the two-argument form; that ordinary
