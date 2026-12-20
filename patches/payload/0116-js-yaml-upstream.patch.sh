@@ -9,6 +9,7 @@ mkdir "$tmp/js-yaml"
 tar -xzf "$tmp/js-yaml.tgz" -C "$tmp/js-yaml" --strip-components=1
 rm "$tmp/js-yaml/.github/funding.json" "$tmp/js-yaml/.github/workflows/ci.yml" "$tmp/js-yaml/.gitignore"
 rmdir "$tmp/js-yaml/.github/workflows" "$tmp/js-yaml/.github"
+find "$tmp/js-yaml" -type f -exec chmod 644 {} +
 mkdir -p stdlib/dependencies
 mv "$tmp/js-yaml" stdlib/dependencies/js-yaml
 

@@ -12,6 +12,7 @@ tar -xzf "$tmp/package.tgz" -C "$tmp/unpacked"
 git rm -r -q lib/opal/cli_runners/node_modules/chrome-remote-interface
 mkdir -p lib/opal/dependencies/node_modules
 mv "$tmp/unpacked/package" lib/opal/dependencies/node_modules/chrome-remote-interface
+chmod 755 lib/opal/dependencies/node_modules/chrome-remote-interface/bin/client.js
 git add -f lib/opal/dependencies/node_modules/chrome-remote-interface
 
 echo 'Subject: payload: vendor chrome-remote-interface 0.34.0'
