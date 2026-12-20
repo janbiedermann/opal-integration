@@ -40,8 +40,8 @@ Each entry records the full original commit ID, an extent and its evidence:
   prerequisites for an associated fix; other original changes are omitted.
 - `recovered_original_path_diffs`: original path-level diffs recovered
   together, including associated specs and filters where present.
-- `reassigned_original_path`: an original path-level change deliberately
-  placed with a different feature patch.
+- `reassigned_original_path`: an original path-level change, or a portion of
+  it, deliberately placed with a different feature patch.
 
 The original branch has merges; path-level evidence uses first-parent changes.
 Intermediate split content and changed final files are not fully traced.
