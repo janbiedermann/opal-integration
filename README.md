@@ -21,11 +21,14 @@ at the base commit:
 
     ./scripts/apply.sh /path/to/opal-checkout
 
-The script uses `git am` to create one commit per patch on the current
-Opal branch. Configure a Git committer identity in that checkout first.
+The runner creates one commit per patch on the current Opal branch.
+It applies `.patch` files with `git am` and executes
+[`.patch.sh` scripts](docs/patches.md#script-patches) with Bash in the
+target checkout. Configure a Git committer identity there first.
 See [patch metadata](docs/patches.md#commit-metadata) for author and message defaults.
-If a patch conflicts, resolve it in the Opal checkout, stage the resolution
-and run `git am --continue`, or use `git am --abort` to undo the series.
+Each script separates batches of ordinary patches. `git am --continue`
+and `git am --abort` affect only the current batch. If a batch fails,
+later scripts and batches do not run automatically.
 
 Afterwards, in the Opal checkout, run `git submodule update --init` to sync the new
 `spec/ruby`/`spec/mspec` pointers (`test/cruby` is removed by the series),

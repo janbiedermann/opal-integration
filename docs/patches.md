@@ -4,6 +4,7 @@ Folders under `patches/` are topical. Each patch has a globally unique ID
 of four or more digits:
 
     patches/<folder>/<id>-<name>.patch              single patch
+    patches/<folder>/<id>-<name>.patch.sh           script patch
     patches/<folder>/<id>--<k>-of-<m>--<name>.patch part k of m of one oversized patch
 
 Sort IDs as text in byte order (`LC_ALL=C`), across all folders. A shorter
@@ -19,7 +20,7 @@ Avoid ending an added suffix in `0`: nothing fits between `0001` and
 Each patch becomes one commit. Missing fields default independently:
 
 - Author: `unknown <unkn@wn.local>`
-- Subject: the filename including `.patch`, without the directory
+- Subject: the filename including `.patch` or `.patch.sh`, without the directory
 - Author date: application time
 
 To supply metadata, replace the introductory comments with mail headers
@@ -38,6 +39,30 @@ diff --git a/example b/example
 `Author:` also works in place of `From:`. A single `git format-patch`
 message per file works directly. The committer is the person running
 the script, regardless of the patch author.
+
+## Script patches
+
+The runner invokes `bash /path/to/<id>-<name>.patch.sh` from the root of
+the clean target checkout after committing all earlier patches. Write changes
+there and print [commit metadata](#commit-metadata) to stdout. Send progress
+to stderr. For example:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+echo 'Generating the file list' >&2
+git ls-files src/ > sources.txt
+echo 'Author: Example Author <author@example.org>'
+echo 'Subject: build: list source files'
+```
+
+An empty stdout uses the defaults. The runner stages changes with `git add -A`
+and creates one commit. Explicitly `git add -f` any ignored files you intend
+to include. Keep temporary files outside the checkout and leave `HEAD` alone.
+If the script exits nonzero, the runner stops before committing its changes
+and leaves them available for inspection.
+
+Run `scripts/test-apply.sh` to check mixed series and failure handling.
 
 ## Folders under `patches/`
 
