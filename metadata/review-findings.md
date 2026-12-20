@@ -144,3 +144,25 @@ Compiling the same body using `node exe/opal -A` instead prints
 `ArgumentError`. Thus the documented arity behavior is not enforced by the
 default `exe/ruby` configuration. This check compares two modes of the staged
 tree; it does not assert which Ruby version policy upstream should adopt.
+
+## `00614`: Integer#bit_count counts zero bits
+
+**Issue:** In the full staged tree, `Integer#bit_count` subtracts the
+length after removing `0` digits from the original binary-string length.
+That counts zero digits, not set bits, contrary to the patch's stated
+popcount behavior.
+
+After building the parser and `exe/ruby` from the staged tree:
+
+```sh
+node exe/ruby -e 'p [0.bit_count, 1.bit_count, 2.bit_count, 7.bit_count, 10.bit_count]'
+```
+
+The result is `[1, 0, 1, 0, 2]`; the set-bit counts are
+`[0, 1, 1, 3, 2]`. `patches/specs/0285--11-of-13--mspec-harness.patch`
+filters the ruby/spec example for this method with a comment attributing its
+failure to large integers and claiming small values work. The results above
+show that explanation is incomplete. Add focused small-value coverage and
+reassess the filter when fixing the implementation. CRuby 4.0.10 does not
+provide this Ruby 4.1 method, so this finding compares against the stated
+popcount definition, not an execution of that CRuby version.
