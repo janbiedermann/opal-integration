@@ -1,11 +1,18 @@
 # Patch series
 
-Folders under `patches/` are topical; patch files carry a 4-digit global order in their name:
+Folders under `patches/` are topical. Each patch has a globally unique ID
+of four or more digits:
 
-    patches/<folder>/NNNN-<name>.patch              single patch
-    patches/<folder>/NNNN--<k>-of-<m>--<name>.patch part k of m of one oversized patch
+    patches/<folder>/<id>-<name>.patch              single patch
+    patches/<folder>/<id>--<k>-of-<m>--<name>.patch part k of m of one oversized patch
 
-The leading `NNNN` determines the apply order across all folders.
+Sort IDs as text in byte order (`LC_ALL=C`), across all folders. A shorter
+ID comes before its extensions: `0001`, `00012`, `00015`, `0002`.
+
+When splitting `0001`, keep `0001` for the first part and append digits
+for the rest. Leave gaps: `000125` fits between `00012` and `00015`.
+Avoid ending an added suffix in `0`: nothing fits between `0001` and
+`00010`. To insert before `00011`, use `000105`. Leave other IDs intact.
 
 ## Folders under `patches/`
 

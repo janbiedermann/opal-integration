@@ -11,3 +11,6 @@ Three collaborators work directly on `master`. Repeat this cycle for each change
 4. Push the verified commit to `origin/master` immediately, before starting
    the next change. If the push is rejected because `master` advanced, repeat
    step 3 and retry. Never force-push.
+
+When splitting or inserting patches, follow the [patch ID ordering rules](docs/patches.md)
+to preserve existing IDs.
