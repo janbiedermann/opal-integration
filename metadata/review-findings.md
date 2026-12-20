@@ -190,6 +190,24 @@ Hash is the relevant staging-series implementation. The check does not
 establish which historical commit introduced the defect. Add a regression
 spec covering identity-distinct but equal elements.
 
+## Kernel#Integer rounds negative floats down instead of toward zero
+
+**Issue:** Both the base Ruby toolchain and the full staged tree use
+`Math.floor` for finite numeric input to `Integer`. Negative non-integral
+values therefore differ from CRuby 4.0.10.
+
+On the full staged tree, after building the parser and `exe/ruby`:
+
+```sh
+node exe/ruby -e 'p [-1.9, -0.5, 1.9].map { |x| Integer(x) }'
+```
+
+Opal returns `[-2, -1, 1]`; CRuby returns `[-1, 0, 1]`. The same Opal
+result occurs on the unpatched base using its Ruby compiler. This is a
+pre-existing compatibility issue, not a regression established for the
+staging patches. Cover negative and positive fractions when reviewing
+changes to the `Kernel#Integer` conversion path.
+
 ## Frozen Set iteration depends on prior iteration
 
 **Issue:** In the full staged tree, iterating a Set for the first time after
