@@ -68,3 +68,24 @@ ends in `:marker, [:nested]`. This is a demonstrated change for an overridden
 method, not proof of what upstream's intended contract should be. Decide
 whether that override behavior must be retained and add a regression spec
 before accepting this optimization. The patch itself adds no spec.
+
+## `00558`: Complex with a floating zero imaginary component
+
+**Issue:** The patch tests `other.imaginary.zero?` when choosing the
+`Rational#coerce` result for Complex arguments. That loses a distinction
+CRuby 4.0.10 makes for floating-point zero.
+
+On the base Ruby compiler with patch
+`patches/corelib/00558-rational-coerce.patch` applied:
+
+```ruby
+p Rational(1, 2).coerce(Complex(5, 0.0))
+```
+
+Opal prints `[(5/1), (1/2)]`; CRuby 4.0.10 prints
+`[(5+0.0i), ((1/2)+0i)]`. Opal's base also reports the imaginary
+component as `Number` and prints `Complex(5, 0.0)` as `(5+0i)`, so its
+number representation may make a complete fix dependent on broader work.
+This result was tested with the Ruby compiler, not the full downstream
+compiler. The patch adds no regression specs; cover the types and values of
+the results for integer zero, floating zero and nonzero imaginary parts.
