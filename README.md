@@ -12,8 +12,7 @@ the platform merge diff is split into topical patches.
 
 - `patches/history/` contains the adapted first-parent series.
   See [original history](metadata/original-history.md).
-- `archive/consolidated/patches/` retains the previous topical series and its
-  patch IDs for existing review findings and correspondence.
+- `metadata/` documents the source commits and [platform merge split](metadata/platform-reconstruction.md).
 - `scripts/` contains tools for working with the series.
 - `docs/` contains documentation for this integration repository.
 
@@ -42,8 +41,3 @@ later scripts and batches do not run automatically.
 Afterwards, in the Opal checkout, run `git submodule update --init` to sync the new
 `spec/ruby`/`spec/mspec` pointers (`test/cruby` is removed by the series),
 then verify with `git write-tree` against the hash above.
-
-To apply the archived topical series instead, use
-`PATCHES_DIR="$PWD/archive/consolidated/patches" ./scripts/apply.sh /path/to/opal-checkout`.
-The archived script-patch cache is shared with the default cache; remove or
-refresh affected cache entries if script inputs have changed.

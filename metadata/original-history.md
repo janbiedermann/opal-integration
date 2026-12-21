@@ -52,8 +52,7 @@ merge graph, original commit IDs and committer metadata.
 
 The recovered commits are not necessarily independently reviewable or
 approved upstream. In particular, the original tip includes files and changes
-not in the consolidated staging tree. The earlier topical series remains under
-`archive/consolidated/patches/`.
+not in the consolidated staging tree.
 
 The original tip's reachable graph has 915 commits after the base. First-parent
 replay alone is not a full graph reconstruction: 44 commits are reachable

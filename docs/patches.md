@@ -3,15 +3,14 @@
 The active `patches/history/` series adapts the original first-parent
 commits in chronological order, except for the topically split platform merge;
 see [original history](../metadata/original-history.md).
-The following conventions describe the archived topical series under
-`archive/consolidated/patches/`; its IDs remain useful for existing reviews.
+
+## Patch IDs
 
 Each patch has a globally unique ID
 of four or more digits:
 
-    patches/<folder>/<id>-<name>.patch              single patch
-    patches/<folder>/<id>-<name>.patch.sh           script patch
-    patches/<folder>/<id>--<k>-of-<m>--<name>.patch part k of m of one oversized patch
+    patches/history/<id>-<name>.patch      single patch
+    patches/history/<id>-<name>.patch.sh   script patch
 
 Sort IDs as text in byte order (`LC_ALL=C`), across all folders. A shorter
 ID comes before its extensions: `0001`, `00012`, `00015`, `0002`.
@@ -75,51 +74,3 @@ affected `.patch.sh` or delete its cached `.patch` before replaying.
 Git patches preserve executable bits, not other filesystem permission bits.
 
 Run `scripts/test-apply.sh` to check mixed series and failure handling.
-
-## Folders under `patches/`
-
-- `tooling/` - Node.js task runner, test harness, CI workflow
-- `parser/` - JS port of Prism + its fixtures/specs/benchmarks
-- `compiler/` - JS compiler, builder, CLI
-- `runtime/` - opal/runtime JS runtime and entry points
-- `corelib/` - Ruby core classes (IO/File/Dir first, then the rest)
-- `payload/` - vendored JS dependencies (terser, chrome-remote-interface,
-  ws, source-map, acorn, js-yaml, minitest) incl. the move from
-  `lib/opal/cli_runners/node_modules` to `lib/opal/dependencies`
-- `drill/` - the running CLI with node/browser runners
-- `up/` - rack server command and examples
-- `gems/` - RubyGems port, Bundler port, their specs
-- `irb/` - IRB port, Reline driver, Prism Ruby API
-- `stdlib/` - standard library (bigdecimal/fileutils, stringio/pathname,
-  digest/base64, uri, net/http, date, yaml, zlib)
-- `coverage/` - line-coverage instrumentation and the Coverage library
-- `lsp/` - JavaScript language server
-- `vscode/` - VS Code extension + adapter
-- `bench/` - benchmark suite
-- `specs/` - mspec harness (selection + filters) and minitest suites
-- `cleanup/` - removal of the Ruby toolchain, bin/ wrappers, Ruby-era config
-- `meta/` - README/HACKING/CONTRIBUTING, dotfiles, npm config, submodule bumps
-- `docs/` - user documentation, AGENTS.md
-
-## Notes
-
-- In the archived topical series, the RubyGems port starts with selected files from upstream commit
-  `fca2eb331a577c8061e257e9ba92fc120c0e9362`, followed by the local
-  adaptation patch. The revision was chosen by comparing changed-line
-  counts for the selected `lib/rubygems/` paths against 671 upstream
-  revisions touching RubyGems since 2026-03-01; it tied for the smallest
-  diff (6,296 added and deleted lines combined). Two Opal-only files have
-  no counterpart at that revision and are added by the adaptation patch.
-- Its Bundler script uses the same upstream revision and imports only the
-  files listed in `archive/consolidated/patches/gems/bundler-files.txt`.
-- The active series imports minifier dependencies, js-yaml and ws with
-  checksum-verified scripts, followed by the historical local changes.
-  RubyGems and Bundler are still represented by historical patches.
-
-- Diffs use rename detection, so moved files (notably the vendored
-  dependencies) appear as renames and stay small.
-- A few very large files are split into content-prefix chains
-  (`k-of-m` parts); intermediate stages of a single file may be
-  syntactically incomplete - the final result is byte-identical.
-- Minified single-line bundles (e.g. `terser/dist/bundle.min.js`, source
-  maps) cannot be split mechanically and stay one patch each.
