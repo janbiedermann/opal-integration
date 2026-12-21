@@ -60,9 +60,9 @@ Patch 0057 includes removal of the vendored picomatch files previously
 attributed to the merge adaptation; a later patch restores them temporarily.
 Patch 005700065 extracts the strict MSpec expectation methods and their
 activation from original commit `72bed9d48c46ac639b52efb236510070e4002ef8`.
-Patch 005700075 extracts that commit's osascript platform filters.
-It incorporates the merge's additions to `docs/encoding.md` in patch 0057001.
-It omits three uppercase-named encoding tables that were previously introduced
+Patch 005700085 extracts that commit's osascript platform filters.
+Patch 0057001 incorporates the merge's additions to `docs/encoding.md`.
+Patch 0057 omits three uppercase-named encoding tables that were previously introduced
 by the reconstruction and then removed by patch 0057335155. Neither the base
 nor snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` contains those paths;
 the existing lowercase-named encoding tables remain untouched.
