@@ -27,6 +27,10 @@ consolidated tree:
   consolidated guide from `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e`
   alongside the Node-only toolchain change. This placement is an adaptation,
   not the original commit's guide change.
+- The parser is introduced at its final paths in 0001 and referenced there
+  throughout subsequent patches, incorporating the relocation from original
+  `6b22c1080bfaf4fd8f3c8cac33eebad27303bb15`. Patch 0188 retains that
+  commit's historical-layout benchmark compatibility and documentation.
 - Patch 0802 adapts the VS Code manifest test to the absent changelog.
   Original commits with no remaining changes are omitted; numbering retains
   gaps to identify their original positions.
@@ -37,6 +41,8 @@ consolidated tree:
 - Patches 0106 and 0107 incorporate their respective exception-state fixes
   from original commit `46fc22449d2e1650e9d4da9c50b54975a51393e8`
   (formerly 0109).
+- Patch 0108 incorporates the File mode-coercion exception-state fix from
+  original commit `bc0c6578ec58d421a5f2167bc517a1e1c7a79ae1` (formerly 0121).
 - Patch 0118 incorporates removal of the unused `snapshotEntry` import from
   original commit `c6ce4af4efedf8ebd7fc4c1e32802478d55af289` (formerly 0120).
 - Patch 0285 incorporates the VS Code language-client configuration fix from
@@ -55,6 +61,8 @@ consolidated tree:
   commit's unrelated dependency, test and explanatory changes.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
+- Patch 0354 incorporates the IRB help-line concatenation fix from original
+  commit `a1900a66caf33d181d80c40bbf851a8863a4031e` (formerly 0828).
 - Patch 0403 incorporates the removal of the obsolete `/o` language-server
   quickfix from original `e390f62a2924415f0c12be9ed26057114514cd37` (formerly 0405).
 - Patch 0406 incorporates the anchor assertion correction from original
