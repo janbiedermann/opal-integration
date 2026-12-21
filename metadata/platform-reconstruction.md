@@ -39,6 +39,8 @@ Kernel formatting is separated in 00570515; exception and errno changes and
 their path-specific tests and filters are separated in 00570525.
 Core collection, numeric, regexp and object changes are separated in
 00570215 through 005702195; builder processor adjustments are in 00570225.
+Encoding implementation, documentation and path-specific filters are in
+0057035; other String changes remain in 005703.
 The Opal test and fixture changes for runtime, string and encoding,
 filesystem, and exception behavior are grouped with those implementations.
 The mixed unsupported-test filters are grouped with their corresponding
