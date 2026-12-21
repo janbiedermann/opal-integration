@@ -26,6 +26,8 @@ Patches 0057045 and 0057075 likewise preserve the merge's language filters.
 Patch 0057075 also omits a QuickJS runner that the merge removed, despite
 the original commit subject mentioning its reintroduction; it also leaves
 `test/nodejs/test_dir.rb` in place, as restored by the merge.
+Its original RuboCop exclusions are restored, adapted to the staging parent's
+existing runtime-wide exclusion; later changes remain in patch 0057375.
 Patch 0057 includes removal of the vendored picomatch files previously
 attributed to the merge adaptation; a later patch restores them temporarily.
 It also incorporates the merge's additions to `docs/encoding.md`.
