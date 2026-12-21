@@ -51,6 +51,8 @@ consolidated tree:
   `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
 - Patches 0731 and 0733 incorporate the process lint corrections from original
   commit `c80cfe95dfa133389bcbc3c2d4132f523f1f20e8` (formerly 0739).
+- Patch 0198 incorporates the unused catch-binding cleanup from original
+  commit `3e5d6a8ebd1ee9fa723b8ab454663e32962660ae` (formerly 0201).
 - Patch 0782 incorporates the browser test guard fix from original commit
   `64c73f909e5b3c6efe4e352b921c3325db156757` (formerly 0833).
 - Patch 0801 incorporates the absolute-entry source-map correction from
