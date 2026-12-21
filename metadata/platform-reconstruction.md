@@ -30,9 +30,10 @@ the original commit subject mentioning its reintroduction; it also leaves
 `test/nodejs/test_dir.rb` in place, as restored by the merge.
 Its original RuboCop exclusions are restored, adapted to the staging parent's
 existing runtime-wide exclusion; later exclusions are in snapshot patch 0057335.
-Snapshot patch 0057095 removes two obsolete Node-specific exclusions present
-in the historical baseline. Patch 00570945 separately captures removal of
-the Bun and Deno platform filters in that baseline.
+Patches 00570945 and 0057095 capture the removal of Bun and Deno support
+and related filters from the historical baseline. Patches 00570955,
+005709575 and 005709585 isolate FreeBSD recognition, obsolete lint exclusions,
+and runner formatter removals from the same reconstruction.
 Patch 0057 includes removal of the vendored picomatch files previously
 attributed to the merge adaptation; a later patch restores them temporarily.
 It also incorporates the merge's additions to `docs/encoding.md`.
@@ -61,7 +62,10 @@ not be assumed equivalent to original history or independently functional.
 | `0057075` | `d363593c9b5b261b4d35e626046ed1a0a60917b7` |
 | `0057085` | `db1e5e094f4bd7fc27c21957f2a2909c9d9cfe62` |
 | `00570945` | Bun and Deno filter removals from baseline `82cc024d3a695be00b1c1c9789d38614f943fae6` |
-| `0057095` | Reconstruction: platform: adapt recovered series to subsequent platform baseline |
+| `0057095` | Bun and Deno support removal from baseline `82cc024d3a695be00b1c1c9789d38614f943fae6` |
+| `00570955` | FreeBSD platform recognition from the same baseline |
+| `005709575` | Obsolete lint exclusions removed in the same baseline |
+| `005709585` | Runner formatters removed in the same baseline |
 | `0057105` | `a9b57145d9fa55279a3e4dc05b77783d0008519b` |
 | `0057115` | `95c030272df5794258fe7019da6de7a3c123ab3a` |
 | `0057125` | `37f839af9fe0ecbce61c20baf3aed481467e638f` |
