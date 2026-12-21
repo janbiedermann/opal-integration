@@ -22,6 +22,20 @@ Changes to the applied tree must be numbered `.patch` or `.patch.sh` entries,
 not unnumbered `.diff` sidecars manually applied by scripts. Preserve existing
 active patch IDs and execution order when resolving collisions.
 
+## Follow-up patches
+
+`patches/FOLLOWUP/` contains separately applied changes, not part of the
+normal reconstructed history. The normal runner excludes the entire subtree,
+including its auxiliary inputs; its numbered files still reserve unique IDs.
+To apply a normal follow-up patch, first replay the active series and verify
+the tree in the root README, then run in that Opal checkout:
+
+    git am /absolute/path/to/opal-integration/patches/FOLLOWUP/0872-fix-chrome-cdp-dependency-lookup.patch
+
+The resulting tree differs intentionally from the documented reconstructed
+tree. Apply follow-ups only when their prerequisites and desired behavior are
+appropriate.
+
 Sort IDs as text in byte order (`LC_ALL=C`), across all folders. A shorter
 ID comes before its extensions: `0001`, `00012`, `00015`, `0002`.
 
@@ -78,7 +92,7 @@ If the script exits nonzero, the runner stops before committing its changes
 and leaves them available for inspection.
 
 Successful results are cached under `tmp/patch_sh/` by the input Git tree,
-script mtime and contents, auxiliary files under `patches/`, and download
+script mtime and contents, active auxiliary files under `patches/`, and download
 helper contents. If another external input changes the expected result, touch
 the affected `.patch.sh` or remove its `.results` directory before replaying.
 The vendoring scripts cache archives independently under `tmp/downloads/` by
