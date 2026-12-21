@@ -19,12 +19,14 @@ rescue filter. Patch 0057055 preserves a Time filter restored by the merge.
 Patches 0057045 and 0057075 likewise preserve the merge's language filters.
 Patch 0057075 also omits a QuickJS runner that the merge removed, despite
 the original commit subject mentioning its reintroduction.
+Patch 0057 includes removal of the vendored picomatch files previously
+attributed to the merge adaptation; a later patch restores them temporarily.
 
 Two snapshot adaptations cover differences without a recovered
 commit-by-commit correspondence: the change to baseline
 `82cc024d3a695be00b1c1c9789d38614f943fae6`, and
 the changes between `00f1bb9e3da528da86bfa342f8e14ea26756d9e5` and
-`1610509042d7efff6ea84a21f16ec308d925bb25`. The remaining three adaptation
+`1610509042d7efff6ea84a21f16ec308d925bb25`. The remaining two adaptation
 patches reconcile the recovered sequence with the staged merge result,
 including removal of toolchain files temporarily reintroduced by the snapshot
 changes. Intermediate trees must not be assumed equivalent to original
@@ -68,6 +70,5 @@ history or independently functional.
 | `0057315` | `4b077d5602b892bbd0b02f35ed9a1652bdbf8a86` |
 | `0057325` | `eea347705bcd871581a272eaa4ad8fbe26aac05e` |
 | `0057335` | Reconstruction: platform: incorporate revisions between recovered snapshots |
-| `0057345` | Reconstruction: merge: preserve prior toolchain and dependency removals |
 | `0057365` | Reconstruction: merge: resolve runtime exception and filter changes |
 | `0057375` | Reconstruction: merge: preserve platform compatibility and test layout |
