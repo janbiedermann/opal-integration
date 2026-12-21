@@ -26,6 +26,10 @@ consolidated tree:
   gaps to identify their original positions.
 - Patch 0285 incorporates the VS Code language-client configuration fix from
   original commit `e1a16c6c188f02efa34cbabbd70532ae06ec9674` (formerly 0292).
+- Patch 0403 incorporates the removal of the obsolete `/o` language-server
+  quickfix from original `e390f62a2924415f0c12be9ed26057114514cd37` (formerly 0405).
+- Patch 0406 incorporates the anchor assertion correction from original
+  commit `ad27dacd3af12620fea06f393dae54e81a377ac2` (formerly 0407).
 - Patch 0782 incorporates the browser test guard fix from original commit
   `64c73f909e5b3c6efe4e352b921c3325db156757` (formerly 0833).
 - Patch 0831 incorporates the corresponding builder comment correction from
