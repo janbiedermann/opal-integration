@@ -57,6 +57,10 @@ consolidated tree:
   0278 and 0356, incorporating moves from original commit
   `f080f2361edc0ebf34544f37a4c6ef6080f733d7`. Patch 0379 retains its
   separate suite registration and lint configuration changes.
+- The BiDi and Chrome runner specs use their final paths from 0069 and
+  0179, incorporating moves from original
+  `ad460e906eb71cefb3b7c75e9236cc94b26b8f89`. Patch 0377 retains its
+  independent CLI and server test extraction.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
 - Patch 0354 incorporates the IRB help-line concatenation fix from original
