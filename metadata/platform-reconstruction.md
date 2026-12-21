@@ -1,6 +1,6 @@
 # Platform merge split
 
-Patches 0057 through 005709 divide the adapted first-parent diff of original
+Patches 0057 through 00570965 divide the adapted first-parent diff of original
 merge `cf05a10588bfbc654c2e27e92819d67e00452f6b` into topical changes.
 Each patch is part of that merge's diff, not a separately recovered historical
 commit. Original attribution refers to the merge. The merge brought in
@@ -26,6 +26,12 @@ the Process::Tms require from original commit
 platform patches. Its unrelated Node startup snapshot adjustment remains at 0061.
 Kernel JSON convenience methods from the platform merge are separated in 0057095.
 Regexp transpiler Unicode escape handling from the merge is separated in 00570955.
+The former mixed supporting patch is divided into lint configuration (005709),
+entrypoint loading (00570915), JavaScript directives in tests and benchmarks
+(00570925), ERB fixtures (00570935), parser and thread coercion (00570945),
+the Bun object-ID skip (00570947), and filter and optimization updates
+(00570949). REPL changes are in 00570965; runtime loading and exit changes
+are grouped with their implementation patches.
 The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
 open-uri (00570455) and YAML loading (00570465); tests and filters follow
