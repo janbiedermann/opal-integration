@@ -28,6 +28,8 @@ the original commit subject mentioning its reintroduction; it also leaves
 `test/nodejs/test_dir.rb` in place, as restored by the merge.
 Its original RuboCop exclusions are restored, adapted to the staging parent's
 existing runtime-wide exclusion; later changes remain in patch 0057375.
+Snapshot patch 0057095 removes two obsolete Node-specific exclusions present
+in the historical baseline.
 Patch 0057 includes removal of the vendored picomatch files previously
 attributed to the merge adaptation; a later patch restores them temporarily.
 It also incorporates the merge's additions to `docs/encoding.md`.
