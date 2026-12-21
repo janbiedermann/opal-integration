@@ -25,6 +25,15 @@ consolidated tree:
   throughout subsequent patches, incorporating the relocation from original
   `6b22c1080bfaf4fd8f3c8cac33eebad27303bb15`. Patch 0188 retains that
   commit's historical-layout benchmark compatibility and documentation.
+- Patch 0009 moves the base CLI support assets to their final dependency paths
+  during the JavaScript CLI migration, incorporating the relocation from
+  `263fd2a0eebeb267e881f2990500935a8adfaa74` (0182). Ruby runners use the
+  new paths until their original removal; later patches use the new paths too.
+  Patch 0182 retains the independent headless-browser documentation correction.
+  Since runner paths are also introduced early, 0009 preserves the working CDP
+  dependency lookup at its new location. Patch 0368 reproduces the change in
+  lookup resolution caused by the original runner move, which left the relative
+  URL unchanged and made Chrome dependency resolution fail at that point.
 - Patches 00282 and 00284 move the parser build task (formerly 0323,
   original `25e499f82cad98137105141deb8859b4ab4313c8`) and Prism config
   vendoring (formerly 0324, original `1bcc54365458576accf3e59e4871fa8bdb7b3dee`)
