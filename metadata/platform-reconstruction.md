@@ -98,4 +98,5 @@ not be assumed equivalent to original history or independently functional.
 | `005733485` | Core and standard library coercion call sites adapted from `f35af25ac9176b645e533ed98deedfa274f26e31` |
 | `005733495` | Further coercion call sites adapted from `f35af25ac9176b645e533ed98deedfa274f26e31` |
 | `005733497` | Console and IO wait changes extracted from snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` |
+| `0057335125`, `0057335135` | Regexp transpiler changes between `82cc024d3a695be00b1c1c9789d38614f943fae6` and `1610509042d7efff6ea84a21f16ec308d925bb25`, at `lib/opal/regexp_transpiler.rb` in the original snapshots |
 | `0057335`–`0057335225` | Topical reconstructions from the later snapshot adaptation; each patch identifies its subject |
