@@ -38,6 +38,11 @@ consolidated tree:
 - Patch 0014 introduces the fixture-generation script under the final name
   from original commit `86f94bd5f28bd0017310256657f65c54e0d2377d` (formerly
   0325); intervening patch context uses the same name.
+- Patches 0297–0304 and the rebuilt bundle in 0316 use the final JavaScript
+  language-server layout and associated paths from original commits
+  `79615932b7ba29809291514156640c62b71d85ee` (formerly 0321) and
+  `468798e1001b256ec05b8fd82b14bdd4a728619e` (formerly 0322). Their
+  intermediate relocation and generated-bundle path changes are omitted.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
 - Patch 0403 incorporates the removal of the obsolete `/o` language-server

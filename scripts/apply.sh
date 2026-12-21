@@ -44,23 +44,37 @@ apply_mailbox() {
 }
 
 apply_script() {
-  local name=$1 path=$2 status before author email date subject cache_file
+  local name=$1 path=$2 status before author email date subject cache_dir cache_file key checksum
   status=$(git status --porcelain --untracked-files=normal)
   if [[ -n $status ]]; then
     echo "Cannot run $name: target checkout is not clean" >&2
     exit 1
   fi
   before=$(git rev-parse HEAD)
-  cache_file="$cache/${path#"$patches"/}"
-  cache_file=${cache_file%.sh}
-  if [[ -f $cache_file && ! $path -nt $cache_file && ! $path -ot $cache_file ]]; then
-    echo "Using cached patch: $name" >&2
-    git am --keep-cr "$cache_file"
-    return
+  cache_dir="$cache/${path#"$patches"/}"
+  cache_dir=${cache_dir%.sh}.results
+  key=$(
+    {
+      printf 'patch-sh-cache-v2\n%s\n' "$(git rev-parse HEAD^{tree})"
+      stat -c '%y' "$path"
+      sha256sum "$path"
+      if [[ -f $root/scripts/download.sh ]]; then sha256sum "$root/scripts/download.sh"; fi
+      find "$patches" -type f ! -name '*.patch' ! -name '*.patch.sh' -print0 |
+        LC_ALL=C sort -z | xargs -0 -r sha256sum
+    } | sha256sum | cut -d' ' -f1
+  )
+  cache_file="$cache_dir/$key.patch"
+  if [[ -f $cache_file && -f $cache_file.sha256 ]]; then
+    cp "$cache_file" "$tmp/cached-input.patch"
+    checksum=$(sha256sum "$tmp/cached-input.patch" | cut -d' ' -f1)
+    if [[ $(cat "$cache_file.sha256") == "$checksum" ]]; then
+      echo "Using cached patch: $name" >&2
+      git am --keep-cr "$tmp/cached-input.patch"
+      return
+    fi
   fi
-  touch -r "$path" "$tmp/script-mtime"
   echo "Running: $name" >&2
-  bash "$path" </dev/null > "$tmp/metadata"
+  PATCH_DOWNLOAD_HELPER="$root/scripts/download.sh" bash "$path" </dev/null > "$tmp/metadata"
   if [[ $(git rev-parse HEAD) != "$before" ]]; then
     echo "$name changed HEAD; scripts must leave committing to apply.sh" >&2
     exit 1
@@ -85,10 +99,14 @@ apply_script() {
     printf '\n'
     git diff --binary --full-index --no-ext-diff --no-renames "$before" HEAD --
   } > "$tmp/cached.patch"
-  mkdir -p "$(dirname "$cache_file")"
-  cp "$tmp/cached.patch" "$cache_file.tmp.$$"
-  touch -r "$tmp/script-mtime" "$cache_file.tmp.$$"
-  mv -f "$cache_file.tmp.$$" "$cache_file"
+  mkdir -p "$cache_dir"
+  local staged
+  staged=$(mktemp "$cache_dir/.patch.XXXXXXXX")
+  cp "$tmp/cached.patch" "$staged"
+  mv -f "$staged" "$cache_file"
+  staged=$(mktemp "$cache_dir/.checksum.XXXXXXXX")
+  sha256sum "$tmp/cached.patch" | cut -d' ' -f1 > "$staged"
+  mv -f "$staged" "$cache_file.sha256"
 }
 
 # Each script needs the tree produced by all earlier patches.

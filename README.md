@@ -29,11 +29,12 @@ It applies `.patch` files with `git am` and executes
 [`.patch.sh` scripts](docs/patches.md#script-patches) with Bash in the
 target checkout. Configure a Git committer identity there first.
 Script results are cached as patches in the gitignored `tmp/patch_sh/`
-directory. Only the script's modification time controls reuse. Touch the
-script after changing its inputs, or remove `tmp/patch_sh/` to regenerate all.
-On a cache miss, vendoring scripts download pinned upstream archives over HTTPS;
-they require `curl`, `tar`, `sha256sum`, and network access. The archive
-checksums are verified before extraction.
+directory, keyed by the input tree, script mtime and contents, and auxiliary
+files under `patches/`. Touch the script after changing other inputs, or remove
+`tmp/patch_sh/` to regenerate all. Vendoring scripts independently cache
+checksum-verified archives in `tmp/downloads/`, so regeneration reuses them.
+Uncached downloads require `curl` and network access; extraction requires
+`tar` and `sha256sum`.
 See [patch metadata](docs/patches.md#commit-metadata) for author and message defaults.
 Each script separates batches of ordinary patches. `git am --continue`
 and `git am --abort` affect only the current batch. If a batch fails,
