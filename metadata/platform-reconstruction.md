@@ -58,6 +58,11 @@ and related filters from the historical baseline. Patches 00570955,
 and runner formatter removals from the same reconstruction.
 Patch 0057 includes removal of the vendored picomatch files previously
 attributed to the merge adaptation; a later patch restores them temporarily.
+It incorporates the merge's additions to `docs/encoding.md` in patch 0057001.
+It omits three uppercase-named encoding tables that were previously introduced
+by the reconstruction and then removed by patch 0057335155. Neither the base
+nor snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` contains those paths;
+the existing lowercase-named encoding tables remain untouched.
 The osascript automation adapters and Cocoa application example from original
 commit `72bed9d48c46ac639b52efb236510070e4002ef8` follow separately as
 patches 00570025 and 0057005.
@@ -65,11 +70,7 @@ Patch 00570015 extracts that commit's Kernel formatting implementation and
 its associated sprintf and printf spec-filter changes.
 Patch 005700175 extracts its StringIO implementation and spec filters.
 Patch 005700185 extracts its IO::Buffer move, implementation and test change.
-It also incorporates the merge's additions to `docs/encoding.md`.
-It omits three uppercase-named encoding tables that were previously introduced
-by the reconstruction and then removed by patch 0057335155. Neither the base
-nor snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` contains those paths;
-the existing lowercase-named encoding tables remain untouched.
+Patch 0057001 extracts string and encoding changes and their related filters.
 Patches 0057, 0057015 and 0057055 preserve the original platform compatibility
 entry points rather than replacing them and then restoring them at the merge.
 
@@ -106,6 +107,7 @@ correctness, or the absence of reconstruction artifacts elsewhere.
 | Patch ID | Original source commit or reconstruction |
 | --- | --- |
 | `0057` | `72bed9d48c46ac639b52efb236510070e4002ef8` |
+| `0057001` | String and encoding changes extracted from `72bed9d48c46ac639b52efb236510070e4002ef8`, with merge documentation |
 | `00570015` | Kernel formatting and filters extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `005700175` | StringIO implementation and filters extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `005700185` | IO::Buffer move and test extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
