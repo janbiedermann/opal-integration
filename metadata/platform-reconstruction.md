@@ -27,6 +27,7 @@ Patch 0057335185 reproduces the REPL diff from original commit
 commit, rather than a separately recovered historical commit.
 Patches 0057335175 and 0057335195 likewise reproduce that commit's exact
 class allocation and inline-JavaScript benchmark diffs, respectively.
+Patch 00573351955 reproduces its exact string coercion benchmark diff.
 Patch 0057015 includes the merge's `opal/corelib/error.rb` resolution,
 including the additional SystemExit definition retained at that boundary.
 Patches 0057335–0057335225 split the later snapshot adaptation into topical
