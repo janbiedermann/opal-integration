@@ -22,8 +22,9 @@ including the additional SystemExit definition retained at that boundary.
 Snapshot patch 0057335 incorporates the merge's runtime class and constant
 resolution. Patch 005733475 extracts the coercion-helper definitions and
 runtime helper call sites corresponding to original commit
-`f35af25ac9176b645e533ed98deedfa274f26e31`; its remaining call-site
-changes are still in snapshot patch 0057335.
+`f35af25ac9176b645e533ed98deedfa274f26e31`; patch 005733485 extracts
+additional core and standard library call sites. Other call-site changes
+remain in snapshot patch 0057335.
 Patches 0057045 and 0057075 likewise preserve the merge's language filters.
 Patch 0057075 also omits a QuickJS runner that the merge removed, despite
 the original commit subject mentioning its reintroduction; it also leaves
@@ -85,4 +86,5 @@ not be assumed equivalent to original history or independently functional.
 | `0057325` | `eea347705bcd871581a272eaa4ad8fbe26aac05e` |
 | `00573345` | String and encoding documentation extracted from snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` |
 | `005733475` | Coercion-helper definitions and runtime helper call sites adapted from `f35af25ac9176b645e533ed98deedfa274f26e31` |
+| `005733485` | Core and standard library coercion call sites adapted from `f35af25ac9176b645e533ed98deedfa274f26e31` |
 | `0057335` | Reconstruction: platform: incorporate revisions between recovered snapshots |
