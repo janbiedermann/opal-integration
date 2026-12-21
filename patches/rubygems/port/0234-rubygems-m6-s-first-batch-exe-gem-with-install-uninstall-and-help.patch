@@ -65,6 +65,7 @@ them), UnknownCommandError's DidYouMean spelling, -P/--trust-policy,
 --cooldown, -g/--file and the gemdeps help, --target-rbconfig, and
 Gem::UpdateSuggestion.
 
+
 diff --git a/.gitignore b/.gitignore
 index 82aa53f3b8f1227a4d32e003794e00b8c3a35ccd..f8e73e0976febe4055c74a2bdd77cfe37a225fac 100644
 --- a/.gitignore
@@ -79,7 +80,7 @@ index 82aa53f3b8f1227a4d32e003794e00b8c3a35ccd..f8e73e0976febe4055c74a2bdd77cfe3
  /tmp
 diff --git a/lib/opal/exe/gem.rb b/lib/opal/exe/gem.rb
 new file mode 100644
-index 0000000000000000000000000000000000000000..aaa7088d0150f137cd46c47275c64869a7b41623
+index 0000000000000000000000000000000000000000..15e552d66ab204d9756875d997b6635c526cc294
 --- /dev/null
 +++ b/lib/opal/exe/gem.rb
 @@ -0,0 +1,22 @@
@@ -87,7 +88,7 @@ index 0000000000000000000000000000000000000000..aaa7088d0150f137cd46c47275c64869
 +#
 +# tasks/gem.mjs builds it into exe/gem: a standalone Node.js program bundling
 +# the full corelib (opal/full), the single-thread shim and RubyGems
-+# (lib/rubygems.rb, which requires the command classes eagerly), and this
++# (stdlib/rubygems.rb, which requires the command classes eagerly), and this
 +# script. Like upstream's exe/gem it only hands the command line to
 +# Gem::GemRunner; a command ends with Gem::Command#terminate_interaction, which
 +# raises Gem::SystemExitException, and an uncaught SystemExit ends an Opal
@@ -105,10 +106,296 @@ index 0000000000000000000000000000000000000000..aaa7088d0150f137cd46c47275c64869
 +require 'rubygems/gem_runner'
 +
 +Gem::GemRunner.new.run ARGV.clone
-diff --git a/lib/rubygems.rb b/lib/rubygems.rb
+diff --git a/package.json b/package.json
+index 0c3b59c16e93ad81b61707b2a0b2664e4d673ff8..15fb7fa792d742abf1ab84d03e9bdd1bc7efa9b6 100644
+--- a/package.json
++++ b/package.json
+@@ -22,6 +22,8 @@
+     "compiler-gen-fixtures": "node tasks/compiler/update_fixtures.mjs",
+     "build-ruby": "node tasks/ruby.mjs",
+     "build-ruby-exe": "node tasks/ruby_exe.mjs",
++    "build-gem": "node tasks/gem.mjs",
++    "build-gem-exe": "node tasks/gem_exe.mjs",
+     "parser:assemble": "node tasks/parser/assemble.mjs"
+   },
+   "dependencies": {
+diff --git a/spec/lib/gems/cli.test.mjs b/spec/lib/gems/cli.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7dc94e009e1c1737042be31f04799ec5f3911486
+--- /dev/null
++++ b/spec/lib/gems/cli.test.mjs
+@@ -0,0 +1,267 @@
++// The `gem` command (lib/opal/exe/gem.rb, built by tasks/gem.mjs): build the
++// bundle once, then run the commands the way a shell would.
++//
++// The runs stay off the developer's own gem repository: every one gets a
++// temporary HOME, GEM_HOME, GEM_PATH and GEM_SPEC_CACHE, and the ones that
++// resolve without a network also get GEM_SOURCES empty, which is what keeps
++// `install nosuchgem` from reaching rubygems.org.
++import { test, describe, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, copyFileSync } from "node:fs";
++import { createServer } from "node:http";
++import { createHash } from "node:crypto";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync, spawn } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const GEM = join(OPAL_ROOT, "exe", "gem");
++const RUBY = join(OPAL_ROOT, "exe", "ruby");
++const FIXTURE_GEM = join(OPAL_ROOT, "spec/opal/gems/fixtures/cruby-tiny-0.1.0.gem");
++const DIR = mkdtempSync(join(tmpdir(), "opal-gem-cli-"));
++
++// The environment a run gets: a repository and a home of its own, and no
++// sources unless the test hands it one.
++function env(extra = {}) {
++  return {
++    ...process.env,
++    HOME: join(DIR, "home"),
++    GEM_HOME: join(DIR, "repo"),
++    GEM_PATH: join(DIR, "repo"),
++    GEM_SPEC_CACHE: join(DIR, "specs"),
++    GEM_SOURCES: "",
++    ...extra,
++  };
++}
++
++// Runs the gem command (or another executable) in CWD with EXTRA over the
++// standard environment, and answers its output and exit status.
++function run(command, cwd, extra, args) {
++  const started = spawnSync(process.execPath, [command, ...args], { cwd, env: env(extra), encoding: "utf8" });
++  return { out: started.stdout, err: started.stderr, status: started.status };
++}
++
++const gem = (...args) => run(GEM, DIR, {}, args);
++const gemIn = (cwd, extra, ...args) => run(GEM, cwd, extra, args);
++
++// The same run without blocking the event loop. A test that answers the
++// command's own requests from this process needs it: spawnSync stops the test
++// process from serving, and the child waits for an answer that cannot come.
++function runAsync(command, cwd, extra, args) {
++  return new Promise((resolve, reject) => {
++    const child = spawn(command, args, { cwd, env: env(extra) });
++    let out = "";
++    let err = "";
++    child.stdout.on("data", (chunk) => { out += chunk; });
++    child.stderr.on("data", (chunk) => { err += chunk; });
++    child.on("error", reject);
++    child.on("close", (status) => resolve({ out, err, status }));
++  });
++}
++
++// A gem of the port's own making: Gem::Package builds it through exe/ruby, so
++// what `gem install` unpacks is a package this code wrote, in a directory of
++// its own (exe/ruby searches the current directory last, and the runs share
++// this tree).
++function builtGem(name, version) {
++  const dir = join(DIR, `build-${name}`);
++  mkdirSync(join(dir, "lib"), { recursive: true });
++  const module = name[0].toUpperCase() + name.slice(1);
++  writeFileSync(join(dir, "lib", `${name}.rb`), `module ${module}\n  def self.hello\n    ${JSON.stringify(name)}\n  end\nend\n`);
++  writeFileSync(join(dir, `${name}.gemspec`), `Gem::Specification.new do |s|
++  s.name = ${JSON.stringify(name)}
++  s.version = ${JSON.stringify(version)}
++  s.summary = "the ${name} gem"
++  s.authors = ["Opal"]
++  s.files = ["lib/${name}.rb"]
++  s.require_paths = ["lib"]
++end
++`);
++  const built = run(RUBY, dir, {}, ["-e", "puts Gem::Package.build(Gem::Specification.load(ARGV[0]))", `${name}.gemspec`]);
++  assert.equal(built.status, 0, built.err);
++  return { dir, path: join(dir, built.out.trim().split("\n").pop()) };
++}
++
++// The committed fixture gem, copied under the name its specification uses.
++function fixtureGem(dir) {
++  mkdirSync(dir, { recursive: true });
++  const path = join(dir, "tiny-0.1.0.gem");
++  copyFileSync(FIXTURE_GEM, path);
++  return { dir, path };
++}
++
++describe("the gem command", () => {
++  before(() => {
++    const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "gem.mjs")], { encoding: "utf8" });
++    assert.equal(build.status, 0, build.stderr);
++    mkdirSync(join(DIR, "home"), { recursive: true });
++    mkdirSync(join(DIR, "nowhere"), { recursive: true });
++  });
++  after(() => rmSync(DIR, { recursive: true, force: true }));
++
++  test("--version answers the version of the port", () => {
++    const r = gem("--version");
++    assert.match(r.out, /^\d+\.\d+\.\d+/);
++    assert.equal(r.status, 0);
++  });
++
++  test("with no arguments the usage is printed and the run fails", () => {
++    const r = gem();
++    assert.match(r.out, /gem \[global options\.\.\.\] command \[arguments\.\.\.\] \[options\.\.\.\]/);
++    assert.equal(r.status, 1);
++  });
++
++  test("--help and -h print the usage of the command manager", () => {
++    for (const args of [["--help"], ["-h"]]) {
++      const r = gem(...args);
++      assert.match(r.out, /RubyGems is a package manager for Ruby/);
++      assert.match(r.out, /gem help commands/);
++      assert.equal(r.status, 0);
++    }
++  });
++
++  test("help commands lists the commands the port registers", () => {
++    const r = gem("help", "commands");
++    assert.match(r.out, /^ {4}help {9}Provide help on the 'gem' command$/m);
++    assert.match(r.out, /^ {4}install {6}Install a gem into the local repository$/m);
++    assert.match(r.out, /^ {4}uninstall {4}Uninstall gems from the local repository$/m);
++    assert.equal(r.status, 0);
++  });
++
++  test("help COMMAND renders that command's own option parser", () => {
++    const r = gem("help", "install");
++    assert.match(r.out, /Usage: gem install \[options\] GEMNAME/);
++    assert.match(r.out, /-i, --install-dir DIR/);
++    assert.match(r.out, /Install\/Update Options:/);
++    assert.match(r.out, /Local\/Remote Options:/);
++    assert.match(r.out, /Common Options:/);
++    assert.equal(r.status, 0);
++  });
++
++  test("an unknown command fails through the command manager", () => {
++    const r = gem("nosuchcommand");
++    assert.match(r.err, /ERROR: {2}While executing gem \.\.\. \(Gem::UnknownCommandError\)/);
++    assert.match(r.err, /Unknown command nosuchcommand/);
++    assert.equal(r.status, 1);
++  });
++
++  test("an option the command manager does not know is refused", () => {
++    const r = gem("--frobnicate", "install", "rake");
++    assert.match(r.err, /ERROR: {2}Invalid option: --frobnicate\. See 'gem --help'\./);
++    assert.equal(r.status, 1);
++  });
++
++  test("the options read before the command are taken off its arguments", () => {
++    // Gem::ConfigFile reads --backtrace, as upstream's handle_arguments does;
++    // left in front of the command name, the command manager answers it as an
++    // unknown switch instead of running the command.
++    const r = gem("--backtrace", "help", "commands");
++    assert.match(r.out, /GEM commands are:/);
++    assert.doesNotMatch(r.err, /Invalid option/);
++    assert.equal(r.status, 0);
++  });
++
++  test("a command name may be abbreviated when it is unambiguous", () => {
++    const r = gem("help", "uninst");
++    assert.match(r.out, /Usage: gem uninstall GEMNAME \[GEMNAME \.\.\.\]/);
++    assert.equal(r.status, 0);
++    const alias = gem("i", "--help");
++    assert.match(alias.out, /Usage: gem install \[options\]/);
++    assert.equal(alias.status, 0);
++  });
++
++  test("installs a gem the port built, which the ruby command then requires", () => {
++    // This is M4's exit test: build, install, and use - all three through the
++    // port's own executables.
++    const gem1 = builtGem("hello", "1.0.0");
++    const r = gemIn(gem1.dir, {}, "install", "./hello-1.0.0.gem", "--no-document");
++    assert.match(r.out, /1 gem installed/);
++    assert.equal(r.status, 0, r.err);
++
++    assert.ok(existsSync(join(DIR, "repo", "specifications", "hello-1.0.0.gemspec")));
++    assert.ok(existsSync(join(DIR, "repo", "gems", "hello-1.0.0", "lib", "hello.rb")));
++
++    // no -I and no require of rubygems: the ruby command's find_feature
++    // activates the installed gem
++    const required = run(RUBY, join(DIR, "nowhere"), {}, ["-e", "require 'hello'; puts Hello.hello"]);
++    assert.equal(required.out.trim(), "hello", `${required.out}${required.err}`);
++    assert.equal(required.status, 0, required.err);
++
++    const off = gemIn(gem1.dir, {}, "uninstall", "hello", "-x", "-I");
++    assert.match(off.out, /Successfully uninstalled hello-1.0\.0/);
++    assert.equal(off.status, 0, off.err);
++    assert.ok(!existsSync(join(DIR, "repo", "specifications", "hello-1.0.0.gemspec")));
++  });
++
++  test("--install-dir installs into that repository", () => {
++    const gem2 = fixtureGem(join(DIR, "fixture-src"));
++    const target = join(DIR, "elsewhere");
++    const r = gemIn(gem2.dir, {}, "install", "./tiny-0.1.0.gem", "--no-document", "--install-dir", target);
++    assert.match(r.out, /1 gem installed/);
++    assert.equal(r.status, 0, r.err);
++    assert.ok(existsSync(join(target, "specifications", "tiny-0.1.0.gemspec")));
++    assert.ok(!existsSync(join(DIR, "repo", "specifications", "tiny-0.1.0.gemspec")));
++  });
++
++  test("-C runs the command in another directory", () => {
++    const gem3 = fixtureGem(join(DIR, "moved-src"));
++    const r = gem("-C", gem3.dir, "install", "./tiny-0.1.0.gem", "--no-document");
++    assert.match(r.out, /1 gem installed/);
++    assert.equal(r.status, 0, r.err);
++    assert.ok(existsSync(join(DIR, "repo", "gems", "tiny-0.1.0", "lib", "tiny.rb")));
++
++    const missing = gem("-C", join(DIR, "not-a-directory"), "install", "anything");
++    assert.match(missing.err, /isn't a directory\./);
++    assert.equal(missing.status, 1);
++  });
++
++  test("a gem no source provides is reported as missing, not as a crash", () => {
++    const r = gem("install", "nosuchgem-at-all");
++    assert.match(r.err, /ERROR: {2}Could not find a valid gem 'nosuchgem-at-all' \(>= 0\) in any repository/);
++    assert.doesNotMatch(r.err, /While executing gem/);
++    assert.equal(r.status, 2);
++  });
++
++  test("installs from a compact index over HTTP", async () => {
++    // M5's exit test at the command line: a source of the port's own, in the
++    // compact index shape the M5 specs answer with, serving the fixture gem.
++    // It also checks that a bundle reaches the transport, which it finds
++    // through the OPAL_HOME the bundle carries.
++    const gemBytes = readFileSync(FIXTURE_GEM);
++    const info = "0.1.0 \n";
++    const routes = new Map([
++      ["/ci/names", [Buffer.from("tiny\n"), "text/plain"]],
++      ["/ci/versions", [Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`), "text/plain"]],
++      ["/ci/info/tiny", [Buffer.from(info), "text/plain"]],
++      ["/ci/gems/tiny-0.1.0.gem", [gemBytes, "application/octet-stream"]],
++    ]);
++
++    const server = createServer((req, res) => {
++      const route = routes.get(req.url);
++      if (!route) {
++        res.writeHead(404, { "content-type": "text/plain" });
++        res.end("no such route");
++        return;
++      }
++      const [body, type] = route;
++      res.writeHead(200, { "content-type": type });
++      res.end(body);
++    });
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    const { port } = server.address();
++
++    try {
++      const repo = join(DIR, "remote-repo");
++      const r = await runAsync(GEM, DIR, {
++        GEM_HOME: repo, GEM_PATH: repo, GEM_SPEC_CACHE: join(DIR, "remote-specs"),
++        no_proxy: "127.0.0.1,localhost",
++      }, ["install", "tiny", "--no-document", "--clear-sources",
++        "--source", `http://127.0.0.1:${port}/ci/`]);
++      assert.match(r.out, /1 gem installed/);
++      assert.equal(r.status, 0, `${r.out}${r.err}`);
++      assert.ok(existsSync(join(repo, "gems", "tiny-0.1.0", "lib", "tiny.rb")));
++    } finally {
++      await new Promise((resolve) => server.close(resolve));
++    }
++  });
++});
+diff --git a/stdlib/rubygems.rb b/stdlib/rubygems.rb
 index 20a3f19bb2b0bc4d7b474d57b908d32e9072dfe3..cc16f38d50b74bc2e2c5cd3be261b5122dc24009 100644
---- a/lib/rubygems.rb
-+++ b/lib/rubygems.rb
+--- a/stdlib/rubygems.rb
++++ b/stdlib/rubygems.rb
 @@ -81,6 +81,25 @@ require_relative "rubygems/dependency_installer"
  # Gem.load_safe_marshal only ran once the library was fully up.
  require_relative "rubygems/safe_marshal"
@@ -230,11 +517,11 @@ index 20a3f19bb2b0bc4d7b474d57b908d32e9072dfe3..cc16f38d50b74bc2e2c5cd3be261b512
    end
  
    ##
-diff --git a/lib/rubygems/command.rb b/lib/rubygems/command.rb
+diff --git a/stdlib/rubygems/command.rb b/stdlib/rubygems/command.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..d210453ce9cb1e34ed6aee64bf2b21f9e73a17cc
 --- /dev/null
-+++ b/lib/rubygems/command.rb
++++ b/stdlib/rubygems/command.rb
 @@ -0,0 +1,669 @@
 +# frozen_string_literal: true
 +
@@ -905,11 +1192,11 @@ index 0000000000000000000000000000000000000000..d210453ce9cb1e34ed6aee64bf2b21f9
 +
 +module Gem::Commands
 +end
-diff --git a/lib/rubygems/command_manager.rb b/lib/rubygems/command_manager.rb
+diff --git a/stdlib/rubygems/command_manager.rb b/stdlib/rubygems/command_manager.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..691b5ce404066c9200fd32a3c626c7ff93c7e4de
 --- /dev/null
-+++ b/lib/rubygems/command_manager.rb
++++ b/stdlib/rubygems/command_manager.rb
 @@ -0,0 +1,233 @@
 +# frozen_string_literal: true
 +
@@ -1144,11 +1431,11 @@ index 0000000000000000000000000000000000000000..691b5ce404066c9200fd32a3c626c7ff
 +    cmd.invoke_with_build_args args, build_args
 +  end
 +end
-diff --git a/lib/rubygems/commands/help_command.rb b/lib/rubygems/commands/help_command.rb
+diff --git a/stdlib/rubygems/commands/help_command.rb b/stdlib/rubygems/commands/help_command.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..fdec1a11eaf67a2fc73d6cc74cdcf7ba4b0bb7b9
 --- /dev/null
-+++ b/lib/rubygems/commands/help_command.rb
++++ b/stdlib/rubygems/commands/help_command.rb
 @@ -0,0 +1,200 @@
 +# frozen_string_literal: true
 +
@@ -1350,11 +1637,11 @@ index 0000000000000000000000000000000000000000..fdec1a11eaf67a2fc73d6cc74cdcf7ba
 +    end
 +  end
 +end
-diff --git a/lib/rubygems/commands/install_command.rb b/lib/rubygems/commands/install_command.rb
+diff --git a/stdlib/rubygems/commands/install_command.rb b/stdlib/rubygems/commands/install_command.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..d196b4169f8f0660d976b5c4ed995309d5a3c3de
 --- /dev/null
-+++ b/lib/rubygems/commands/install_command.rb
++++ b/stdlib/rubygems/commands/install_command.rb
 @@ -0,0 +1,236 @@
 +# frozen_string_literal: true
 +
@@ -1592,11 +1879,11 @@ index 0000000000000000000000000000000000000000..d196b4169f8f0660d976b5c4ed995309
 +    say "#{@installed_specs.length} #{gems} installed"
 +  end
 +end
-diff --git a/lib/rubygems/commands/uninstall_command.rb b/lib/rubygems/commands/uninstall_command.rb
+diff --git a/stdlib/rubygems/commands/uninstall_command.rb b/stdlib/rubygems/commands/uninstall_command.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..3c26074f930c958c234ac0c5a46227d7281b47b3
 --- /dev/null
-+++ b/lib/rubygems/commands/uninstall_command.rb
++++ b/stdlib/rubygems/commands/uninstall_command.rb
 @@ -0,0 +1,204 @@
 +# frozen_string_literal: true
 +
@@ -1802,10 +2089,10 @@ index 0000000000000000000000000000000000000000..3c26074f930c958c234ac0c5a46227d7
 +    Gem::Uninstaller.new(gem_name, options).uninstall
 +  end
 +end
-diff --git a/lib/rubygems/config_file.rb b/lib/rubygems/config_file.rb
+diff --git a/stdlib/rubygems/config_file.rb b/stdlib/rubygems/config_file.rb
 index 7335c2332456f3c90c0019b6299853c3d7db3296..bf084a0bced29f1dc217ca21c3742d21fd0517a9 100644
---- a/lib/rubygems/config_file.rb
-+++ b/lib/rubygems/config_file.rb
+--- a/stdlib/rubygems/config_file.rb
++++ b/stdlib/rubygems/config_file.rb
 @@ -32,7 +32,7 @@ class Gem::ConfigFile
             false: false, no: false, off: false }.freeze # :nodoc:
  
@@ -1956,10 +2243,10 @@ index 7335c2332456f3c90c0019b6299853c3d7db3296..bf084a0bced29f1dc217ca21c3742d21
    def apply_options(_from, options)
      return unless options
  
-diff --git a/lib/rubygems/defaults.rb b/lib/rubygems/defaults.rb
+diff --git a/stdlib/rubygems/defaults.rb b/stdlib/rubygems/defaults.rb
 index f0e1daca91e52ba02fa4ff71230671dfa5f9d395..d10ea7e91f09775156098692dd77622fddf1c099 100644
---- a/lib/rubygems/defaults.rb
-+++ b/lib/rubygems/defaults.rb
+--- a/stdlib/rubygems/defaults.rb
++++ b/stdlib/rubygems/defaults.rb
 @@ -37,10 +37,14 @@ module Gem
    end
  
@@ -1977,10 +2264,10 @@ index f0e1daca91e52ba02fa4ff71230671dfa5f9d395..d10ea7e91f09775156098692dd77622f
    end
  
    ##
-diff --git a/lib/rubygems/exceptions.rb b/lib/rubygems/exceptions.rb
+diff --git a/stdlib/rubygems/exceptions.rb b/stdlib/rubygems/exceptions.rb
 index b7201cb151d41e0d4b0ff1d7f2194d29e8adba00..b01ca602d0daa7dd9c2303f9c16319af1e1c0fc7 100644
---- a/lib/rubygems/exceptions.rb
-+++ b/lib/rubygems/exceptions.rb
+--- a/stdlib/rubygems/exceptions.rb
++++ b/stdlib/rubygems/exceptions.rb
 @@ -1,9 +1,9 @@
  # frozen_string_literal: true
  
@@ -2033,11 +2320,11 @@ index b7201cb151d41e0d4b0ff1d7f2194d29e8adba00..b01ca602d0daa7dd9c2303f9c16319af
 +    @dependency.requirement
 +  end
  end
-diff --git a/lib/rubygems/gem_runner.rb b/lib/rubygems/gem_runner.rb
+diff --git a/stdlib/rubygems/gem_runner.rb b/stdlib/rubygems/gem_runner.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..f52a1736c7c5a371a41644bf488e7139103beec9
 --- /dev/null
-+++ b/lib/rubygems/gem_runner.rb
++++ b/stdlib/rubygems/gem_runner.rb
 @@ -0,0 +1,86 @@
 +# frozen_string_literal: true
 +
@@ -2125,11 +2412,11 @@ index 0000000000000000000000000000000000000000..f52a1736c7c5a371a41644bf488e7139
 +    Gem::Command.extra_args = Gem.configuration[:gem]
 +  end
 +end
-diff --git a/lib/rubygems/install_update_options.rb b/lib/rubygems/install_update_options.rb
+diff --git a/stdlib/rubygems/install_update_options.rb b/stdlib/rubygems/install_update_options.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..b9b73423ae37d28ff6e8a2fc2431bbbab65eca95
 --- /dev/null
-+++ b/lib/rubygems/install_update_options.rb
++++ b/stdlib/rubygems/install_update_options.rb
 @@ -0,0 +1,200 @@
 +# frozen_string_literal: true
 +
@@ -2331,10 +2618,10 @@ index 0000000000000000000000000000000000000000..b9b73423ae37d28ff6e8a2fc2431bbba
 +    "--document=ri"
 +  end
 +end
-diff --git a/lib/rubygems/installer.rb b/lib/rubygems/installer.rb
+diff --git a/stdlib/rubygems/installer.rb b/stdlib/rubygems/installer.rb
 index f2b90c6a44f6aef9bb75cdf3060629af9c0b3822..096d1600cfe1c1bbd7a50cb571c96b314330efb5 100644
---- a/lib/rubygems/installer.rb
-+++ b/lib/rubygems/installer.rb
+--- a/stdlib/rubygems/installer.rb
++++ b/stdlib/rubygems/installer.rb
 @@ -510,6 +510,12 @@ class Gem::Installer
    def ensure_loadable_spec
      spec = self.spec
@@ -2348,11 +2635,11 @@ index f2b90c6a44f6aef9bb75cdf3060629af9c0b3822..096d1600cfe1c1bbd7a50cb571c96b31
      begin
        eval spec.to_ruby_for_cache
      rescue StandardError, SyntaxError => e
-diff --git a/lib/rubygems/local_remote_options.rb b/lib/rubygems/local_remote_options.rb
+diff --git a/stdlib/rubygems/local_remote_options.rb b/stdlib/rubygems/local_remote_options.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..ffcad0cb999b919d7050fde7c0a4224d7ce56493
 --- /dev/null
-+++ b/lib/rubygems/local_remote_options.rb
++++ b/stdlib/rubygems/local_remote_options.rb
 @@ -0,0 +1,153 @@
 +# frozen_string_literal: true
 +
@@ -2507,10 +2794,10 @@ index 0000000000000000000000000000000000000000..ffcad0cb999b919d7050fde7c0a4224d
 +    [:remote, :both].include?(options[:domain])
 +  end
 +end
-diff --git a/lib/rubygems/spec_fetcher.rb b/lib/rubygems/spec_fetcher.rb
+diff --git a/stdlib/rubygems/spec_fetcher.rb b/stdlib/rubygems/spec_fetcher.rb
 index 7be5c62c798c34a6060d3ec99af51a135fffab74..a320999f107c7e016c354466938e6e9edb524c41 100644
---- a/lib/rubygems/spec_fetcher.rb
-+++ b/lib/rubygems/spec_fetcher.rb
+--- a/stdlib/rubygems/spec_fetcher.rb
++++ b/stdlib/rubygems/spec_fetcher.rb
 @@ -1,16 +1,19 @@
  # frozen_string_literal: true
  
@@ -2538,11 +2825,11 @@ index 7be5c62c798c34a6060d3ec99af51a135fffab74..a320999f107c7e016c354466938e6e9e
  
  ##
  # SpecFetcher handles metadata updates from remote gem repositories.
-diff --git a/lib/rubygems/vendored_optparse.rb b/lib/rubygems/vendored_optparse.rb
+diff --git a/stdlib/rubygems/vendored_optparse.rb b/stdlib/rubygems/vendored_optparse.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..b5cd376277f173781aeb733ce50da920528e9cb7
 --- /dev/null
-+++ b/lib/rubygems/vendored_optparse.rb
++++ b/stdlib/rubygems/vendored_optparse.rb
 @@ -0,0 +1,14 @@
 +# frozen_string_literal: true
 +
@@ -2558,11 +2845,11 @@ index 0000000000000000000000000000000000000000..b5cd376277f173781aeb733ce50da920
 +module Gem
 +  OptionParser = ::OptionParser
 +end
-diff --git a/lib/rubygems/version_option.rb b/lib/rubygems/version_option.rb
+diff --git a/stdlib/rubygems/version_option.rb b/stdlib/rubygems/version_option.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..b7423bb9927e9578c0af2b7ad6440cd4f6537428
 --- /dev/null
-+++ b/lib/rubygems/version_option.rb
++++ b/stdlib/rubygems/version_option.rb
 @@ -0,0 +1,94 @@
 +# frozen_string_literal: true
 +
@@ -2658,292 +2945,6 @@ index 0000000000000000000000000000000000000000..b7423bb9927e9578c0af2b7ad6440cd4
 +    Gem.platforms[1].to_s if requirements.key? :added_platform
 +  end
 +end
-diff --git a/package.json b/package.json
-index c7d45bbec90782ef9f0870c0ad3f0b40ab79c555..e82341130cc61bb6eae90370108dfb65bdc902bb 100644
---- a/package.json
-+++ b/package.json
-@@ -22,6 +22,8 @@
-     "compiler-gen-fixtures": "node tasks/compiler/update_fixtures.mjs",
-     "build-ruby": "node tasks/ruby.mjs",
-     "build-ruby-exe": "node tasks/ruby_exe.mjs",
-+    "build-gem": "node tasks/gem.mjs",
-+    "build-gem-exe": "node tasks/gem_exe.mjs",
-     "parser:assemble": "node tasks/parser/assemble.mjs"
-   },
-   "dependencies": {
-diff --git a/spec/lib/gems/cli.test.mjs b/spec/lib/gems/cli.test.mjs
-new file mode 100644
-index 0000000000000000000000000000000000000000..7dc94e009e1c1737042be31f04799ec5f3911486
---- /dev/null
-+++ b/spec/lib/gems/cli.test.mjs
-@@ -0,0 +1,267 @@
-+// The `gem` command (lib/opal/exe/gem.rb, built by tasks/gem.mjs): build the
-+// bundle once, then run the commands the way a shell would.
-+//
-+// The runs stay off the developer's own gem repository: every one gets a
-+// temporary HOME, GEM_HOME, GEM_PATH and GEM_SPEC_CACHE, and the ones that
-+// resolve without a network also get GEM_SOURCES empty, which is what keeps
-+// `install nosuchgem` from reaching rubygems.org.
-+import { test, describe, before, after } from "node:test";
-+import assert from "node:assert/strict";
-+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, copyFileSync } from "node:fs";
-+import { createServer } from "node:http";
-+import { createHash } from "node:crypto";
-+import { tmpdir } from "node:os";
-+import { join } from "node:path";
-+import { spawnSync, spawn } from "node:child_process";
-+import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
-+
-+const GEM = join(OPAL_ROOT, "exe", "gem");
-+const RUBY = join(OPAL_ROOT, "exe", "ruby");
-+const FIXTURE_GEM = join(OPAL_ROOT, "spec/opal/gems/fixtures/cruby-tiny-0.1.0.gem");
-+const DIR = mkdtempSync(join(tmpdir(), "opal-gem-cli-"));
-+
-+// The environment a run gets: a repository and a home of its own, and no
-+// sources unless the test hands it one.
-+function env(extra = {}) {
-+  return {
-+    ...process.env,
-+    HOME: join(DIR, "home"),
-+    GEM_HOME: join(DIR, "repo"),
-+    GEM_PATH: join(DIR, "repo"),
-+    GEM_SPEC_CACHE: join(DIR, "specs"),
-+    GEM_SOURCES: "",
-+    ...extra,
-+  };
-+}
-+
-+// Runs the gem command (or another executable) in CWD with EXTRA over the
-+// standard environment, and answers its output and exit status.
-+function run(command, cwd, extra, args) {
-+  const started = spawnSync(process.execPath, [command, ...args], { cwd, env: env(extra), encoding: "utf8" });
-+  return { out: started.stdout, err: started.stderr, status: started.status };
-+}
-+
-+const gem = (...args) => run(GEM, DIR, {}, args);
-+const gemIn = (cwd, extra, ...args) => run(GEM, cwd, extra, args);
-+
-+// The same run without blocking the event loop. A test that answers the
-+// command's own requests from this process needs it: spawnSync stops the test
-+// process from serving, and the child waits for an answer that cannot come.
-+function runAsync(command, cwd, extra, args) {
-+  return new Promise((resolve, reject) => {
-+    const child = spawn(command, args, { cwd, env: env(extra) });
-+    let out = "";
-+    let err = "";
-+    child.stdout.on("data", (chunk) => { out += chunk; });
-+    child.stderr.on("data", (chunk) => { err += chunk; });
-+    child.on("error", reject);
-+    child.on("close", (status) => resolve({ out, err, status }));
-+  });
-+}
-+
-+// A gem of the port's own making: Gem::Package builds it through exe/ruby, so
-+// what `gem install` unpacks is a package this code wrote, in a directory of
-+// its own (exe/ruby searches the current directory last, and the runs share
-+// this tree).
-+function builtGem(name, version) {
-+  const dir = join(DIR, `build-${name}`);
-+  mkdirSync(join(dir, "lib"), { recursive: true });
-+  const module = name[0].toUpperCase() + name.slice(1);
-+  writeFileSync(join(dir, "lib", `${name}.rb`), `module ${module}\n  def self.hello\n    ${JSON.stringify(name)}\n  end\nend\n`);
-+  writeFileSync(join(dir, `${name}.gemspec`), `Gem::Specification.new do |s|
-+  s.name = ${JSON.stringify(name)}
-+  s.version = ${JSON.stringify(version)}
-+  s.summary = "the ${name} gem"
-+  s.authors = ["Opal"]
-+  s.files = ["lib/${name}.rb"]
-+  s.require_paths = ["lib"]
-+end
-+`);
-+  const built = run(RUBY, dir, {}, ["-e", "puts Gem::Package.build(Gem::Specification.load(ARGV[0]))", `${name}.gemspec`]);
-+  assert.equal(built.status, 0, built.err);
-+  return { dir, path: join(dir, built.out.trim().split("\n").pop()) };
-+}
-+
-+// The committed fixture gem, copied under the name its specification uses.
-+function fixtureGem(dir) {
-+  mkdirSync(dir, { recursive: true });
-+  const path = join(dir, "tiny-0.1.0.gem");
-+  copyFileSync(FIXTURE_GEM, path);
-+  return { dir, path };
-+}
-+
-+describe("the gem command", () => {
-+  before(() => {
-+    const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "gem.mjs")], { encoding: "utf8" });
-+    assert.equal(build.status, 0, build.stderr);
-+    mkdirSync(join(DIR, "home"), { recursive: true });
-+    mkdirSync(join(DIR, "nowhere"), { recursive: true });
-+  });
-+  after(() => rmSync(DIR, { recursive: true, force: true }));
-+
-+  test("--version answers the version of the port", () => {
-+    const r = gem("--version");
-+    assert.match(r.out, /^\d+\.\d+\.\d+/);
-+    assert.equal(r.status, 0);
-+  });
-+
-+  test("with no arguments the usage is printed and the run fails", () => {
-+    const r = gem();
-+    assert.match(r.out, /gem \[global options\.\.\.\] command \[arguments\.\.\.\] \[options\.\.\.\]/);
-+    assert.equal(r.status, 1);
-+  });
-+
-+  test("--help and -h print the usage of the command manager", () => {
-+    for (const args of [["--help"], ["-h"]]) {
-+      const r = gem(...args);
-+      assert.match(r.out, /RubyGems is a package manager for Ruby/);
-+      assert.match(r.out, /gem help commands/);
-+      assert.equal(r.status, 0);
-+    }
-+  });
-+
-+  test("help commands lists the commands the port registers", () => {
-+    const r = gem("help", "commands");
-+    assert.match(r.out, /^ {4}help {9}Provide help on the 'gem' command$/m);
-+    assert.match(r.out, /^ {4}install {6}Install a gem into the local repository$/m);
-+    assert.match(r.out, /^ {4}uninstall {4}Uninstall gems from the local repository$/m);
-+    assert.equal(r.status, 0);
-+  });
-+
-+  test("help COMMAND renders that command's own option parser", () => {
-+    const r = gem("help", "install");
-+    assert.match(r.out, /Usage: gem install \[options\] GEMNAME/);
-+    assert.match(r.out, /-i, --install-dir DIR/);
-+    assert.match(r.out, /Install\/Update Options:/);
-+    assert.match(r.out, /Local\/Remote Options:/);
-+    assert.match(r.out, /Common Options:/);
-+    assert.equal(r.status, 0);
-+  });
-+
-+  test("an unknown command fails through the command manager", () => {
-+    const r = gem("nosuchcommand");
-+    assert.match(r.err, /ERROR: {2}While executing gem \.\.\. \(Gem::UnknownCommandError\)/);
-+    assert.match(r.err, /Unknown command nosuchcommand/);
-+    assert.equal(r.status, 1);
-+  });
-+
-+  test("an option the command manager does not know is refused", () => {
-+    const r = gem("--frobnicate", "install", "rake");
-+    assert.match(r.err, /ERROR: {2}Invalid option: --frobnicate\. See 'gem --help'\./);
-+    assert.equal(r.status, 1);
-+  });
-+
-+  test("the options read before the command are taken off its arguments", () => {
-+    // Gem::ConfigFile reads --backtrace, as upstream's handle_arguments does;
-+    // left in front of the command name, the command manager answers it as an
-+    // unknown switch instead of running the command.
-+    const r = gem("--backtrace", "help", "commands");
-+    assert.match(r.out, /GEM commands are:/);
-+    assert.doesNotMatch(r.err, /Invalid option/);
-+    assert.equal(r.status, 0);
-+  });
-+
-+  test("a command name may be abbreviated when it is unambiguous", () => {
-+    const r = gem("help", "uninst");
-+    assert.match(r.out, /Usage: gem uninstall GEMNAME \[GEMNAME \.\.\.\]/);
-+    assert.equal(r.status, 0);
-+    const alias = gem("i", "--help");
-+    assert.match(alias.out, /Usage: gem install \[options\]/);
-+    assert.equal(alias.status, 0);
-+  });
-+
-+  test("installs a gem the port built, which the ruby command then requires", () => {
-+    // This is M4's exit test: build, install, and use - all three through the
-+    // port's own executables.
-+    const gem1 = builtGem("hello", "1.0.0");
-+    const r = gemIn(gem1.dir, {}, "install", "./hello-1.0.0.gem", "--no-document");
-+    assert.match(r.out, /1 gem installed/);
-+    assert.equal(r.status, 0, r.err);
-+
-+    assert.ok(existsSync(join(DIR, "repo", "specifications", "hello-1.0.0.gemspec")));
-+    assert.ok(existsSync(join(DIR, "repo", "gems", "hello-1.0.0", "lib", "hello.rb")));
-+
-+    // no -I and no require of rubygems: the ruby command's find_feature
-+    // activates the installed gem
-+    const required = run(RUBY, join(DIR, "nowhere"), {}, ["-e", "require 'hello'; puts Hello.hello"]);
-+    assert.equal(required.out.trim(), "hello", `${required.out}${required.err}`);
-+    assert.equal(required.status, 0, required.err);
-+
-+    const off = gemIn(gem1.dir, {}, "uninstall", "hello", "-x", "-I");
-+    assert.match(off.out, /Successfully uninstalled hello-1.0\.0/);
-+    assert.equal(off.status, 0, off.err);
-+    assert.ok(!existsSync(join(DIR, "repo", "specifications", "hello-1.0.0.gemspec")));
-+  });
-+
-+  test("--install-dir installs into that repository", () => {
-+    const gem2 = fixtureGem(join(DIR, "fixture-src"));
-+    const target = join(DIR, "elsewhere");
-+    const r = gemIn(gem2.dir, {}, "install", "./tiny-0.1.0.gem", "--no-document", "--install-dir", target);
-+    assert.match(r.out, /1 gem installed/);
-+    assert.equal(r.status, 0, r.err);
-+    assert.ok(existsSync(join(target, "specifications", "tiny-0.1.0.gemspec")));
-+    assert.ok(!existsSync(join(DIR, "repo", "specifications", "tiny-0.1.0.gemspec")));
-+  });
-+
-+  test("-C runs the command in another directory", () => {
-+    const gem3 = fixtureGem(join(DIR, "moved-src"));
-+    const r = gem("-C", gem3.dir, "install", "./tiny-0.1.0.gem", "--no-document");
-+    assert.match(r.out, /1 gem installed/);
-+    assert.equal(r.status, 0, r.err);
-+    assert.ok(existsSync(join(DIR, "repo", "gems", "tiny-0.1.0", "lib", "tiny.rb")));
-+
-+    const missing = gem("-C", join(DIR, "not-a-directory"), "install", "anything");
-+    assert.match(missing.err, /isn't a directory\./);
-+    assert.equal(missing.status, 1);
-+  });
-+
-+  test("a gem no source provides is reported as missing, not as a crash", () => {
-+    const r = gem("install", "nosuchgem-at-all");
-+    assert.match(r.err, /ERROR: {2}Could not find a valid gem 'nosuchgem-at-all' \(>= 0\) in any repository/);
-+    assert.doesNotMatch(r.err, /While executing gem/);
-+    assert.equal(r.status, 2);
-+  });
-+
-+  test("installs from a compact index over HTTP", async () => {
-+    // M5's exit test at the command line: a source of the port's own, in the
-+    // compact index shape the M5 specs answer with, serving the fixture gem.
-+    // It also checks that a bundle reaches the transport, which it finds
-+    // through the OPAL_HOME the bundle carries.
-+    const gemBytes = readFileSync(FIXTURE_GEM);
-+    const info = "0.1.0 \n";
-+    const routes = new Map([
-+      ["/ci/names", [Buffer.from("tiny\n"), "text/plain"]],
-+      ["/ci/versions", [Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`), "text/plain"]],
-+      ["/ci/info/tiny", [Buffer.from(info), "text/plain"]],
-+      ["/ci/gems/tiny-0.1.0.gem", [gemBytes, "application/octet-stream"]],
-+    ]);
-+
-+    const server = createServer((req, res) => {
-+      const route = routes.get(req.url);
-+      if (!route) {
-+        res.writeHead(404, { "content-type": "text/plain" });
-+        res.end("no such route");
-+        return;
-+      }
-+      const [body, type] = route;
-+      res.writeHead(200, { "content-type": type });
-+      res.end(body);
-+    });
-+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-+    const { port } = server.address();
-+
-+    try {
-+      const repo = join(DIR, "remote-repo");
-+      const r = await runAsync(GEM, DIR, {
-+        GEM_HOME: repo, GEM_PATH: repo, GEM_SPEC_CACHE: join(DIR, "remote-specs"),
-+        no_proxy: "127.0.0.1,localhost",
-+      }, ["install", "tiny", "--no-document", "--clear-sources",
-+        "--source", `http://127.0.0.1:${port}/ci/`]);
-+      assert.match(r.out, /1 gem installed/);
-+      assert.equal(r.status, 0, `${r.out}${r.err}`);
-+      assert.ok(existsSync(join(repo, "gems", "tiny-0.1.0", "lib", "tiny.rb")));
-+    } finally {
-+      await new Promise((resolve) => server.close(resolve));
-+    }
-+  });
-+});
 diff --git a/tasks/gem.mjs b/tasks/gem.mjs
 new file mode 100644
 index 0000000000000000000000000000000000000000..00fcf98e272d91e05e63bdb90156fbcf6dbfc5c1
@@ -2966,13 +2967,13 @@ index 0000000000000000000000000000000000000000..00fcf98e272d91e05e63bdb90156fbcf
 +console.log(`built ${out}`);
 diff --git a/tasks/gem/bundle.mjs b/tasks/gem/bundle.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7389211d6d23c482df4ef6120385b99ed8418321
+index 0000000000000000000000000000000000000000..1f1b4d7f514ec29d30d3091f4b75b72a68832615
 --- /dev/null
 +++ b/tasks/gem/bundle.mjs
 @@ -0,0 +1,51 @@
 +// The JS bundle of the `gem` command, shared by tasks/gem.mjs (exe/gem) and
 +// tasks/gem_exe.mjs (exe/gem.exe): the full corelib (opal and opal/full), the
-+// single-thread shim, RubyGems (lib/rubygems.rb, which requires the command
++// single-thread shim, RubyGems (stdlib/rubygems.rb, which requires the command
 +// classes eagerly), opal-parser for reading .gemspec files, and
 +// lib/opal/exe/gem.rb, minified with terser.
 +//
@@ -2989,7 +2990,7 @@ index 0000000000000000000000000000000000000000..7389211d6d23c482df4ef6120385b99e
 +
 +export async function buildGemBundle() {
 +  // dynamic_require_severity: Gem::CommandManager loads a command with a
-+  // computed require path, and the file is already in the bundle (lib/rubygems.rb
++  // computed require path, and the file is already in the bundle (stdlib/rubygems.rb
 +  // requires the commands), so neither the warning nor the failure applies.
 +  const builder = new Builder({ compilerOptions: { dynamic_require_severity: "ignore" }, warn: (msg) => process.stderr.write(msg + "\n") });
 +  // load: true puts them in the bundle's boot index, as the CLI does for

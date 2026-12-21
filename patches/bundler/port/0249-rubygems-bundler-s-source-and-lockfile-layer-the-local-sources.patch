@@ -17,6 +17,7 @@ their /xo form: Opal drops /x silently. Tests: 20 MSpec examples over
 the parser and the source wiring, and an exe/opal run resolving a
 fixture Gemfile.lock against the repository exe/gem installed.
 
+
 diff --git a/GEMS.md b/GEMS.md
 index 62b8eb6c8086ba16d5188aa4534a2ec64971d52a..2a429ea94c274439f3ca5f9ba47124bbd961bae0 100644
 --- a/GEMS.md
@@ -106,10 +107,410 @@ index 62b8eb6c8086ba16d5188aa4534a2ec64971d52a..2a429ea94c274439f3ca5f9ba47124bb
  * **M8.2 - resolve and install**: `resolver/*` glue over the ported PubGrub
    (upstream's vendored copy goes, the way M3 took `Gem::PubGrub`),
    `lockfile_generator.rb`, `installer.rb` delegating to `Gem::Installer`,
-diff --git a/lib/bundler.rb b/lib/bundler.rb
+diff --git a/spec/lib/gems/bundler_local.test.mjs b/spec/lib/gems/bundler_local.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..60901494e9c94d2002d77431ce76d192c2a1edbd
+--- /dev/null
++++ b/spec/lib/gems/bundler_local.test.mjs
+@@ -0,0 +1,197 @@
++// Bundler's local half over the port's own repository (M8.1b): an exe/opal
++// run requires "bundler", parses a fixture Gemfile.lock, and resolves it
++// against the gems `exe gem` installed in the temporary repository, plus a
++// path source whose .gemspec it evaluates. The run stays hermetic: a private
++// HOME, GEM_HOME and GEM_SPEC_CACHE, and GEM_SOURCES empty.
++//
++// Full resolution (Bundler::Resolver) arrives with M8.2; this test stops at
++// the source indexes and the SourceMap wiring.
++import { test, describe, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const OPAL = join(OPAL_ROOT, "exe", "opal");
++const GEM = join(OPAL_ROOT, "exe", "gem");
++const RUBY = join(OPAL_ROOT, "exe", "ruby");
++const DIR = mkdtempSync(join(tmpdir(), "opal-bundler-"));
++
++function env(extra = {}) {
++  return {
++    ...process.env,
++    HOME: join(DIR, "home"),
++    GEM_HOME: join(DIR, "repo"),
++    GEM_PATH: join(DIR, "repo"),
++    GEM_SPEC_CACHE: join(DIR, "specs"),
++    GEM_SOURCES: "",
++    ...extra,
++  };
++}
++
++function run(command, cwd, extra, args) {
++  const started = spawnSync(process.execPath, [command, ...args], { cwd, env: env(extra), encoding: "utf8" });
++  return { out: started.stdout, err: started.stderr, status: started.status };
++}
++
++// A gem source tree like cli.test.mjs builds them, with optional runtime
++// dependencies spliced into the gemspec.
++function gemTree(name, version, dependencies = []) {
++  const dir = join(DIR, `build-${name}`);
++  mkdirSync(join(dir, "lib"), { recursive: true });
++  const module = name[0].toUpperCase() + name.slice(1);
++  writeFileSync(join(dir, "lib", `${name}.rb`), `module ${module}\nend\n`);
++  const deps = dependencies.map(([dep, req]) => `  s.add_dependency ${JSON.stringify(dep)}, ${JSON.stringify(req)}`).join("\n");
++  writeFileSync(join(dir, `${name}.gemspec`), `Gem::Specification.new do |s|
++  s.name = ${JSON.stringify(name)}
++  s.version = ${JSON.stringify(version)}
++  s.summary = "the ${name} gem"
++  s.authors = ["Opal"]
++  s.licenses = ["MIT"]
++  s.homepage = "https://example.com/${name}"
++  s.files = ["lib/${name}.rb"]
++  s.require_paths = ["lib"]
++${deps}
++end
++`);
++  return dir;
++}
++
++function builtGem(name, version, dependencies) {
++  const dir = gemTree(name, version, dependencies);
++  const built = run(RUBY, dir, {}, ["-e", "puts Gem::Package.build(Gem::Specification.load(ARGV[0]))", `${name}.gemspec`]);
++  assert.equal(built.status, 0, built.err);
++  return join(dir, built.out.trim().split("\n").pop());
++}
++
++const LOCK = `GEM
++  remote: https://rubygems.org/
++  specs:
++    hello (1.0.0)
++    world (0.5)
++      hello (~> 1.0)
++
++PLATFORMS
++  ruby
++
++CHECKSUMS
++  hello (1.0.0) sha256=${"ab".repeat(32)}
++
++DEPENDENCIES
++  hello (~> 1.0)
++  world
++
++BUNDLED WITH
++   4.1.0
++`;
++
++const PROBE = String.raw`require "json"
++require "opal-parser"
++require "bundler"
++
++out = {}
++
++parser = Bundler::LockfileParser.new(File.read("Gemfile.lock"))
++out["locked"] = parser.specs.map(&:full_name).sort
++out["locked_checksums"] = !!parser.checksums
++out["bundler_version"] = parser.bundler_version.to_s
++
++sl = Bundler::SourceList.new
++src = sl.global_rubygems_source
++src.local!
++out["installed_index"] = src.specs.each.map(&:full_name).sort
++
++world = src.specs.search(["world", Gem::Version.new("0.5")]).first
++out["world_class"] = world.class.name
++out["world_deps"] = world.dependencies.map {|d| [d.name, d.requirement.to_s] }
++
++path_source = sl.add_path_source("path" => "pathgem")
++out["path_specs"] = path_source.specs.each.map {|s| [s.name, s.version.to_s, s.dependencies.map {|d| d.name } ] }
++
++locked_index = Bundler::Index.build {|i| parser.specs.each {|s| i.add s } }
++sm = Bundler::SourceMap.new(sl, parser.dependencies.values, locked_index)
++out["all_requirements"] = sm.all_requirements.map {|name, source| [name, source.class.name] }.sort
++
++lock_with_path = "PATH\n  remote: pathgem\n  specs:\n    pathgem (0.1)\n\n" \
++  "GEM\n  remote: https://rubygems.org/\n  specs:\n    hello (1.0.0)\n\n" \
++  "PLATFORMS\n  ruby\n\nDEPENDENCIES\n  pathgem!\n  hello\n"
++parser2 = Bundler::LockfileParser.new(lock_with_path)
++path_lock = parser2.sources.find {|s| s.is_a?(Bundler::Source::Path) }
++out["path_lock"] = [path_lock.class.name, path_lock.to_lock]
++
++begin
++  Bundler::LockfileParser.new(
++    "GIT\n  remote: https://github.com/hello/hello\n  revision: 0\n  specs:\n    hello (1.0.0)\n\n" \
++    "PLATFORMS\n  ruby\n\nDEPENDENCIES\n  hello\n"
++  )
++  out["git_error"] = nil
++rescue Bundler::GitError => e
++  out["git_error"] = e.message.include?("not ported")
++end
++
++puts JSON.generate(out)
++`;
++
++describe("Bundler over a local repository", () => {
++  let app;
++
++  before(() => {
++    // A repository of the port's own gems, and an application directory that
++    // carries the Gemfile, the Gemfile.lock and the path gem.
++    for (const gem of [builtGem("hello", "1.0.0"), builtGem("world", "0.5", [["hello", "~> 1.0"]])]) {
++      const install = run(GEM, DIR, {}, ["install", "--local", "--no-document", gem]);
++      assert.equal(install.status, 0, install.err + install.out);
++    }
++
++    app = join(DIR, "app");
++    mkdirSync(app, { recursive: true });
++    mkdirSync(join(DIR, "home"), { recursive: true });
++    writeFileSync(join(app, "Gemfile"), "source 'https://rubygems.org'\n\ngem 'hello', '~> 1.0'\ngem 'world'\n");
++    writeFileSync(join(app, "Gemfile.lock"), LOCK);
++    // The path gem next to the application, with a dependency of its own.
++    const pathgem = gemTree("pathgem", "0.1", [["hello", ">= 1.0"]]);
++    rmSync(join(app, "pathgem"), { recursive: true, force: true });
++    mkdirSync(join(app, "pathgem"), { recursive: true });
++    for (const f of ["pathgem.gemspec", "lib/pathgem.rb"]) {
++      mkdirSync(join(app, "pathgem", "lib"), { recursive: true });
++      writeFileSync(join(app, "pathgem", f), readFileSync(join(pathgem, f)));
++    }
++    writeFileSync(join(DIR, "bundler_probe.rb"), PROBE);
++  });
++
++  after(() => rmSync(DIR, { recursive: true, force: true }));
++
++  test("the local rubygems source indexes the installed repository", () => {
++    const r = run(OPAL, app, {}, [join(DIR, "bundler_probe.rb")]);
++    assert.equal(r.status, 0, r.err);
++    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
++
++    assert.deepEqual(answer.locked, ["hello-1.0.0", "world-0.5"]);
++    assert.equal(answer.locked_checksums, true);
++    assert.equal(answer.bundler_version, "4.1.0");
++
++    assert.deepEqual(answer.installed_index, ["hello-1.0.0", "world-0.5"]);
++    assert.equal(answer.world_class, "Bundler::StubSpecification");
++    assert.deepEqual(answer.world_deps, [["hello", "~> 1.0"]]);
++  });
++
++  test("the path source loads its gemspec, the SourceMap wires the requirements", () => {
++    const r = run(OPAL, app, {}, [join(DIR, "bundler_probe.rb")]);
++    assert.equal(r.status, 0, r.err);
++    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
++
++    assert.deepEqual(answer.path_specs, [["pathgem", "0.1", ["hello"]]]);
++    // the path source added above is a non-default explicit source, so its
++    // names join the requirements too
++    assert.deepEqual(answer.all_requirements, [
++      ["hello", "Bundler::Source::Rubygems"],
++      ["pathgem", "Bundler::Source::Path"],
++      ["world", "Bundler::Source::Rubygems"],
++    ]);
++
++    assert.deepEqual(answer.path_lock, ["Bundler::Source::Path", "PATH\n  remote: pathgem\n  specs:\n"]);
++    assert.equal(answer.git_error, true, "the git source answers GitError");
++  });
++});
+diff --git a/spec/opal/gems/bundler_sources_spec.rb b/spec/opal/gems/bundler_sources_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f31ef450f0b6e65b24efd6ded7add733b73184a
+--- /dev/null
++++ b/spec/opal/gems/bundler_sources_spec.rb
+@@ -0,0 +1,191 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++
++describe 'Bundler::LockfileParser' do
++  LOCK = <<~LOCK
++    GEM
++      remote: https://rubygems.org/
++      specs:
++        hello (1.0.0)
++        world (0.5)
++          hello (~> 1.0)
++
++    PLATFORMS
++      ruby
++      x86_64-linux
++
++    CHECKSUMS
++      hello (1.0.0) sha256=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6
++
++    DEPENDENCIES
++      hello!
++      world
++
++    RUBY VERSION
++       ruby 3.2.0p0
++
++    BUNDLED WITH
++       4.1.0
++  LOCK
++
++  before :each do
++    @parser = Bundler::LockfileParser.new(LOCK)
++  end
++
++  it "reads the locked specs, their sources and their nested dependencies" do
++    @parser.specs.map(&:full_name).sort.should == ["hello-1.0.0", "world-0.5"]
++    world = @parser.specs.find {|s| s.name == "world" }
++    world.dependencies.map {|d| [d.name, d.requirement.to_s] }.should == [["hello", "~> 1.0"]]
++    @parser.specs.map {|s| s.source.class }.uniq.should == [Bundler::Source::Rubygems]
++  end
++
++  it "reads the sources with their remotes and the platforms" do
++    source = @parser.sources.first
++    source.class.should == Bundler::Source::Rubygems
++    source.remotes.map(&:to_s).should == ["https://rubygems.org/"]
++    @parser.platforms.map(&:to_s).sort.should == ["ruby", "x86_64-linux"]
++    # Opal's local platform is the plain "ruby" one (the runtime is not tied
++    # to a machine architecture), so that is the most specific match.
++    @parser.most_specific_locked_platform.to_s.should == "ruby"
++  end
++
++  it "reads the dependencies, the versions of Bundler and Ruby, and the checksums flag" do
++    @parser.dependencies.keys.sort.should == ["hello", "world"]
++    @parser.dependencies["hello"].requirement.to_s.should == ">= 0"
++    @parser.bundler_version.to_s.should == "4.1.0"
++    @parser.ruby_version.should == "ruby 3.2.0p0"
++    @parser.checksums.should == true
++  end
++
++  it "registers the CHECKSUMS section in the checksum store of its source" do
++    store = @parser.sources.first.checksum_store
++    checksum = store.store.dig("hello-1.0.0", "sha256")
++    checksum.class.should == Bundler::Checksum
++    checksum.digest.should == "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6"
++    checksum.to_lock.should == "sha256=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6"
++  end
++
++  it "round-trips a locked GEM source through to_lock" do
++    @parser.sources.first.to_lock.should == "GEM\n  remote: https://rubygems.org/\n  specs:\n"
++  end
++
++  it "answers GitError for a lock with a GIT section" do
++    lock = "GIT\n  remote: https://github.com/hello/hello\n  revision: 0\n  specs:\n    hello (1.0)\n\n" \
++      "PLATFORMS\n  ruby\n\nDEPENDENCIES\n  hello\n"
++    -> { Bundler::LockfileParser.new(lock) }.should raise_error(Bundler::GitError)
++  end
++
++  it "answers PluginError for a lock with a PLUGIN SOURCE section" do
++    lock = "PLUGIN SOURCE\n  remote: hello\n  specs:\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n"
++    -> { Bundler::LockfileParser.new(lock) }.should raise_error(Bundler::PluginError)
++  end
++end
++
++describe 'Bundler::SourceList' do
++  before :each do
++    @list = Bundler::SourceList.new
++  end
++
++  it "has one implicit global rubygems source that allows the local one" do
++    @list.default_source.class.should == Bundler::Source::Rubygems
++    @list.default_source.no_remotes?.should == true
++    @list.implicit_global_source?.should == true
++    @list.default_source.specs.class.should == Bundler::Index
++  end
++
++  it "keeps explicit rubygems sources apart from the default one" do
++    explicit = @list.add_rubygems_source("remotes" => ["https://rubygems.org/"])
++    explicit.remotes.map(&:to_s).should == ["https://rubygems.org/"]
++    @list.non_global_rubygems_sources.should == [explicit]
++    @list.get(explicit).equal?(explicit).should == true
++    @list.default_source.equal?(explicit).should == false
++    @list.non_default_explicit_sources.should == [explicit]
++  end
++
++  it "adds a path source and answers it from source_list_for" do
++    path = @list.add_path_source("path" => "vendor/gems/hello", "root_path" => Dir.pwd)
++    path.class.should == Bundler::Source::Path
++    @list.path_sources.should == [path]
++    @list.source_list_for(path).should == @list.path_sources
++  end
++
++  it "answers GitError for git sources - the git source is not ported" do
++    -> { @list.add_git_source("uri" => "https://github.com/hello/hello") }.
++      should raise_error(Bundler::GitError)
++  end
++end
++
++describe 'Bundler::Source::Path' do
++  before :each do
++    @source = Bundler::Source::Path.from_lock(
++      "remote" => "vendor/gems/hello", "root_path" => Dir.pwd
++    )
++  end
++
++  it "keeps the path and identifiers from the remote it was given" do
++    # (the to_lock path is relative to Bundler.root, exercised under a Gemfile)
++    @source.path.to_s.should == "vendor/gems/hello"
++    @source.to_s.should == "source at `vendor/gems/hello`"
++  end
++
++  it "hashes and compares by path" do
++    other = Bundler::Source::Path.from_lock(
++      "remote" => "vendor/gems/hello", "root_path" => Dir.pwd
++    )
++    @source.eql?(other).should == true
++    @source.hash.should == other.hash
++  end
++
++  it "can lock specs that carry it as their source" do
++    spec = Bundler::LazySpecification.new("hello", Gem::Version.new("1.0"), "ruby", @source)
++    @source.can_lock?(spec).should == true
++  end
++end
++
++describe 'Bundler::Checksum' do
++  it "reads a lock checksum and writes it back" do
++    checksum = Bundler::Checksum.from_lock(
++      "sha256=#{'deadbeef' * 8}", "Gemfile.lock:7:17"
++    )
++    checksum.algo.should == "sha256"
++    checksum.digest.should == "deadbeef" * 8
++    checksum.to_lock.should == "sha256=#{'deadbeef' * 8}"
++  end
++
++  it "registers under the full name in the store and round-trips through to_lock" do
++    store = Bundler::Checksum::Store.new
++    tuple = Gem::NameTuple.new("hello", Gem::Version.new("1.0.0"), Gem::Platform::RUBY)
++    store.register(tuple, Bundler::Checksum.from_lock("sha256=#{'ab' * 32}", "Gemfile.lock:7:17"))
++    store.missing?(tuple).should == false
++    store.to_lock(tuple).should == "hello (1.0.0) sha256=#{'ab' * 32}"
++  end
++end
++
++describe 'Bundler::URINormalizer' do
++  it "appends a missing trailing slash to the path" do
++    Bundler::URINormalizer.normalize_suffix("https://example.com").
++      should == "https://example.com/"
++    Bundler::URINormalizer.normalize_suffix("https://example.com/api").
++      should == "https://example.com/api/"
++  end
++
++  it "does not touch a path without a final segment that already ends with a slash" do
++    Bundler::URINormalizer.normalize_suffix("https://example.com/").
++      should == "https://example.com/"
++  end
++end
++
++describe 'Bundler::URICredentialsFilter' do
++  it "removes the password from a credential-carrying URI string" do
++    filtered = Bundler::URICredentialsFilter.
++      credential_filtered_string("cloning https://user:sekret@github.com/hello/hello", "https://user:sekret@github.com/hello/hello")
++    filtered.should == "cloning https://user@github.com/hello/hello"
++  end
++
++  it "leaves a credential-less string alone" do
++    Bundler::URICredentialsFilter.
++      credential_filtered_string("cloning https://github.com/hello/hello", "https://github.com/hello/hello").
++      should == "cloning https://github.com/hello/hello"
++  end
++end
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
 index 5a85cb4c9b12faab29161fb2c360d2f237c4f104..f57ce3685bd6f7477e8c602a3b4ed727392dd57d 100644
---- a/lib/bundler.rb
-+++ b/lib/bundler.rb
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
 @@ -8,6 +8,7 @@
  # autoload would leave the constant outside a compiled bundle.
  require "rubygems"
@@ -289,11 +690,11 @@ index 5a85cb4c9b12faab29161fb2c360d2f237c4f104..f57ce3685bd6f7477e8c602a3b4ed727
 +    end
    end
  end
-diff --git a/lib/bundler/checksum.rb b/lib/bundler/checksum.rb
+diff --git a/stdlib/bundler/checksum.rb b/stdlib/bundler/checksum.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..ead2e5ae6eb5325b7e7c7c8d98588ca4b8d62448
 --- /dev/null
-+++ b/lib/bundler/checksum.rb
++++ b/stdlib/bundler/checksum.rb
 @@ -0,0 +1,285 @@
 +# frozen_string_literal: true
 +
@@ -580,11 +981,11 @@ index 0000000000000000000000000000000000000000..ead2e5ae6eb5325b7e7c7c8d98588ca4
 +    end
 +  end
 +end
-diff --git a/lib/bundler/lockfile_parser.rb b/lib/bundler/lockfile_parser.rb
+diff --git a/stdlib/bundler/lockfile_parser.rb b/stdlib/bundler/lockfile_parser.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..786f0c2291e474b0017c2858e7612740bfbca2f1
 --- /dev/null
-+++ b/lib/bundler/lockfile_parser.rb
++++ b/stdlib/bundler/lockfile_parser.rb
 @@ -0,0 +1,364 @@
 +# frozen_string_literal: true
 +
@@ -950,11 +1351,11 @@ index 0000000000000000000000000000000000000000..786f0c2291e474b0017c2858e7612740
 +    end
 +  end
 +end
-diff --git a/lib/bundler/plugin.rb b/lib/bundler/plugin.rb
+diff --git a/stdlib/bundler/plugin.rb b/stdlib/bundler/plugin.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..fbfa638750c2fae2d46eef11b6284a7e0a95ad79
 --- /dev/null
-+++ b/lib/bundler/plugin.rb
++++ b/stdlib/bundler/plugin.rb
 @@ -0,0 +1,28 @@
 +# frozen_string_literal: true
 +
@@ -984,11 +1385,11 @@ index 0000000000000000000000000000000000000000..fbfa638750c2fae2d46eef11b6284a7e
 +    end
 +  end
 +end
-diff --git a/lib/bundler/ruby_version.rb b/lib/bundler/ruby_version.rb
+diff --git a/stdlib/bundler/ruby_version.rb b/stdlib/bundler/ruby_version.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..f1c3a474732d8e28a277d3e9aea7769a70ca4012
 --- /dev/null
-+++ b/lib/bundler/ruby_version.rb
++++ b/stdlib/bundler/ruby_version.rb
 @@ -0,0 +1,131 @@
 +# frozen_string_literal: true
 +
@@ -1121,10 +1522,10 @@ index 0000000000000000000000000000000000000000..f1c3a474732d8e28a277d3e9aea7769a
 +    end
 +  end
 +end
-diff --git a/lib/bundler/rubygems_ext.rb b/lib/bundler/rubygems_ext.rb
+diff --git a/stdlib/bundler/rubygems_ext.rb b/stdlib/bundler/rubygems_ext.rb
 index f9e0a0989be9d6c01b6dac0519f9c927e869d8a6..f98c3e5e03b5cbca7fcc62e779bfc263d60c4c6a 100644
---- a/lib/bundler/rubygems_ext.rb
-+++ b/lib/bundler/rubygems_ext.rb
+--- a/stdlib/bundler/rubygems_ext.rb
++++ b/stdlib/bundler/rubygems_ext.rb
 @@ -3,14 +3,155 @@
  require "rubygems/dependency"
  require "rubygems/stub_specification"
@@ -1286,11 +1687,11 @@ index f9e0a0989be9d6c01b6dac0519f9c927e869d8a6..f98c3e5e03b5cbca7fcc62e779bfc263
    module BetterPermissionError
      def data
        super
-diff --git a/lib/bundler/rubygems_integration.rb b/lib/bundler/rubygems_integration.rb
+diff --git a/stdlib/bundler/rubygems_integration.rb b/stdlib/bundler/rubygems_integration.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..5e1ef6a8befe96a5a5ba131233fbbb7666659f9c
 --- /dev/null
-+++ b/lib/bundler/rubygems_integration.rb
++++ b/stdlib/bundler/rubygems_integration.rb
 @@ -0,0 +1,284 @@
 +# frozen_string_literal: true
 +
@@ -1576,11 +1977,11 @@ index 0000000000000000000000000000000000000000..5e1ef6a8befe96a5a5ba131233fbbb76
 +    @rubygems ||= RubygemsIntegration.new
 +  end
 +end
-diff --git a/lib/bundler/source.rb b/lib/bundler/source.rb
+diff --git a/stdlib/bundler/source.rb b/stdlib/bundler/source.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..d34cd4b01ab35a44d7db32dd3cac8684f45f90f4
 --- /dev/null
-+++ b/lib/bundler/source.rb
++++ b/stdlib/bundler/source.rb
 @@ -0,0 +1,117 @@
 +# frozen_string_literal: true
 +
@@ -1699,11 +2100,11 @@ index 0000000000000000000000000000000000000000..d34cd4b01ab35a44d7db32dd3cac8684
 +    end
 +  end
 +end
-diff --git a/lib/bundler/source/gemspec.rb b/lib/bundler/source/gemspec.rb
+diff --git a/stdlib/bundler/source/gemspec.rb b/stdlib/bundler/source/gemspec.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..ed766dbe74b5f4fc46236bb7e681714e236510e7
 --- /dev/null
-+++ b/lib/bundler/source/gemspec.rb
++++ b/stdlib/bundler/source/gemspec.rb
 @@ -0,0 +1,19 @@
 +# frozen_string_literal: true
 +
@@ -1724,11 +2125,11 @@ index 0000000000000000000000000000000000000000..ed766dbe74b5f4fc46236bb7e681714e
 +    end
 +  end
 +end
-diff --git a/lib/bundler/source/git.rb b/lib/bundler/source/git.rb
+diff --git a/stdlib/bundler/source/git.rb b/stdlib/bundler/source/git.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..06c30ffe499ae2c2f5d69eec8c45715748d75258
 --- /dev/null
-+++ b/lib/bundler/source/git.rb
++++ b/stdlib/bundler/source/git.rb
 @@ -0,0 +1,24 @@
 +# frozen_string_literal: true
 +
@@ -1754,11 +2155,11 @@ index 0000000000000000000000000000000000000000..06c30ffe499ae2c2f5d69eec8c457157
 +    end
 +  end
 +end
-diff --git a/lib/bundler/source/metadata.rb b/lib/bundler/source/metadata.rb
+diff --git a/stdlib/bundler/source/metadata.rb b/stdlib/bundler/source/metadata.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..a757b8267f700bfe26f58aac8cd77712003b0640
 --- /dev/null
-+++ b/lib/bundler/source/metadata.rb
++++ b/stdlib/bundler/source/metadata.rb
 @@ -0,0 +1,69 @@
 +# frozen_string_literal: true
 +
@@ -1829,11 +2230,11 @@ index 0000000000000000000000000000000000000000..a757b8267f700bfe26f58aac8cd77712
 +    end
 +  end
 +end
-diff --git a/lib/bundler/source/path.rb b/lib/bundler/source/path.rb
+diff --git a/stdlib/bundler/source/path.rb b/stdlib/bundler/source/path.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..61715f64bc4063315f33eb5c1df63143616bbe88
 --- /dev/null
-+++ b/lib/bundler/source/path.rb
++++ b/stdlib/bundler/source/path.rb
 @@ -0,0 +1,259 @@
 +# frozen_string_literal: true
 +
@@ -2094,11 +2495,11 @@ index 0000000000000000000000000000000000000000..61715f64bc4063315f33eb5c1df63143
 +    end
 +  end
 +end
-diff --git a/lib/bundler/source/rubygems.rb b/lib/bundler/source/rubygems.rb
+diff --git a/stdlib/bundler/source/rubygems.rb b/stdlib/bundler/source/rubygems.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..c6cbcac5aa9a0457b32393d36f36421d96984d16
 --- /dev/null
-+++ b/lib/bundler/source/rubygems.rb
++++ b/stdlib/bundler/source/rubygems.rb
 @@ -0,0 +1,652 @@
 +# frozen_string_literal: true
 +
@@ -2752,11 +3153,11 @@ index 0000000000000000000000000000000000000000..c6cbcac5aa9a0457b32393d36f36421d
 +    end
 +  end
 +end
-diff --git a/lib/bundler/source_list.rb b/lib/bundler/source_list.rb
+diff --git a/stdlib/bundler/source_list.rb b/stdlib/bundler/source_list.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..c6d9122b81670884a9d21af76529e8ce395a2110
 --- /dev/null
-+++ b/lib/bundler/source_list.rb
++++ b/stdlib/bundler/source_list.rb
 @@ -0,0 +1,270 @@
 +# frozen_string_literal: true
 +
@@ -3028,11 +3429,11 @@ index 0000000000000000000000000000000000000000..c6d9122b81670884a9d21af76529e8ce
 +    end
 +  end
 +end
-diff --git a/lib/bundler/source_map.rb b/lib/bundler/source_map.rb
+diff --git a/stdlib/bundler/source_map.rb b/stdlib/bundler/source_map.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..81f10bdf38b6ad15432d44fbc85cd9dec3ca6428
 --- /dev/null
-+++ b/lib/bundler/source_map.rb
++++ b/stdlib/bundler/source_map.rb
 @@ -0,0 +1,76 @@
 +# frozen_string_literal: true
 +
@@ -3110,11 +3511,11 @@ index 0000000000000000000000000000000000000000..81f10bdf38b6ad15432d44fbc85cd9de
 +    end
 +  end
 +end
-diff --git a/lib/bundler/ui/silent.rb b/lib/bundler/ui/silent.rb
+diff --git a/stdlib/bundler/ui/silent.rb b/stdlib/bundler/ui/silent.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..c81e377d6d37774c323eb7cd5a0d2726528ee42f
 --- /dev/null
-+++ b/lib/bundler/ui/silent.rb
++++ b/stdlib/bundler/ui/silent.rb
 @@ -0,0 +1,92 @@
 +# frozen_string_literal: true
 +
@@ -3208,11 +3609,11 @@ index 0000000000000000000000000000000000000000..c81e377d6d37774c323eb7cd5a0d2726
 +    end
 +  end
 +end
-diff --git a/lib/bundler/uri_credentials_filter.rb b/lib/bundler/uri_credentials_filter.rb
+diff --git a/stdlib/bundler/uri_credentials_filter.rb b/stdlib/bundler/uri_credentials_filter.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..109420442e695ef6f8081fb00f3468de11355422
 --- /dev/null
-+++ b/lib/bundler/uri_credentials_filter.rb
++++ b/stdlib/bundler/uri_credentials_filter.rb
 @@ -0,0 +1,45 @@
 +# frozen_string_literal: true
 +
@@ -3259,11 +3660,11 @@ index 0000000000000000000000000000000000000000..109420442e695ef6f8081fb00f3468de
 +    end
 +  end
 +end
-diff --git a/lib/bundler/uri_normalizer.rb b/lib/bundler/uri_normalizer.rb
+diff --git a/stdlib/bundler/uri_normalizer.rb b/stdlib/bundler/uri_normalizer.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..ad08593256b68e49ba3ce74b343aa3fb461d373f
 --- /dev/null
-+++ b/lib/bundler/uri_normalizer.rb
++++ b/stdlib/bundler/uri_normalizer.rb
 @@ -0,0 +1,23 @@
 +# frozen_string_literal: true
 +
@@ -3286,405 +3687,5 @@ index 0000000000000000000000000000000000000000..ad08593256b68e49ba3ce74b343aa3fb
 +        uri.end_with?("/") ? uri.delete_suffix("/") : uri
 +      end
 +    end
-+  end
-+end
-diff --git a/spec/lib/gems/bundler_local.test.mjs b/spec/lib/gems/bundler_local.test.mjs
-new file mode 100644
-index 0000000000000000000000000000000000000000..60901494e9c94d2002d77431ce76d192c2a1edbd
---- /dev/null
-+++ b/spec/lib/gems/bundler_local.test.mjs
-@@ -0,0 +1,197 @@
-+// Bundler's local half over the port's own repository (M8.1b): an exe/opal
-+// run requires "bundler", parses a fixture Gemfile.lock, and resolves it
-+// against the gems `exe gem` installed in the temporary repository, plus a
-+// path source whose .gemspec it evaluates. The run stays hermetic: a private
-+// HOME, GEM_HOME and GEM_SPEC_CACHE, and GEM_SOURCES empty.
-+//
-+// Full resolution (Bundler::Resolver) arrives with M8.2; this test stops at
-+// the source indexes and the SourceMap wiring.
-+import { test, describe, before, after } from "node:test";
-+import assert from "node:assert/strict";
-+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
-+import { join } from "node:path";
-+import { tmpdir } from "node:os";
-+import { spawnSync } from "node:child_process";
-+import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
-+
-+const OPAL = join(OPAL_ROOT, "exe", "opal");
-+const GEM = join(OPAL_ROOT, "exe", "gem");
-+const RUBY = join(OPAL_ROOT, "exe", "ruby");
-+const DIR = mkdtempSync(join(tmpdir(), "opal-bundler-"));
-+
-+function env(extra = {}) {
-+  return {
-+    ...process.env,
-+    HOME: join(DIR, "home"),
-+    GEM_HOME: join(DIR, "repo"),
-+    GEM_PATH: join(DIR, "repo"),
-+    GEM_SPEC_CACHE: join(DIR, "specs"),
-+    GEM_SOURCES: "",
-+    ...extra,
-+  };
-+}
-+
-+function run(command, cwd, extra, args) {
-+  const started = spawnSync(process.execPath, [command, ...args], { cwd, env: env(extra), encoding: "utf8" });
-+  return { out: started.stdout, err: started.stderr, status: started.status };
-+}
-+
-+// A gem source tree like cli.test.mjs builds them, with optional runtime
-+// dependencies spliced into the gemspec.
-+function gemTree(name, version, dependencies = []) {
-+  const dir = join(DIR, `build-${name}`);
-+  mkdirSync(join(dir, "lib"), { recursive: true });
-+  const module = name[0].toUpperCase() + name.slice(1);
-+  writeFileSync(join(dir, "lib", `${name}.rb`), `module ${module}\nend\n`);
-+  const deps = dependencies.map(([dep, req]) => `  s.add_dependency ${JSON.stringify(dep)}, ${JSON.stringify(req)}`).join("\n");
-+  writeFileSync(join(dir, `${name}.gemspec`), `Gem::Specification.new do |s|
-+  s.name = ${JSON.stringify(name)}
-+  s.version = ${JSON.stringify(version)}
-+  s.summary = "the ${name} gem"
-+  s.authors = ["Opal"]
-+  s.licenses = ["MIT"]
-+  s.homepage = "https://example.com/${name}"
-+  s.files = ["lib/${name}.rb"]
-+  s.require_paths = ["lib"]
-+${deps}
-+end
-+`);
-+  return dir;
-+}
-+
-+function builtGem(name, version, dependencies) {
-+  const dir = gemTree(name, version, dependencies);
-+  const built = run(RUBY, dir, {}, ["-e", "puts Gem::Package.build(Gem::Specification.load(ARGV[0]))", `${name}.gemspec`]);
-+  assert.equal(built.status, 0, built.err);
-+  return join(dir, built.out.trim().split("\n").pop());
-+}
-+
-+const LOCK = `GEM
-+  remote: https://rubygems.org/
-+  specs:
-+    hello (1.0.0)
-+    world (0.5)
-+      hello (~> 1.0)
-+
-+PLATFORMS
-+  ruby
-+
-+CHECKSUMS
-+  hello (1.0.0) sha256=${"ab".repeat(32)}
-+
-+DEPENDENCIES
-+  hello (~> 1.0)
-+  world
-+
-+BUNDLED WITH
-+   4.1.0
-+`;
-+
-+const PROBE = String.raw`require "json"
-+require "opal-parser"
-+require "bundler"
-+
-+out = {}
-+
-+parser = Bundler::LockfileParser.new(File.read("Gemfile.lock"))
-+out["locked"] = parser.specs.map(&:full_name).sort
-+out["locked_checksums"] = !!parser.checksums
-+out["bundler_version"] = parser.bundler_version.to_s
-+
-+sl = Bundler::SourceList.new
-+src = sl.global_rubygems_source
-+src.local!
-+out["installed_index"] = src.specs.each.map(&:full_name).sort
-+
-+world = src.specs.search(["world", Gem::Version.new("0.5")]).first
-+out["world_class"] = world.class.name
-+out["world_deps"] = world.dependencies.map {|d| [d.name, d.requirement.to_s] }
-+
-+path_source = sl.add_path_source("path" => "pathgem")
-+out["path_specs"] = path_source.specs.each.map {|s| [s.name, s.version.to_s, s.dependencies.map {|d| d.name } ] }
-+
-+locked_index = Bundler::Index.build {|i| parser.specs.each {|s| i.add s } }
-+sm = Bundler::SourceMap.new(sl, parser.dependencies.values, locked_index)
-+out["all_requirements"] = sm.all_requirements.map {|name, source| [name, source.class.name] }.sort
-+
-+lock_with_path = "PATH\n  remote: pathgem\n  specs:\n    pathgem (0.1)\n\n" \
-+  "GEM\n  remote: https://rubygems.org/\n  specs:\n    hello (1.0.0)\n\n" \
-+  "PLATFORMS\n  ruby\n\nDEPENDENCIES\n  pathgem!\n  hello\n"
-+parser2 = Bundler::LockfileParser.new(lock_with_path)
-+path_lock = parser2.sources.find {|s| s.is_a?(Bundler::Source::Path) }
-+out["path_lock"] = [path_lock.class.name, path_lock.to_lock]
-+
-+begin
-+  Bundler::LockfileParser.new(
-+    "GIT\n  remote: https://github.com/hello/hello\n  revision: 0\n  specs:\n    hello (1.0.0)\n\n" \
-+    "PLATFORMS\n  ruby\n\nDEPENDENCIES\n  hello\n"
-+  )
-+  out["git_error"] = nil
-+rescue Bundler::GitError => e
-+  out["git_error"] = e.message.include?("not ported")
-+end
-+
-+puts JSON.generate(out)
-+`;
-+
-+describe("Bundler over a local repository", () => {
-+  let app;
-+
-+  before(() => {
-+    // A repository of the port's own gems, and an application directory that
-+    // carries the Gemfile, the Gemfile.lock and the path gem.
-+    for (const gem of [builtGem("hello", "1.0.0"), builtGem("world", "0.5", [["hello", "~> 1.0"]])]) {
-+      const install = run(GEM, DIR, {}, ["install", "--local", "--no-document", gem]);
-+      assert.equal(install.status, 0, install.err + install.out);
-+    }
-+
-+    app = join(DIR, "app");
-+    mkdirSync(app, { recursive: true });
-+    mkdirSync(join(DIR, "home"), { recursive: true });
-+    writeFileSync(join(app, "Gemfile"), "source 'https://rubygems.org'\n\ngem 'hello', '~> 1.0'\ngem 'world'\n");
-+    writeFileSync(join(app, "Gemfile.lock"), LOCK);
-+    // The path gem next to the application, with a dependency of its own.
-+    const pathgem = gemTree("pathgem", "0.1", [["hello", ">= 1.0"]]);
-+    rmSync(join(app, "pathgem"), { recursive: true, force: true });
-+    mkdirSync(join(app, "pathgem"), { recursive: true });
-+    for (const f of ["pathgem.gemspec", "lib/pathgem.rb"]) {
-+      mkdirSync(join(app, "pathgem", "lib"), { recursive: true });
-+      writeFileSync(join(app, "pathgem", f), readFileSync(join(pathgem, f)));
-+    }
-+    writeFileSync(join(DIR, "bundler_probe.rb"), PROBE);
-+  });
-+
-+  after(() => rmSync(DIR, { recursive: true, force: true }));
-+
-+  test("the local rubygems source indexes the installed repository", () => {
-+    const r = run(OPAL, app, {}, [join(DIR, "bundler_probe.rb")]);
-+    assert.equal(r.status, 0, r.err);
-+    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
-+
-+    assert.deepEqual(answer.locked, ["hello-1.0.0", "world-0.5"]);
-+    assert.equal(answer.locked_checksums, true);
-+    assert.equal(answer.bundler_version, "4.1.0");
-+
-+    assert.deepEqual(answer.installed_index, ["hello-1.0.0", "world-0.5"]);
-+    assert.equal(answer.world_class, "Bundler::StubSpecification");
-+    assert.deepEqual(answer.world_deps, [["hello", "~> 1.0"]]);
-+  });
-+
-+  test("the path source loads its gemspec, the SourceMap wires the requirements", () => {
-+    const r = run(OPAL, app, {}, [join(DIR, "bundler_probe.rb")]);
-+    assert.equal(r.status, 0, r.err);
-+    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
-+
-+    assert.deepEqual(answer.path_specs, [["pathgem", "0.1", ["hello"]]]);
-+    // the path source added above is a non-default explicit source, so its
-+    // names join the requirements too
-+    assert.deepEqual(answer.all_requirements, [
-+      ["hello", "Bundler::Source::Rubygems"],
-+      ["pathgem", "Bundler::Source::Path"],
-+      ["world", "Bundler::Source::Rubygems"],
-+    ]);
-+
-+    assert.deepEqual(answer.path_lock, ["Bundler::Source::Path", "PATH\n  remote: pathgem\n  specs:\n"]);
-+    assert.equal(answer.git_error, true, "the git source answers GitError");
-+  });
-+});
-diff --git a/spec/opal/gems/bundler_sources_spec.rb b/spec/opal/gems/bundler_sources_spec.rb
-new file mode 100644
-index 0000000000000000000000000000000000000000..3f31ef450f0b6e65b24efd6ded7add733b73184a
---- /dev/null
-+++ b/spec/opal/gems/bundler_sources_spec.rb
-@@ -0,0 +1,191 @@
-+require 'spec_helper'
-+require 'rubygems'
-+require 'bundler'
-+
-+describe 'Bundler::LockfileParser' do
-+  LOCK = <<~LOCK
-+    GEM
-+      remote: https://rubygems.org/
-+      specs:
-+        hello (1.0.0)
-+        world (0.5)
-+          hello (~> 1.0)
-+
-+    PLATFORMS
-+      ruby
-+      x86_64-linux
-+
-+    CHECKSUMS
-+      hello (1.0.0) sha256=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6
-+
-+    DEPENDENCIES
-+      hello!
-+      world
-+
-+    RUBY VERSION
-+       ruby 3.2.0p0
-+
-+    BUNDLED WITH
-+       4.1.0
-+  LOCK
-+
-+  before :each do
-+    @parser = Bundler::LockfileParser.new(LOCK)
-+  end
-+
-+  it "reads the locked specs, their sources and their nested dependencies" do
-+    @parser.specs.map(&:full_name).sort.should == ["hello-1.0.0", "world-0.5"]
-+    world = @parser.specs.find {|s| s.name == "world" }
-+    world.dependencies.map {|d| [d.name, d.requirement.to_s] }.should == [["hello", "~> 1.0"]]
-+    @parser.specs.map {|s| s.source.class }.uniq.should == [Bundler::Source::Rubygems]
-+  end
-+
-+  it "reads the sources with their remotes and the platforms" do
-+    source = @parser.sources.first
-+    source.class.should == Bundler::Source::Rubygems
-+    source.remotes.map(&:to_s).should == ["https://rubygems.org/"]
-+    @parser.platforms.map(&:to_s).sort.should == ["ruby", "x86_64-linux"]
-+    # Opal's local platform is the plain "ruby" one (the runtime is not tied
-+    # to a machine architecture), so that is the most specific match.
-+    @parser.most_specific_locked_platform.to_s.should == "ruby"
-+  end
-+
-+  it "reads the dependencies, the versions of Bundler and Ruby, and the checksums flag" do
-+    @parser.dependencies.keys.sort.should == ["hello", "world"]
-+    @parser.dependencies["hello"].requirement.to_s.should == ">= 0"
-+    @parser.bundler_version.to_s.should == "4.1.0"
-+    @parser.ruby_version.should == "ruby 3.2.0p0"
-+    @parser.checksums.should == true
-+  end
-+
-+  it "registers the CHECKSUMS section in the checksum store of its source" do
-+    store = @parser.sources.first.checksum_store
-+    checksum = store.store.dig("hello-1.0.0", "sha256")
-+    checksum.class.should == Bundler::Checksum
-+    checksum.digest.should == "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6"
-+    checksum.to_lock.should == "sha256=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6"
-+  end
-+
-+  it "round-trips a locked GEM source through to_lock" do
-+    @parser.sources.first.to_lock.should == "GEM\n  remote: https://rubygems.org/\n  specs:\n"
-+  end
-+
-+  it "answers GitError for a lock with a GIT section" do
-+    lock = "GIT\n  remote: https://github.com/hello/hello\n  revision: 0\n  specs:\n    hello (1.0)\n\n" \
-+      "PLATFORMS\n  ruby\n\nDEPENDENCIES\n  hello\n"
-+    -> { Bundler::LockfileParser.new(lock) }.should raise_error(Bundler::GitError)
-+  end
-+
-+  it "answers PluginError for a lock with a PLUGIN SOURCE section" do
-+    lock = "PLUGIN SOURCE\n  remote: hello\n  specs:\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n"
-+    -> { Bundler::LockfileParser.new(lock) }.should raise_error(Bundler::PluginError)
-+  end
-+end
-+
-+describe 'Bundler::SourceList' do
-+  before :each do
-+    @list = Bundler::SourceList.new
-+  end
-+
-+  it "has one implicit global rubygems source that allows the local one" do
-+    @list.default_source.class.should == Bundler::Source::Rubygems
-+    @list.default_source.no_remotes?.should == true
-+    @list.implicit_global_source?.should == true
-+    @list.default_source.specs.class.should == Bundler::Index
-+  end
-+
-+  it "keeps explicit rubygems sources apart from the default one" do
-+    explicit = @list.add_rubygems_source("remotes" => ["https://rubygems.org/"])
-+    explicit.remotes.map(&:to_s).should == ["https://rubygems.org/"]
-+    @list.non_global_rubygems_sources.should == [explicit]
-+    @list.get(explicit).equal?(explicit).should == true
-+    @list.default_source.equal?(explicit).should == false
-+    @list.non_default_explicit_sources.should == [explicit]
-+  end
-+
-+  it "adds a path source and answers it from source_list_for" do
-+    path = @list.add_path_source("path" => "vendor/gems/hello", "root_path" => Dir.pwd)
-+    path.class.should == Bundler::Source::Path
-+    @list.path_sources.should == [path]
-+    @list.source_list_for(path).should == @list.path_sources
-+  end
-+
-+  it "answers GitError for git sources - the git source is not ported" do
-+    -> { @list.add_git_source("uri" => "https://github.com/hello/hello") }.
-+      should raise_error(Bundler::GitError)
-+  end
-+end
-+
-+describe 'Bundler::Source::Path' do
-+  before :each do
-+    @source = Bundler::Source::Path.from_lock(
-+      "remote" => "vendor/gems/hello", "root_path" => Dir.pwd
-+    )
-+  end
-+
-+  it "keeps the path and identifiers from the remote it was given" do
-+    # (the to_lock path is relative to Bundler.root, exercised under a Gemfile)
-+    @source.path.to_s.should == "vendor/gems/hello"
-+    @source.to_s.should == "source at `vendor/gems/hello`"
-+  end
-+
-+  it "hashes and compares by path" do
-+    other = Bundler::Source::Path.from_lock(
-+      "remote" => "vendor/gems/hello", "root_path" => Dir.pwd
-+    )
-+    @source.eql?(other).should == true
-+    @source.hash.should == other.hash
-+  end
-+
-+  it "can lock specs that carry it as their source" do
-+    spec = Bundler::LazySpecification.new("hello", Gem::Version.new("1.0"), "ruby", @source)
-+    @source.can_lock?(spec).should == true
-+  end
-+end
-+
-+describe 'Bundler::Checksum' do
-+  it "reads a lock checksum and writes it back" do
-+    checksum = Bundler::Checksum.from_lock(
-+      "sha256=#{'deadbeef' * 8}", "Gemfile.lock:7:17"
-+    )
-+    checksum.algo.should == "sha256"
-+    checksum.digest.should == "deadbeef" * 8
-+    checksum.to_lock.should == "sha256=#{'deadbeef' * 8}"
-+  end
-+
-+  it "registers under the full name in the store and round-trips through to_lock" do
-+    store = Bundler::Checksum::Store.new
-+    tuple = Gem::NameTuple.new("hello", Gem::Version.new("1.0.0"), Gem::Platform::RUBY)
-+    store.register(tuple, Bundler::Checksum.from_lock("sha256=#{'ab' * 32}", "Gemfile.lock:7:17"))
-+    store.missing?(tuple).should == false
-+    store.to_lock(tuple).should == "hello (1.0.0) sha256=#{'ab' * 32}"
-+  end
-+end
-+
-+describe 'Bundler::URINormalizer' do
-+  it "appends a missing trailing slash to the path" do
-+    Bundler::URINormalizer.normalize_suffix("https://example.com").
-+      should == "https://example.com/"
-+    Bundler::URINormalizer.normalize_suffix("https://example.com/api").
-+      should == "https://example.com/api/"
-+  end
-+
-+  it "does not touch a path without a final segment that already ends with a slash" do
-+    Bundler::URINormalizer.normalize_suffix("https://example.com/").
-+      should == "https://example.com/"
-+  end
-+end
-+
-+describe 'Bundler::URICredentialsFilter' do
-+  it "removes the password from a credential-carrying URI string" do
-+    filtered = Bundler::URICredentialsFilter.
-+      credential_filtered_string("cloning https://user:sekret@github.com/hello/hello", "https://user:sekret@github.com/hello/hello")
-+    filtered.should == "cloning https://user@github.com/hello/hello"
-+  end
-+
-+  it "leaves a credential-less string alone" do
-+    Bundler::URICredentialsFilter.
-+      credential_filtered_string("cloning https://github.com/hello/hello", "https://github.com/hello/hello").
-+      should == "cloning https://github.com/hello/hello"
 +  end
 +end

@@ -17,6 +17,7 @@ the Request shim gains delete (e2e: bare lock+install+setup over the
 fixture compact index, mirror reroute with X-Gemfile-Source, refused
 source at status 17; 6 mspec units).
 
+
 diff --git a/GEMS.md b/GEMS.md
 index 5be4f66eb0ccddf573e3a46e1de8943212606666..75fafb984fd22b5d6041f1ed17b1b23e6df4c692 100644
 --- a/GEMS.md
@@ -100,10 +101,256 @@ index 5be4f66eb0ccddf573e3a46e1de8943212606666..75fafb984fd22b5d6041f1ed17b1b23e
    `inject`/`add`/`remove`, `source`/`binstubs`/init; only here does
    Bundler reach the network in tests, and only against the fixture
    server.
-diff --git a/lib/bundler.rb b/lib/bundler.rb
+diff --git a/spec/lib/gems/bundler_cli.test.mjs b/spec/lib/gems/bundler_cli.test.mjs
+index 06f55acb6091ce8446a03d7e403b6a7fa183c4ad..be558925ffa5b4f4e14ec12870e3c188bcb58b7c 100644
+--- a/spec/lib/gems/bundler_cli.test.mjs
++++ b/spec/lib/gems/bundler_cli.test.mjs
+@@ -10,7 +10,9 @@ import assert from "node:assert/strict";
+ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
+ import { join } from "node:path";
+ import { tmpdir } from "node:os";
+-import { spawnSync } from "node:child_process";
++import { spawn, spawnSync } from "node:child_process";
++import { createServer } from "node:http";
++import { createHash } from "node:crypto";
+ import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
+ 
+ const GEM = join(OPAL_ROOT, "exe", "gem");
+@@ -35,6 +37,21 @@ function run(command, cwd, extra, args) {
+   return { out: started.stdout, err: started.stderr, status: started.status };
+ }
+ 
++// The same run without blocking the event loop: a test that answers the
++// command's own requests from this process needs it, or the child waits for
++// an answer that cannot arrive (cli.test.mjs says the same for exe/gem).
++function runAsync(command, cwd, extra, args) {
++  return new Promise((resolve, reject) => {
++    const child = spawn(command, args, { cwd, env: env(extra) });
++    let out = "";
++    let err = "";
++    child.stdout.on("data", (chunk) => { out += chunk; });
++    child.stderr.on("data", (chunk) => { err += chunk; });
++    child.on("error", reject);
++    child.on("close", (status) => resolve({ out, err, status }));
++  });
++}
++
+ function bundle(cwd, ...args) {
+   return run(BUNDLE, cwd, {}, args);
+ }
+@@ -249,14 +266,19 @@ describe("bundle command over a local repository", () => {
+     assert.match(removed.err, /--no-keep-file-descriptors.*has been removed/);
+   });
+ 
+-  test("a bare lock walks into the unported remote sources, documented by M8.4", () => {
+-    // setup_domain! asks the rubygems source to go remote, and the
+-    // Remote/Fetcher pair is M8.4's; the run ends in the unexpected-error
+-    // report rather than a lockfile.
+-    const dir = app();
+-    const r = bundle(dir, "lock");
+-    assert.equal(r.status, 1);
+-    assert.match(r.err, /Bundler::Source::Rubygems::Remote|unexpected error/);
++  test("a source that refuses connection is reported as a network failure", () => {
++    // the remote story's offline answer: the transport's failed fetch becomes
++    // a NetworkDownError, an HTTPError subclass, so the run ends with its
++    // friendly report (status 17) rather than a lockfile or a crash.
++    const dir = join(DIR, `unreach${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    writeFileSync(join(dir, "Gemfile"), "source 'http://127.0.0.1:1/ci/'\ngem 'tiny'\n");
++    const r = run(BUNDLE, dir, { BUNDLE_RETRY: "0" }, ["lock"]);
++    assert.equal(r.status, 17);
++    // which of the three fetch probes dies first is the transport's choice,
++    // so either the compact-index/dependency HTTPError or the full-index one
++    // answers; both spellings pin the same failed loop.
++    assert.match(r.err, /Could not fetch specs from|Could not reach host/);
+     assert.ok(!existsSync(join(dir, "Gemfile.lock")), "no lockfile was written");
+   });
+ 
+@@ -413,14 +435,105 @@ describe("bundle command over a local repository", () => {
+     assert.match(conflict.err, /Cannot specify --all along with specific options/);
+   });
+ 
+-  test("a bare bundle update walks into the remote sources of M8.4", () => {
+-    // like bare `bundle lock`: resolution asks the rubygems source to go
+-    // remote, and the Remote/Fetcher pair is M8.4's.
+-    const dir = app();
+-    const install = bundle(dir, "install", "--local");
+-    assert.equal(install.status, 0, install.err);
+-    const r = bundle(dir, "update");
+-    assert.equal(r.status, 1);
+-    assert.match(r.err, /Source::Rubygems::Remote|unexpected error/);
++  test("lock, install and setup ride the fetcher over a compact index", async () => {
++    // M8.4's exit loop: bare (non-local) resolution reaches Bundler::Fetcher
++    // and Gem::CompactIndexClient over the port's own transport, answered by
++    // the fixture server of the M5 specs; install then downloads the .gem and
++    // bundler/setup activates what the loop put in the repository.
++    const gemBytes = readFileSync(builtGem("tiny", "0.1.0"));
++    const info = "0.1.0 \n";
++    const routes = new Map([
++      ["/ci/names", [Buffer.from("tiny\n"), "text/plain"]],
++      ["/ci/versions", [Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`), "text/plain"]],
++      ["/ci/info/tiny", [Buffer.from(info), "text/plain"]],
++      ["/ci/gems/tiny-0.1.0.gem", [gemBytes, "application/octet-stream"]],
++    ]);
++    const server = createServer((req, res) => {
++      const route = routes.get(req.url);
++      if (!route) {
++        res.writeHead(404, { "content-type": "text/plain" });
++        res.end("no such route");
++        return;
++      }
++      const [body, contentType] = route;
++      res.writeHead(200, { "content-type": contentType });
++      res.end(body);
++    });
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    const { port } = server.address();
++    const dir = join(DIR, `remote${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    writeFileSync(join(dir, "Gemfile"), `source 'http://127.0.0.1:${port}/ci/'\ngem 'tiny'\n`);
++    const remoteEnv = { no_proxy: "127.0.0.1,localhost" };
++
++    try {
++      const lock = await runAsync(BUNDLE, dir, remoteEnv, ["lock"]);
++      assert.equal(lock.status, 0, `${lock.out}${lock.err}`);
++      assert.match(lock.out, /Writing lockfile/);
++      const lockfile = readFileSync(join(dir, "Gemfile.lock"), "utf8");
++      assert.match(lockfile, new RegExp(`remote: http://127\\.0\\.0\\.1:${port}/ci/`));
++      assert.match(lockfile, /tiny \(0\.1\.0\)/);
++
++      const install = await runAsync(BUNDLE, dir, remoteEnv, ["install"]);
++      assert.equal(install.status, 0, `${install.out}${install.err}`);
++      assert.match(install.out, /Installing tiny 0\.1\.0/);
++      assert.match(install.out, /Bundle complete!/);
++      assert.ok(existsSync(join(DIR, "repo", "gems", "tiny-0.1.0", "lib", "tiny.rb")));
++
++      const setup = run(RUBY, dir, remoteEnv,
++        ["-r", "bundler/setup", "-e", 'require "tiny"; puts "tiny activated"']);
++      assert.equal(setup.status, 0, setup.err);
++      assert.match(setup.out, /tiny activated/);
++    } finally {
++      await new Promise((resolve) => server.close(resolve));
++    }
++  });
++
++  test("the mirror setting reroutes a remote source and names the origin", async () => {
++    // Remote#initialize applies settings.mirror_for, and the Gemfile's own
++    // URI travels to the mirror in X-Gemfile-Source. The mirror routes answer
++    // only when they see that header, and the Gemfile's path answers nothing,
++    // so a successful install pins both halves of the story.
++    const gemBytes = readFileSync(builtGem("tiny", "0.1.0"));
++    const info = "0.1.0 \n";
++    const files = new Map([
++      ["/names", Buffer.from("tiny\n")],
++      ["/versions", Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`)],
++      ["/info/tiny", Buffer.from(info)],
++      ["/gems/tiny-0.1.0.gem", gemBytes],
++    ]);
++    let originSeen = null;
++    const server = createServer((req, res) => {
++      const path = req.url.replace(/^\/mirror/, "");
++      const body = files.get(path);
++      const origin = req.headers["x-gemfile-source"];
++      if (!body || !origin) {
++        res.writeHead(404, { "content-type": "text/plain" });
++        res.end("no such route");
++        return;
++      }
++      originSeen = origin;
++      res.writeHead(200, { "content-type": "text/plain" });
++      res.end(body);
++    });
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    const { port } = server.address();
++    const dir = join(DIR, `mirror${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    const ciUrl = `http://127.0.0.1:${port}/ci/`;
++    writeFileSync(join(dir, "Gemfile"), `source '${ciUrl}'\ngem 'tiny'\n`);
++    const remoteEnv = { no_proxy: "127.0.0.1,localhost" };
++
++    try {
++      const mirror = bundle(dir, "config", "set", "--local", `mirror.${ciUrl}`, `http://127.0.0.1:${port}/mirror/`);
++      assert.equal(mirror.status, 0, mirror.err);
++
++      const install = await runAsync(BUNDLE, dir, remoteEnv, ["install"]);
++      assert.equal(install.status, 0, `${install.out}${install.err}`);
++      assert.match(install.out, /Bundle complete!/);
++      assert.equal(originSeen, ciUrl);
++    } finally {
++      await new Promise((resolve) => server.close(resolve));
++    }
+   });
+ });
+diff --git a/spec/opal/gems/bundler_remote_spec.rb b/spec/opal/gems/bundler_remote_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..22079d2f9826c40687a49b35d85cd599df2776ba
+--- /dev/null
++++ b/spec/opal/gems/bundler_remote_spec.rb
+@@ -0,0 +1,60 @@
++require 'spec_helper'
++require 'rubygems'
++require 'rubygems/uri'
++require 'bundler'
++require 'bundler/fetcher'
++
++describe 'Bundler remote fetch slice' do
++  # the Fetcher stack itself reaches the network, and the e2e in
++  # spec/lib/gems/bundler_cli.test.mjs drives that loop over the fixture
++  # server; what sits here are the units that answer before any byte goes
++  # over the wire: Remote's URI handling, Retry's loop, and the Fetcher's
++  # class switches.
++
++  it 'keeps a remote URI and anonymizes it for display' do
++    remote = Bundler::Source::Rubygems::Remote.new(Gem::URI.parse('http://user:pw@example.com/ci/'))
++    remote.uri.to_s.should == 'http://user:pw@example.com/ci/'
++    remote.anonymized_uri.to_s.should == 'http://example.com/ci/'
++    remote.to_s.should == 'rubygems remote at http://example.com/ci/'
++    remote.original_uri.should == nil
++  end
++
++  it 'builds a cache slug from host and URI digest' do
++    slug = Bundler::Source::Rubygems::Remote.new(Gem::URI.parse('https://example.com/ci/')).cache_slug
++    !!(/example\.com\.[0-9a-f]{32}/ =~ slug).should == true
++  end
++
++  it 'answers no cooldown when no cooldown is configured' do
++    remote = Bundler::Source::Rubygems::Remote.new(Gem::URI.parse('https://example.com/ci/'))
++    remote.effective_cooldown.should == nil
++  end
++
++  it 'retries a flaky block through Retry' do
++    runs = 0
++    result = Bundler::Retry.new('spec retry', [], 2, base_delay: 0).attempts do
++      runs += 1
++      raise 'flaky' if runs < 2
++      'ok'
++    end
++    result.should == 'ok'
++    runs.should == 2
++  end
++
++  it 'raises the last run of a Retry that never succeeds' do
++    runs = 0
++    -> {
++      Bundler::Retry.new('spec retry', [], 1, base_delay: 0).attempts do
++        runs += 1
++        raise 'down'
++      end
++    }.should raise_error(RuntimeError)
++    runs.should == 2
++  end
++
++  it 'carries the disable_endpoint switch the --full-index flag sets' do
++    previous = Bundler::Fetcher.disable_endpoint
++    Bundler::Fetcher.disable_endpoint = true
++    Bundler::Fetcher.disable_endpoint.should == true
++    Bundler::Fetcher.disable_endpoint = previous
++  end
++end
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
 index b8f6574f246121257326c7294530e612352d4607..858fbc3491910f94dfc16b922625a0f47f67c363 100644
---- a/lib/bundler.rb
-+++ b/lib/bundler.rb
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
 @@ -349,6 +349,10 @@ module Bundler
        Pathname.new(ENV.fetch(env_var, &fallback))
      end
@@ -115,10 +362,10 @@ index b8f6574f246121257326c7294530e612352d4607..858fbc3491910f94dfc16b922625a0f4
      def configure_gem_home_and_path(path = bundle_path)
        configure_gem_path
        configure_gem_home(path)
-diff --git a/lib/bundler/checksum.rb b/lib/bundler/checksum.rb
+diff --git a/stdlib/bundler/checksum.rb b/stdlib/bundler/checksum.rb
 index ead2e5ae6eb5325b7e7c7c8d98588ca4b8d62448..e6da108c8e9e5899b94530b5a808f735ce558bb2 100644
---- a/lib/bundler/checksum.rb
-+++ b/lib/bundler/checksum.rb
+--- a/stdlib/bundler/checksum.rb
++++ b/stdlib/bundler/checksum.rb
 @@ -23,8 +23,11 @@ module Bundler
  
        def from_gem(io, pathname, algo = DEFAULT_ALGORITHM)
@@ -133,11 +380,11 @@ index ead2e5ae6eb5325b7e7c7c8d98588ca4b8d62448..e6da108c8e9e5899b94530b5a808f735
          Checksum.new(algo, digest.hexdigest!, Source.new(:gem, pathname))
        end
  
-diff --git a/lib/bundler/ci_detector.rb b/lib/bundler/ci_detector.rb
+diff --git a/stdlib/bundler/ci_detector.rb b/stdlib/bundler/ci_detector.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..227e127c71c22986254b46f50550e8cb1424904b
 --- /dev/null
-+++ b/lib/bundler/ci_detector.rb
++++ b/stdlib/bundler/ci_detector.rb
 @@ -0,0 +1,75 @@
 +# frozen_string_literal: true
 +
@@ -214,10 +461,10 @@ index 0000000000000000000000000000000000000000..227e127c71c22986254b46f50550e8cb
 +    end
 +  end
 +end
-diff --git a/lib/bundler/cli/install.rb b/lib/bundler/cli/install.rb
+diff --git a/stdlib/bundler/cli/install.rb b/stdlib/bundler/cli/install.rb
 index 61564ded251c23b9b53da23c3279f429056af965..c22aa5c83df0888a5e708249f7194aaf6837dedc 100644
---- a/lib/bundler/cli/install.rb
-+++ b/lib/bundler/cli/install.rb
+--- a/stdlib/bundler/cli/install.rb
++++ b/stdlib/bundler/cli/install.rb
 @@ -33,9 +33,8 @@ module Bundler
  
        normalize_settings
@@ -230,10 +477,10 @@ index 61564ded251c23b9b53da23c3279f429056af965..c22aa5c83df0888a5e708249f7194aaf
  
        Plugin.gemfile_install(Bundler.default_gemfile, Bundler.default_lockfile) if Bundler.settings[:plugins]
  
-diff --git a/lib/bundler/cli/lock.rb b/lib/bundler/cli/lock.rb
+diff --git a/stdlib/bundler/cli/lock.rb b/stdlib/bundler/cli/lock.rb
 index a11f38f79cf4c8ea56e10c155887830efadc5f7f..8ae57f3a60e661e817ce120fa5def3feb6698f82 100644
---- a/lib/bundler/cli/lock.rb
-+++ b/lib/bundler/cli/lock.rb
+--- a/stdlib/bundler/cli/lock.rb
++++ b/stdlib/bundler/cli/lock.rb
 @@ -22,8 +22,8 @@ module Bundler
        previous_output_stream = Bundler.ui.output_stream
        Bundler.ui.output_stream = :stderr if print
@@ -245,10 +492,10 @@ index a11f38f79cf4c8ea56e10c155887830efadc5f7f..8ae57f3a60e661e817ce120fa5def3fe
  
        update = options[:update]
        # --update is repeatable, so it parses as an array with one entry per
-diff --git a/lib/bundler/cli/update.rb b/lib/bundler/cli/update.rb
+diff --git a/stdlib/bundler/cli/update.rb b/stdlib/bundler/cli/update.rb
 index b123047d431b90cf7dedc9a557881595aac4d0c5..6963775a31d019417807ad6907d3844e6527768c 100644
---- a/lib/bundler/cli/update.rb
-+++ b/lib/bundler/cli/update.rb
+--- a/stdlib/bundler/cli/update.rb
++++ b/stdlib/bundler/cli/update.rb
 @@ -2,10 +2,10 @@
  
  # Opal: the self-manager line (restart under a --bundler-requested version)
@@ -274,10 +521,10 @@ index b123047d431b90cf7dedc9a557881595aac4d0c5..6963775a31d019417807ad6907d3844e
        opts = options.dup
        opts["update"] = true
        opts["local"] = options[:local]
-diff --git a/lib/bundler/errors.rb b/lib/bundler/errors.rb
+diff --git a/stdlib/bundler/errors.rb b/stdlib/bundler/errors.rb
 index 95b3706b252da0b0a7e0fc315cf5657e3fc54d5b..7b74195ab6940577aa0a0c44a658bf7db39426c0 100644
---- a/lib/bundler/errors.rb
-+++ b/lib/bundler/errors.rb
+--- a/stdlib/bundler/errors.rb
++++ b/stdlib/bundler/errors.rb
 @@ -39,7 +39,6 @@ module Bundler
    class HTTPError < BundlerError
      status_code(17)
@@ -286,11 +533,11 @@ index 95b3706b252da0b0a7e0fc315cf5657e3fc54d5b..7b74195ab6940577aa0a0c44a658bf7d
        URICredentialsFilter.credential_filtered_uri(uri)
      end
    end
-diff --git a/lib/bundler/fetcher.rb b/lib/bundler/fetcher.rb
+diff --git a/stdlib/bundler/fetcher.rb b/stdlib/bundler/fetcher.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..c08077e4ea7bc393fda9fc900ffb43d5539b11dc
 --- /dev/null
-+++ b/lib/bundler/fetcher.rb
++++ b/stdlib/bundler/fetcher.rb
 @@ -0,0 +1,326 @@
 +# frozen_string_literal: true
 +
@@ -618,11 +865,11 @@ index 0000000000000000000000000000000000000000..c08077e4ea7bc393fda9fc900ffb43d5
 +    end
 +  end
 +end
-diff --git a/lib/bundler/fetcher/base.rb b/lib/bundler/fetcher/base.rb
+diff --git a/stdlib/bundler/fetcher/base.rb b/stdlib/bundler/fetcher/base.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..8012bbc71641c3a8fd2afec488899942b556d06b
 --- /dev/null
-+++ b/lib/bundler/fetcher/base.rb
++++ b/stdlib/bundler/fetcher/base.rb
 @@ -0,0 +1,55 @@
 +# frozen_string_literal: true
 +
@@ -679,11 +926,11 @@ index 0000000000000000000000000000000000000000..8012bbc71641c3a8fd2afec488899942
 +    end
 +  end
 +end
-diff --git a/lib/bundler/fetcher/compact_index.rb b/lib/bundler/fetcher/compact_index.rb
+diff --git a/stdlib/bundler/fetcher/compact_index.rb b/stdlib/bundler/fetcher/compact_index.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..5b5255132c3b9332cb36272467f1103a5ce167dc
 --- /dev/null
-+++ b/lib/bundler/fetcher/compact_index.rb
++++ b/stdlib/bundler/fetcher/compact_index.rb
 @@ -0,0 +1,146 @@
 +# frozen_string_literal: true
 +
@@ -831,11 +1078,11 @@ index 0000000000000000000000000000000000000000..5b5255132c3b9332cb36272467f1103a
 +    end
 +  end
 +end
-diff --git a/lib/bundler/fetcher/connection_pools.rb b/lib/bundler/fetcher/connection_pools.rb
+diff --git a/stdlib/bundler/fetcher/connection_pools.rb b/stdlib/bundler/fetcher/connection_pools.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..2de50021c924aa2b511ad0268c4e723e810e86ec
 --- /dev/null
-+++ b/lib/bundler/fetcher/connection_pools.rb
++++ b/stdlib/bundler/fetcher/connection_pools.rb
 @@ -0,0 +1,55 @@
 +# frozen_string_literal: true
 +
@@ -892,11 +1139,11 @@ index 0000000000000000000000000000000000000000..2de50021c924aa2b511ad0268c4e723e
 +    end
 +  end
 +end
-diff --git a/lib/bundler/fetcher/dependency.rb b/lib/bundler/fetcher/dependency.rb
+diff --git a/stdlib/bundler/fetcher/dependency.rb b/stdlib/bundler/fetcher/dependency.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..fa6ee1cd1f76b7f8650009fcab1958a775b68400
 --- /dev/null
-+++ b/lib/bundler/fetcher/dependency.rb
++++ b/stdlib/bundler/fetcher/dependency.rb
 @@ -0,0 +1,88 @@
 +# frozen_string_literal: true
 +
@@ -986,11 +1233,11 @@ index 0000000000000000000000000000000000000000..fa6ee1cd1f76b7f8650009fcab1958a7
 +    end
 +  end
 +end
-diff --git a/lib/bundler/fetcher/downloader.rb b/lib/bundler/fetcher/downloader.rb
+diff --git a/stdlib/bundler/fetcher/downloader.rb b/stdlib/bundler/fetcher/downloader.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..4a1f477d6647cd0159b86e720d176a87c20592b4
 --- /dev/null
-+++ b/lib/bundler/fetcher/downloader.rb
++++ b/stdlib/bundler/fetcher/downloader.rb
 @@ -0,0 +1,143 @@
 +# frozen_string_literal: true
 +
@@ -1135,11 +1382,11 @@ index 0000000000000000000000000000000000000000..4a1f477d6647cd0159b86e720d176a87
 +    end
 +  end
 +end
-diff --git a/lib/bundler/fetcher/gem_remote_fetcher.rb b/lib/bundler/fetcher/gem_remote_fetcher.rb
+diff --git a/stdlib/bundler/fetcher/gem_remote_fetcher.rb b/stdlib/bundler/fetcher/gem_remote_fetcher.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..2793226bc094d0c3afbd6fa03d9191f9e2d07c14
 --- /dev/null
-+++ b/lib/bundler/fetcher/gem_remote_fetcher.rb
++++ b/stdlib/bundler/fetcher/gem_remote_fetcher.rb
 @@ -0,0 +1,25 @@
 +# frozen_string_literal: true
 +
@@ -1166,11 +1413,11 @@ index 0000000000000000000000000000000000000000..2793226bc094d0c3afbd6fa03d9191f9
 +    end
 +  end
 +end
-diff --git a/lib/bundler/fetcher/index.rb b/lib/bundler/fetcher/index.rb
+diff --git a/stdlib/bundler/fetcher/index.rb b/stdlib/bundler/fetcher/index.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..6e37e1e5d1fe7109955eae7414102cd79d6b4993
 --- /dev/null
-+++ b/lib/bundler/fetcher/index.rb
++++ b/stdlib/bundler/fetcher/index.rb
 @@ -0,0 +1,25 @@
 +# frozen_string_literal: true
 +
@@ -1197,11 +1444,11 @@ index 0000000000000000000000000000000000000000..6e37e1e5d1fe7109955eae7414102cd7
 +    end
 +  end
 +end
-diff --git a/lib/bundler/retry.rb b/lib/bundler/retry.rb
+diff --git a/stdlib/bundler/retry.rb b/stdlib/bundler/retry.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..49b0f638387d8542e24ffdf8f9545780002c9dce
 --- /dev/null
-+++ b/lib/bundler/retry.rb
++++ b/stdlib/bundler/retry.rb
 @@ -0,0 +1,92 @@
 +# frozen_string_literal: true
 +
@@ -1295,10 +1542,10 @@ index 0000000000000000000000000000000000000000..49b0f638387d8542e24ffdf8f9545780
 +    end
 +  end
 +end
-diff --git a/lib/bundler/source/rubygems.rb b/lib/bundler/source/rubygems.rb
+diff --git a/stdlib/bundler/source/rubygems.rb b/stdlib/bundler/source/rubygems.rb
 index 89b7ba52098dca4da2047c463b20e5dffd2df12a..fe330e9dccbccc13dcb4c834145754500c1cf869 100644
---- a/lib/bundler/source/rubygems.rb
-+++ b/lib/bundler/source/rubygems.rb
+--- a/stdlib/bundler/source/rubygems.rb
++++ b/stdlib/bundler/source/rubygems.rb
 @@ -8,9 +8,13 @@ require "thread"
  module Bundler
    class Source
@@ -1324,11 +1571,11 @@ index 89b7ba52098dca4da2047c463b20e5dffd2df12a..fe330e9dccbccc13dcb4c83414575450
          @remote_fetchers ||= remotes.to_h do |uri|
            remote = Source::Rubygems::Remote.new(uri, cooldown: cooldown_for(uri))
            [remote, Bundler::Fetcher.new(remote)]
-diff --git a/lib/bundler/source/rubygems/remote.rb b/lib/bundler/source/rubygems/remote.rb
+diff --git a/stdlib/bundler/source/rubygems/remote.rb b/stdlib/bundler/source/rubygems/remote.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..31465a4f9262e11e2f871f620c99c5cf73179041
 --- /dev/null
-+++ b/lib/bundler/source/rubygems/remote.rb
++++ b/stdlib/bundler/source/rubygems/remote.rb
 @@ -0,0 +1,91 @@
 +# frozen_string_literal: true
 +
@@ -1421,10 +1668,10 @@ index 0000000000000000000000000000000000000000..31465a4f9262e11e2f871f620c99c5cf
 +    end
 +  end
 +end
-diff --git a/lib/rubygems/vendored_net_http.rb b/lib/rubygems/vendored_net_http.rb
+diff --git a/stdlib/rubygems/vendored_net_http.rb b/stdlib/rubygems/vendored_net_http.rb
 index 91d05f3a6854516c4d1580a52c4d432e3a5f41b4..0f0ed859a35ff1e2394424b84881baf01512f3da 100644
---- a/lib/rubygems/vendored_net_http.rb
-+++ b/lib/rubygems/vendored_net_http.rb
+--- a/stdlib/rubygems/vendored_net_http.rb
++++ b/stdlib/rubygems/vendored_net_http.rb
 @@ -67,6 +67,12 @@ module Gem
            @headers[name.to_s.downcase]
          end
@@ -1438,249 +1685,3 @@ index 91d05f3a6854516c4d1580a52c4d432e3a5f41b4..0f0ed859a35ff1e2394424b84881baf0
          # Upstream fills this from the URI's userinfo; the base64 is done here
          # because Opal has neither Base64 nor String#pack.
          def basic_auth(user, password)
-diff --git a/spec/lib/gems/bundler_cli.test.mjs b/spec/lib/gems/bundler_cli.test.mjs
-index 06f55acb6091ce8446a03d7e403b6a7fa183c4ad..be558925ffa5b4f4e14ec12870e3c188bcb58b7c 100644
---- a/spec/lib/gems/bundler_cli.test.mjs
-+++ b/spec/lib/gems/bundler_cli.test.mjs
-@@ -10,7 +10,9 @@ import assert from "node:assert/strict";
- import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
- import { join } from "node:path";
- import { tmpdir } from "node:os";
--import { spawnSync } from "node:child_process";
-+import { spawn, spawnSync } from "node:child_process";
-+import { createServer } from "node:http";
-+import { createHash } from "node:crypto";
- import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
- 
- const GEM = join(OPAL_ROOT, "exe", "gem");
-@@ -35,6 +37,21 @@ function run(command, cwd, extra, args) {
-   return { out: started.stdout, err: started.stderr, status: started.status };
- }
- 
-+// The same run without blocking the event loop: a test that answers the
-+// command's own requests from this process needs it, or the child waits for
-+// an answer that cannot arrive (cli.test.mjs says the same for exe/gem).
-+function runAsync(command, cwd, extra, args) {
-+  return new Promise((resolve, reject) => {
-+    const child = spawn(command, args, { cwd, env: env(extra) });
-+    let out = "";
-+    let err = "";
-+    child.stdout.on("data", (chunk) => { out += chunk; });
-+    child.stderr.on("data", (chunk) => { err += chunk; });
-+    child.on("error", reject);
-+    child.on("close", (status) => resolve({ out, err, status }));
-+  });
-+}
-+
- function bundle(cwd, ...args) {
-   return run(BUNDLE, cwd, {}, args);
- }
-@@ -249,14 +266,19 @@ describe("bundle command over a local repository", () => {
-     assert.match(removed.err, /--no-keep-file-descriptors.*has been removed/);
-   });
- 
--  test("a bare lock walks into the unported remote sources, documented by M8.4", () => {
--    // setup_domain! asks the rubygems source to go remote, and the
--    // Remote/Fetcher pair is M8.4's; the run ends in the unexpected-error
--    // report rather than a lockfile.
--    const dir = app();
--    const r = bundle(dir, "lock");
--    assert.equal(r.status, 1);
--    assert.match(r.err, /Bundler::Source::Rubygems::Remote|unexpected error/);
-+  test("a source that refuses connection is reported as a network failure", () => {
-+    // the remote story's offline answer: the transport's failed fetch becomes
-+    // a NetworkDownError, an HTTPError subclass, so the run ends with its
-+    // friendly report (status 17) rather than a lockfile or a crash.
-+    const dir = join(DIR, `unreach${appCount++}`);
-+    mkdirSync(dir, { recursive: true });
-+    writeFileSync(join(dir, "Gemfile"), "source 'http://127.0.0.1:1/ci/'\ngem 'tiny'\n");
-+    const r = run(BUNDLE, dir, { BUNDLE_RETRY: "0" }, ["lock"]);
-+    assert.equal(r.status, 17);
-+    // which of the three fetch probes dies first is the transport's choice,
-+    // so either the compact-index/dependency HTTPError or the full-index one
-+    // answers; both spellings pin the same failed loop.
-+    assert.match(r.err, /Could not fetch specs from|Could not reach host/);
-     assert.ok(!existsSync(join(dir, "Gemfile.lock")), "no lockfile was written");
-   });
- 
-@@ -413,14 +435,105 @@ describe("bundle command over a local repository", () => {
-     assert.match(conflict.err, /Cannot specify --all along with specific options/);
-   });
- 
--  test("a bare bundle update walks into the remote sources of M8.4", () => {
--    // like bare `bundle lock`: resolution asks the rubygems source to go
--    // remote, and the Remote/Fetcher pair is M8.4's.
--    const dir = app();
--    const install = bundle(dir, "install", "--local");
--    assert.equal(install.status, 0, install.err);
--    const r = bundle(dir, "update");
--    assert.equal(r.status, 1);
--    assert.match(r.err, /Source::Rubygems::Remote|unexpected error/);
-+  test("lock, install and setup ride the fetcher over a compact index", async () => {
-+    // M8.4's exit loop: bare (non-local) resolution reaches Bundler::Fetcher
-+    // and Gem::CompactIndexClient over the port's own transport, answered by
-+    // the fixture server of the M5 specs; install then downloads the .gem and
-+    // bundler/setup activates what the loop put in the repository.
-+    const gemBytes = readFileSync(builtGem("tiny", "0.1.0"));
-+    const info = "0.1.0 \n";
-+    const routes = new Map([
-+      ["/ci/names", [Buffer.from("tiny\n"), "text/plain"]],
-+      ["/ci/versions", [Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`), "text/plain"]],
-+      ["/ci/info/tiny", [Buffer.from(info), "text/plain"]],
-+      ["/ci/gems/tiny-0.1.0.gem", [gemBytes, "application/octet-stream"]],
-+    ]);
-+    const server = createServer((req, res) => {
-+      const route = routes.get(req.url);
-+      if (!route) {
-+        res.writeHead(404, { "content-type": "text/plain" });
-+        res.end("no such route");
-+        return;
-+      }
-+      const [body, contentType] = route;
-+      res.writeHead(200, { "content-type": contentType });
-+      res.end(body);
-+    });
-+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-+    const { port } = server.address();
-+    const dir = join(DIR, `remote${appCount++}`);
-+    mkdirSync(dir, { recursive: true });
-+    writeFileSync(join(dir, "Gemfile"), `source 'http://127.0.0.1:${port}/ci/'\ngem 'tiny'\n`);
-+    const remoteEnv = { no_proxy: "127.0.0.1,localhost" };
-+
-+    try {
-+      const lock = await runAsync(BUNDLE, dir, remoteEnv, ["lock"]);
-+      assert.equal(lock.status, 0, `${lock.out}${lock.err}`);
-+      assert.match(lock.out, /Writing lockfile/);
-+      const lockfile = readFileSync(join(dir, "Gemfile.lock"), "utf8");
-+      assert.match(lockfile, new RegExp(`remote: http://127\\.0\\.0\\.1:${port}/ci/`));
-+      assert.match(lockfile, /tiny \(0\.1\.0\)/);
-+
-+      const install = await runAsync(BUNDLE, dir, remoteEnv, ["install"]);
-+      assert.equal(install.status, 0, `${install.out}${install.err}`);
-+      assert.match(install.out, /Installing tiny 0\.1\.0/);
-+      assert.match(install.out, /Bundle complete!/);
-+      assert.ok(existsSync(join(DIR, "repo", "gems", "tiny-0.1.0", "lib", "tiny.rb")));
-+
-+      const setup = run(RUBY, dir, remoteEnv,
-+        ["-r", "bundler/setup", "-e", 'require "tiny"; puts "tiny activated"']);
-+      assert.equal(setup.status, 0, setup.err);
-+      assert.match(setup.out, /tiny activated/);
-+    } finally {
-+      await new Promise((resolve) => server.close(resolve));
-+    }
-+  });
-+
-+  test("the mirror setting reroutes a remote source and names the origin", async () => {
-+    // Remote#initialize applies settings.mirror_for, and the Gemfile's own
-+    // URI travels to the mirror in X-Gemfile-Source. The mirror routes answer
-+    // only when they see that header, and the Gemfile's path answers nothing,
-+    // so a successful install pins both halves of the story.
-+    const gemBytes = readFileSync(builtGem("tiny", "0.1.0"));
-+    const info = "0.1.0 \n";
-+    const files = new Map([
-+      ["/names", Buffer.from("tiny\n")],
-+      ["/versions", Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`)],
-+      ["/info/tiny", Buffer.from(info)],
-+      ["/gems/tiny-0.1.0.gem", gemBytes],
-+    ]);
-+    let originSeen = null;
-+    const server = createServer((req, res) => {
-+      const path = req.url.replace(/^\/mirror/, "");
-+      const body = files.get(path);
-+      const origin = req.headers["x-gemfile-source"];
-+      if (!body || !origin) {
-+        res.writeHead(404, { "content-type": "text/plain" });
-+        res.end("no such route");
-+        return;
-+      }
-+      originSeen = origin;
-+      res.writeHead(200, { "content-type": "text/plain" });
-+      res.end(body);
-+    });
-+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-+    const { port } = server.address();
-+    const dir = join(DIR, `mirror${appCount++}`);
-+    mkdirSync(dir, { recursive: true });
-+    const ciUrl = `http://127.0.0.1:${port}/ci/`;
-+    writeFileSync(join(dir, "Gemfile"), `source '${ciUrl}'\ngem 'tiny'\n`);
-+    const remoteEnv = { no_proxy: "127.0.0.1,localhost" };
-+
-+    try {
-+      const mirror = bundle(dir, "config", "set", "--local", `mirror.${ciUrl}`, `http://127.0.0.1:${port}/mirror/`);
-+      assert.equal(mirror.status, 0, mirror.err);
-+
-+      const install = await runAsync(BUNDLE, dir, remoteEnv, ["install"]);
-+      assert.equal(install.status, 0, `${install.out}${install.err}`);
-+      assert.match(install.out, /Bundle complete!/);
-+      assert.equal(originSeen, ciUrl);
-+    } finally {
-+      await new Promise((resolve) => server.close(resolve));
-+    }
-   });
- });
-diff --git a/spec/opal/gems/bundler_remote_spec.rb b/spec/opal/gems/bundler_remote_spec.rb
-new file mode 100644
-index 0000000000000000000000000000000000000000..22079d2f9826c40687a49b35d85cd599df2776ba
---- /dev/null
-+++ b/spec/opal/gems/bundler_remote_spec.rb
-@@ -0,0 +1,60 @@
-+require 'spec_helper'
-+require 'rubygems'
-+require 'rubygems/uri'
-+require 'bundler'
-+require 'bundler/fetcher'
-+
-+describe 'Bundler remote fetch slice' do
-+  # the Fetcher stack itself reaches the network, and the e2e in
-+  # spec/lib/gems/bundler_cli.test.mjs drives that loop over the fixture
-+  # server; what sits here are the units that answer before any byte goes
-+  # over the wire: Remote's URI handling, Retry's loop, and the Fetcher's
-+  # class switches.
-+
-+  it 'keeps a remote URI and anonymizes it for display' do
-+    remote = Bundler::Source::Rubygems::Remote.new(Gem::URI.parse('http://user:pw@example.com/ci/'))
-+    remote.uri.to_s.should == 'http://user:pw@example.com/ci/'
-+    remote.anonymized_uri.to_s.should == 'http://example.com/ci/'
-+    remote.to_s.should == 'rubygems remote at http://example.com/ci/'
-+    remote.original_uri.should == nil
-+  end
-+
-+  it 'builds a cache slug from host and URI digest' do
-+    slug = Bundler::Source::Rubygems::Remote.new(Gem::URI.parse('https://example.com/ci/')).cache_slug
-+    !!(/example\.com\.[0-9a-f]{32}/ =~ slug).should == true
-+  end
-+
-+  it 'answers no cooldown when no cooldown is configured' do
-+    remote = Bundler::Source::Rubygems::Remote.new(Gem::URI.parse('https://example.com/ci/'))
-+    remote.effective_cooldown.should == nil
-+  end
-+
-+  it 'retries a flaky block through Retry' do
-+    runs = 0
-+    result = Bundler::Retry.new('spec retry', [], 2, base_delay: 0).attempts do
-+      runs += 1
-+      raise 'flaky' if runs < 2
-+      'ok'
-+    end
-+    result.should == 'ok'
-+    runs.should == 2
-+  end
-+
-+  it 'raises the last run of a Retry that never succeeds' do
-+    runs = 0
-+    -> {
-+      Bundler::Retry.new('spec retry', [], 1, base_delay: 0).attempts do
-+        runs += 1
-+        raise 'down'
-+      end
-+    }.should raise_error(RuntimeError)
-+    runs.should == 2
-+  end
-+
-+  it 'carries the disable_endpoint switch the --full-index flag sets' do
-+    previous = Bundler::Fetcher.disable_endpoint
-+    Bundler::Fetcher.disable_endpoint = true
-+    Bundler::Fetcher.disable_endpoint.should == true
-+    Bundler::Fetcher.disable_endpoint = previous
-+  end
-+end

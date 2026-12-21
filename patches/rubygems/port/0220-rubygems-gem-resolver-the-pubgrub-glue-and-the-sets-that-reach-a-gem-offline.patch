@@ -45,10 +45,187 @@ dependency order, a solve against the installed gems through
 Resolver.for_current_gems, and the remote seam. exe/ruby rebuilt: 1931KB ->
 2039KB, the resolver and PubGrub now ride along.
 
-diff --git a/lib/rubygems.rb b/lib/rubygems.rb
+
+diff --git a/spec/opal/gems/resolver_spec.rb b/spec/opal/gems/resolver_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..85d1f7e0a1009d4585105d4b03d94b70634d0854
+--- /dev/null
++++ b/spec/opal/gems/resolver_spec.rb
+@@ -0,0 +1,170 @@
++require 'spec_helper'
++require 'rubygems'
++require 'rubygems/resolver'
++require 'fileutils'
++
++# Gem::Resolver, the layer that turns a dependency tree into the list of gems to
++# activate or install, on top of the PubGrub solver RubyGems vendors. The sets
++# here are the ones this port can reach without a network: the .gem files of a
++# directory (Gem::Source::Local) and the gems already installed
++# (Gem::Source::Installed). What stays out of reach until the transport of
++# M5's second half is the remote index, and the last example pins the seam down
++# so that a resolution which silently wanted the network fails where it should.
++describe 'Gem::Resolver' do
++  def build_gem(name, version, deps: {})
++    src = File.join @repo, "src-#{name}-#{version}"
++    FileUtils.mkdir_p File.join(src, 'lib')
++    File.write File.join(src, "lib/#{name}.rb"), "module #{name.capitalize}\nend\n"
++
++    spec = Gem::Specification.new(name, version)
++    spec.summary       = "the #{name} gem"
++    spec.authors       = ['Opal']
++    spec.files         = ["lib/#{name}.rb"]
++    spec.require_paths = ['lib']
++    deps.each {|dep, req| spec.add_runtime_dependency dep, req }
++
++    Dir.chdir src do
++      FileUtils.mv File.join(src, Gem::Package.build(spec)),
++                   File.join(@repo, "#{name}-#{version}.gem")
++    end
++  end
++
++  before :each do
++    @dir  = tmp('gem_resolver')
++    @repo = File.join @dir, 'repo'
++    FileUtils.mkdir_p @repo
++
++    build_gem 'tiny', '0.1.0'
++    build_gem 'tiny', '0.2.0'
++    build_gem 'helper', '1.0.0', deps: { 'tiny' => '~> 0.1' }
++    # a gem whose own dependency is out of reach in this repository
++    build_gem 'farseeker', '1.0.0', deps: { 'tiny' => '> 0.2.0' }
++
++    @paths = Gem.paths
++    Gem.paths = Gem::PathSupport.new(
++      "GEM_HOME" => File.join(@dir, 'home'), "GEM_PATH" => File.join(@dir, 'home'),
++      "GEM_SPEC_CACHE" => File.join(@dir, 'specs')
++    )
++    Gem::Specification.reset
++  end
++
++  after :each do
++    Gem.loaded_specs.clear
++    Gem.paths = @paths
++    Gem::Specification.reset
++    rm_r @dir
++  end
++
++  it 'finds a gem of the local repository as a specification of that source' do
++    set = Gem::Resolver::InstallerSet.new :local
++    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new('helper', '>= 0'), nil
++
++    found = Dir.chdir(@repo) { set.find_all request }
++
++    found.map {|s| s.spec.full_name }.should == ['helper-1.0.0']
++    found.first.class.should == Gem::Resolver::IndexSpecification
++    found.first.source.class.should == Gem::Source::Local
++
++    # only a LocalSpecification - a .gem named on the command line rather than
++    # found through a source - answers true here
++    found.first.local?.should == false
++  end
++
++  it 'resolves the dependencies of a local gem into activation requests' do
++    requests = Dir.chdir(@repo) do
++      set = Gem::Resolver::InstallerSet.new :local
++      Gem::Resolver.new([Gem::Dependency.new('helper', '>= 0')], set).resolve
++    end
++
++    requests.map {|r| r.spec.full_name }.sort.should == ['helper-1.0.0', 'tiny-0.2.0']
++
++    # the newest tiny the requirement allows is 0.2.0, and nothing is installed
++    requests.map {|r| r.installed? }.should == [false, false]
++  end
++
++  it 'says which dependency nothing here can satisfy' do
++    error = nil
++    begin
++      Dir.chdir(@repo) do
++        set = Gem::Resolver::InstallerSet.new :local
++        Gem::Resolver.new([Gem::Dependency.new('nope', '>= 0')], set).resolve
++      end
++    rescue Gem::UnsatisfiableDependencyError => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.dependency.dependency.name.should == 'nope'
++    error.message.should.include? "user requested 'nope"
++  end
++
++  it 'fails the solve when the tree a gem brings in cannot be satisfied' do
++    error = nil
++    begin
++      Dir.chdir(@repo) do
++        set = Gem::Resolver::InstallerSet.new :local
++        Gem::Resolver.new([Gem::Dependency.new('farseeker', '>= 0')], set).resolve
++      end
++    rescue Gem::DependencyResolutionError => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.explanation.should.include? 'every version of farseeker depends on tiny > 0.2.0'
++    error.explanation.should.include? 'no versions satisfy tiny > 0.2.0'
++    error.message.should == error.explanation
++  end
++
++  it 'installs what the resolution asks for, dependencies first' do
++    Dir.chdir(@repo) do
++      set = Gem::Resolver::InstallerSet.new :local
++      requests = Gem::Resolver.new([Gem::Dependency.new('helper', '>= 0')], set).resolve
++
++      # the installer refuses a gem whose own dependencies are not in place yet,
++      # so a resolved set has to go in dependency order and not in resolution
++      # order - the job Gem::RequestSet does for `gem install` once M6 lands
++      list = Gem::DependencyList.new
++      list.add(*requests.map {|request| request.spec.spec })
++      order = list.dependency_order.reverse
++      order.map(&:full_name).should == ['tiny-0.2.0', 'helper-1.0.0']
++
++      by_name = requests.to_h {|request| [request.full_name, request] }
++      order.each do |spec|
++        gem = by_name[spec.full_name].download File.join(@dir, 'download')
++        Gem::Installer.at(gem, install_dir: Gem.dir).install
++      end
++    end
++    Gem::Specification.reset
++
++    Gem::Specification.find_all_by_name('tiny').map {|s| s.version.to_s }.should == ['0.2.0']
++    Gem::Specification.find_by_name('helper').runtime_dependencies.map(&:name).should == ['tiny']
++    File.exist?(File.join(Gem.dir, 'gems', 'helper-1.0.0', 'lib', 'helper.rb')).should == true
++  end
++
++  it 'resolves against the gems that are already installed' do
++    Dir.chdir(@repo) do
++      Gem::Installer.at('tiny-0.1.0.gem', install_dir: Gem.dir).install
++    end
++    Gem::Specification.reset
++
++    requests = Gem::Resolver.for_current_gems([Gem::Dependency.new('tiny', '~> 0.1')]).resolve
++
++    requests.map {|r| r.spec.full_name }.should == ['tiny-0.1.0']
++    requests.map {|r| r.installed? }.should == [true]
++  end
++
++  it 'asks the remote index for what the local repository does not hold' do
++    error = nil
++    begin
++      Dir.chdir(@repo) do
++        set = Gem::Resolver::InstallerSet.new :remote
++        set.add_always_install Gem::Dependency.new('helper', '>= 0')
++      end
++    rescue Gem::Exception => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.message.should.include? 'remote sources are not available yet'
++  end
++end
+diff --git a/stdlib/rubygems.rb b/stdlib/rubygems.rb
 index 855d1d702e893559eb9d378d76932dda4947d0fa..fc1f49b8b6874e4af7d94c6ca3ddae278a621df5 100644
---- a/lib/rubygems.rb
-+++ b/lib/rubygems.rb
+--- a/stdlib/rubygems.rb
++++ b/stdlib/rubygems.rb
 @@ -71,6 +71,8 @@ require_relative "rubygems/source_list"
  require_relative "rubygems/dependency_list"
  require_relative "rubygems/installer"
@@ -58,10 +235,10 @@ index 855d1d702e893559eb9d378d76932dda4947d0fa..fc1f49b8b6874e4af7d94c6ca3ddae27
  
  module Gem
    ##
-diff --git a/lib/rubygems/exceptions.rb b/lib/rubygems/exceptions.rb
+diff --git a/stdlib/rubygems/exceptions.rb b/stdlib/rubygems/exceptions.rb
 index bca4a2185b2e854fdf493c35a8e93a83c3a1d1e7..b7201cb151d41e0d4b0ff1d7f2194d29e8adba00 100644
---- a/lib/rubygems/exceptions.rb
-+++ b/lib/rubygems/exceptions.rb
+--- a/stdlib/rubygems/exceptions.rb
++++ b/stdlib/rubygems/exceptions.rb
 @@ -27,6 +27,28 @@ class Gem::DependencyError < Gem::Exception; end
  
  class Gem::DependencyRemovalException < Gem::Exception; end
@@ -145,11 +322,11 @@ index bca4a2185b2e854fdf493c35a8e93a83c3a1d1e7..b7201cb151d41e0d4b0ff1d7f2194d29
 +    @errors     = []
    end
  end
-diff --git a/lib/rubygems/resolver.rb b/lib/rubygems/resolver.rb
+diff --git a/stdlib/rubygems/resolver.rb b/stdlib/rubygems/resolver.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..83617db5a0949f054269ca8c496fbb33c91bab1b
 --- /dev/null
-+++ b/lib/rubygems/resolver.rb
++++ b/stdlib/rubygems/resolver.rb
 @@ -0,0 +1,665 @@
 +# frozen_string_literal: true
 +
@@ -816,11 +993,11 @@ index 0000000000000000000000000000000000000000..83617db5a0949f054269ca8c496fbb33
 +require_relative "resolver/index_specification"
 +require_relative "resolver/installed_specification"
 +require_relative "resolver/local_specification"
-diff --git a/lib/rubygems/resolver/activation_request.rb b/lib/rubygems/resolver/activation_request.rb
+diff --git a/stdlib/rubygems/resolver/activation_request.rb b/stdlib/rubygems/resolver/activation_request.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..975a541311538eff4fbe7e6e8e93ce472dd8eb84
 --- /dev/null
-+++ b/lib/rubygems/resolver/activation_request.rb
++++ b/stdlib/rubygems/resolver/activation_request.rb
 @@ -0,0 +1,159 @@
 +# frozen_string_literal: true
 +
@@ -981,11 +1158,11 @@ index 0000000000000000000000000000000000000000..975a541311538eff4fbe7e6e8e93ce47
 +    @name_tuple ||= Gem::NameTuple.new(name, version, platform)
 +  end
 +end
-diff --git a/lib/rubygems/resolver/best_set.rb b/lib/rubygems/resolver/best_set.rb
+diff --git a/stdlib/rubygems/resolver/best_set.rb b/stdlib/rubygems/resolver/best_set.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..e647a2c11bc0356e34ae00d98653be801774b75b
 --- /dev/null
-+++ b/lib/rubygems/resolver/best_set.rb
++++ b/stdlib/rubygems/resolver/best_set.rb
 @@ -0,0 +1,49 @@
 +# frozen_string_literal: true
 +
@@ -1036,11 +1213,11 @@ index 0000000000000000000000000000000000000000..e647a2c11bc0356e34ae00d98653be80
 +    end
 +  end
 +end
-diff --git a/lib/rubygems/resolver/composed_set.rb b/lib/rubygems/resolver/composed_set.rb
+diff --git a/stdlib/rubygems/resolver/composed_set.rb b/stdlib/rubygems/resolver/composed_set.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..e67dd4175456f1cc27970438f93b9ec6fe276947
 --- /dev/null
-+++ b/lib/rubygems/resolver/composed_set.rb
++++ b/stdlib/rubygems/resolver/composed_set.rb
 @@ -0,0 +1,65 @@
 +# frozen_string_literal: true
 +
@@ -1107,11 +1284,11 @@ index 0000000000000000000000000000000000000000..e67dd4175456f1cc27970438f93b9ec6
 +    @sets.each {|s| s.prefetch(reqs) }
 +  end
 +end
-diff --git a/lib/rubygems/resolver/current_set.rb b/lib/rubygems/resolver/current_set.rb
+diff --git a/stdlib/rubygems/resolver/current_set.rb b/stdlib/rubygems/resolver/current_set.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..370e445089fa699aea30e381cfc07a83a28d05c6
 --- /dev/null
-+++ b/lib/rubygems/resolver/current_set.rb
++++ b/stdlib/rubygems/resolver/current_set.rb
 @@ -0,0 +1,12 @@
 +# frozen_string_literal: true
 +
@@ -1125,11 +1302,11 @@ index 0000000000000000000000000000000000000000..370e445089fa699aea30e381cfc07a83
 +    req.dependency.matching_specs
 +  end
 +end
-diff --git a/lib/rubygems/resolver/dependency_request.rb b/lib/rubygems/resolver/dependency_request.rb
+diff --git a/stdlib/rubygems/resolver/dependency_request.rb b/stdlib/rubygems/resolver/dependency_request.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..60b338277f9086c69f189261d76f0dba33585116
 --- /dev/null
-+++ b/lib/rubygems/resolver/dependency_request.rb
++++ b/stdlib/rubygems/resolver/dependency_request.rb
 @@ -0,0 +1,119 @@
 +# frozen_string_literal: true
 +
@@ -1250,11 +1427,11 @@ index 0000000000000000000000000000000000000000..60b338277f9086c69f189261d76f0dba
 +    @dependency.to_s
 +  end
 +end
-diff --git a/lib/rubygems/resolver/incompatibility.rb b/lib/rubygems/resolver/incompatibility.rb
+diff --git a/stdlib/rubygems/resolver/incompatibility.rb b/stdlib/rubygems/resolver/incompatibility.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..57a60affb47392a8ffb0a7d6956a4f3b8ac3e3a9
 --- /dev/null
-+++ b/lib/rubygems/resolver/incompatibility.rb
++++ b/stdlib/rubygems/resolver/incompatibility.rb
 @@ -0,0 +1,10 @@
 +# frozen_string_literal: true
 +
@@ -1266,11 +1443,11 @@ index 0000000000000000000000000000000000000000..57a60affb47392a8ffb0a7d6956a4f3b
 +    super(terms, cause: cause, custom_explanation: custom_explanation)
 +  end
 +end
-diff --git a/lib/rubygems/resolver/index_set.rb b/lib/rubygems/resolver/index_set.rb
+diff --git a/stdlib/rubygems/resolver/index_set.rb b/stdlib/rubygems/resolver/index_set.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..cddaf8773fb3f6543396464a91d9b3db9b056d59
 --- /dev/null
-+++ b/lib/rubygems/resolver/index_set.rb
++++ b/stdlib/rubygems/resolver/index_set.rb
 @@ -0,0 +1,79 @@
 +# frozen_string_literal: true
 +
@@ -1351,11 +1528,11 @@ index 0000000000000000000000000000000000000000..cddaf8773fb3f6543396464a91d9b3db
 +    end
 +  end
 +end
-diff --git a/lib/rubygems/resolver/index_specification.rb b/lib/rubygems/resolver/index_specification.rb
+diff --git a/stdlib/rubygems/resolver/index_specification.rb b/stdlib/rubygems/resolver/index_specification.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..20ef14e682917eee6647cd642aec146b44498eff
 --- /dev/null
-+++ b/lib/rubygems/resolver/index_specification.rb
++++ b/stdlib/rubygems/resolver/index_specification.rb
 @@ -0,0 +1,103 @@
 +# frozen_string_literal: true
 +
@@ -1460,11 +1637,11 @@ index 0000000000000000000000000000000000000000..20ef14e682917eee6647cd642aec146b
 +      end
 +  end
 +end
-diff --git a/lib/rubygems/resolver/installed_specification.rb b/lib/rubygems/resolver/installed_specification.rb
+diff --git a/stdlib/rubygems/resolver/installed_specification.rb b/stdlib/rubygems/resolver/installed_specification.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..8280ae46724642bb3a170f30e36ce1c6d58caadd
 --- /dev/null
-+++ b/lib/rubygems/resolver/installed_specification.rb
++++ b/stdlib/rubygems/resolver/installed_specification.rb
 @@ -0,0 +1,57 @@
 +# frozen_string_literal: true
 +
@@ -1523,11 +1700,11 @@ index 0000000000000000000000000000000000000000..8280ae46724642bb3a170f30e36ce1c6
 +    @source ||= Gem::Source::Installed.new
 +  end
 +end
-diff --git a/lib/rubygems/resolver/installer_set.rb b/lib/rubygems/resolver/installer_set.rb
+diff --git a/stdlib/rubygems/resolver/installer_set.rb b/stdlib/rubygems/resolver/installer_set.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..e1113e5955606406536b2a9aafe8678168925562
 --- /dev/null
-+++ b/lib/rubygems/resolver/installer_set.rb
++++ b/stdlib/rubygems/resolver/installer_set.rb
 @@ -0,0 +1,271 @@
 +# frozen_string_literal: true
 +
@@ -1800,11 +1977,11 @@ index 0000000000000000000000000000000000000000..e1113e5955606406536b2a9aafe86781
 +    end
 +  end
 +end
-diff --git a/lib/rubygems/resolver/local_specification.rb b/lib/rubygems/resolver/local_specification.rb
+diff --git a/stdlib/rubygems/resolver/local_specification.rb b/stdlib/rubygems/resolver/local_specification.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..b57d40e795470637768a2a841d8fc9c8ee17fad7
 --- /dev/null
-+++ b/lib/rubygems/resolver/local_specification.rb
++++ b/stdlib/rubygems/resolver/local_specification.rb
 @@ -0,0 +1,40 @@
 +# frozen_string_literal: true
 +
@@ -1846,11 +2023,11 @@ index 0000000000000000000000000000000000000000..b57d40e795470637768a2a841d8fc9c8
 +    end
 +  end
 +end
-diff --git a/lib/rubygems/resolver/requirement_list.rb b/lib/rubygems/resolver/requirement_list.rb
+diff --git a/stdlib/rubygems/resolver/requirement_list.rb b/stdlib/rubygems/resolver/requirement_list.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..6f86f0f41298d1473869795a0cd2afbe20d67c01
 --- /dev/null
-+++ b/lib/rubygems/resolver/requirement_list.rb
++++ b/stdlib/rubygems/resolver/requirement_list.rb
 @@ -0,0 +1,82 @@
 +# frozen_string_literal: true
 +
@@ -1934,11 +2111,11 @@ index 0000000000000000000000000000000000000000..6f86f0f41298d1473869795a0cd2afbe
 +    x + @list[0,5 - x.size]
 +  end
 +end
-diff --git a/lib/rubygems/resolver/set.rb b/lib/rubygems/resolver/set.rb
+diff --git a/stdlib/rubygems/resolver/set.rb b/stdlib/rubygems/resolver/set.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..243fee5fd590eca0d45da9f138374528d777c8d8
 --- /dev/null
-+++ b/lib/rubygems/resolver/set.rb
++++ b/stdlib/rubygems/resolver/set.rb
 @@ -0,0 +1,55 @@
 +# frozen_string_literal: true
 +
@@ -1995,11 +2172,11 @@ index 0000000000000000000000000000000000000000..243fee5fd590eca0d45da9f138374528
 +    @remote
 +  end
 +end
-diff --git a/lib/rubygems/resolver/spec_specification.rb b/lib/rubygems/resolver/spec_specification.rb
+diff --git a/stdlib/rubygems/resolver/spec_specification.rb b/stdlib/rubygems/resolver/spec_specification.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..f08d9773f8ea3366a711e653b3d98db187a43109
 --- /dev/null
-+++ b/lib/rubygems/resolver/spec_specification.rb
++++ b/stdlib/rubygems/resolver/spec_specification.rb
 @@ -0,0 +1,80 @@
 +# frozen_string_literal: true
 +
@@ -2081,11 +2258,11 @@ index 0000000000000000000000000000000000000000..f08d9773f8ea3366a711e653b3d98db1
 +    spec.hash
 +  end
 +end
-diff --git a/lib/rubygems/resolver/specification.rb b/lib/rubygems/resolver/specification.rb
+diff --git a/stdlib/rubygems/resolver/specification.rb b/stdlib/rubygems/resolver/specification.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..b940ff972d0797756137d1c00423b4c9ac87f130
 --- /dev/null
-+++ b/lib/rubygems/resolver/specification.rb
++++ b/stdlib/rubygems/resolver/specification.rb
 @@ -0,0 +1,141 @@
 +# frozen_string_literal: true
 +
@@ -2228,11 +2405,11 @@ index 0000000000000000000000000000000000000000..b940ff972d0797756137d1c00423b4c9
 +    false
 +  end
 +end
-diff --git a/lib/rubygems/resolver/strategy.rb b/lib/rubygems/resolver/strategy.rb
+diff --git a/stdlib/rubygems/resolver/strategy.rb b/stdlib/rubygems/resolver/strategy.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf0dbb6adc3580295570753a76f9f247f52b2ce7
 --- /dev/null
-+++ b/lib/rubygems/resolver/strategy.rb
++++ b/stdlib/rubygems/resolver/strategy.rb
 @@ -0,0 +1,44 @@
 +# frozen_string_literal: true
 +
@@ -2278,10 +2455,10 @@ index 0000000000000000000000000000000000000000..bf0dbb6adc3580295570753a76f9f247
 +    end
 +  end
 +end
-diff --git a/lib/rubygems/source.rb b/lib/rubygems/source.rb
+diff --git a/stdlib/rubygems/source.rb b/stdlib/rubygems/source.rb
 index 92135146bc5411c09526bdfe6b3d7fac7561a5f5..5a3a7ee4abdda3c0d1c153b2e3d3af792b099c7c 100644
---- a/lib/rubygems/source.rb
-+++ b/lib/rubygems/source.rb
+--- a/stdlib/rubygems/source.rb
++++ b/stdlib/rubygems/source.rb
 @@ -72,6 +72,15 @@ class Gem::Source
  
    alias_method :eql?, :== # :nodoc:
@@ -2323,11 +2500,11 @@ index 92135146bc5411c09526bdfe6b3d7fac7561a5f5..5a3a7ee4abdda3c0d1c153b2e3d3af79
    private
  
    def remote_not_available
-diff --git a/lib/rubygems/spec_fetcher.rb b/lib/rubygems/spec_fetcher.rb
+diff --git a/stdlib/rubygems/spec_fetcher.rb b/stdlib/rubygems/spec_fetcher.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..7be5c62c798c34a6060d3ec99af51a135fffab74
 --- /dev/null
-+++ b/lib/rubygems/spec_fetcher.rb
++++ b/stdlib/rubygems/spec_fetcher.rb
 @@ -0,0 +1,334 @@
 +# frozen_string_literal: true
 +
@@ -2661,181 +2838,5 @@ index 0000000000000000000000000000000000000000..7be5c62c798c34a6060d3ec99af51a13
 +
 +  def current_ruby_abi # :nodoc:
 +    @current_ruby_abi ||= Gem.ruby_abi
-+  end
-+end
-diff --git a/spec/opal/gems/resolver_spec.rb b/spec/opal/gems/resolver_spec.rb
-new file mode 100644
-index 0000000000000000000000000000000000000000..85d1f7e0a1009d4585105d4b03d94b70634d0854
---- /dev/null
-+++ b/spec/opal/gems/resolver_spec.rb
-@@ -0,0 +1,170 @@
-+require 'spec_helper'
-+require 'rubygems'
-+require 'rubygems/resolver'
-+require 'fileutils'
-+
-+# Gem::Resolver, the layer that turns a dependency tree into the list of gems to
-+# activate or install, on top of the PubGrub solver RubyGems vendors. The sets
-+# here are the ones this port can reach without a network: the .gem files of a
-+# directory (Gem::Source::Local) and the gems already installed
-+# (Gem::Source::Installed). What stays out of reach until the transport of
-+# M5's second half is the remote index, and the last example pins the seam down
-+# so that a resolution which silently wanted the network fails where it should.
-+describe 'Gem::Resolver' do
-+  def build_gem(name, version, deps: {})
-+    src = File.join @repo, "src-#{name}-#{version}"
-+    FileUtils.mkdir_p File.join(src, 'lib')
-+    File.write File.join(src, "lib/#{name}.rb"), "module #{name.capitalize}\nend\n"
-+
-+    spec = Gem::Specification.new(name, version)
-+    spec.summary       = "the #{name} gem"
-+    spec.authors       = ['Opal']
-+    spec.files         = ["lib/#{name}.rb"]
-+    spec.require_paths = ['lib']
-+    deps.each {|dep, req| spec.add_runtime_dependency dep, req }
-+
-+    Dir.chdir src do
-+      FileUtils.mv File.join(src, Gem::Package.build(spec)),
-+                   File.join(@repo, "#{name}-#{version}.gem")
-+    end
-+  end
-+
-+  before :each do
-+    @dir  = tmp('gem_resolver')
-+    @repo = File.join @dir, 'repo'
-+    FileUtils.mkdir_p @repo
-+
-+    build_gem 'tiny', '0.1.0'
-+    build_gem 'tiny', '0.2.0'
-+    build_gem 'helper', '1.0.0', deps: { 'tiny' => '~> 0.1' }
-+    # a gem whose own dependency is out of reach in this repository
-+    build_gem 'farseeker', '1.0.0', deps: { 'tiny' => '> 0.2.0' }
-+
-+    @paths = Gem.paths
-+    Gem.paths = Gem::PathSupport.new(
-+      "GEM_HOME" => File.join(@dir, 'home'), "GEM_PATH" => File.join(@dir, 'home'),
-+      "GEM_SPEC_CACHE" => File.join(@dir, 'specs')
-+    )
-+    Gem::Specification.reset
-+  end
-+
-+  after :each do
-+    Gem.loaded_specs.clear
-+    Gem.paths = @paths
-+    Gem::Specification.reset
-+    rm_r @dir
-+  end
-+
-+  it 'finds a gem of the local repository as a specification of that source' do
-+    set = Gem::Resolver::InstallerSet.new :local
-+    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new('helper', '>= 0'), nil
-+
-+    found = Dir.chdir(@repo) { set.find_all request }
-+
-+    found.map {|s| s.spec.full_name }.should == ['helper-1.0.0']
-+    found.first.class.should == Gem::Resolver::IndexSpecification
-+    found.first.source.class.should == Gem::Source::Local
-+
-+    # only a LocalSpecification - a .gem named on the command line rather than
-+    # found through a source - answers true here
-+    found.first.local?.should == false
-+  end
-+
-+  it 'resolves the dependencies of a local gem into activation requests' do
-+    requests = Dir.chdir(@repo) do
-+      set = Gem::Resolver::InstallerSet.new :local
-+      Gem::Resolver.new([Gem::Dependency.new('helper', '>= 0')], set).resolve
-+    end
-+
-+    requests.map {|r| r.spec.full_name }.sort.should == ['helper-1.0.0', 'tiny-0.2.0']
-+
-+    # the newest tiny the requirement allows is 0.2.0, and nothing is installed
-+    requests.map {|r| r.installed? }.should == [false, false]
-+  end
-+
-+  it 'says which dependency nothing here can satisfy' do
-+    error = nil
-+    begin
-+      Dir.chdir(@repo) do
-+        set = Gem::Resolver::InstallerSet.new :local
-+        Gem::Resolver.new([Gem::Dependency.new('nope', '>= 0')], set).resolve
-+      end
-+    rescue Gem::UnsatisfiableDependencyError => e
-+      error = e
-+    end
-+
-+    error.should_not == nil
-+    error.dependency.dependency.name.should == 'nope'
-+    error.message.should.include? "user requested 'nope"
-+  end
-+
-+  it 'fails the solve when the tree a gem brings in cannot be satisfied' do
-+    error = nil
-+    begin
-+      Dir.chdir(@repo) do
-+        set = Gem::Resolver::InstallerSet.new :local
-+        Gem::Resolver.new([Gem::Dependency.new('farseeker', '>= 0')], set).resolve
-+      end
-+    rescue Gem::DependencyResolutionError => e
-+      error = e
-+    end
-+
-+    error.should_not == nil
-+    error.explanation.should.include? 'every version of farseeker depends on tiny > 0.2.0'
-+    error.explanation.should.include? 'no versions satisfy tiny > 0.2.0'
-+    error.message.should == error.explanation
-+  end
-+
-+  it 'installs what the resolution asks for, dependencies first' do
-+    Dir.chdir(@repo) do
-+      set = Gem::Resolver::InstallerSet.new :local
-+      requests = Gem::Resolver.new([Gem::Dependency.new('helper', '>= 0')], set).resolve
-+
-+      # the installer refuses a gem whose own dependencies are not in place yet,
-+      # so a resolved set has to go in dependency order and not in resolution
-+      # order - the job Gem::RequestSet does for `gem install` once M6 lands
-+      list = Gem::DependencyList.new
-+      list.add(*requests.map {|request| request.spec.spec })
-+      order = list.dependency_order.reverse
-+      order.map(&:full_name).should == ['tiny-0.2.0', 'helper-1.0.0']
-+
-+      by_name = requests.to_h {|request| [request.full_name, request] }
-+      order.each do |spec|
-+        gem = by_name[spec.full_name].download File.join(@dir, 'download')
-+        Gem::Installer.at(gem, install_dir: Gem.dir).install
-+      end
-+    end
-+    Gem::Specification.reset
-+
-+    Gem::Specification.find_all_by_name('tiny').map {|s| s.version.to_s }.should == ['0.2.0']
-+    Gem::Specification.find_by_name('helper').runtime_dependencies.map(&:name).should == ['tiny']
-+    File.exist?(File.join(Gem.dir, 'gems', 'helper-1.0.0', 'lib', 'helper.rb')).should == true
-+  end
-+
-+  it 'resolves against the gems that are already installed' do
-+    Dir.chdir(@repo) do
-+      Gem::Installer.at('tiny-0.1.0.gem', install_dir: Gem.dir).install
-+    end
-+    Gem::Specification.reset
-+
-+    requests = Gem::Resolver.for_current_gems([Gem::Dependency.new('tiny', '~> 0.1')]).resolve
-+
-+    requests.map {|r| r.spec.full_name }.should == ['tiny-0.1.0']
-+    requests.map {|r| r.installed? }.should == [true]
-+  end
-+
-+  it 'asks the remote index for what the local repository does not hold' do
-+    error = nil
-+    begin
-+      Dir.chdir(@repo) do
-+        set = Gem::Resolver::InstallerSet.new :remote
-+        set.add_always_install Gem::Dependency.new('helper', '>= 0')
-+      end
-+    rescue Gem::Exception => e
-+      error = e
-+    end
-+
-+    error.should_not == nil
-+    error.message.should.include? 'remote sources are not available yet'
 +  end
 +end

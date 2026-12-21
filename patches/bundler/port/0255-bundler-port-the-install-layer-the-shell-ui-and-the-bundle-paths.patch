@@ -23,6 +23,7 @@ exclusive-create lock file. bundler_installer_spec.rb (6 examples) and
 a --local Installer#run over the fixture repository cover it; the
 exe/ruby and exe/gem bundles are rebuilt for the Gem.ui getter.
 
+
 diff --git a/GEMS.md b/GEMS.md
 index 404a05fc9b1528be76bd4cd7347c15dd7dd928fd..23476e703ab5a86f3b56773ea8df1ca5d4ace0e0 100644
 --- a/GEMS.md
@@ -133,10 +134,176 @@ index 404a05fc9b1528be76bd4cd7347c15dd7dd928fd..23476e703ab5a86f3b56773ea8df1ca5
  
  ### Suggested ordering rationale
  
-diff --git a/lib/bundler.rb b/lib/bundler.rb
+diff --git a/spec/lib/gems/bundler_local.test.mjs b/spec/lib/gems/bundler_local.test.mjs
+index 61ac8dca3c341fa04909a525f77f1f31db0e478f..04ed7cd9fe35557c22e82624de6cdd1ddbb428f3 100644
+--- a/spec/lib/gems/bundler_local.test.mjs
++++ b/spec/lib/gems/bundler_local.test.mjs
+@@ -166,6 +166,39 @@ end
+ puts JSON.generate(out)
+ `;
+ 
++// `bundle install`'s run, in --local form so the sources stay off the
++// fetcher that M8.4 has not ported: the definition installs (the gem-source
++// specs are already in the repository, the path source generates its
++// binstub), writes the lockfile - here install.lock, so the fixture lock
++// stays for the other probes - and that lock reads back with no re-resolve.
++const INSTALL_PROBE = String.raw`require "json"
++require "bundler"
++
++out = {}
++Bundler.reset_settings_and_root!
++
++defn = Bundler::Definition.build("Gemfile", "install.lock", true)
++installer = Bundler::Installer.new(Dir.pwd, defn)
++installer.run({ local: true })
++out["post_install_messages"] = installer.post_install_messages
++
++lock = File.read("install.lock")
++parsed = Bundler::LockfileParser.new(lock)
++out["installed_lock_specs"] = parsed.specs.map(&:full_name).sort
++
++bin = File.join(Bundler.rubygems.gem_dir, "bin", "pathgem-bin")
++out["path_bin"] = File.exist?(bin)
++out["path_bin_ruby"] = out["path_bin"] ? File.read(bin).include?("ruby") : false
++# the bundle path was created and its bundler.lock is gone with the lock
++out["bundle_path"] = Dir.exist?(Bundler.bundle_path.to_s)
++out["lock_released"] = !File.exist?(File.join(Bundler.bundle_path.to_s, "bundler.lock"))
++
++defn2 = Bundler::Definition.build("Gemfile", "install.lock", nil)
++out["resolve_needed_after"] = !!defn2.resolve_needed?
++
++puts JSON.generate(out)
++`;
++
+ describe("Bundler over a local repository", () => {
+   let app;
+ 
+@@ -191,8 +224,18 @@ describe("Bundler over a local repository", () => {
+       mkdirSync(join(app, "pathgem", "lib"), { recursive: true });
+       writeFileSync(join(app, "pathgem", f), readFileSync(join(pathgem, f)));
+     }
++    writeFileSync(join(app, "pathgem", "pathgem.gemspec"), readFileSync(join(pathgem, "pathgem.gemspec")).toString()
++      .replace(
++        '  s.files = ["lib/pathgem.rb"]',
++        '  s.files = ["lib/pathgem.rb", "bin/pathgem-bin"]\n  s.executables = ["pathgem-bin"]',
++      ));
++    // An executable for the install slice: Bundler generates a binstub for
++    // the path source, so the path gem declares one.
++    mkdirSync(join(app, "pathgem", "bin"), { recursive: true });
++    writeFileSync(join(app, "pathgem", "bin", "pathgem-bin"), "puts :pathgem\n");
+     writeFileSync(join(DIR, "bundler_probe.rb"), PROBE);
+     writeFileSync(join(DIR, "bundler_resolve_probe.rb"), RESOLVE_PROBE);
++    writeFileSync(join(DIR, "bundler_install_probe.rb"), INSTALL_PROBE);
+   });
+ 
+   after(() => rmSync(DIR, { recursive: true, force: true }));
+@@ -243,4 +286,24 @@ describe("Bundler over a local repository", () => {
+     // hello (~> 2.0) is not in the repository, and the solver reports it
+     assert.deepEqual(answer.bad, ["Bundler::GemNotFound", true]);
+   });
++
++  test("the installer installs, binstubs the path gem and writes a readable lock", () => {
++    // DEBUG raises the Shell UI level so the debug print_using_message lines
++    // are visible, as with upstream's bundle install runs.
++    const r = run(OPAL, app, { DEBUG: "1" }, [join(DIR, "bundler_install_probe.rb")]);
++    assert.equal(r.status, 0, r.err);
++    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
++
++    assert.equal(answer.bundle_path, true, "the installer created the bundle path")
++    assert.equal(answer.lock_released, true, "the ProcessLock lock file goes when the block ends")
++    assert.deepEqual(answer.post_install_messages, {});
++    assert.deepEqual(answer.installed_lock_specs, ["hello-1.0.0", "pathgem-0.1", "world-0.5"]);
++    assert.equal(answer.path_bin, true, "the path gem got its binstub");
++    assert.equal(answer.path_bin_ruby, true, "the binstub runs the port's ruby command");
++    // the install wrote a lock the Gemfile reads back with no re-resolve
++    assert.equal(answer.resolve_needed_after, false);
++    // the Shell UI told what it used
++    assert.match(r.out, /Using hello 1\.0\.0/);
++    assert.match(r.out, /Using pathgem 0\.1 from/);
++  });
+ });
+diff --git a/spec/opal/gems/bundler_installer_spec.rb b/spec/opal/gems/bundler_installer_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..6618ab80b9450b62ff017f143a5b0a7f5b27643d
+--- /dev/null
++++ b/spec/opal/gems/bundler_installer_spec.rb
+@@ -0,0 +1,72 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++require 'fileutils'
++
++describe 'Bundler install layer' do
++  it "answers the default bundle location from the system gems" do
++    settings = Bundler::Settings.new
++    settings.path.use_system_gems?.should == true
++    settings.path.path.should == Bundler.rubygems.gem_dir
++  end
++
++  it "runs the process lock around its block and removes the lock file" do
++    Dir.chdir(File.expand_path(tmp('bundler_process_lock')).tap {|dir| FileUtils.mkdir_p(dir) }) do
++      inside = nil
++      answer = Bundler::ProcessLock.lock(Dir.pwd) do
++        inside = File.exist?("bundler.lock")
++        :done
++      end
++      inside.should == true
++      answer.should == :done
++      File.exist?("bundler.lock").should == false
++    end
++  end
++
++  it "levels the Shell UI and drops colors" do
++    shell = Bundler::UI::Shell.new
++    shell.level("info").should == true
++    shell.level("debug").should == false
++    shell.level = "debug"
++    shell.level("debug").should == true
++    -> { shell.level = "nope" }.should raise_error(ArgumentError)
++    -> { shell.level("nope") }.should raise_error(RuntimeError)
++    shell.add_color("plain", :red).should == "plain"
++  end
++
++  it "dedups warnings by text" do
++    shell = Bundler::UI::Shell.new
++    shell.warn("only once")
++    shell.warn("only once") # the second call must not raise nor repeat
++    shell.instance_variable_get(:@warning_history).should == ["only once"]
++  end
++
++  it "backups the original environment key behind set_env" do
++    old = ENV["GEM_HOME"]
++    begin
++      ENV.delete("GEM_HOME")
++      ENV.delete("BUNDLER_ORIG_GEM_HOME")
++      Bundler::SharedHelpers.set_env("GEM_HOME", "/tmp/bundle-home")
++      ENV["GEM_HOME"].should == "/tmp/bundle-home"
++      ENV["BUNDLER_ORIG_GEM_HOME"].should ==
++        Bundler::EnvironmentPreserver::INTENTIONALLY_NIL
++      -> { Bundler::SharedHelpers.set_env("NOT_A_BUNDLER_KEY", "x") }
++        .should raise_error(ArgumentError)
++    ensure
++      ENV.delete("GEM_HOME")
++      ENV.delete("BUNDLER_ORIG_GEM_HOME")
++      ENV["GEM_HOME"] = old if old
++    end
++  end
++
++  it "wires the RGProxy over the Gem UI when Bundler.ui is set" do
++    shell = Bundler::UI::Shell.new
++    Bundler.ui = shell
++    begin
++      Bundler.ui.should == shell
++      Gem::DefaultUserInteraction.ui.class.should == Bundler::UI::RGProxy
++    ensure
++      Bundler.ui = Bundler::UI::Silent.new
++    end
++  end
++end
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
 index 5f085b2565571cc786a3d85ac48bd3caeb3b1632..b9072c14d218f95c8a508b8edcf2e8daf719e7f4 100644
---- a/lib/bundler.rb
-+++ b/lib/bundler.rb
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
 @@ -20,6 +20,7 @@ require_relative "bundler/match_metadata"
  require_relative "bundler/match_remote_metadata"
  require_relative "bundler/override"
@@ -291,11 +458,11 @@ index 5f085b2565571cc786a3d85ac48bd3caeb3b1632..b9072c14d218f95c8a508b8edcf2e8da
      def locked_gems
        @locked_gems ||=
          if defined?(@definition) && @definition
-diff --git a/lib/bundler/environment_preserver.rb b/lib/bundler/environment_preserver.rb
+diff --git a/stdlib/bundler/environment_preserver.rb b/stdlib/bundler/environment_preserver.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..bf9478a29906893a98b1b98a37ab8c4029e835b1
 --- /dev/null
-+++ b/lib/bundler/environment_preserver.rb
++++ b/stdlib/bundler/environment_preserver.rb
 @@ -0,0 +1,69 @@
 +# frozen_string_literal: true
 +
@@ -366,11 +533,11 @@ index 0000000000000000000000000000000000000000..bf9478a29906893a98b1b98a37ab8c40
 +    end
 +  end
 +end
-diff --git a/lib/bundler/installer.rb b/lib/bundler/installer.rb
+diff --git a/stdlib/bundler/installer.rb b/stdlib/bundler/installer.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..32fba8e8abe0158c4cd1687a1bfd57c6927c8c7b
 --- /dev/null
-+++ b/lib/bundler/installer.rb
++++ b/stdlib/bundler/installer.rb
 @@ -0,0 +1,264 @@
 +# frozen_string_literal: true
 +
@@ -636,11 +803,11 @@ index 0000000000000000000000000000000000000000..32fba8e8abe0158c4cd1687a1bfd57c6
 +    end
 +  end
 +end
-diff --git a/lib/bundler/installer/gem_installer.rb b/lib/bundler/installer/gem_installer.rb
+diff --git a/stdlib/bundler/installer/gem_installer.rb b/stdlib/bundler/installer/gem_installer.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..f3b43c31ee090a003e857adda18328975afd6d43
 --- /dev/null
-+++ b/lib/bundler/installer/gem_installer.rb
++++ b/stdlib/bundler/installer/gem_installer.rb
 @@ -0,0 +1,88 @@
 +# frozen_string_literal: true
 +
@@ -730,11 +897,11 @@ index 0000000000000000000000000000000000000000..f3b43c31ee090a003e857adda1832897
 +    end
 +  end
 +end
-diff --git a/lib/bundler/installer/parallel_installer.rb b/lib/bundler/installer/parallel_installer.rb
+diff --git a/stdlib/bundler/installer/parallel_installer.rb b/stdlib/bundler/installer/parallel_installer.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..dfb0dbdf6f9161000c1df2b6a439dfb8f58e4d7d
 --- /dev/null
-+++ b/lib/bundler/installer/parallel_installer.rb
++++ b/stdlib/bundler/installer/parallel_installer.rb
 @@ -0,0 +1,275 @@
 +# frozen_string_literal: true
 +
@@ -1011,11 +1178,11 @@ index 0000000000000000000000000000000000000000..dfb0dbdf6f9161000c1df2b6a439dfb8
 +    end
 +  end
 +end
-diff --git a/lib/bundler/installer/standalone.rb b/lib/bundler/installer/standalone.rb
+diff --git a/stdlib/bundler/installer/standalone.rb b/stdlib/bundler/installer/standalone.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..8b4de64df52eb9ccf771754242f81c438b61efe1
 --- /dev/null
-+++ b/lib/bundler/installer/standalone.rb
++++ b/stdlib/bundler/installer/standalone.rb
 @@ -0,0 +1,113 @@
 +# frozen_string_literal: true
 +
@@ -1130,11 +1297,11 @@ index 0000000000000000000000000000000000000000..8b4de64df52eb9ccf771754242f81c43
 +    end
 +  end
 +end
-diff --git a/lib/bundler/process_lock.rb b/lib/bundler/process_lock.rb
+diff --git a/stdlib/bundler/process_lock.rb b/stdlib/bundler/process_lock.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..784b17e3636dcd5226cbac5c9be1a3c039e37b6f
 --- /dev/null
-+++ b/lib/bundler/process_lock.rb
++++ b/stdlib/bundler/process_lock.rb
 @@ -0,0 +1,20 @@
 +# frozen_string_literal: true
 +
@@ -1156,10 +1323,10 @@ index 0000000000000000000000000000000000000000..784b17e3636dcd5226cbac5c9be1a3c0
 +    end
 +  end
 +end
-diff --git a/lib/bundler/resolver.rb b/lib/bundler/resolver.rb
+diff --git a/stdlib/bundler/resolver.rb b/stdlib/bundler/resolver.rb
 index ece8a72a89fc81c9168dec4967d0143e5ea0f310..7b1921d1c1635a6ff817f29477f50f1947e39be9 100644
---- a/lib/bundler/resolver.rb
-+++ b/lib/bundler/resolver.rb
+--- a/stdlib/bundler/resolver.rb
++++ b/stdlib/bundler/resolver.rb
 @@ -82,10 +82,8 @@ module Bundler
  
        @cached_dependencies[root] = { root_version => root_dependencies }
@@ -1173,11 +1340,11 @@ index ece8a72a89fc81c9168dec4967d0143e5ea0f310..7b1921d1c1635a6ff817f29477f50f19
  
        [root, logger]
      end
-diff --git a/lib/bundler/rubygems_gem_installer.rb b/lib/bundler/rubygems_gem_installer.rb
+diff --git a/stdlib/bundler/rubygems_gem_installer.rb b/stdlib/bundler/rubygems_gem_installer.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..41d999cf1a8e2c770ceb40bd7be5a038c1d2f63c
 --- /dev/null
-+++ b/lib/bundler/rubygems_gem_installer.rb
++++ b/stdlib/bundler/rubygems_gem_installer.rb
 @@ -0,0 +1,120 @@
 +# frozen_string_literal: true
 +
@@ -1299,10 +1466,10 @@ index 0000000000000000000000000000000000000000..41d999cf1a8e2c770ceb40bd7be5a038
 +    end
 +  end
 +end
-diff --git a/lib/bundler/shared_helpers.rb b/lib/bundler/shared_helpers.rb
+diff --git a/stdlib/bundler/shared_helpers.rb b/stdlib/bundler/shared_helpers.rb
 index 00d86ef07e21a525abe5fb4d37209d903eda4efb..20cc12bc50b21b22ff21d4bb5683004c90875803 100644
---- a/lib/bundler/shared_helpers.rb
-+++ b/lib/bundler/shared_helpers.rb
+--- a/stdlib/bundler/shared_helpers.rb
++++ b/stdlib/bundler/shared_helpers.rb
 @@ -9,10 +9,11 @@ require_relative "current_ruby"
  # and requires "bundler/constants" from "bundler.rb", where autoloads would
  # leave it outside a compiled bundle.
@@ -1336,10 +1503,10 @@ index 00d86ef07e21a525abe5fb4d37209d903eda4efb..20cc12bc50b21b22ff21d4bb5683004c
      def gemfile_names
        ["gems.rb", "Gemfile"]
      end
-diff --git a/lib/bundler/source/path.rb b/lib/bundler/source/path.rb
+diff --git a/stdlib/bundler/source/path.rb b/stdlib/bundler/source/path.rb
 index 61715f64bc4063315f33eb5c1df63143616bbe88..6596ee44f8036d330fb75974a095d36358be59fc 100644
---- a/lib/bundler/source/path.rb
-+++ b/lib/bundler/source/path.rb
+--- a/stdlib/bundler/source/path.rb
++++ b/stdlib/bundler/source/path.rb
 @@ -4,8 +4,8 @@ module Bundler
    class Source
      class Path < Source
@@ -1351,11 +1518,11 @@ index 61715f64bc4063315f33eb5c1df63143616bbe88..6596ee44f8036d330fb75974a095d363
  
        attr_reader :path, :options, :root_path, :original_path
        attr_writer :name
-diff --git a/lib/bundler/source/path/installer.rb b/lib/bundler/source/path/installer.rb
+diff --git a/stdlib/bundler/source/path/installer.rb b/stdlib/bundler/source/path/installer.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..66a9cbd6dc7600712bd0ddabc8b6b43b8acd3a1b
 --- /dev/null
-+++ b/lib/bundler/source/path/installer.rb
++++ b/stdlib/bundler/source/path/installer.rb
 @@ -0,0 +1,53 @@
 +# frozen_string_literal: true
 +
@@ -1410,10 +1577,10 @@ index 0000000000000000000000000000000000000000..66a9cbd6dc7600712bd0ddabc8b6b43b
 +    end
 +  end
 +end
-diff --git a/lib/bundler/source/rubygems.rb b/lib/bundler/source/rubygems.rb
+diff --git a/stdlib/bundler/source/rubygems.rb b/stdlib/bundler/source/rubygems.rb
 index c6cbcac5aa9a0457b32393d36f36421d96984d16..89b7ba52098dca4da2047c463b20e5dffd2df12a 100644
---- a/lib/bundler/source/rubygems.rb
-+++ b/lib/bundler/source/rubygems.rb
+--- a/stdlib/bundler/source/rubygems.rb
++++ b/stdlib/bundler/source/rubygems.rb
 @@ -626,10 +626,8 @@ module Bundler
            path = fetch_gem_if_possible(spec, options[:previous_spec])
            raise GemNotFound, "Could not find #{spec.file_name} for installation" unless path
@@ -1427,11 +1594,11 @@ index c6cbcac5aa9a0457b32393d36f36421d96984d16..89b7ba52098dca4da2047c463b20e5df
            installer = Bundler::RubyGemsGemInstaller.at(
              path,
              content_address: (spec.content_address if Gem::ContentAddress.content_addressed?(spec, validate_ruby_abi: false)),
-diff --git a/lib/bundler/ui.rb b/lib/bundler/ui.rb
+diff --git a/stdlib/bundler/ui.rb b/stdlib/bundler/ui.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..9a5f821d838ee1ba56782684f13e525a116f9c82
 --- /dev/null
-+++ b/lib/bundler/ui.rb
++++ b/stdlib/bundler/ui.rb
 @@ -0,0 +1,11 @@
 +# frozen_string_literal: true
 +
@@ -1444,11 +1611,11 @@ index 0000000000000000000000000000000000000000..9a5f821d838ee1ba56782684f13e525a
 +    require_relative "ui/rg_proxy"
 +  end
 +end
-diff --git a/lib/bundler/ui/rg_proxy.rb b/lib/bundler/ui/rg_proxy.rb
+diff --git a/stdlib/bundler/ui/rg_proxy.rb b/stdlib/bundler/ui/rg_proxy.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..b17ca65f53b61c3c7db1c2d2976d6376f67b8880
 --- /dev/null
-+++ b/lib/bundler/ui/rg_proxy.rb
++++ b/stdlib/bundler/ui/rg_proxy.rb
 @@ -0,0 +1,19 @@
 +# frozen_string_literal: true
 +
@@ -1469,11 +1636,11 @@ index 0000000000000000000000000000000000000000..b17ca65f53b61c3c7db1c2d2976d6376
 +    end
 +  end
 +end
-diff --git a/lib/bundler/ui/shell.rb b/lib/bundler/ui/shell.rb
+diff --git a/stdlib/bundler/ui/shell.rb b/stdlib/bundler/ui/shell.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..92326bc62bddd51b6466aff24064ca08b3d3c50f
 --- /dev/null
-+++ b/lib/bundler/ui/shell.rb
++++ b/stdlib/bundler/ui/shell.rb
 @@ -0,0 +1,201 @@
 +# frozen_string_literal: true
 +
@@ -1676,10 +1843,10 @@ index 0000000000000000000000000000000000000000..92326bc62bddd51b6466aff24064ca08
 +    end
 +  end
 +end
-diff --git a/lib/rubygems.rb b/lib/rubygems.rb
+diff --git a/stdlib/rubygems.rb b/stdlib/rubygems.rb
 index 4ef8a2a20d2631e708b03b0b8c49a00184c4e06f..f41eb7c08d4c7df54e96b0b17372621f239555d9 100644
---- a/lib/rubygems.rb
-+++ b/lib/rubygems.rb
+--- a/stdlib/rubygems.rb
++++ b/stdlib/rubygems.rb
 @@ -208,6 +208,14 @@ module Gem
      Gem::Specification.dirs = @paths.path
    end
@@ -1695,169 +1862,3 @@ index 4ef8a2a20d2631e708b03b0b8c49a00184c4e06f..f41eb7c08d4c7df54e96b0b17372621f
    ##
    # Point the paths at the +home+ and +paths+ a command line asked for, in the
    # shape PathSupport reads the environment from. A nil home leaves GEM_HOME
-diff --git a/spec/lib/gems/bundler_local.test.mjs b/spec/lib/gems/bundler_local.test.mjs
-index 61ac8dca3c341fa04909a525f77f1f31db0e478f..04ed7cd9fe35557c22e82624de6cdd1ddbb428f3 100644
---- a/spec/lib/gems/bundler_local.test.mjs
-+++ b/spec/lib/gems/bundler_local.test.mjs
-@@ -166,6 +166,39 @@ end
- puts JSON.generate(out)
- `;
- 
-+// `bundle install`'s run, in --local form so the sources stay off the
-+// fetcher that M8.4 has not ported: the definition installs (the gem-source
-+// specs are already in the repository, the path source generates its
-+// binstub), writes the lockfile - here install.lock, so the fixture lock
-+// stays for the other probes - and that lock reads back with no re-resolve.
-+const INSTALL_PROBE = String.raw`require "json"
-+require "bundler"
-+
-+out = {}
-+Bundler.reset_settings_and_root!
-+
-+defn = Bundler::Definition.build("Gemfile", "install.lock", true)
-+installer = Bundler::Installer.new(Dir.pwd, defn)
-+installer.run({ local: true })
-+out["post_install_messages"] = installer.post_install_messages
-+
-+lock = File.read("install.lock")
-+parsed = Bundler::LockfileParser.new(lock)
-+out["installed_lock_specs"] = parsed.specs.map(&:full_name).sort
-+
-+bin = File.join(Bundler.rubygems.gem_dir, "bin", "pathgem-bin")
-+out["path_bin"] = File.exist?(bin)
-+out["path_bin_ruby"] = out["path_bin"] ? File.read(bin).include?("ruby") : false
-+# the bundle path was created and its bundler.lock is gone with the lock
-+out["bundle_path"] = Dir.exist?(Bundler.bundle_path.to_s)
-+out["lock_released"] = !File.exist?(File.join(Bundler.bundle_path.to_s, "bundler.lock"))
-+
-+defn2 = Bundler::Definition.build("Gemfile", "install.lock", nil)
-+out["resolve_needed_after"] = !!defn2.resolve_needed?
-+
-+puts JSON.generate(out)
-+`;
-+
- describe("Bundler over a local repository", () => {
-   let app;
- 
-@@ -191,8 +224,18 @@ describe("Bundler over a local repository", () => {
-       mkdirSync(join(app, "pathgem", "lib"), { recursive: true });
-       writeFileSync(join(app, "pathgem", f), readFileSync(join(pathgem, f)));
-     }
-+    writeFileSync(join(app, "pathgem", "pathgem.gemspec"), readFileSync(join(pathgem, "pathgem.gemspec")).toString()
-+      .replace(
-+        '  s.files = ["lib/pathgem.rb"]',
-+        '  s.files = ["lib/pathgem.rb", "bin/pathgem-bin"]\n  s.executables = ["pathgem-bin"]',
-+      ));
-+    // An executable for the install slice: Bundler generates a binstub for
-+    // the path source, so the path gem declares one.
-+    mkdirSync(join(app, "pathgem", "bin"), { recursive: true });
-+    writeFileSync(join(app, "pathgem", "bin", "pathgem-bin"), "puts :pathgem\n");
-     writeFileSync(join(DIR, "bundler_probe.rb"), PROBE);
-     writeFileSync(join(DIR, "bundler_resolve_probe.rb"), RESOLVE_PROBE);
-+    writeFileSync(join(DIR, "bundler_install_probe.rb"), INSTALL_PROBE);
-   });
- 
-   after(() => rmSync(DIR, { recursive: true, force: true }));
-@@ -243,4 +286,24 @@ describe("Bundler over a local repository", () => {
-     // hello (~> 2.0) is not in the repository, and the solver reports it
-     assert.deepEqual(answer.bad, ["Bundler::GemNotFound", true]);
-   });
-+
-+  test("the installer installs, binstubs the path gem and writes a readable lock", () => {
-+    // DEBUG raises the Shell UI level so the debug print_using_message lines
-+    // are visible, as with upstream's bundle install runs.
-+    const r = run(OPAL, app, { DEBUG: "1" }, [join(DIR, "bundler_install_probe.rb")]);
-+    assert.equal(r.status, 0, r.err);
-+    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
-+
-+    assert.equal(answer.bundle_path, true, "the installer created the bundle path")
-+    assert.equal(answer.lock_released, true, "the ProcessLock lock file goes when the block ends")
-+    assert.deepEqual(answer.post_install_messages, {});
-+    assert.deepEqual(answer.installed_lock_specs, ["hello-1.0.0", "pathgem-0.1", "world-0.5"]);
-+    assert.equal(answer.path_bin, true, "the path gem got its binstub");
-+    assert.equal(answer.path_bin_ruby, true, "the binstub runs the port's ruby command");
-+    // the install wrote a lock the Gemfile reads back with no re-resolve
-+    assert.equal(answer.resolve_needed_after, false);
-+    // the Shell UI told what it used
-+    assert.match(r.out, /Using hello 1\.0\.0/);
-+    assert.match(r.out, /Using pathgem 0\.1 from/);
-+  });
- });
-diff --git a/spec/opal/gems/bundler_installer_spec.rb b/spec/opal/gems/bundler_installer_spec.rb
-new file mode 100644
-index 0000000000000000000000000000000000000000..6618ab80b9450b62ff017f143a5b0a7f5b27643d
---- /dev/null
-+++ b/spec/opal/gems/bundler_installer_spec.rb
-@@ -0,0 +1,72 @@
-+require 'spec_helper'
-+require 'rubygems'
-+require 'bundler'
-+require 'fileutils'
-+
-+describe 'Bundler install layer' do
-+  it "answers the default bundle location from the system gems" do
-+    settings = Bundler::Settings.new
-+    settings.path.use_system_gems?.should == true
-+    settings.path.path.should == Bundler.rubygems.gem_dir
-+  end
-+
-+  it "runs the process lock around its block and removes the lock file" do
-+    Dir.chdir(File.expand_path(tmp('bundler_process_lock')).tap {|dir| FileUtils.mkdir_p(dir) }) do
-+      inside = nil
-+      answer = Bundler::ProcessLock.lock(Dir.pwd) do
-+        inside = File.exist?("bundler.lock")
-+        :done
-+      end
-+      inside.should == true
-+      answer.should == :done
-+      File.exist?("bundler.lock").should == false
-+    end
-+  end
-+
-+  it "levels the Shell UI and drops colors" do
-+    shell = Bundler::UI::Shell.new
-+    shell.level("info").should == true
-+    shell.level("debug").should == false
-+    shell.level = "debug"
-+    shell.level("debug").should == true
-+    -> { shell.level = "nope" }.should raise_error(ArgumentError)
-+    -> { shell.level("nope") }.should raise_error(RuntimeError)
-+    shell.add_color("plain", :red).should == "plain"
-+  end
-+
-+  it "dedups warnings by text" do
-+    shell = Bundler::UI::Shell.new
-+    shell.warn("only once")
-+    shell.warn("only once") # the second call must not raise nor repeat
-+    shell.instance_variable_get(:@warning_history).should == ["only once"]
-+  end
-+
-+  it "backups the original environment key behind set_env" do
-+    old = ENV["GEM_HOME"]
-+    begin
-+      ENV.delete("GEM_HOME")
-+      ENV.delete("BUNDLER_ORIG_GEM_HOME")
-+      Bundler::SharedHelpers.set_env("GEM_HOME", "/tmp/bundle-home")
-+      ENV["GEM_HOME"].should == "/tmp/bundle-home"
-+      ENV["BUNDLER_ORIG_GEM_HOME"].should ==
-+        Bundler::EnvironmentPreserver::INTENTIONALLY_NIL
-+      -> { Bundler::SharedHelpers.set_env("NOT_A_BUNDLER_KEY", "x") }
-+        .should raise_error(ArgumentError)
-+    ensure
-+      ENV.delete("GEM_HOME")
-+      ENV.delete("BUNDLER_ORIG_GEM_HOME")
-+      ENV["GEM_HOME"] = old if old
-+    end
-+  end
-+
-+  it "wires the RGProxy over the Gem UI when Bundler.ui is set" do
-+    shell = Bundler::UI::Shell.new
-+    Bundler.ui = shell
-+    begin
-+      Bundler.ui.should == shell
-+      Gem::DefaultUserInteraction.ui.class.should == Bundler::UI::RGProxy
-+    ensure
-+      Bundler.ui = Bundler::UI::Silent.new
-+    end
-+  end
-+end
