@@ -31,7 +31,9 @@ entrypoint loading (00570915), JavaScript directives in tests and benchmarks
 (00570925), ERB fixtures (00570935), parser and thread coercion (00570945),
 the Bun object-ID skip (00570947), and filter and optimization updates
 (00570949). REPL changes are in 00570965; runtime loading and exit changes
-are grouped with their implementation patches.
+are grouped with their implementation patches. Platform-specific string,
+encoding, filesystem, Pathname, StringIO, kernel, exception and process
+filters are grouped with their corresponding implementation patches.
 The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
 open-uri (00570455) and YAML loading (00570465); tests and filters follow
