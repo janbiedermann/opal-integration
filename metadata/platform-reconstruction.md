@@ -17,6 +17,8 @@ attributed to hmdne are reconstruction changes, not original commits.
 Patch 0057015 also incorporates the later removal of the SignalException
 rescue and SystemExit filters. Patch 0057055 preserves a Time filter restored
 by the merge.
+Patch 0057015 includes the merge's `opal/corelib/error.rb` resolution,
+including the additional SystemExit definition retained at that boundary.
 Patches 0057045 and 0057075 likewise preserve the merge's language filters.
 Patch 0057075 also omits a QuickJS runner that the merge removed, despite
 the original commit subject mentioning its reintroduction; it also leaves
