@@ -11,8 +11,7 @@ dir=lib/opal/dependencies/node_modules/chrome-remote-interface
 rm -rf "$dir"
 mkdir -p "$dir"
 cp -a "$tmp/package/." "$dir/"
-git apply "$(dirname "$0")/chrome-lockfiles.diff"
-git add -f "$dir" lib/opal/dependencies/node_modules/.package-lock.json
+git add -f "$dir"
 
 cat <<'EOF'
 From: Opal Contributor <contributor@opal.example>
