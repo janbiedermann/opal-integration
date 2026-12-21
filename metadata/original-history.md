@@ -15,11 +15,12 @@ added vendoring scripts, the series produces the previously documented
 consolidated tree:
 
 - Changes to the 12 documentation files absent from that tree are omitted.
-- Historical `AGENTS.md` changes are omitted; patch 0014 instead updates the
-  base file directly to the consolidated version. It therefore describes
-  some capabilities before their original historical introduction.
+- Historical `AGENTS.md` changes are kept with their original commits,
+  including commits previously omitted because they changed only that file.
+  Patch 0871 incorporates the final adjustment from the original guidance
+  to the consolidated version; it is not an original historical diff.
 - Patch 0802 omits the manifest test's requirement for the excluded VS Code
-  changelog. The 93 entries left without a diff were removed; numbering retains
+  changelog. Entries still left without a diff were removed; numbering retains
   gaps to identify their original positions.
 - Scripts 01825, 0408 and 04355 import pinned upstream dependencies immediately
   before their historical introduction; the following historical patches
