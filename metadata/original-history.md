@@ -55,6 +55,8 @@ consolidated tree:
   `022d87773909c86690ff17ec2fc2248fec0c18df` (formerly 0576).
 - Patch 0652 incorporates the associated deprecation spec-filter updates from
   original commit `eb716ed85b739973ed02b9766c9bd12bb2bf6b20` (formerly 0653).
+- Patch 0663 incorporates the associated re-prepend spec-filter removal from
+  original commit `da56d21734f64f3710dc7ecfc8950559c11e9301` (formerly 0665).
 - Patch 0710 incorporates the browser realpath fallback from original commit
   `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
 - Patches 0731 and 0733 incorporate the process lint corrections from original
