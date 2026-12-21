@@ -35,6 +35,9 @@ consolidated tree:
   original commit `c6ce4af4efedf8ebd7fc4c1e32802478d55af289` (formerly 0120).
 - Patch 0285 incorporates the VS Code language-client configuration fix from
   original commit `e1a16c6c188f02efa34cbabbd70532ae06ec9674` (formerly 0292).
+- Patch 0014 introduces the fixture-generation script under the final name
+  from original commit `86f94bd5f28bd0017310256657f65c54e0d2377d` (formerly
+  0325); intervening patch context uses the same name.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
 - Patch 0403 incorporates the removal of the obsolete `/o` language-server
