@@ -35,6 +35,9 @@ consolidated tree:
   original commit `c6ce4af4efedf8ebd7fc4c1e32802478d55af289` (formerly 0120).
 - Patch 0285 incorporates the VS Code language-client configuration fix from
   original commit `e1a16c6c188f02efa34cbabbd70532ae06ec9674` (formerly 0292).
+- Patch 0014 introduces the fixture-generation script under the final name
+  from original commit `86f94bd5f28bd0017310256657f65c54e0d2377d` (formerly
+  0325); intervening patch context uses the same name.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
 - Patch 0403 incorporates the removal of the obsolete `/o` language-server
@@ -57,6 +60,8 @@ consolidated tree:
   original commit `eb716ed85b739973ed02b9766c9bd12bb2bf6b20` (formerly 0653).
 - Patch 0663 incorporates the associated re-prepend spec-filter removal from
   original commit `da56d21734f64f3710dc7ecfc8950559c11e9301` (formerly 0665).
+- Patch 0667 incorporates socket fixture filter removals from original commit
+  `2f6fbb52e9b51860593f50b01069398a2e4cd5bb` (formerly 0668).
 - Patch 0710 incorporates the browser realpath fallback from original commit
   `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
 - Patches 0731 and 0733 incorporate the process lint corrections from original
