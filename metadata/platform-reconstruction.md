@@ -38,6 +38,10 @@ The Opal test and fixture changes for runtime, string and encoding,
 filesystem, and exception behavior are grouped with those implementations.
 The mixed unsupported-test filters are grouped with their corresponding
 runtime, filesystem, FileUtils, Pathname, open-uri, and exception changes.
+Platform filter removals for Bun and Deno are grouped with the spec harness;
+browser date, time, float and regexp filters with runtime changes, and
+container-root filters with filesystem changes. Browser language filters
+remain in 005706.
 The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
 open-uri (00570455) and YAML loading (00570465); tests and filters follow
