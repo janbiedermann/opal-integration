@@ -17,6 +17,9 @@ attributed to hmdne are reconstruction changes, not original commits.
 Patch 0057015 also incorporates the later removal of the SignalException
 rescue and SystemExit filters. Patch 0057055 preserves a Time filter restored
 by the merge.
+Patches 005701515–005701595 separate the platform-specific filter changes
+from 0057015 by target runtime; they retain the adapted changes from original
+platform part 2 `f5373f5ab9c0b21b35e2ccc0cce891fcd8ab9e9e`.
 Patch 0057335065 combines the loaded-feature API change from snapshot
 `1610509042d7efff6ea84a21f16ec308d925bb25` with its JS builder and spec
 adaptations from original merge follow-up
