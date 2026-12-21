@@ -49,6 +49,8 @@ consolidated tree:
   `022d87773909c86690ff17ec2fc2248fec0c18df` (formerly 0576).
 - Patch 0710 incorporates the browser realpath fallback from original commit
   `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
+- Patches 0731 and 0733 incorporate the process lint corrections from original
+  commit `c80cfe95dfa133389bcbc3c2d4132f523f1f20e8` (formerly 0739).
 - Patch 0782 incorporates the browser test guard fix from original commit
   `64c73f909e5b3c6efe4e352b921c3325db156757` (formerly 0833).
 - Patch 0801 incorporates the absolute-entry source-map correction from
