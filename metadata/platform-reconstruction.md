@@ -50,6 +50,8 @@ The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
 open-uri (00570455) and YAML loading (00570465); tests and filters follow
 their corresponding library where they can be separated by path.
+Environment variables (00570405), ARGF (005704075) and system account
+lookup (005704085) are separated with their path-specific tests and filters.
 Path-level grouping may combine distinct changes within a file and leave
 dependencies between patches. Intermediate commits have not been independently
 verified to build or pass tests and should not be assumed bisectable.
