@@ -38,6 +38,10 @@ and runner formatter removals from the same reconstruction.
 Patch 0057 includes removal of the vendored picomatch files previously
 attributed to the merge adaptation; a later patch restores them temporarily.
 It also incorporates the merge's additions to `docs/encoding.md`.
+It omits three uppercase-named encoding tables that were previously introduced
+by the reconstruction and then removed by patch 0057335155. Neither the base
+nor snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` contains those paths;
+the existing lowercase-named encoding tables remain untouched.
 Patches 0057, 0057015 and 0057055 preserve the original platform compatibility
 entry points rather than replacing them and then restoring them at the merge.
 
