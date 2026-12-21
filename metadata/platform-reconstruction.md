@@ -34,6 +34,7 @@ the Bun object-ID skip (00570947), and filter and optimization updates
 are grouped with their implementation patches. Platform-specific string,
 encoding, filesystem, Pathname, StringIO, kernel, exception and process
 filters are grouped with their corresponding implementation patches.
+Process implementation and its filters are separated in 0057055.
 The Opal test and fixture changes for runtime, string and encoding,
 filesystem, and exception behavior are grouped with those implementations.
 The mixed unsupported-test filters are grouped with their corresponding
