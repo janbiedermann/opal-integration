@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source "${PATCH_DOWNLOAD_HELPER:-$(dirname "$0")/../../scripts/download.sh}"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -10,8 +11,7 @@ fetch_package() {
   local name=$1 version=$2 checksum=$3 destination_path=$4 scope=${5:-}
   local prefix=
   if [[ -n $scope ]]; then prefix="$scope/"; fi
-  curl -fsSL "https://registry.npmjs.org/${prefix}${name}/-/${name}-${version}.tgz" -o "$tmp/package.tgz"
-  echo "$checksum  $tmp/package.tgz" | sha256sum -c - >&2
+  download_verified "https://registry.npmjs.org/${prefix}${name}/-/${name}-${version}.tgz" "$checksum" "$tmp/package.tgz"
   tar -xzf "$tmp/package.tgz" -C "$tmp"
   mkdir -p "$(dirname "$destination_path")"
   mv "$tmp/package" "$destination_path"

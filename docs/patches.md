@@ -71,10 +71,14 @@ to include. Keep temporary files outside the checkout and leave `HEAD` alone.
 If the script exits nonzero, the runner stops before committing its changes
 and leaves them available for inspection.
 
-Successful results are cached under `tmp/patch_sh/` with the script's
-modification time. An exact mtime match is the only reuse check. If a
-supporting file or an earlier patch changes the expected result, touch the
-affected `.patch.sh` or delete its cached `.patch` before replaying.
+Successful results are cached under `tmp/patch_sh/` by the input Git tree,
+script mtime and contents, auxiliary files under `patches/`, and download
+helper contents. If another external input changes the expected result, touch
+the affected `.patch.sh` or remove its `.results` directory before replaying.
+The vendoring scripts cache archives independently under `tmp/downloads/` by
+their expected SHA-256; cached bytes are checked on every use. Failed or
+incomplete downloads are never published. Remove that directory to force
+downloads again.
 Git patches preserve executable bits, not other filesystem permission bits.
 
 Run `scripts/test-apply.sh` to check mixed series and failure handling.
