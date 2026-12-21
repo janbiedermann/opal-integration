@@ -1,0 +1,402 @@
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 01:18:29 +0000
+Subject: tasks: add Node benchmark and performance drivers
+
+Extracted from fa6b4b6324161208215fe990b8048c093b68c9cd (phase 5), before retiring their Ruby predecessors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/bin/opal-benchmark-ips b/bin/opal-benchmark-ips
+index 339ba6b7336cc651a7f79a34c11a028f2bd0ad82..8915b7c130c658f97763fbb03ac3341833c73058 100755
+--- a/bin/opal-benchmark-ips
++++ b/bin/opal-benchmark-ips
+@@ -1,8 +1,10 @@
+-#!/usr/bin/env ruby
+-
+-file = ARGV.shift
+-if ARGV.any?
+-  warn "usage example:\n\n  #{$0} benchmark-ips/bm_case.rb\n"
++#!/bin/sh
++# Runs a benchmark-ips benchmark (needs BENCHMARK_IPS_LIB, see tasks/bench.mjs):
++#   bin/opal-benchmark-ips benchmark-ips/bm_case.rb
++if [ $# -ne 1 ]; then
++  echo "usage example:" >&2
++  echo "" >&2
++  echo "  $0 benchmark-ips/bm_case.rb" >&2
+   exit 1
+-end
+-exec 'bundle', 'exec', 'rake', 'bench:ips', "FILE=#{file}"
++fi
++exec node "$(dirname "$0")/../tasks/bench.mjs" ips "$1"
+diff --git a/tasks/bench.mjs b/tasks/bench.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ed67323aedd6580fd76c5b33eace9822c86336d
+--- /dev/null
++++ b/tasks/bench.mjs
+@@ -0,0 +1,168 @@
++#!/usr/bin/env node
++// Benchmarks Opal (formerly done with the benchmark-driver gem).
++//
++//   node tasks/bench.mjs run [-R runner]... [--ruby] [files...]
++//   node tasks/bench.mjs report [result files...]
++//   node tasks/bench.mjs ips [files...]   (needs BENCHMARK_IPS_LIB, below)
++//   node tasks/bench.mjs clear
++//
++// `run` times the benchmarks (default: the list in benchmark/benchmarks) on
++// the given runners (default nodejs; --ruby also runs them with the `ruby`
++// on PATH) and writes the results to tmp/bench/<n>_<label>.txt. A
++// benchmark is a Ruby script (timed as a whole) or a benchmark-driver YAML
++// file (prelude, benchmark, loop_count). `report` compares result files,
++// the first one being the base.
++//
++// `ips` runs benchmark-ips/bm_*.rb (or FILE / the given files) with the
++// benchmark-ips library, which isn't part of Opal: set BENCHMARK_IPS_LIB to
++// the lib directory of a benchmark-ips checkout or gem.
++import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync, rmSync } from "node:fs";
++import { spawnSync } from "node:child_process";
++import { createRequire } from "node:module";
++import { basename, extname, join, relative } from "node:path";
++import { glob } from "./testing/glob.mjs";
++import { ROOT, OPAL_EXE } from "./testing/common.mjs";
++import { VERSION } from "../lib/opal/compiler/version.mjs";
++
++const require = createRequire(import.meta.url);
++const BENCH_DIR = join(ROOT, "tmp", "bench");
++const RUNNER_REQUIRES = {
++  nodejs: ["-rnodejs/file"],
++  bun: ["-rnodejs/file"],
++  deno: ["-rdeno/file"],
++  chrome: ["-rheadless_browser/base", "-rheadless_browser/file"],
++  firefox: ["-rheadless_browser/base", "-rheadless_browser/file"],
++};
++
++// [{ name, prelude, script, loopCount }] of a benchmark file
++function benchmarksIn(file) {
++  const source = readFileSync(join(ROOT, file), "utf8");
++  if (extname(file) !== ".yml") return [{ name: basename(file, ".rb"), prelude: "", script: source, loopCount: 1 }];
++  const yaml = require(join(ROOT, "stdlib", "nodejs", "js-yaml-3-6-1.js"));
++  const spec = yaml.safeLoad(source);
++  const loopCount = spec.loop_count || 1;
++  let entries = spec.benchmark;
++  if (typeof entries === "string") entries = { [basename(file, ".yml")]: entries };
++  if (Array.isArray(entries)) entries = Object.fromEntries(entries.map((e) => (typeof e === "string" ? [e, e] : [e.name, e.script])));
++  return Object.entries(entries).map(([name, script]) => ({ name, prelude: spec.prelude || "", script: String(script), loopCount }));
++}
++
++// A Ruby program timing the benchmarks; prints "BENCH <name> <seconds> <loops>".
++function program(benchmarks) {
++  return benchmarks.map((b, i) => `
++def __bench_${i}
++${b.prelude}
++__t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
++${b.loopCount === 1 ? b.script : `${b.loopCount}.times do\n${b.script}\nend`}
++puts "BENCH #{${JSON.stringify(b.name)}} #{Process.clock_gettime(Process::CLOCK_MONOTONIC) - __t} ${b.loopCount}"
++end
++__bench_${i}
++`).join("\n");
++}
++
++function runBenchmarks(file, engine) {
++  const benchmarks = benchmarksIn(file);
++  mkdirSync(BENCH_DIR, { recursive: true });
++  const script = join(BENCH_DIR, "script.rb");
++  writeFileSync(script, program(benchmarks));
++  const cmd = engine === "ruby"
++    ? ["ruby", [script]]
++    : [process.execPath, [OPAL_EXE, `-R${engine}`, ...(RUNNER_REQUIRES[engine] || []), "--no-source-map", "--dynamic-require", "ignore", "--missing-require", "ignore", script]];
++  const result = spawnSync(cmd[0], cmd[1], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 });
++  const out = (result.stdout || "") + (result.stderr || "");
++  const results = [...out.matchAll(/^BENCH (.+) (\S+) (\d+)$/gm)].map((m) => ({ name: m[1], seconds: parseFloat(m[2]), loops: parseInt(m[3], 10) }));
++  if (results.length < benchmarks.length) process.stderr.write(`ERROR in ${file} (${engine}):\n${out.split("\n").slice(-10).join("\n")}\n`);
++  return results;
++}
++
++function nextReport(label) {
++  mkdirSync(BENCH_DIR, { recursive: true });
++  const index = Math.max(0, ...readdirSync(BENCH_DIR).map((f) => parseInt(f, 10)).filter((n) => !Number.isNaN(n))) + 1;
++  return join(BENCH_DIR, `${index}_${label.replaceAll(".", "-")}.txt`);
++}
++
++function run(args) {
++  const engines = [];
++  const files = [];
++  for (let i = 0; i < args.length; i++) {
++    if (args[i] === "-R") engines.push(args[++i]);
++    else if (args[i].startsWith("-R")) engines.push(args[i].slice(2));
++    else if (args[i] === "--ruby") engines.push("ruby");
++    else files.push(...(args[i].includes("*") ? glob(args[i]) : [args[i]]));
++  }
++  if (engines.length === 0) engines.push("nodejs");
++  const list = files.length ? files : readFileSync(join(ROOT, "benchmark", "benchmarks"), "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
++  for (const engine of engines) {
++    const label = engine === "ruby" ? `ruby-${spawnSync("ruby", ["-e", "print RUBY_VERSION"], { encoding: "utf8" }).stdout}` : `opal-${engine}-${VERSION}`;
++    const report = nextReport(label);
++    const lines = [];
++    for (const file of list) {
++      if (!existsSync(join(ROOT, file))) {
++        process.stderr.write(`Error: ${file} does not exist!\n`);
++        continue;
++      }
++      process.stderr.write(`Benchmarking ${file} on ${engine}...\n`);
++      for (const r of runBenchmarks(file, engine)) {
++        const line = `${r.name} ${(r.loops / r.seconds).toFixed(3)} i/s - ${r.loops} times in ${r.seconds.toFixed(6)}s`;
++        console.log(line);
++        lines.push(line);
++      }
++    }
++    writeFileSync(report, lines.join("\n") + "\n");
++    process.stderr.write(`Results written to ${relative(ROOT, report)}\n`);
++  }
++}
++
++function report(args) {
++  // tmp/bench/*.txt from `run`, tmp/bench/SpecN from MSpec's BM mode
++  const files = args.length ? args.map((f) => (existsSync(f) ? f : join(BENCH_DIR, f))) : readdirSync(BENCH_DIR).filter((f) => f.endsWith(".txt") || /^Spec\d+$/.test(f)).map((f) => join(BENCH_DIR, f));
++  const reports = files.map((file) => {
++    const results = new Map();
++    for (const line of readFileSync(file, "utf8").split("\n")) {
++      // "<name> <n> i/s ..." from `run`, "<name> <seconds>" from MSpec
++      const m = /^(\S+)\s+([\d.]+)( i\/s)?/.exec(line);
++      if (m) results.set(m[1], { value: parseFloat(m[2]), unit: m[3] ? "i/s" : "s" });
++    }
++    return { name: basename(file, ".txt"), results };
++  });
++  if (reports.length === 0) return console.log("no results in tmp/bench");
++  const [base] = reports;
++  const names = [...new Set(reports.flatMap((r) => [...r.results.keys()]))];
++  console.log(`Base: ${base.name}`);
++  const rows = [["Benchmark", ...reports.map((r) => r.name)]];
++  for (const name of names) {
++    rows.push([name, ...reports.map((r) => {
++      const result = r.results.get(name);
++      if (result === undefined) return "";
++      const baseResult = base.results.get(name);
++      const change = baseResult ? ((result.value / baseResult.value) - 1) * 100 : 0;
++      const delta = r !== base && baseResult && baseResult.unit === result.unit ? `${`${change >= 0 ? "+" : ""}${change.toFixed(2)}`.padStart(8)}% ` : "";
++      return `${delta}${result.value.toFixed(3)} ${result.unit}`;
++    })]);
++  }
++  const widths = rows[0].map((_, i) => Math.max(...rows.map((row) => row[i].length)));
++  for (const row of rows) console.log(row.map((cell, i) => (i === 0 ? cell.padEnd(widths[i]) : cell.padStart(widths[i]))).join("  "));
++}
++
++function ips(args) {
++  const lib = process.env.BENCHMARK_IPS_LIB;
++  if (!lib) throw new Error("set BENCHMARK_IPS_LIB to the lib directory of benchmark-ips (https://github.com/evanphx/benchmark-ips)");
++  const files = args.length ? args : glob(process.env.FILE || "benchmark-ips/bm_*.rb");
++  if (files.length === 0) throw new Error("no files provided");
++  console.log(`=== Files: ${files.join(", ")}`);
++  for (const file of files) {
++    const result = spawnSync(process.execPath, [OPAL_EXE, "--dynamic-require", "ignore", "--missing-require", "ignore", "-ropal/platform", `-I${lib}`, "-rbenchmark/ips", "-A", file], { cwd: ROOT, stdio: "inherit" });
++    if (result.status !== 0) return result.status;
++  }
++  return 0;
++}
++
++const [command, ...args] = process.argv.slice(2);
++const commands = { run, report, ips, clear: () => rmSync(BENCH_DIR, { recursive: true, force: true }) };
++if (!commands[command]) {
++  console.log("usage: node tasks/bench.mjs run [-R runner]... [--ruby] [files...] | report [files...] | ips [files...] | clear");
++  process.exitCode = command ? 64 : 0;
++} else {
++  const status = commands[command](args);
++  if (typeof status === "number") process.exitCode = status;
++}
+diff --git a/tasks/performance.mjs b/tasks/performance.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..975aaf2382a3988937e3d5d76d2b10cbc677d6f2
+--- /dev/null
++++ b/tasks/performance.mjs
+@@ -0,0 +1,178 @@
++#!/usr/bin/env node
++// Tracks performance regressions (run by CI): compares the current checkout with a previous ref (GITHUB_BASE_REF
++// or master) by
++//   * the V8 optimization status of corelib methods
++//   * compiling Asciidoctor (a real-life Opal application), running it and
++//     the size of the bundle (plain, minified, mangled)
++// Results more than 5% worse are reported as failures (informative).
++// `node tasks/performance.mjs --current` only measures the current checkout.
++//
++// The previous ref is built with its own bin/opal, so a ref from before the
++// Node.js toolchain needs Ruby and Bundler. The Asciidoctor output is
++// checked against CRuby's when `ruby` is available, otherwise against the
++// previous ref's.
++import { execSync, spawnSync } from "node:child_process";
++import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
++import { join } from "node:path";
++import { ROOT } from "./testing/common.mjs";
++
++const PERF = join(ROOT, "tmp", "performance");
++const ASCIIDOCTOR_REPO_BASE = process.env.ASCIIDOCTOR_REPO_BASE || "https://github.com/asciidoctor";
++// Selected asciidoctor versions were working on Aug 19 2021, feel free to update.
++const ASCIIDOCTOR_COMMIT = "869e8236";
++const ASCIIDOCTOR_JS_COMMIT = "053fa0d3";
++const TERSER = join(ROOT, "node_modules", "terser", "bin", "terser");
++
++const failures = [];
++const sh = (cmd, options = {}) => execSync(cmd, { cwd: ROOT, stdio: "inherit", shell: true, ...options });
++const hasCommand = (cmd) => spawnSync("sh", ["-c", `command -v ${cmd}`], { stdio: "ignore" }).status === 0;
++const now = () => Number(process.hrtime.bigint() / 1000n); // microseconds
++
++class Timing {
++  constructor(tries, fn) {
++    this.times = Array.from({ length: tries }, () => {
++      const t = now();
++      fn();
++      return now() - t;
++    }).sort((a, b) => a - b);
++  }
++
++  get best() {
++    return this.times[0];
++  }
++
++  get error() {
++    return this.times[this.times.length - 1] - this.times[0];
++  }
++
++  compareTo(previous, name) {
++    const percent = (a, b) => (a / b) * 100;
++    const change = percent(this.best - previous.best, previous.best);
++    console.log(`${name.padStart(30)}: ${(previous.best / 1e6).toFixed(3)} (+${percent(previous.error, previous.best).toFixed(2)}%) -> ${(this.best / 1e6).toFixed(3)} (+${percent(this.error, this.best).toFixed(2)}%) (change: ${change >= 0 ? "+" : ""}${change.toFixed(2)}%)`);
++    if (change > 5) failures.push(`${name} increased by more than 5%`);
++  }
++}
++
++class Size {
++  constructor(size) {
++    this.size = size;
++  }
++
++  compareTo(previous, name) {
++    const change = (100 * (this.size - previous.size)) / previous.size;
++    console.log(`${name.padStart(30)}: ${(previous.size / 1000).toFixed(2)} kB -> ${(this.size / 1000).toFixed(2)} kB (change: ${change >= 0 ? "+" : ""}${change.toFixed(2)}%)`);
++    if (change > 5) failures.push(`${name} increased by more than 5%`);
++  }
++}
++
++function prepare() {
++  mkdirSync(PERF, { recursive: true });
++  for (const [repo, commit] of [["asciidoctor", ASCIIDOCTOR_COMMIT], ["asciidoctor.js", ASCIIDOCTOR_JS_COMMIT]]) {
++    if (!existsSync(join(PERF, repo))) sh(`git clone -q ${ASCIIDOCTOR_REPO_BASE}/${repo}`, { cwd: PERF });
++    const dir = join(PERF, repo);
++    const head = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
++    // (file mode changes, e.g. on shared folders, don't block the checkout)
++    if (!head.startsWith(commit)) sh(`git -c core.fileMode=false checkout -q ${commit}`, { cwd: dir });
++  }
++  const data = readFileSync(join(PERF, "asciidoctor", "benchmark", "sample-data", "mdbasics.adoc"), "utf8");
++  writeFileSync(join(PERF, "asciidoctor_test.rb"), readFileSync(join(ROOT, "tasks", "performance", "asciidoctor_test.rb"), "utf8") + "\n__END__\n" + data);
++}
++
++function minifiedSize(source, mangle) {
++  const result = spawnSync(process.execPath, [TERSER, "-c", ...(mangle ? ["-m"] : [])], { input: source, maxBuffer: 1 << 30 });
++  return new Size(result.status === 0 ? result.stdout.length : Infinity);
++}
++
++function stat(name) {
++  // the checked-out ref's own CLI
++  const opal = readFileSync(join(ROOT, "bin", "opal"), "utf8").startsWith("#!/usr/bin/env node") ? "node bin/opal" : "bundle exec ruby bin/opal";
++  console.log(`\n* Checking optimization status with ${name}...`);
++  sh(`${opal} tasks/performance/optimization_status.rb > tmp/performance/optstatus_${name}`, { env: { ...process.env, NODE_OPTS: "--allow-natives-syntax" } });
++
++  console.log(`\n* Building AsciiDoctor with ${name}...`);
++  const build = `${opal} --no-cache -c -Itmp/performance/asciidoctor/lib -Itmp/performance/asciidoctor.js/packages/core/lib -sconcurrent/map -sslim/include tmp/performance/asciidoctor_test.rb > tmp/performance/asciidoctor_test.js`;
++  const compileTime = new Timing(7, () => sh(build));
++
++  console.log(`\n* Running AsciiDoctor with ${name}...`);
++  const output = `tmp/performance/opal_result_${name}_node.html`;
++  const runTime = new Timing(31, () => sh(`node tmp/performance/asciidoctor_test.js > ${output}`));
++
++  const source = readFileSync(join(PERF, "asciidoctor_test.js"), "utf8");
++  console.log(`\n* Minifying AsciiDoctor with ${name}...`);
++  return {
++    compileTime,
++    runTime,
++    output: readFileSync(join(ROOT, output), "utf8"),
++    size: new Size(statSync(join(PERF, "asciidoctor_test.js")).size),
++    minSize: minifiedSize(source, false),
++    minSizeMangled: minifiedSize(source, true),
++  };
++}
++
++function compare() {
++  const thisRef = execSync("git describe --tags --always", { cwd: ROOT, encoding: "utf8" }).trim();
++  const ref = process.env.GITHUB_BASE_REF || "master";
++
++  console.log("\n* Preparing asciidoctor...");
++  prepare();
++
++  let rubyResult = null;
++  if (hasCommand("ruby")) {
++    console.log("\n* Running AsciiDoctor with CRuby...");
++    sh("ruby -Itmp/performance/asciidoctor/lib tmp/performance/asciidoctor_test.rb > tmp/performance/ruby_result.html");
++    rubyResult = readFileSync(join(PERF, "ruby_result.html"), "utf8");
++  }
++
++  const current = stat("current");
++
++  let previous;
++  sh(`git checkout --recurse-submodules ${ref}`);
++  try {
++    if (existsSync(join(ROOT, "Gemfile"))) sh("bundle install > /dev/null 2>&1");
++    else sh("bin/yarn install > /dev/null 2>&1");
++    previous = stat("previous");
++  } finally {
++    sh("git checkout --recurse-submodules -");
++  }
++
++  console.log("\n=== Summary ===");
++  console.log(`Summary of performance changes between (previous) ${ref} and (current) ${thisRef}:\n`);
++  const diff = spawnSync("diff", ["--report-identical-files", "-F", "^Class", "-Naur", join(PERF, "optstatus_previous"), join(PERF, "optstatus_current")], { encoding: "utf8" }).stdout;
++  console.log("Comparison of V8 function optimization status:");
++  console.log(diff);
++  if (/^-\s+\[COMPILED\]/m.test(diff)) failures.push("Some methods are no longer compiled on V8");
++
++  console.log("\nComparison of the Asciidoctor (a real-life Opal application) compile and run:");
++  if (rubyResult !== null) {
++    if (current.output !== rubyResult) failures.push("Wrong result on the current branch for node");
++    if (previous.output !== rubyResult) failures.push("Wrong result on the previous branch for node - ignore it");
++  } else if (current.output !== previous.output) {
++    failures.push("The result differs from the previous branch's for node (no ruby to check which is right)");
++  }
++  current.compileTime.compareTo(previous.compileTime, "Compile time");
++  current.runTime.compareTo(previous.runTime, "Run time on node");
++  current.size.compareTo(previous.size, "Bundle size");
++  current.minSize.compareTo(previous.minSize, "Minified bundle size");
++  current.minSizeMangled.compareTo(previous.minSizeMangled, "Mangled & minified");
++
++  if (failures.length) {
++    console.log("--- Failures ---");
++    for (const f of failures) console.log(` - ${f}`);
++    console.log("\nThis run failed - some performance checks did not pass. Don't worry, this is");
++    console.log("informative, not fatal. It may be worth to rerun the task, rebase the branch,");
++    console.log("or consult those results with a pull request reviewer.");
++    return 1;
++  }
++  return 0;
++}
++
++// --current: only measure the current checkout
++function current() {
++  prepare();
++  const result = stat("current");
++  console.log(`\nCompile time: ${(result.compileTime.best / 1e6).toFixed(3)}s, run time: ${(result.runTime.best / 1e6).toFixed(3)}s`);
++  console.log(`Bundle: ${(result.size.size / 1000).toFixed(2)} kB, minified: ${(result.minSize.size / 1000).toFixed(2)} kB, mangled: ${(result.minSizeMangled.size / 1000).toFixed(2)} kB`);
++  return 0;
++}
++
++process.exitCode = process.argv.includes("--current") ? current() : compare();
+diff --git a/tasks/performance/asciidoctor_test.rb b/tasks/performance/asciidoctor_test.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b2625d5a921d3fdbfd4861dab151870630c24ec
+--- /dev/null
++++ b/tasks/performance/asciidoctor_test.rb
+@@ -0,0 +1,7 @@
++# The Asciidoctor benchmark of tasks/performance.mjs, which appends
++# asciidoctor/benchmark/sample-data/mdbasics.adoc after __END__.
++JAVASCRIPT_IO_MODULE="nodejs" if RUBY_ENGINE == 'opal'
++require "asciidoctor"
++data = DATA.read
++100.times { Asciidoctor.convert(data) }
++puts Asciidoctor.convert(data)
