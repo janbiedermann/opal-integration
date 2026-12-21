@@ -35,6 +35,8 @@ are grouped with their implementation patches. Platform-specific string,
 encoding, filesystem, Pathname, StringIO, kernel, exception and process
 filters are grouped with their corresponding implementation patches.
 Process implementation and its filters are separated in 0057055.
+Runtime coercion helper definitions and their runtime call sites are in
+0057019, ahead of the other patches that use them.
 Kernel formatting is separated in 00570515; exception and errno changes and
 their path-specific tests and filters are separated in 00570525.
 Core collection, numeric, regexp and object changes are separated in
