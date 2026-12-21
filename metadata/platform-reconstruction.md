@@ -33,6 +33,8 @@ between snapshots `82cc024d3a695be00b1c1c9789d38614f943fae6` and
 `1610509042d7efff6ea84a21f16ec308d925bb25`; the filesystem is present in
 the earlier snapshot. Patch 0057335105 includes the later snapshot's
 write-only `IO.popen` filter with the subprocess changes.
+Patches 0057125 and 0057145 incorporate the later snapshot's cosmetic
+changes to the process-status comments and `break` syntax, respectively.
 Patch 0057015 includes the merge's `opal/corelib/error.rb` resolution,
 including the additional SystemExit definition retained at that boundary.
 Patches 0057335–0057335225 split the later snapshot adaptation into topical
@@ -82,10 +84,6 @@ except for these identified adaptations:
   `b70ef21d6bd1ee6017ef8ed5a3d6344ed7779bfa`; the removed Windows filters
   are also present in original platform commits. Added lines occur in the
   later snapshot.
-- In 0057335215, the removed `break;` and status comments occur in
-  `be72823dd388357f884dba6cd2742772c9124fe0` and
-  `37f839af9fe0ecbce61c20baf3aed481467e638f`, respectively; their
-  replacements occur in the later snapshot.
 - In 00573352255, the removed `opts.each do |k,v|` occurs in
   `b70ef21d6bd1ee6017ef8ed5a3d6344ed7779bfa`; the spaced version occurs in
   the later snapshot.
