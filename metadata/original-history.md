@@ -21,7 +21,7 @@ consolidated tree:
   including commits previously omitted because they changed only that file.
   Patch 08715 adapts the guidance rewrite in original consolidation commit
   `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e` to the historical branch's
-  guide; unlike the source commit, it also removes the intervening branch notes.
+  guide; unlike the source commit, it also removes the intervening guide changes.
 - Patch 0802 retains the original manifest test's changelog requirement.
   Patch 08716 includes its change in the source consolidation tree, where the
   changelog is absent. Entries still left without a diff were removed;
