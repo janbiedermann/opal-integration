@@ -68,6 +68,8 @@ Patch 005700085 extracts that commit's osascript platform filters.
 Patch 005700095 extracts whitespace-only changes to spec filters from the same
 original commit.
 Patch 005700235 extracts its Etc library and related filters.
+Patch 005700265 extracts runtime platform detection, Node-compatible driver,
+and their runtime loading from the same original commit.
 Patch 0057001 incorporates the merge's additions to `docs/encoding.md`.
 Patch 0057 omits three uppercase-named encoding tables that were previously introduced
 by the reconstruction and then removed by patch 0057335155. Neither the base
