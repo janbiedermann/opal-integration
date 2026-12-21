@@ -16,6 +16,10 @@ spec-selection files are introduced as copies where the merge used renames.
 The runtime and builder corrections from `b16cf5ed53e61bbf79858b3ed3a3b3ee329eaec1`
 are folded into 005702; the duplicate exception cleanup is folded into 005705.
 The temporary merge notes that were later removed are omitted at both ends.
+Node.js tests and fixtures that original commit
+`36830e692ea155402e2abc358a57f47071befc46` restored unchanged remain present
+through the merge; the Opal tests and fixtures are introduced as copies.
+The later retirement of the Node.js tests remains in its original patch.
 The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
 open-uri (00570455) and YAML loading (00570465); tests and filters follow
