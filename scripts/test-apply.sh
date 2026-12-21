@@ -3,7 +3,7 @@
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$tmp"/{scripts,patches/a,patches/z}
+mkdir -p "$tmp"/{scripts,patches/a,patches/z,patches/FOLLOWUP/nested}
 cp "$(dirname "$0")/"{apply,download}.sh "$tmp/scripts/"
 cd "$tmp"
 git init -q target
@@ -33,6 +33,9 @@ echo
 echo 'Generated from input.'
 EOF
 echo 'touch extra' > patches/z/00015-extra.patch.sh
+echo 'exit 99' > patches/FOLLOWUP/nested/00016-not-applied.patch.sh
+echo 'not a patch' > patches/FOLLOWUP/00017-not-applied.patch
+echo ignored > patches/FOLLOWUP/support.txt
 cat > patches/a/0002-end.patch <<'EOF'
 diff --git a/output b/output
 --- a/output
@@ -69,6 +72,16 @@ replay cached
 [[ $(git -C cached show -s --format='%an <%ae> %ai %s%n%b' HEAD~2) == \
    "$(git -C target show -s --format='%an <%ae> %ai %s%n%b' HEAD~2)" ]]
 [[ $(git -C cached show -s --format='%an <%ae> %s' HEAD~1) == 'unknown <unkn@wn.local> 00015-extra.patch.sh' ]]
+
+# Follow-up inputs, including nested scripts, do not participate in replay or cache keys.
+echo changed > patches/FOLLOWUP/support.txt
+replay followup_changed
+[[ $(wc -l < "$CACHE_RUNS") == 1 ]]
+[[ $(git -C target rev-parse HEAD^{tree}) == "$(git -C followup_changed rev-parse HEAD^{tree})" ]]
+if PATCHES_DIR="$tmp/patches/FOLLOWUP/nested" scripts/apply.sh followup_changed; then
+  echo 'FOLLOWUP must not be used as the active series' >&2
+  exit 1
+fi
 
 # A damaged cached result must be regenerated rather than applied.
 result_cache=$(find tmp/patch_sh/a/00012-generate.patch.results -name '*.patch' -print -quit)
