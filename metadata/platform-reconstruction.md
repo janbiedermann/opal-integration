@@ -70,7 +70,7 @@ except for these identified adaptations:
   `be72823dd388357f884dba6cd2742772c9124fe0` and
   `37f839af9fe0ecbce61c20baf3aed481467e638f`, respectively; their
   replacements occur in the later snapshot.
-- In 0057335225, the removed `opts.each do |k,v|` occurs in
+- In 00573352255, the removed `opts.each do |k,v|` occurs in
   `b70ef21d6bd1ee6017ef8ed5a3d6344ed7779bfa`; the spaced version occurs in
   the later snapshot.
 
@@ -125,3 +125,4 @@ correctness, or the absence of reconstruction artifacts elsewhere.
 | `005733497` | Console and IO wait changes extracted from snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` |
 | `0057335125`, `0057335135` | Regexp transpiler changes between `82cc024d3a695be00b1c1c9789d38614f943fae6` and `1610509042d7efff6ea84a21f16ec308d925bb25`, at `lib/opal/regexp_transpiler.rb` in the original snapshots |
 | `0057335`–`0057335225` | Topical reconstructions from the later snapshot adaptation; each patch identifies its subject |
+| `00573352255`, `005733522575` | Spawn formatting and string comment separated from 0057335225; original sources above |
