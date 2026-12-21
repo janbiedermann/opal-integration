@@ -27,7 +27,7 @@ Patch 0057075 also omits a QuickJS runner that the merge removed, despite
 the original commit subject mentioning its reintroduction; it also leaves
 `test/nodejs/test_dir.rb` in place, as restored by the merge.
 Its original RuboCop exclusions are restored, adapted to the staging parent's
-existing runtime-wide exclusion; later changes remain in patch 0057375.
+existing runtime-wide exclusion; later exclusions are in snapshot patch 0057335.
 Snapshot patch 0057095 removes two obsolete Node-specific exclusions present
 in the historical baseline.
 Patch 0057 includes removal of the vendored picomatch files previously
@@ -40,10 +40,9 @@ Two snapshot adaptations cover differences without a recovered
 commit-by-commit correspondence: the change to baseline
 `82cc024d3a695be00b1c1c9789d38614f943fae6`, and
 the changes between `00f1bb9e3da528da86bfa342f8e14ea26756d9e5` and
-`1610509042d7efff6ea84a21f16ec308d925bb25`. One remaining adaptation patch
-reconciles the RuboCop configuration with the staged merge result.
-Intermediate trees must not be assumed equivalent to original history or
-independently functional.
+`1610509042d7efff6ea84a21f16ec308d925bb25`. The latter also contains
+the remaining RuboCop exclusions from that snapshot. Intermediate trees must
+not be assumed equivalent to original history or independently functional.
 
 ## Patch provenance
 
@@ -83,4 +82,3 @@ independently functional.
 | `0057315` | `4b077d5602b892bbd0b02f35ed9a1652bdbf8a86` |
 | `0057325` | `eea347705bcd871581a272eaa4ad8fbe26aac05e` |
 | `0057335` | Reconstruction: platform: incorporate revisions between recovered snapshots |
-| `0057375` | Reconstruction: merge: preserve platform compatibility and test layout |
