@@ -24,6 +24,8 @@ consolidated tree:
 - Patch 0802 adapts the VS Code manifest test to the absent changelog.
   Original commits with no remaining changes are omitted; numbering retains
   gaps to identify their original positions.
+- Patch 0106 incorporates removal of debug logging from original commit
+  `fcd68bc398f8fea57a6867adfeb27e9218bac0e9` (formerly 0145).
 - Patch 0285 incorporates the VS Code language-client configuration fix from
   original commit `e1a16c6c188f02efa34cbabbd70532ae06ec9674` (formerly 0292).
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
