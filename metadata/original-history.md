@@ -21,6 +21,10 @@ consolidated tree:
   consolidated guide from `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e`
   alongside the Node-only toolchain change. This placement is an adaptation,
   not the original commit's guide change.
+- The parser is introduced at its final paths in 0001 and referenced there
+  throughout subsequent patches, incorporating the relocation from original
+  `6b22c1080bfaf4fd8f3c8cac33eebad27303bb15`. Patch 0188 retains that
+  commit's historical-layout benchmark compatibility and documentation.
 - Patch 0802 adapts the VS Code manifest test to the absent changelog.
   Original commits with no remaining changes are omitted; numbering retains
   gaps to identify their original positions.
