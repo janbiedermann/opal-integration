@@ -38,6 +38,9 @@ consolidated tree:
   quickfix from original `e390f62a2924415f0c12be9ed26057114514cd37` (formerly 0405).
 - Patch 0406 incorporates the anchor assertion correction from original
   commit `ad27dacd3af12620fea06f393dae54e81a377ac2` (formerly 0407).
+- Patch 0471 incorporates coverage comparison fixes from original commits
+  `5fcf29db50b6b212f3adac631fa51d6ccf53e523` (formerly 0473) and
+  `b5d39e3c06e5da989c79c3813c49b149f2469ecf` (formerly 0474).
 - Patches 0489 and 0492 incorporate the corresponding LSP line assertion
   updates from `3deca54cc79a607fda1f92f4a0b0ad0b502b4446` (formerly 0490)
   and `4591757f76d3bfb97b603ea31005fb971012b247` (formerly 0493).
