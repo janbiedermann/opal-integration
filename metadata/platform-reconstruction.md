@@ -58,6 +58,9 @@ and related filters from the historical baseline. Patches 00570955,
 and runner formatter removals from the same reconstruction.
 Patch 0057 includes removal of the vendored picomatch files previously
 attributed to the merge adaptation; a later patch restores them temporarily.
+The Cocoa application example from original commit
+`72bed9d48c46ac639b52efb236510070e4002ef8` follows separately as patch
+0057005.
 It also incorporates the merge's additions to `docs/encoding.md`.
 It omits three uppercase-named encoding tables that were previously introduced
 by the reconstruction and then removed by patch 0057335155. Neither the base
@@ -99,6 +102,7 @@ correctness, or the absence of reconstruction artifacts elsewhere.
 | Patch ID | Original source commit or reconstruction |
 | --- | --- |
 | `0057` | `72bed9d48c46ac639b52efb236510070e4002ef8` |
+| `0057005` | Cocoa application example extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `0057015` | `f5373f5ab9c0b21b35e2ccc0cce891fcd8ab9e9e` |
 | `0057025` | `c19872f1b22baf359d2c3f492173f0b602309b5c` |
 | `0057035` | `a21ef591ecd75b4c1fb0e837bcab8ea2865f6961` |
