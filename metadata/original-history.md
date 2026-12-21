@@ -53,6 +53,8 @@ consolidated tree:
   commit `c80cfe95dfa133389bcbc3c2d4132f523f1f20e8` (formerly 0739).
 - Patch 0198 incorporates the unused catch-binding cleanup from original
   commit `3e5d6a8ebd1ee9fa723b8ab454663e32962660ae` (formerly 0201).
+- Patch 0097 incorporates the ASCII-8BIT byte-count correction from original
+  commit `6bb924255f085667390914c3b2833d29b0ad089a` (formerly 0122).
 - Patch 0782 incorporates the browser test guard fix from original commit
   `64c73f909e5b3c6efe4e352b921c3325db156757` (formerly 0833).
 - Patch 0801 incorporates the absolute-entry source-map correction from
