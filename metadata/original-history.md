@@ -14,15 +14,18 @@ is split into topical patches rather than reproduced as one commit; see
 added vendoring scripts, the series produces the previously documented
 consolidated tree:
 
-- Changes to the 12 documentation files absent from that tree are omitted.
+- Historical changes to the 12 branch working-note files are preserved.
+  Patch 08716 adapts their removal in the source consolidation tree
+  `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e` to the original branch tip.
 - Historical `AGENTS.md` changes are kept with their original commits,
   including commits previously omitted because they changed only that file.
   Patch 08715 adapts the guidance rewrite in original consolidation commit
   `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e` to the historical branch's
   guide; unlike the source commit, it also removes the intervening branch notes.
-- Patch 0802 omits the manifest test's requirement for the excluded VS Code
-  changelog. Entries still left without a diff were removed; numbering retains
-  gaps to identify their original positions.
+- Patch 0802 retains the original manifest test's changelog requirement.
+  Patch 08716 includes its change in the source consolidation tree, where the
+  changelog is absent. Entries still left without a diff were removed;
+  numbering retains gaps to identify their original positions.
 - Scripts 01825, 0408 and 04355 import pinned upstream dependencies immediately
   before their historical introduction; the following historical patches
   retain the corresponding local adaptations and other changes.
