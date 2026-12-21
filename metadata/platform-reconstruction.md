@@ -58,6 +58,8 @@ and related filters from the historical baseline. Patches 00570955,
 and runner formatter removals from the same reconstruction.
 Patch 0057 includes removal of the vendored picomatch files previously
 attributed to the merge adaptation; a later patch restores them temporarily.
+Patch 005700065 extracts the strict MSpec expectation methods and their
+activation from original commit `72bed9d48c46ac639b52efb236510070e4002ef8`.
 It incorporates the merge's additions to `docs/encoding.md` in patch 0057001.
 It omits three uppercase-named encoding tables that were previously introduced
 by the reconstruction and then removed by patch 0057335155. Neither the base
