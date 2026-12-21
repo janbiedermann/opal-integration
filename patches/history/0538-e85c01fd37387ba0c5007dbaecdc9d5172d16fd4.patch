@@ -5,8 +5,12 @@ Subject: [PATCH] kernel: CRuby-faithful Kernel#raise (cause kwarg, exception
  protocol, backtrace fill)
 
 - cause attaches at raise, never at construction; cause: kwarg extracted
-  from the trailing hash; cause:nil never overwrites; circular chains
-  answer ArgumentError 'circular causes' (raise.c exc_setup_message)
+  from the trailing hash; cause:nil never overwrites. An explicit circular
+  cause raises ArgumentError; implicit attachment skips cycles, self, nil,
+  and existing causes without overwriting them.
+- bare re-raise throws $! unchanged without another Opal.exceptions push,
+  preserving the raise/rescue stack pairing. Outside rescue it raises an
+  empty RuntimeError.
 - the #exception protocol gets all remaining args with a hand-made arity
   answer, the bare method name for $send (jsid would make $$exception
   and method_missing), and TypeError 'exception object expected' results
@@ -21,6 +25,8 @@ Subject: [PATCH] kernel: CRuby-faithful Kernel#raise (cause kwarg, exception
   .new does) so 'raise NoMethodError' answers no-args to the constructor
 - set_backtrace accepts Thread::Backtrace::Location arrays (the
   $$is_location marker comes from stdlib/thread.rb) with CRuby's message
+
+Includes original follow-up e5918b870456fb4a139a9e94aea96f2415bea153.
 
 diff --git a/opal/corelib/error.rb b/opal/corelib/error.rb
 index 89f9844f986e8936b19402a59e26ef5032019493..8ed61ead355b08119394a867da148fb313db8266 100644
@@ -152,7 +158,7 @@ index 89f9844f986e8936b19402a59e26ef5032019493..8ed61ead355b08119394a867da148fb3
      @exit_value = exit_value
      @reason = reason
 diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
-index 00f7919d12bc4e52c8aacf70b4cf6e5780f23157..1c6b548b6962022b5582df482d6280d60b2589d5 100644
+index 00f7919d12bc4e52c8aacf70b4cf6e5780f23157..a2c74ca7326e400f1ab5c9d00433e57da66cd550 100644
 --- a/opal/corelib/kernel.rb
 +++ b/opal/corelib/kernel.rb
 @@ -1,4 +1,4 @@
@@ -161,7 +167,7 @@ index 00f7919d12bc4e52c8aacf70b4cf6e5780f23157..1c6b548b6962022b5582df482d6280d6
  # use_strict: true
  # backtick_javascript: true
  
-@@ -535,38 +535,165 @@ module ::Kernel
+@@ -535,38 +535,175 @@
      }
    end
  
@@ -218,6 +224,30 @@ index 00f7919d12bc4e52c8aacf70b4cf6e5780f23157..1c6b548b6962022b5582df482d6280d6
 -      }
 -      if (exception == null) {
 -        exception = #{::RuntimeError.new ''};
+-      }
+-      else if ($respond_to(exception, '$to_str')) {
+-        exception = #{::RuntimeError.new exception.to_str};
+-      }
+-      // using respond_to? and not an undefined check to avoid method_missing matching as true
+-      else if (exception.$$is_class && $respond_to(exception, '$exception')) {
+-        exception = #{exception.exception string};
+-      }
+-      else if (exception.$$is_exception) {
+-        // exception is fine
+-      }
+-      else {
+-        exception = #{::TypeError.new 'exception class/object expected'};
+-      }
+-
+-      if (backtrace !== nil) {
+-        exception.$set_backtrace(backtrace);
+-      }
+-
+-      if (#{$!} !== nil) {
+-        Opal.exceptions.push(#{$!});
+-      }
+-
+-      #{$!} = exception;
 +      // Opal gives no runtime marker that tells a trailing positional Hash
 +      // from keyword arguments, and CRuby's raise cares about keywords only
 +      // for the :cause key, so the trailing hash is inspected here. Only a
@@ -234,29 +264,26 @@ index 00f7919d12bc4e52c8aacf70b4cf6e5780f23157..1c6b548b6962022b5582df482d6280d6
 +          last['delete']('cause');
 +          if (last.size === 0) args.pop();
 +        }
-       }
--      else if ($respond_to(exception, '$to_str')) {
--        exception = #{::RuntimeError.new exception.to_str};
++      }
 +      if (args.length === 0 && cause !== Opal.$$cause_absent) {
 +        Opal.raise(Opal.ArgumentError, 'only cause is given with no arguments');
-       }
--      // using respond_to? and not an undefined check to avoid method_missing matching as true
--      else if (exception.$$is_class && $respond_to(exception, '$exception')) {
--        exception = #{exception.exception string};
++      }
 +
 +      var exception;
 +      if (args.length > 3) {
 +        // after the :cause extraction, as CRuby's extract_raise_options
 +        // trims the keyword hash before rb_error_arity
 +        Opal.raise(Opal.ArgumentError, 'wrong number of arguments (given ' + args.length + ', expected 0..3)');
-       }
--      else if (exception.$$is_exception) {
--        // exception is fine
++      }
 +      if (args.length === 0) {
-+        // bare raise: re-throw $!, or an empty RuntimeError outside a rescue
-+        // (CRuby re-raises $! through #exception, which answers self)
++        // bare raise: re-throw $!, or an empty RuntimeError outside a rescue.
++        // The re-raise throws as-is (CRuby's raise_raise): no cause attach,
++        // no $! push either. Opal's compiled rescue pops one stack entry per
++        // catch, paired with Kernel#raise's push below; a re-raise that also
++        // pushed would leave that entry to keep a stale $! alive forever
 +        exception = $gvars['!'];
-+        if (exception === nil) exception = Opal.RuntimeError.$new('');
++        if (exception !== nil) throw exception;
++        exception = Opal.RuntimeError.$new('');
 +      } else {
 +        var first = args[0];
 +        if (args.length === 1 && first !== nil) {
@@ -286,17 +313,17 @@ index 00f7919d12bc4e52c8aacf70b4cf6e5780f23157..1c6b548b6962022b5582df482d6280d6
 +            Opal.raise(Opal.TypeError, 'exception object expected');
 +          }
 +        }
-       }
--      else {
--        exception = #{::TypeError.new 'exception class/object expected'};
++      }
 +
 +      // cause bookkeeping (raise.c's exc_setup_message/exc_setup_cause):
 +      // attach at RAISE, not at construction. An explicit `cause: nil`
 +      // never attaches and never overwrites (CRuby's exc_setup_cause skips
 +      // a nil cause entirely, so `raise e2, cause: nil` keeps e2's own
 +      // cause); a cause equal to the exception sets nil. The circular walk
-+      // runs before the attach (CRuby's order never forms a cyclic chain),
-+      // and once a raise marked the cause it is never set implicitly again
++      // runs before the attach (CRuby's order never forms a cyclic chain).
++      // The implicit $! attach: only with a non-nil $!, and never onto the
++      // exception itself (re-raising $! keeps its own cause); a nil $!
++      // leaves an existing cause in place, so nothing is ever stamped nil
 +      if (cause !== Opal.$$cause_absent) {
 +        if (cause !== nil && !cause.$$is_exception) {
 +          Opal.raise(Opal.TypeError, 'exception object expected');
@@ -310,16 +337,18 @@ index 00f7919d12bc4e52c8aacf70b4cf6e5780f23157..1c6b548b6962022b5582df482d6280d6
 +          }
 +          exception.cause = cause;
 +        }
-+      } else if (!exception.hasOwnProperty('cause')) {
++      } else {
++        // the implicit $! attach: only when the exception carries no cause
++        // yet (never overwrites), never nil, never the exception itself,
++        // and an attach that would form a cycle is silently skipped - only
++        // an explicit cause: kwarg answers 'circular causes'
 +        var implicit_cause = $gvars['!'];
-+        if (implicit_cause !== nil && _opal_raise_circular_(implicit_cause, exception)) {
-+          Opal.raise(Opal.ArgumentError, 'circular causes');
++        if (!exception.hasOwnProperty('cause') && implicit_cause !== nil &&
++            implicit_cause !== exception && !_opal_raise_circular_(implicit_cause, exception)) {
++          exception.cause = implicit_cause;
 +        }
-+        exception.cause = implicit_cause;
-       }
- 
--      if (backtrace !== nil) {
--        exception.$set_backtrace(backtrace);
++      }
++
 +      var bt = args.length > 2 ? args[2] : undefined;
 +      if (bt !== undefined && bt !== nil) {
 +        exception.$set_backtrace(bt);
@@ -334,15 +363,12 @@ index 00f7919d12bc4e52c8aacf70b4cf6e5780f23157..1c6b548b6962022b5582df482d6280d6
 +        exception.stack = _opal_raise_stack_();
 +        exception.backtrace = undefined;
 +        if (exception.backtrace_locations) exception.backtrace_locations = undefined;
-       }
- 
--      if (#{$!} !== nil) {
--        Opal.exceptions.push(#{$!});
++      }
++
 +      if ($gvars['!'] !== nil) {
 +        Opal.exceptions.push($gvars['!']);
-       }
- 
--      #{$!} = exception;
++      }
++
 +      $gvars['!'] = exception;
  
        throw exception;

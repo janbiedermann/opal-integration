@@ -30,8 +30,14 @@ consolidated tree:
   quickfix from original `e390f62a2924415f0c12be9ed26057114514cd37` (formerly 0405).
 - Patch 0406 incorporates the anchor assertion correction from original
   commit `ad27dacd3af12620fea06f393dae54e81a377ac2` (formerly 0407).
+- Patch 0522 incorporates the StringIO character byte-advance correction from
+  original commit `88dac946067fef0fbf485fd47d8816eccf52f0b4` (formerly 0524).
+- Patch 0538 incorporates the raise/cause correction from original commit
+  `e5918b870456fb4a139a9e94aea96f2415bea153` (formerly 0539).
 - Patch 0782 incorporates the browser test guard fix from original commit
   `64c73f909e5b3c6efe4e352b921c3325db156757` (formerly 0833).
+- Patch 0801 incorporates the absolute-entry source-map correction from
+  original commit `434c00566654e82589a262f6d6639a400cc7489a` (formerly 0808).
 - Patch 0831 incorporates the corresponding builder comment correction from
   original commit `fecb1298b727ba34d090e0ee9c89bd698b163698` (formerly 0836).
 - Scripts 01825, 0408 and 04355 import pinned upstream dependencies immediately
