@@ -17,8 +17,9 @@ consolidated tree:
 - Changes to the 12 documentation files absent from that tree are omitted.
 - Historical `AGENTS.md` changes are kept with their original commits,
   including commits previously omitted because they changed only that file.
-  Patch 0871 incorporates the final adjustment from the original guidance
-  to the consolidated version; it is not an original historical diff.
+  Patch 08715 adapts the guidance rewrite in original consolidation commit
+  `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e` to the historical branch's
+  guide; unlike the source commit, it also removes the intervening branch notes.
 - Patch 0802 omits the manifest test's requirement for the excluded VS Code
   changelog. Entries still left without a diff were removed; numbering retains
   gaps to identify their original positions.
