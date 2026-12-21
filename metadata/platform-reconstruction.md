@@ -15,7 +15,7 @@ priority change. Patch 0057225 includes the string conflict resolution from
 the platform merge as well as the original string optimization. Patches
 attributed to hmdne are reconstruction changes, not original commits.
 Patch 0057015 also incorporates the later removal of the SignalException
-rescue filter.
+rescue filter. Patch 0057055 preserves a Time filter restored by the merge.
 
 Two snapshot adaptations cover differences without a recovered
 commit-by-commit correspondence: the change to baseline
