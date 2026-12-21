@@ -38,6 +38,8 @@ consolidated tree:
   original commit `88dac946067fef0fbf485fd47d8816eccf52f0b4` (formerly 0524).
 - Patch 0538 incorporates the raise/cause correction from original commit
   `e5918b870456fb4a139a9e94aea96f2415bea153` (formerly 0539).
+- Patch 0558 incorporates the lint directive cleanup from original commit
+  `022d87773909c86690ff17ec2fc2248fec0c18df` (formerly 0576).
 - Patch 0710 incorporates the browser realpath fallback from original commit
   `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
 - Patch 0782 incorporates the browser test guard fix from original commit
