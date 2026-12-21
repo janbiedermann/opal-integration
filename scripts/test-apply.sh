@@ -4,7 +4,7 @@ set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp"/{scripts,patches/a,patches/z}
-cp "$(dirname "$0")/apply.sh" "$tmp/scripts/"
+cp "$(dirname "$0")/"{apply,download}.sh "$tmp/scripts/"
 cd "$tmp"
 git init -q target
 export GIT_AUTHOR_NAME=Tester GIT_AUTHOR_EMAIL=test@example.org
@@ -70,32 +70,83 @@ replay cached
    "$(git -C target show -s --format='%an <%ae> %ai %s%n%b' HEAD~2)" ]]
 [[ $(git -C cached show -s --format='%an <%ae> %s' HEAD~1) == 'unknown <unkn@wn.local> 00015-extra.patch.sh' ]]
 
+# A damaged cached result must be regenerated rather than applied.
+result_cache=$(find tmp/patch_sh/a/00012-generate.patch.results -name '*.patch' -print -quit)
+printf 'damaged\n' > "$result_cache"
+replay corrupt_result
+[[ $(wc -l < "$CACHE_RUNS") == 2 ]]
+
 # A script mtime change invalidates even if its contents do not change.
 touch -d '2030-01-01 UTC' patches/a/00012-generate.patch.sh
 replay changed_script
-[[ $(wc -l < "$CACHE_RUNS") == 2 ]]
+[[ $(wc -l < "$CACHE_RUNS") == 3 ]]
 
-# Only the script mtime matters, even when the script contents change.
+# Script contents and auxiliary inputs invalidate even with an unchanged mtime.
 echo '# edited' >> patches/a/00012-generate.patch.sh
 touch -d '2030-01-01 UTC' patches/a/00012-generate.patch.sh
 echo input > patches/a/support.txt
 replay changed_support
-[[ $(wc -l < "$CACHE_RUNS") == 2 ]]
-cat >> patches/z/0001-start.patch <<'EOF'
-diff --git a/earlier b/earlier
-new file mode 100644
---- /dev/null
-+++ b/earlier
-@@ -0,0 +1 @@
-+different tree
-EOF
+[[ $(wc -l < "$CACHE_RUNS") == 4 ]]
+sed -i 's/^+start$/+changed source/' patches/z/0001-start.patch
+sed -i 's/^ start$/ changed source/' patches/a/0002-end.patch
 replay changed_tree
-[[ $(wc -l < "$CACHE_RUNS") == 2 ]]
+[[ $(wc -l < "$CACHE_RUNS") == 5 ]]
+[[ $(head -1 changed_tree/output) == 'changed source' ]]
 
 # Restoring an older script timestamp also invalidates the cache.
 touch -d '2020-01-01 UTC' patches/a/00012-generate.patch.sh
 replay older_script
-[[ $(wc -l < "$CACHE_RUNS") == 3 ]]
+[[ $(wc -l < "$CACHE_RUNS") == 6 ]]
+
+# A verified download survives result-cache invalidation and failed downloads
+# or corrupt cached bytes cannot be reused.
+mkdir -p download-patches fake-bin
+export DOWNLOAD_COUNT="$tmp/download-count" DOWNLOAD_PAYLOAD="$tmp/payload"
+printf 'verified payload\n' > "$DOWNLOAD_PAYLOAD"
+checksum=$(sha256sum "$DOWNLOAD_PAYLOAD" | cut -d' ' -f1)
+export DOWNLOAD_CHECKSUM=$checksum
+cat > fake-bin/curl <<'EOF'
+#!/usr/bin/env bash
+set -eu
+echo request >> "$DOWNLOAD_COUNT"
+cp "$DOWNLOAD_PAYLOAD" "$4"
+[[ ${DOWNLOAD_FAIL:-0} == 0 ]]
+EOF
+chmod +x fake-bin/curl
+export PATH="$tmp/fake-bin:$PATH"
+cat > download-patches/0001-download.patch.sh <<'EOF'
+set -eu
+source "$PATCH_DOWNLOAD_HELPER"
+download_verified https://example.invalid/archive "$DOWNLOAD_CHECKSUM" archive
+echo run >> "$CACHE_RUNS"
+EOF
+export PATCHES_DIR="$tmp/download-patches"
+replay download_first
+replay download_hit
+[[ $(wc -l < "$DOWNLOAD_COUNT") == 1 && $(wc -l < "$CACHE_RUNS") == 7 ]]
+touch -d '2031-01-01 UTC' download-patches/0001-download.patch.sh
+replay download_regenerated
+[[ $(wc -l < "$DOWNLOAD_COUNT") == 1 && $(wc -l < "$CACHE_RUNS") == 8 ]]
+printf corrupt > "tmp/downloads/$checksum"
+touch -d '2032-01-01 UTC' download-patches/0001-download.patch.sh
+replay download_recovered
+[[ $(wc -l < "$DOWNLOAD_COUNT") == 2 && $(wc -l < "$CACHE_RUNS") == 9 ]]
+rm "tmp/downloads/$checksum"
+touch -d '2033-01-01 UTC' download-patches/0001-download.patch.sh
+export DOWNLOAD_FAIL=1
+result=0
+replay download_failed || result=$?
+[[ $result != 0 && ! -e tmp/downloads/$checksum ]]
+unset DOWNLOAD_FAIL
+replay download_retry
+[[ $(wc -l < "$DOWNLOAD_COUNT") == 4 && $(wc -l < "$CACHE_RUNS") == 10 ]]
+rm "tmp/downloads/$checksum"
+printf 'wrong bytes\n' > "$DOWNLOAD_PAYLOAD"
+touch -d '2034-01-01 UTC' download-patches/0001-download.patch.sh
+result=0
+replay download_bad_checksum || result=$?
+[[ $result != 0 && ! -e tmp/downloads/$checksum ]]
+unset PATCHES_DIR
 
 mkdir applied
 mv patches/{a,z} applied/
@@ -105,6 +156,7 @@ before=$(git -C target rev-parse HEAD)
 result=0
 scripts/apply.sh target || result=$?
 [[ $result == 42 && -f target/partial && ! -e target/unexpected ]]
+[[ ! -d tmp/patch_sh/0003-fail.patch.results ]]
 [[ $(git -C target rev-parse HEAD) == "$before" ]]
 git -C target diff --cached --quiet
 result=0
