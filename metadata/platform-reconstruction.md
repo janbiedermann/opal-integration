@@ -59,6 +59,9 @@ and runner formatter removals from the same reconstruction.
 Patch 005700245 extracts the vendored picomatch deletion present in the
 first-parent diff of merge `cf05a10588bfbc654c2e27e92819d67e00452f6b`;
 original follow-up `b16cf5ed53e61bbf79858b3ed3a3b3ee329eaec1` restores it.
+Patch 005700255 extracts the legacy platform-driver deletions from original
+commit `72bed9d48c46ac639b52efb236510070e4002ef8`; the same follow-up restores
+those drivers.
 Patch 005700065 extracts the strict MSpec expectation methods and their
 activation from original commit `72bed9d48c46ac639b52efb236510070e4002ef8`.
 Patch 005700085 extracts that commit's osascript platform filters.
