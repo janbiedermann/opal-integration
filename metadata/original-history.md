@@ -59,6 +59,8 @@ consolidated tree:
   separate suite registration and lint configuration changes.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
+- Patch 0354 incorporates the IRB help-line concatenation fix from original
+  commit `a1900a66caf33d181d80c40bbf851a8863a4031e` (formerly 0828).
 - Patch 0403 incorporates the removal of the obsolete `/o` language-server
   quickfix from original `e390f62a2924415f0c12be9ed26057114514cd37` (formerly 0405).
 - Patch 0406 incorporates the anchor assertion correction from original
