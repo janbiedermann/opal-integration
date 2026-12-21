@@ -26,6 +26,8 @@ consolidated tree:
   gaps to identify their original positions.
 - Patch 0285 incorporates the VS Code language-client configuration fix from
   original commit `e1a16c6c188f02efa34cbabbd70532ae06ec9674` (formerly 0292).
+- Patch 0782 incorporates the browser test guard fix from original commit
+  `64c73f909e5b3c6efe4e352b921c3325db156757` (formerly 0833).
 - Scripts 01825, 0408 and 04355 import pinned upstream dependencies immediately
   before their historical introduction; the following historical patches
   retain the corresponding local adaptations and other changes.
