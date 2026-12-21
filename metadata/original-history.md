@@ -57,6 +57,8 @@ consolidated tree:
   original commit `eb716ed85b739973ed02b9766c9bd12bb2bf6b20` (formerly 0653).
 - Patch 0663 incorporates the associated re-prepend spec-filter removal from
   original commit `da56d21734f64f3710dc7ecfc8950559c11e9301` (formerly 0665).
+- Patch 0667 incorporates socket fixture filter removals from original commit
+  `2f6fbb52e9b51860593f50b01069398a2e4cd5bb` (formerly 0668).
 - Patch 0710 incorporates the browser realpath fallback from original commit
   `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
 - Patches 0731 and 0733 incorporate the process lint corrections from original
