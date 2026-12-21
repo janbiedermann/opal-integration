@@ -56,8 +56,9 @@ Patches 00570945 and 0057095 capture the removal of Bun and Deno support
 and related filters from the historical baseline. Patches 00570955,
 005709575 and 005709585 isolate FreeBSD recognition, obsolete lint exclusions,
 and runner formatter removals from the same reconstruction.
-Patch 0057 includes removal of the vendored picomatch files previously
-attributed to the merge adaptation; a later patch restores them temporarily.
+Patch 005700245 extracts the vendored picomatch deletion present in the
+first-parent diff of merge `cf05a10588bfbc654c2e27e92819d67e00452f6b`;
+original follow-up `b16cf5ed53e61bbf79858b3ed3a3b3ee329eaec1` restores it.
 Patch 005700065 extracts the strict MSpec expectation methods and their
 activation from original commit `72bed9d48c46ac639b52efb236510070e4002ef8`.
 Patch 005700085 extracts that commit's osascript platform filters.
