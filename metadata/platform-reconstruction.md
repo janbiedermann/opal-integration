@@ -71,6 +71,7 @@ its associated sprintf and printf spec-filter changes.
 Patch 005700175 extracts its StringIO implementation and spec filters.
 Patch 005700185 extracts its IO::Buffer move, implementation and test change.
 Patch 0057001 extracts string and encoding changes and their related filters.
+Patch 005700075 extracts the Edge runner from the same original commit.
 Patches 0057, 0057015 and 0057055 preserve the original platform compatibility
 entry points rather than replacing them and then restoring them at the merge.
 
@@ -107,6 +108,7 @@ correctness, or the absence of reconstruction artifacts elsewhere.
 | Patch ID | Original source commit or reconstruction |
 | --- | --- |
 | `0057` | `72bed9d48c46ac639b52efb236510070e4002ef8` |
+| `005700075` | Edge runner extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `0057001` | String and encoding changes extracted from `72bed9d48c46ac639b52efb236510070e4002ef8`, with merge documentation |
 | `00570015` | Kernel formatting and filters extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `005700175` | StringIO implementation and filters extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
