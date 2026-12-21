@@ -1,0 +1,209 @@
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Mon, 5 Oct 2026 01:18:29 +0000
+Subject: compiler: port require, source map and dist coverage
+
+Extracted from fa6b4b6324161208215fe990b8048c093b68c9cd (phase 5), before removing the Ruby RSpec suite.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01KK4FXhkLqH9gzS26Weihic
+
+diff --git a/spec/lib/compiler/compiler.test.mjs b/spec/lib/compiler/compiler.test.mjs
+index bdc29f7d3c9fb9d50bd74fd2821e9e6b7108c29d..d16933ebc4ac1364b13cbfe583ed05c22cc3319c 100644
+--- a/spec/lib/compiler/compiler.test.mjs
++++ b/spec/lib/compiler/compiler.test.mjs
+@@ -358,3 +358,29 @@ describe("[regressions]", () => {
+     compiled("for foo in bar\n  #\nend");
+   });
+ });
++
++// spec/lib/dependency_resolver_spec.rb
++describe("require resolution", () => {
++  const compile = (source, options = {}) => {
++    const warnings = [];
++    const compiler = new Compiler(source, { warning: (w) => warnings.push(w), ...options });
++    compiler.compile();
++    return { requires: compiler.requires, warnings };
++  };
++
++  test("resolves strings and require_relative", () => {
++    assert.deepEqual(compile('require "foo"; require_relative "bar"', { file: "x/y.rb" }).requires, ["foo", "x/bar"]);
++  });
++
++  test("raises for a dynamic require with severity error", () => {
++    assert.throws(() => compile("require self", { dynamic_require_severity: "error" }), /Cannot handle dynamic require/);
++  });
++
++  test("warns for a dynamic require with severity warning", () => {
++    assert.deepEqual(compile("require self", { dynamic_require_severity: "warning" }).warnings, ["warning: Cannot handle dynamic require -- (file):1"]);
++  });
++
++  test("ignores a dynamic require with severity ignore (the default)", () => {
++    assert.deepEqual(compile("require self"), { requires: [], warnings: [] });
++  });
++});
+diff --git a/spec/lib/compiler/dist.test.mjs b/spec/lib/compiler/dist.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b19eeb916ad113eec7539c8506917aec8977e227
+--- /dev/null
++++ b/spec/lib/compiler/dist.test.mjs
+@@ -0,0 +1,49 @@
++// The corelib build of tasks/dist.mjs runs in plain Node.js. Ported from
++// spec/lib/rake_dist_spec.rb.
++import { test, describe, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join, resolve } from "node:path";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++describe("tasks/dist.mjs", () => {
++  let dir;
++
++  before(() => {
++    dir = mkdtempSync(join(tmpdir(), "opal-dist-spec-"));
++    const built = spawnSync(process.execPath, [resolve(OPAL_ROOT, "tasks", "dist.mjs")], {
++      cwd: OPAL_ROOT,
++      env: { ...process.env, DIR: dir, FILES: "opal,opal/mini,opal/full,opal-replutils", FORMATS: "js" },
++      encoding: "utf8",
++    });
++    assert.equal(built.status, 0, built.stderr);
++  });
++
++  after(() => rmSync(dir, { recursive: true, force: true }));
++
++  const runWithNode = (code, { requires = ["opal"], precode = "" } = {}) => {
++    const script = `${requires.map((r) => `require(${JSON.stringify(join(dir, r))});`).join("")};${precode};console.log(${code});`;
++    const result = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
++    assert.equal(result.status, 0, result.stderr);
++    return result.stdout.trim();
++  };
++
++  test("provides a working Opal environment", () => {
++    assert.equal(runWithNode("typeof Opal"), "object");
++  });
++
++  test("provides a working Opal mini environment", () => {
++    assert.equal(runWithNode("typeof Opal", { requires: ["opal/mini"] }), "object");
++  });
++
++  test("provides a working Opal full environment", () => {
++    assert.equal(runWithNode("typeof Opal.PatternMatching", { requires: ["opal", "opal/full"], precode: 'Opal.require("corelib/pattern_matching")' }), "function");
++  });
++
++  test("doesn't load requirable files by default, but allows requiring them", () => {
++    assert.equal(runWithNode("typeof Opal.REPLUtils", { requires: ["opal", "opal-replutils"] }), "undefined");
++    assert.equal(runWithNode("typeof Opal.REPLUtils", { requires: ["opal", "opal-replutils"], precode: 'Opal.require("opal-replutils")' }), "function");
++  });
++});
+diff --git a/spec/lib/compiler/source_map.test.mjs b/spec/lib/compiler/source_map.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdcc7686c02228debbc79920b26875a6053f18d0
+--- /dev/null
++++ b/spec/lib/compiler/source_map.test.mjs
+@@ -0,0 +1,105 @@
++// Source maps of the compiler and the builder. Ported from
++// spec/lib/source_map/file_spec.rb and index_spec.rb.
++import { test, describe } from "node:test";
++import assert from "node:assert/strict";
++import { Compiler } from "../../../lib/opal/compiler/compiler.mjs";
++import { Builder } from "../../../lib/opal/compiler/builder/builder.mjs";
++import { NullCache } from "../../../lib/opal/compiler/builder/cache.mjs";
++import { encode, decode, decodeMappings } from "../../../lib/opal/compiler/source_map/vlq.mjs";
++
++// 0-based line and column of the first occurrence of needle in source.
++function positionOf(needle, source) {
++  const index = source.indexOf(needle);
++  assert.notEqual(index, -1, `${needle} not found`);
++  const before = source.slice(0, index);
++  const line = before.split("\n").length - 1;
++  return { line, column: index - (before.lastIndexOf("\n") + 1) };
++}
++
++// The original [source, line, column] a generated position maps to, in a
++// plain map: the last segment at or before the column on that line.
++function lookup(map, { line, column }) {
++  const lines = decodeMappings(map.mappings);
++  let source = 0, origLine = 0, origColumn = 0;
++  let found = null;
++  lines.forEach((segments, l) => {
++    let generatedColumn = 0;
++    for (const segment of segments) {
++      generatedColumn += segment[0];
++      if (segment.length >= 4) {
++        source += segment[1];
++        origLine += segment[2];
++        origColumn += segment[3];
++      }
++      if (l === line && generatedColumn <= column && segment.length >= 4) found = [map.sources[source], origLine, origColumn];
++    }
++  });
++  return found;
++}
++
++// The same for an index map (sections with offsets).
++function lookupIndex(index, position) {
++  const sections = index.sections.filter((s) => s.offset.line < position.line || (s.offset.line === position.line && s.offset.column <= position.column));
++  const section = sections[sections.length - 1];
++  const line = position.line - section.offset.line;
++  const column = line === 0 ? position.column - section.offset.column : position.column;
++  return lookup(section.map, { line, column });
++}
++
++describe("VLQ", () => {
++  test("encodes and decodes", () => {
++    assert.equal(encode([0]), "A");
++    for (const values of [[0], [1, -1, 16, -17], [123456, -654321]]) assert.deepEqual(decode(encode(values)), values);
++  });
++});
++
++describe("compiled file", () => {
++  const compiler = new Compiler("puts 5\n\nputs 6", { file: "foo.rb" });
++  const code = compiler.compile();
++  const map = compiler.sourceMap.map();
++
++  test("has the file's source and names", () => {
++    assert.equal(map.version, 3);
++    assert.deepEqual(map.sources, ["foo.rb"]);
++    assert.deepEqual(map.sourcesContent, ["puts 5\n\nputs 6"]);
++    assert.ok(map.names.includes("puts"));
++  });
++
++  test("maps generated code to the original positions", () => {
++    assert.deepEqual(lookup(map, positionOf("puts(5)", code)), ["foo.rb", 0, 0]);
++    assert.deepEqual(lookup(map, positionOf("5);", code)), ["foo.rb", 0, 5]);
++    assert.deepEqual(lookup(map, positionOf("puts(6)", code)), ["foo.rb", 2, 0]);
++    assert.deepEqual(lookup(map, positionOf("6);", code)), ["foo.rb", 2, 5]);
++  });
++
++  test("ends with a data URI comment", () => {
++    const comment = compiler.sourceMap.toDataUriComment();
++    assert.deepEqual(JSON.parse(Buffer.from(comment.split("base64,")[1], "base64").toString("utf8")), map);
++  });
++});
++
++describe("builder index map", () => {
++  const builder = new Builder({ cache: new NullCache() });
++  builder.buildStr("    jsline1();\n    jsline2();\n    jsline3();", "js_file.js");
++  builder.buildStr("  rbline1\n  rbline2\n  rbline3", "rb_file.rb");
++  builder.buildStr("\n\n\n    jsline4();\n    jsline5();\n    jsline6();", "js2_file.js");
++  builder.buildStr("\n\n\n  rbline4\n  rbline5\n  rbline6", "rb2_file.rb");
++  const compiled = builder.toString();
++  const index = builder.sourceMap.map();
++
++  test("points to the correct source lines", () => {
++    const expect = (needle, file, line, column) => assert.deepEqual(lookupIndex(index, positionOf(needle, compiled)), [file, line, column], needle);
++    expect("jsline1(", "js_file.js", 0, 4);
++    expect("jsline2(", "js_file.js", 1, 4);
++    expect("jsline3(", "js_file.js", 2, 4);
++    expect("$rbline1(", "rb_file.rb", 0, 2);
++    expect("$rbline2(", "rb_file.rb", 1, 2);
++    expect("$rbline3(", "rb_file.rb", 2, 2);
++    expect("jsline4(", "js2_file.js", 3, 4);
++    expect("jsline5(", "js2_file.js", 4, 4);
++    expect("jsline6(", "js2_file.js", 5, 4);
++    expect("$rbline4(", "rb2_file.rb", 3, 2);
++    expect("$rbline5(", "rb2_file.rb", 4, 2);
++    expect("$rbline6(", "rb2_file.rb", 5, 2);
++  });
++});

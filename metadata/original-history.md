@@ -6,7 +6,7 @@ from base `abf15821c36dbc0fbc04ad53226deeb156c669d8` through tip
 `207ee96d087d8516c97c256830563d9e55c91fd0`, not the consolidated staging
 tree described in the repository README.
 
-The active series under `patches/` follows the original first-parent
+The active series under `patches/` generally follows the original first-parent
 changes in order, including changes later reverted or overwritten. The
 platform merge at patch 0057 is an exception: its adapted first-parent diff
 is split into topical patches rather than reproduced as one commit; see
@@ -25,6 +25,11 @@ consolidated tree:
   throughout subsequent patches, incorporating the relocation from original
   `6b22c1080bfaf4fd8f3c8cac33eebad27303bb15`. Patch 0188 retains that
   commit's historical-layout benchmark compatibility and documentation.
+- Patches 00282 and 00284 move the parser build task (formerly 0323,
+  original `25e499f82cad98137105141deb8859b4ab4313c8`) and Prism config
+  vendoring (formerly 0324, original `1bcc54365458576accf3e59e4871fa8bdb7b3dee`)
+  immediately after converter introduction 0028. They remain separate and
+  ordered by dependency; intervening package script contexts are adapted.
 - Patch 0802 adapts the VS Code manifest test to the absent changelog.
   Original commits with no remaining changes are omitted; numbering retains
   gaps to identify their original positions.
@@ -57,6 +62,14 @@ consolidated tree:
   0278 and 0356, incorporating moves from original commit
   `f080f2361edc0ebf34544f37a4c6ef6080f733d7`. Patch 0379 retains its
   separate suite registration and lint configuration changes.
+- The BiDi and Chrome runner specs use their final paths from 0069 and
+  0179, incorporating moves from original
+  `ad460e906eb71cefb3b7c75e9236cc94b26b8f89`. Patch 0377 retains its
+  independent CLI and server test extraction.
+- String, hash and array benchmarks use their final `benchmark/corelib/`
+  paths from introductions 0072, 0387 and 0388, incorporating the moves
+  from original `816fa27904b399ec1eb1ea1f37ad6b72d4db0087`. Patch 0395
+  retains benchmark expansions, comparison behavior and documentation.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
 - Patch 0354 incorporates the IRB help-line concatenation fix from original
