@@ -61,6 +61,8 @@ attributed to the merge adaptation; a later patch restores them temporarily.
 The osascript automation adapters and Cocoa application example from original
 commit `72bed9d48c46ac639b52efb236510070e4002ef8` follow separately as
 patches 00570025 and 0057005.
+Patch 00570015 extracts that commit's Kernel formatting implementation and
+its associated sprintf and printf spec-filter changes.
 It also incorporates the merge's additions to `docs/encoding.md`.
 It omits three uppercase-named encoding tables that were previously introduced
 by the reconstruction and then removed by patch 0057335155. Neither the base
@@ -102,6 +104,7 @@ correctness, or the absence of reconstruction artifacts elsewhere.
 | Patch ID | Original source commit or reconstruction |
 | --- | --- |
 | `0057` | `72bed9d48c46ac639b52efb236510070e4002ef8` |
+| `00570015` | Kernel formatting and filters extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `00570025` | osascript automation adapters extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `0057005` | Cocoa application example extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `0057015` | `f5373f5ab9c0b21b35e2ccc0cce891fcd8ab9e9e` |
