@@ -26,6 +26,8 @@ consolidated tree:
   gaps to identify their original positions.
 - Patch 0285 incorporates the VS Code language-client configuration fix from
   original commit `e1a16c6c188f02efa34cbabbd70532ae06ec9674` (formerly 0292).
+- Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
+  original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
 - Patch 0403 incorporates the removal of the obsolete `/o` language-server
   quickfix from original `e390f62a2924415f0c12be9ed26057114514cd37` (formerly 0405).
 - Patch 0406 incorporates the anchor assertion correction from original
@@ -34,6 +36,8 @@ consolidated tree:
   original commit `88dac946067fef0fbf485fd47d8816eccf52f0b4` (formerly 0524).
 - Patch 0538 incorporates the raise/cause correction from original commit
   `e5918b870456fb4a139a9e94aea96f2415bea153` (formerly 0539).
+- Patch 0710 incorporates the browser realpath fallback from original commit
+  `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
 - Patch 0782 incorporates the browser test guard fix from original commit
   `64c73f909e5b3c6efe4e352b921c3325db156757` (formerly 0833).
 - Patch 0801 incorporates the absolute-entry source-map correction from
