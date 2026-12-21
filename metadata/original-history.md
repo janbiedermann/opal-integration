@@ -66,6 +66,10 @@ consolidated tree:
   0179, incorporating moves from original
   `ad460e906eb71cefb3b7c75e9236cc94b26b8f89`. Patch 0377 retains its
   independent CLI and server test extraction.
+- String, hash and array benchmarks use their final `benchmark/corelib/`
+  paths from introductions 0072, 0387 and 0388, incorporating the moves
+  from original `816fa27904b399ec1eb1ea1f37ad6b72d4db0087`. Patch 0395
+  retains benchmark expansions, comparison behavior and documentation.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
 - Patch 0354 incorporates the IRB help-line concatenation fix from original
