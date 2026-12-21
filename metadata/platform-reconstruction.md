@@ -9,8 +9,10 @@ individual source commits remain available in the original repository.
 
 The patches partition the merge diff by path, preserving its file contents,
 file modes and deletions; related source and destination paths stay together
-where Git detects a rename. The final patch of the group produces the original
-merge tree, `674fe3a2744686a0db4ef81e4c20f5b4a06a7328`.
+where Git detects a rename. At the end of the group, the tree matches original
+merge `cf05a10588bfbc654c2e27e92819d67e00452f6b` except for `AGENTS.md`:
+the consolidated guide was placed earlier in patch 0014 instead of restoring
+and later replacing the branch's historical guide.
 The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
 open-uri (00570455) and YAML loading (00570465); tests and filters follow

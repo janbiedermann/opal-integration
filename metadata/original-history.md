@@ -14,18 +14,16 @@ is split into topical patches rather than reproduced as one commit; see
 added vendoring scripts, the series produces the previously documented
 consolidated tree:
 
-- Historical changes to the 12 branch working-note files are preserved.
-  Patch 08716 adapts their removal in the source consolidation tree
-  `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e` to the original branch tip.
-- Historical `AGENTS.md` changes are kept with their original commits,
-  including commits previously omitted because they changed only that file.
-  Patch 08715 adapts the guidance rewrite in original consolidation commit
-  `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e` to the historical branch's
-  guide; unlike the source commit, it also removes the intervening guide changes.
-- Patch 0802 retains the original manifest test's changelog requirement.
-  Patch 08716 includes its change in the source consolidation tree, where the
-  changelog is absent. Entries still left without a diff were removed;
-  numbering retains gaps to identify their original positions.
+- The 12 branch working-note files absent from the consolidated tree and
+  their historical edits are excluded from the series. Their omission is
+  not an original deletion commit.
+- Historical `AGENTS.md` edits are excluded. Patch 0014 incorporates the
+  consolidated guide from `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e`
+  alongside the Node-only toolchain change. This placement is an adaptation,
+  not the original commit's guide change.
+- Patch 0802 adapts the VS Code manifest test to the absent changelog.
+  Original commits with no remaining changes are omitted; numbering retains
+  gaps to identify their original positions.
 - Scripts 01825, 0408 and 04355 import pinned upstream dependencies immediately
   before their historical introduction; the following historical patches
   retain the corresponding local adaptations and other changes.
