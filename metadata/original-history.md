@@ -60,6 +60,8 @@ consolidated tree:
 - Patch 0190 incorporates the test semicolon correction and regenerated
   compiler key from original commit `50d7bc75030d3188eb5e9d0545479586f349d01e`
   (formerly 0194).
+- Patch 0395 incorporates the regexp benchmark correction from original commit
+  `298a645e9cd19166b70ce8f76f047dfaa1532021` (formerly 0514).
 - Patch 0782 incorporates the browser test guard fix from original commit
   `64c73f909e5b3c6efe4e352b921c3325db156757` (formerly 0833).
 - Patch 0801 incorporates the absolute-entry source-map correction from
