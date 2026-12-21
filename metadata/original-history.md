@@ -31,6 +31,8 @@ consolidated tree:
 - Patches 0106 and 0107 incorporate their respective exception-state fixes
   from original commit `46fc22449d2e1650e9d4da9c50b54975a51393e8`
   (formerly 0109).
+- Patch 0108 incorporates the File mode-coercion exception-state fix from
+  original commit `bc0c6578ec58d421a5f2167bc517a1e1c7a79ae1` (formerly 0121).
 - Patch 0118 incorporates removal of the unused `snapshotEntry` import from
   original commit `c6ce4af4efedf8ebd7fc4c1e32802478d55af289` (formerly 0120).
 - Patch 0285 incorporates the VS Code language-client configuration fix from
