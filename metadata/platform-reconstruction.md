@@ -52,6 +52,31 @@ the changes between `00f1bb9e3da528da86bfa342f8e14ea26756d9e5` and
 `1610509042d7efff6ea84a21f16ec308d925bb25`. Intermediate trees must
 not be assumed equivalent to original history or independently functional.
 
+For the topical patches 0057335–0057335225, nonblank changed lines were
+compared by path with the difference between original snapshots
+`82cc024d3a695be00b1c1c9789d38614f943fae6` and
+`1610509042d7efff6ea84a21f16ec308d925bb25`. The changed lines match,
+except for these identified adaptations:
+
+- The regexp changes in 0057335125 and 0057335135 use
+  `opal/opal/regexp_transpiler.rb` in staging rather than the original
+  `lib/opal/regexp_transpiler.rb`; the changed lines match at the original path.
+- In 0057335105, removed subprocess lines occur in original commits
+  `be72823dd388357f884dba6cd2742772c9124fe0` and
+  `b70ef21d6bd1ee6017ef8ed5a3d6344ed7779bfa`; the removed Windows filters
+  are also present in original platform commits. Added lines occur in the
+  later snapshot.
+- In 0057335215, the removed `break;` and status comments occur in
+  `be72823dd388357f884dba6cd2742772c9124fe0` and
+  `37f839af9fe0ecbce61c20baf3aed481467e638f`, respectively; their
+  replacements occur in the later snapshot.
+- In 0057335225, the removed `opts.each do |k,v|` occurs in
+  `b70ef21d6bd1ee6017ef8ed5a3d6344ed7779bfa`; the spaced version occurs in
+  the later snapshot.
+
+This line-level check does not establish original commit boundaries, independent
+correctness, or the absence of reconstruction artifacts elsewhere.
+
 ## Patch provenance
 
 | Patch ID | Original source commit or reconstruction |
