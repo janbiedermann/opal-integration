@@ -89,4 +89,5 @@ not be assumed equivalent to original history or independently functional.
 | `005733475` | Coercion-helper definitions and runtime helper call sites adapted from `f35af25ac9176b645e533ed98deedfa274f26e31` |
 | `005733485` | Core and standard library coercion call sites adapted from `f35af25ac9176b645e533ed98deedfa274f26e31` |
 | `005733495` | Further coercion call sites adapted from `f35af25ac9176b645e533ed98deedfa274f26e31` |
+| `005733497` | Console and IO wait changes extracted from snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` |
 | `0057335` | Reconstruction: platform: incorporate revisions between recovered snapshots |
