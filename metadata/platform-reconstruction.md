@@ -18,7 +18,8 @@ Patch 0057015 also incorporates the later removal of the SignalException
 rescue filter. Patch 0057055 preserves a Time filter restored by the merge.
 Patches 0057045 and 0057075 likewise preserve the merge's language filters.
 Patch 0057075 also omits a QuickJS runner that the merge removed, despite
-the original commit subject mentioning its reintroduction.
+the original commit subject mentioning its reintroduction; it also leaves
+`test/nodejs/test_dir.rb` in place, as restored by the merge.
 Patch 0057 includes removal of the vendored picomatch files previously
 attributed to the merge adaptation; a later patch restores them temporarily.
 
