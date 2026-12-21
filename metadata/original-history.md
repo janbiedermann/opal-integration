@@ -28,6 +28,9 @@ consolidated tree:
   commit `11473a1aac2058e2affe4a76068cb1c5d8c65e77` (formerly 0116).
 - Patch 0106 incorporates removal of debug logging from original commit
   `fcd68bc398f8fea57a6867adfeb27e9218bac0e9` (formerly 0145).
+- Patches 0106 and 0107 incorporate their respective exception-state fixes
+  from original commit `46fc22449d2e1650e9d4da9c50b54975a51393e8`
+  (formerly 0109).
 - Patch 0118 incorporates removal of the unused `snapshotEntry` import from
   original commit `c6ce4af4efedf8ebd7fc4c1e32802478d55af289` (formerly 0120).
 - Patch 0285 incorporates the VS Code language-client configuration fix from
