@@ -11,14 +11,15 @@ not verbatim cherry-picks: conflicts were resolved against the staging parent.
 The first platform commit remains broad and these patches are not all
 independently reviewed or known to pass tests. The Process priority patch
 includes a larger Node driver conflict resolution, not solely the original
-priority change. Patches attributed to hmdne are reconstruction changes,
-not original commits.
+priority change. Patch 0057225 includes the string conflict resolution from
+the platform merge as well as the original string optimization. Patches
+attributed to hmdne are reconstruction changes, not original commits.
 
 Two snapshot adaptations cover differences without a recovered
 commit-by-commit correspondence: the change to baseline
 `82cc024d3a695be00b1c1c9789d38614f943fae6`, and
 the changes between `00f1bb9e3da528da86bfa342f8e14ea26756d9e5` and
-`1610509042d7efff6ea84a21f16ec308d925bb25`. The remaining four adaptation
+`1610509042d7efff6ea84a21f16ec308d925bb25`. The remaining three adaptation
 patches reconcile the recovered sequence with the staged merge result,
 including removal of toolchain files temporarily reintroduced by the snapshot
 changes. Intermediate trees must not be assumed equivalent to original
@@ -63,6 +64,5 @@ history or independently functional.
 | `0057325` | `eea347705bcd871581a272eaa4ad8fbe26aac05e` |
 | `0057335` | Reconstruction: platform: incorporate revisions between recovered snapshots |
 | `0057345` | Reconstruction: merge: preserve prior toolchain and dependency removals |
-| `0057355` | Reconstruction: merge: integrate string implementation and benchmark revisions |
 | `0057365` | Reconstruction: merge: resolve runtime exception and filter changes |
 | `0057375` | Reconstruction: merge: preserve platform compatibility and test layout |
