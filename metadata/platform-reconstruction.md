@@ -39,7 +39,8 @@ filesystem, and exception behavior are grouped with those implementations.
 The mixed unsupported-test filters are grouped with their corresponding
 runtime, filesystem, FileUtils, Pathname, open-uri, and exception changes.
 Platform filter removals for Bun and Deno are grouped with the spec harness;
-browser date, time, float and regexp filters with runtime changes, and
+browser date and time filters with Time changes in 0057025; float and
+regexp filters with runtime changes, and
 container-root filters with filesystem changes. Browser language filters
 remain in 005706.
 The filesystem group keeps shared File/IO foundations together and separates
