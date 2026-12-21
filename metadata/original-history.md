@@ -6,7 +6,7 @@ from base `abf15821c36dbc0fbc04ad53226deeb156c669d8` through tip
 `207ee96d087d8516c97c256830563d9e55c91fd0`, not the consolidated staging
 tree described in the repository README.
 
-The active `patches/history/` series follows the original first-parent
+The active series under `patches/` follows the original first-parent
 changes in order, including changes later reverted or overwritten. The
 platform merge at patch 0057 is an exception: its adapted first-parent diff
 is split into topical patches rather than reproduced as one commit; see
@@ -75,8 +75,8 @@ consolidated tree:
   before their historical introduction; the following historical patches
   retain the corresponding local adaptations and other changes.
 
-The filenames retain source commit IDs as provenance, not as claims that the
-adapted patches or replayed commits are identical to the originals.
+Original commit IDs in patch headers and this document record provenance;
+adapted patches and replayed commits need not be identical to the originals.
 
 To regenerate the original first-parent changes, obtain the commits in an
 Opal Git repository and run:

@@ -1,16 +1,20 @@
 # Patch series
 
-The active `patches/history/` series adapts the original first-parent
-commits in chronological order, except for the topically split platform merge;
-see [original history](../metadata/original-history.md).
+The active series under `patches/` adapts the original first-parent commits
+in chronological order, except for the topically split platform merge; see
+[original history](../metadata/original-history.md). Group patches by
+subsystem and prospective PR, keeping implementation and associated specs
+and filters together. A directory is a review candidate, not a claim that
+its contents are independently applicable or ready to submit.
+`patches/history/` holds patches awaiting classification.
 
 ## Patch IDs
 
 Each patch has a globally unique ID
 of four or more digits:
 
-    patches/history/<id>-<name>.patch      single patch
-    patches/history/<id>-<name>.patch.sh   script patch
+    patches/<subsystem>/<feature>/<id>-<name>.patch      single patch
+    patches/<subsystem>/<feature>/<id>-<name>.patch.sh   script patch
 
 Sort IDs as text in byte order (`LC_ALL=C`), across all folders. A shorter
 ID comes before its extensions: `0001`, `00012`, `00015`, `0002`.

@@ -10,8 +10,9 @@ the platform merge diff is split into topical patches.
 
 ## Layout
 
-- `patches/history/` contains the adapted first-parent series.
-  See [original history](metadata/original-history.md).
+- `patches/` contains the adapted first-parent series. Feature groups are
+  organized under subsystem directories; `patches/history/` holds patches not
+  yet classified. See [original history](metadata/original-history.md).
 - `metadata/` documents the source commits and [platform merge split](metadata/platform-reconstruction.md).
 - `scripts/` contains tools for working with the series.
 - `docs/` contains documentation for this integration repository.
