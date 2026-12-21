@@ -53,6 +53,10 @@ consolidated tree:
   onward, incorporating the relocation from original commit
   `a4fb8fe83eefe1ad331bd9056a0afa48e96f5f71`. Patch 0339 retains that
   commit's unrelated dependency, test and explanatory changes.
+- Executable specs use their final paths from introductions 0181, 0274,
+  0278 and 0356, incorporating moves from original commit
+  `f080f2361edc0ebf34544f37a4c6ef6080f733d7`. Patch 0379 retains its
+  separate suite registration and lint configuration changes.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
 - Patch 0354 incorporates the IRB help-line concatenation fix from original
