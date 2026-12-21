@@ -98,6 +98,14 @@ touch -d '2020-01-01 UTC' patches/a/00012-generate.patch.sh
 replay older_script
 [[ $(wc -l < "$CACHE_RUNS") == 6 ]]
 
+# Renaming an auxiliary file invalidates the result even when bytes are unchanged.
+mv patches/a/support.txt patches/a/descriptive-support.txt
+replay renamed_support
+[[ $(wc -l < "$CACHE_RUNS") == 7 ]]
+replay renamed_support_cached
+[[ $(wc -l < "$CACHE_RUNS") == 7 ]]
+[[ $(git -C older_script rev-parse HEAD^{tree}) == "$(git -C renamed_support_cached rev-parse HEAD^{tree})" ]]
+
 # A verified download survives result-cache invalidation and failed downloads
 # or corrupt cached bytes cannot be reused.
 mkdir -p download-patches fake-bin
@@ -123,14 +131,14 @@ EOF
 export PATCHES_DIR="$tmp/download-patches"
 replay download_first
 replay download_hit
-[[ $(wc -l < "$DOWNLOAD_COUNT") == 1 && $(wc -l < "$CACHE_RUNS") == 7 ]]
+[[ $(wc -l < "$DOWNLOAD_COUNT") == 1 && $(wc -l < "$CACHE_RUNS") == 8 ]]
 touch -d '2031-01-01 UTC' download-patches/0001-download.patch.sh
 replay download_regenerated
-[[ $(wc -l < "$DOWNLOAD_COUNT") == 1 && $(wc -l < "$CACHE_RUNS") == 8 ]]
+[[ $(wc -l < "$DOWNLOAD_COUNT") == 1 && $(wc -l < "$CACHE_RUNS") == 9 ]]
 printf corrupt > "tmp/downloads/$checksum"
 touch -d '2032-01-01 UTC' download-patches/0001-download.patch.sh
 replay download_recovered
-[[ $(wc -l < "$DOWNLOAD_COUNT") == 2 && $(wc -l < "$CACHE_RUNS") == 9 ]]
+[[ $(wc -l < "$DOWNLOAD_COUNT") == 2 && $(wc -l < "$CACHE_RUNS") == 10 ]]
 rm "tmp/downloads/$checksum"
 touch -d '2033-01-01 UTC' download-patches/0001-download.patch.sh
 export DOWNLOAD_FAIL=1
@@ -139,7 +147,7 @@ replay download_failed || result=$?
 [[ $result != 0 && ! -e tmp/downloads/$checksum ]]
 unset DOWNLOAD_FAIL
 replay download_retry
-[[ $(wc -l < "$DOWNLOAD_COUNT") == 4 && $(wc -l < "$CACHE_RUNS") == 10 ]]
+[[ $(wc -l < "$DOWNLOAD_COUNT") == 4 && $(wc -l < "$CACHE_RUNS") == 11 ]]
 rm "tmp/downloads/$checksum"
 printf 'wrong bytes\n' > "$DOWNLOAD_PAYLOAD"
 touch -d '2034-01-01 UTC' download-patches/0001-download.patch.sh

@@ -1,0 +1,710 @@
+From c8280cac3198c40d68d586e9afa78607aaea309c Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Sat, 31 Oct 2026 16:44:44 +0000
+Subject: [PATCH] stdlib: integrate Rubyfied js-yaml 5.5.0 for YAML.load
+
+Replace the stdlib/js-yaml-3-6-1.js UMD bundle with a fork of js-yaml
+5.5.0 vendored at stdlib/dependencies/js-yaml (plain files in this
+repository, provenance in README_OPAL.md) and load documents as Ruby
+values directly, no native.rb conversion pass:
+
+- src/common/ruby.ts feature-detects globalThis.Opal; the map tag then
+  builds new Map() containers (under Opal 2 a Map already is a Hash)
+  and routes pairs through Opal.hash_put/hash_get so object keys (the
+  nil from ~:) read back through Hash#[].
+- null scalars answer Opal.nil; YAMLException's constructor returns a
+  YAML::SyntaxError, so every throw site is rescuable.
+- stdlib/yaml.rb requires the built dist ESM locally (prism shape),
+  adds the << merge key and the blank-document nil answer, and reads
+  load_path with File.read.
+
+Upstream core specs pass on the fork (317) and prove the plain-JS
+paths untouched; Opal-side specs in spec/opal/stdlib/yaml/. A 160 kB
+document loads ~35% faster than the old 3.6.1 + native path (7.7 to
+5.0 ms).
+
+diff --git a/.gitignore b/.gitignore
+index bfedfad3878aafecac40b5935f8611486a629fcb..08132a32a0588524d3d40d033ef09ee115b65883 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -9,6 +9,7 @@ build/
+ /cdn
+ /exe/*.exe
+ /node_modules
++/stdlib/dependencies/js-yaml/node_modules
+ /gh-pages
+ /tmp
+ .ruby-gemset
+diff --git a/spec/lib/ruby/ruby_exe.test.mjs b/spec/lib/ruby/ruby_exe.test.mjs
+index 313bb17c356b393cde1bdcdb05ae29b46a230fbe..8e48769f7d0f4cdab66ca7dcfc17c8a8e09f39e9 100644
+--- a/spec/lib/ruby/ruby_exe.test.mjs
++++ b/spec/lib/ruby/ruby_exe.test.mjs
+@@ -288,7 +288,8 @@ describe("the ruby command", () => {
+   });
+ 
+   test("a plain .js library without an Opal module loads for its side effects", () => {
+-    // js-yaml-3-6-1.js is this kind of file: it only sets a global
++    // vendored UMD-style JS libraries used to be this kind of file: they
++    // only set a global
+     writeFileSync(join(DIR, "sideeffect.js"), "Opal.const_set(Opal.Object, 'SIDE_EFFECT', 'ran');");
+     const r = ruby("-I", DIR, "-e", "require 'sideeffect'; require 'sideeffect'; puts SIDE_EFFECT");
+     assert.equal(r.out, "ran\n", r.err);
+diff --git a/spec/opal/stdlib/yaml/fixtures/sample.yml b/spec/opal/stdlib/yaml/fixtures/sample.yml
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb0ff126d1e0a3039ce46d461e912e614b8b5037
+--- /dev/null
++++ b/spec/opal/stdlib/yaml/fixtures/sample.yml
+@@ -0,0 +1,3 @@
++name: sample
++dependencies:
++  - json
+diff --git a/spec/opal/stdlib/yaml/yaml_spec.rb b/spec/opal/stdlib/yaml/yaml_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..769e7039d4a83ca36d81283f5fe1832747bd898b
+--- /dev/null
++++ b/spec/opal/stdlib/yaml/yaml_spec.rb
+@@ -0,0 +1,60 @@
++require 'spec_helper'
++require 'yaml'
++
++# stdlib/yaml.rb over the vendored js-yaml 5 fork (stdlib/dependencies/
++# js-yaml): the fork's Ruby dialect builds Hashes, answers nil and throws
++# Ruby exceptions by itself; stdlib/yaml.rb adds the merge key and the
++# no-content answer on top.
++
++describe 'YAML' do
++  it 'loads a document as nested Ruby Hashes and Arrays' do
++    loaded = YAML.load("a: 1\nb:\n  c: [1, 2, {d: e}]\n")
++    loaded.should == { 'a' => 1, 'b' => { 'c' => [1, 2, { 'd' => 'e' }] } }
++    loaded.class.should == Hash
++    loaded['b'].class.should == Hash
++    loaded['b']['c'].class.should == Array
++    loaded['b']['c'][2].class.should == Hash
++  end
++
++  it 'answers Ruby nil for null scalars' do
++    loaded = YAML.load("tilde: ~\nempty:\nnull_value: null\n")
++    loaded['tilde'].should be_nil
++    loaded['empty'].should be_nil
++    loaded['null_value'].should be_nil
++    # a plain `null:` key is a null scalar too: the key is nil, not "null"
++    loaded = YAML.load("null: value\n")
++    loaded.key?(nil).should == true
++    loaded[nil].should == 'value'
++  end
++
++  it 'keeps keys that are not strings as themselves' do
++    loaded = YAML.load("~: tilde\n1: number\n")
++    loaded[nil].should == 'tilde'
++    loaded[1].should == 'number'
++    loaded.key?(nil).should == true
++    loaded.key?(1).should == true
++  end
++
++  it 'folds merge (<<) keys, as Ruby YAML does' do
++    YAML.load("m:\n  <<: {a: 1}\n  b: 2\n").should == { 'm' => { 'a' => 1, 'b' => 2 } }
++  end
++
++  it 'answers nil for a document without content' do
++    YAML.load('').should be_nil
++    YAML.load("\n").should be_nil
++    YAML.load("# only a comment\n").should be_nil
++  end
++
++  it 'raises a rescuable YAML::SyntaxError with the position, for bad documents' do
++    -> { YAML.load("bad: [1,") }.should raise_error(YAML::SyntaxError)
++    -> { YAML.load("--- a\n--- b\n") }.should raise_error(YAML::SyntaxError)
++    -> { YAML.load("a: 1\na: 2\n") }.should raise_error(YAML::SyntaxError)
++  end
++
++  it 'reads a file with load_path' do
++    path = File.expand_path('fixtures/sample.yml', __dir__)
++    loaded = YAML.load_path(path)
++    loaded['name'].should == 'sample'
++    loaded['dependencies'].should == ['json']
++  end
++end
+diff --git a/stdlib/yaml.rb b/stdlib/yaml.rb
+index 4de57d8301dd4210309392dfd47ba1a692ae41d6..2f677342c751c5f0d3d423e259be8c72bae9689d 100644
+--- a/stdlib/yaml.rb
++++ b/stdlib/yaml.rb
+@@ -1,19 +1,30 @@
+ # backtick_javascript: true
+ 
+-require 'native'
+-require 'js-yaml-3-6-1'
++require 'dependencies/js-yaml/dist/js-yaml.mjs'
+ 
+ module YAML
+-  @__yaml__ = `globalThis.jsyaml`
+-  `var __yaml__ = #{@__yaml__}`
++  `const __yaml__ = Opal.esm["dependencies/js-yaml/dist/js-yaml"]`
++
++  # CORE_SCHEMA plus the `<<` merge key, which Ruby's YAML has always
++  # understood and js-yaml 5 left out of its core schema.
++  `const __schema__ = __yaml__.CORE_SCHEMA.withTags(__yaml__.mergeTag)`
++
++  class Error < ::StandardError
++  end
++
++  # Raised for malformed YAML: the vendored js-yaml throws this Ruby class
++  # from its YAMLException constructor, so `rescue YAML::SyntaxError` works.
++  class SyntaxError < Error
++  end
+ 
+   def self.load_path(path)
+-    load(`#{File}.__fs__.readFileSync(#{path}, 'utf8')`)
++    load(File.read(path))
+   end
+ 
+   def self.load(data)
+-    loaded = `__yaml__.safeLoad(data)`
+-    loaded = Hash.new(loaded) if native?(loaded)
+-    loaded
++    # js-yaml 5 raises "expected a document, but the input is empty" for
++    # blank or comment-only input; Ruby answers nil for no content.
++    return nil if data.match?(/\A(?:\s+|#[^\n]*\n?)*\z/)
++    `__yaml__.load(#{data}, { schema: __schema__ })`
+   end
+ end
+diff --git b/stdlib/dependencies/js-yaml/README_OPAL.md a/stdlib/dependencies/js-yaml/README_OPAL.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..831223defb003d8fac064c11b9a0c744740269ea
+--- /dev/null
++++ a/stdlib/dependencies/js-yaml/README_OPAL.md
+@@ -0,0 +1,70 @@
++# js-yaml, as vendored for Opal
++
++Checked out from <https://github.com/nodeca/js-yaml> at tag **5.5.0**
++(commit `cb62b2dbbaa0b3e7379d83a5d69d8d52d21b6efb`), then modified so that
++its loaded documents are Ruby values when it runs under Opal. The
++`stdlib/yaml.rb` library requires the built `dist/js-yaml.mjs` (the
++unminified ESM - the CLI minifies only when asked) and reads it through
++the `Opal.esm["dependencies/js-yaml/dist/js-yaml"]` registry the builder
++links. It replaced the old vendored `stdlib/js-yaml-3-6-1.js` UMD bundle.
++
++Every change feature-detects `globalThis.Opal` and answers the upstream
++JavaScript behavior when Opal is absent, so the unmodified upstream test
++suite still exercises the plain-JS paths (`npm run build && node --test
++"test/core/**/*.test.mjs"`: 317 pass). The fork is rebuilt with
++`npm install && npm run build`; `dist/` is what Opal consumes, `src/` is
++where the changes live.
++
++## Changes
++
++- `src/common/ruby.ts` (new): the Opal dialect shim all the hooks below
++  go through. It resolves the `Opal` global once (`RUBY`) and provides
++  `rubyHash`, `rubyHashPut`, `rubyHashGet`, `rubyNil` and `rubyException`.
++
++- `src/tag/mapping/map.ts`: under Opal the mapping container is
++  `new Map()`. Under Opal 2 a plain Map already *is* a Ruby Hash:
++  `class Hash < \`Map\`` leaves `Hash.prototype === Map.prototype`, with
++  every corelib Hash method and the `$$is_hash` marker on it - corelib
++  itself returns bare `new Map()`s from Hash methods. Do not construct
++  through the Opal class: `Opal.Hash.prototype` is the auto-created
++  Function artifact (the class keeps its real shape in `$$prototype`),
++  so `Reflect.construct(Map, [], Opal.Hash)` lands on that dead proto -
++  no Map methods, no Hash methods, not `instanceof Map`.
++  `addPair`/`has`/`get` route through `Opal.hash_put`/`Opal.hash_get`
++  under Opal: corelib's key model stores object keys - a Ruby `nil` from
++  `~:`, or a complex `? [a, b]` key - in a side `$$keys` map that Hash#[]
++  consults, so raw `Map.set` keys would show in `inspect` yet be
++  unreadable. Primitive keys still hit the plain Map fast path, so
++  ordinary documents pay nothing.
++
++- `src/tag/scalar/null_core.ts`, `null_json.ts`, `null_yaml11.ts`: the
++  null resolvers answer `Opal.nil` instead of JavaScript `null`. A raw
++  null inside a Ruby Hash answers truthy and crashes on its first method
++  call.
++
++- `src/common/exception.ts`: the `YAMLException` constructor returns a
++  Ruby `YAML::SyntaxError` instance (the class defined by
++  `stdlib/yaml.rb`, looked up lazily) carrying the same formatted
++  message with line/column and source snippet, under Opal. Every throw
++  site of the library - parser, constructor, `load` - goes through this
++  constructor, and a bare JavaScript error escapes every Ruby `rescue`,
++  so one hook covers all of them. When Opal is absent or the YAML
++  library has not been loaded, the upstream class is used unchanged.
++
++The schema itself is not forked: `CORE_SCHEMA` keeps upstream's tag set.
++`stdlib/yaml.rb` adds the `!!merge` tag (`<<` keys) that Ruby's YAML has
++always folded but js-yaml 5 left out of the core schema, and answers nil
++for blank or comment-only documents, for which js-yaml 5 raises
++"expected a document, but the input is empty".
++
++## Result under Opal
++
++`YAML.load` answers nested Ruby Hashes/Arrays directly, with no
++conversion pass: `~` values and `~:`/`null:` keys are `nil` (two null
++keys in one mapping are a duplicate-key error, as in Psych), integer
++keys stay Integers, and malformed input raises a rescuable
++`YAML::SyntaxError`. Against the old js-yaml 3.6.1 plus `native.rb`
++conversion path this is roughly 35% faster on a 160 kB document
++(7.7 ms to 5.0 ms per load).
++
++Opal-side specs: `spec/opal/stdlib/yaml/` in the Opal repository.
+diff --git b/stdlib/dependencies/js-yaml/package-lock.json a/stdlib/dependencies/js-yaml/package-lock.json
+index dd4ec24856d4bd4cbba0d91e3b0d425271208856..e8aaffb714fb524f159b85bb21d847c7e35135b4 100644
+--- b/stdlib/dependencies/js-yaml/package-lock.json
++++ a/stdlib/dependencies/js-yaml/package-lock.json
+@@ -402,9 +402,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -572,9 +569,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -592,9 +586,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -612,9 +603,6 @@
+         "ppc64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -632,9 +620,6 @@
+         "s390x"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -652,9 +637,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -672,9 +654,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -893,9 +872,6 @@
+         "arm"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -910,9 +886,6 @@
+         "arm"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -927,9 +900,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -944,9 +914,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -961,9 +928,6 @@
+         "loong64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -978,9 +942,6 @@
+         "loong64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -995,9 +956,6 @@
+         "ppc64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1012,9 +970,6 @@
+         "ppc64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1029,9 +984,6 @@
+         "riscv64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1046,9 +998,6 @@
+         "riscv64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1063,9 +1012,6 @@
+         "s390x"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1080,9 +1026,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -1097,9 +1040,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -3990,9 +3930,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MPL-2.0",
+       "optional": true,
+       "os": [
+@@ -4014,9 +3951,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MPL-2.0",
+       "optional": true,
+       "os": [
+@@ -4038,9 +3972,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MPL-2.0",
+       "optional": true,
+       "os": [
+@@ -4062,9 +3993,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MPL-2.0",
+       "optional": true,
+       "os": [
+diff --git b/stdlib/dependencies/js-yaml/src/common/exception.ts a/stdlib/dependencies/js-yaml/src/common/exception.ts
+index 7464940bfa7961485ea581bfbdbea80aab824e17..797edef1a3d639b541c330e8e7129db8636662c0 100644
+--- b/stdlib/dependencies/js-yaml/src/common/exception.ts
++++ a/stdlib/dependencies/js-yaml/src/common/exception.ts
+@@ -1,4 +1,5 @@
+ import makeSnippet, { type SnippetMark } from './snippet.ts'
++import { rubyException } from './ruby.ts'
+ 
+ // YAML error class. http://stackoverflow.com/questions/8458984
+ //
+@@ -27,7 +28,8 @@ function formatError (exception: YAMLException, compact?: boolean) {
+  * @category Main
+  */
+ class YAMLException extends Error {
+-  reason: string
++  // Definite: assigned below, or the constructor returns a Ruby exception.
++  reason!: string
+   mark?: SnippetMark
+ 
+   /**
+@@ -37,6 +39,14 @@ class YAMLException extends Error {
+   constructor (reason: string, mark?: SnippetMark) {
+     super()
+ 
++    // Under Opal, throw a Ruby YAML::SyntaxError carrying the same formatted
++    // message: a bare JavaScript error is invisible to `rescue`, and every
++    // throw site of this library goes through this constructor. When Opal is
++    // absent, or YAML has not been loaded, the upstream class is used.
++    const ruby = rubyException(formatError({ reason, mark } as unknown as YAMLException))
++
++    if (ruby !== null) return ruby as YAMLException
++
+     this.name = 'YAMLException'
+     this.reason = reason
+     this.mark = mark
+diff --git b/stdlib/dependencies/js-yaml/src/common/ruby.ts a/stdlib/dependencies/js-yaml/src/common/ruby.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..93486f83315c4a6509f68ceb6236525a5748b227
+--- /dev/null
++++ a/stdlib/dependencies/js-yaml/src/common/ruby.ts
+@@ -0,0 +1,63 @@
++// Opal support for this js-yaml fork (vendored in stdlib/dependencies, loaded
++// through stdlib/yaml.rb). A plain JavaScript host (node, browser) has no
++// `Opal` global and every helper here answers the upstream behaviour instead,
++// so the unmodified js-yaml test suite still exercises the plain-JS paths.
++//
++// - Mappings are built as `Opal.Hash` instances (Opal's Hash is a Map
++//   subclass), so a loaded document is a real Ruby Hash without needing any
++//   conversion pass over the result.
++// - Null scalars resolve to Ruby nil, not JavaScript null: a null inside a
++//   Ruby Hash would answer truthy and crash on its first method call.
++// - YAMLException throws the Ruby `YAML::SyntaxError` (defined by
++//   stdlib/yaml.rb): Opal's `rescue` only answers to Opal exception classes, a
++//   bare JavaScript error escapes every one of them.
++
++const Opal = (globalThis as any).Opal
++
++const RUBY = Opal !== undefined && Opal.nil !== undefined && Opal.Hash !== undefined ? Opal : null
++
++// A fresh empty Ruby Hash. Opal's Hash subclasses JavaScript Map natively, so
++// Hash.prototype IS Map.prototype and every corelib Hash method (and the
++// $$is_hash marker) lives on Map.prototype: a plain `new Map()` already is a
++// Ruby Hash — this is what corelib itself returns from Hash methods. Do not
++// construct through the Opal class: Opal.Hash.prototype is the unrelated
++// auto-created Function artifact (the class keeps its real shape in
++// $$prototype), so Reflect.construct(Map, [], Opal.Hash) lands on that dead
++// object — no Map methods, no Hash methods, not instanceof Map.
++function rubyHash (): Map<unknown, unknown> {
++  return new Map()
++}
++
++// Pair storage through Opal's public hash seam, not raw Map.set: corelib's
++// key model stores primitives (string/number/boolean) directly but registers
++// object keys — a Ruby nil, or a complex `? [a, b]` key — in a side `$$keys`
++// map that Hash#[] consults, so raw Map.set keys would be visible in `inspect`
++// yet unreadable through `h[kind]`. hash_put/hash_get answer plain Map
++// operations for primitives, so ordinary documents pay nothing.
++function rubyHashPut (hash: Map<unknown, unknown>, key: unknown, value: unknown): void {
++  ;(RUBY as any).hash_put(hash, key, value)
++}
++
++function rubyHashGet (hash: Map<unknown, unknown>, key: unknown): unknown {
++  return (RUBY as any).hash_get(hash, key)
++}
++
++function rubyNil (): unknown {
++  return RUBY !== null ? RUBY.nil : null
++}
++
++// The Ruby exception to throw in place of a YAMLException. Resolved lazily:
++// importing this module never needs the YAML library, and an Opal program that
++// never loads stdlib/yaml.rb keeps the upstream JavaScript exception.
++function rubyException (message: string): unknown | null {
++  if (RUBY === null) return null
++
++  const YAML = (RUBY as any).YAML
++  const klass = YAML !== undefined ? YAML.SyntaxError : undefined
++
++  if (klass !== undefined && typeof klass.$new === 'function') return klass.$new(message)
++
++  return null
++}
++
++export { RUBY, rubyHash, rubyHashPut, rubyHashGet, rubyNil, rubyException }
+diff --git b/stdlib/dependencies/js-yaml/src/tag/mapping/map.ts a/stdlib/dependencies/js-yaml/src/tag/mapping/map.ts
+index f51d172d16ce9e1dcf466fbcb1646074e9594ec9..828d2ab4d76ea153a3a686d343d0d295aece852e 100644
+--- b/stdlib/dependencies/js-yaml/src/tag/mapping/map.ts
++++ a/stdlib/dependencies/js-yaml/src/tag/mapping/map.ts
+@@ -1,5 +1,6 @@
+ import { defineMappingTag } from '../../tag.ts'
+ import { isPlainObject } from '../../common/object.ts'
++import { RUBY, rubyHash, rubyHashPut, rubyHashGet } from '../../common/ruby.ts'
+ 
+ /**
+  * This is the default mapping implementation. It uses `{}` objects and has only
+@@ -23,7 +24,11 @@ import { isPlainObject } from '../../common/object.ts'
+  * @category Tags
+  */
+ const mapTag = defineMappingTag('tag:yaml.org,2002:map', {
+-  create: (): Record<string, unknown> => ({}),
++  // Under Opal (stdlib/yaml.rb) the container is an `Opal.Hash` instance:
++  // Opal's Hash is a Map subclass, so the loaded document is a Ruby Hash with
++  // no conversion pass over it. On a plain JavaScript host this is still `{}`.
++  create: (): Record<string, unknown> | Map<unknown, unknown> =>
++    RUBY !== null ? rubyHash() : {},
+   identify: isPlainObject,
+   // Dump side: wrap the plain object into the canonical `Map` form the writer
+   // walks. Shallow — keys/values stay references to the originals.
+@@ -33,6 +38,14 @@ const mapTag = defineMappingTag('tag:yaml.org,2002:map', {
+     return map
+   },
+   addPair: (container, key, value) => {
++    // The Map branch covers both the Ruby Hash and the realMapTag form: any
++    // key type is data there, no normalization, no prototype to fall through.
++    if (container instanceof Map) {
++      if (RUBY !== null) rubyHashPut(container, key, value)
++      else container.set(key, value)
++      return ''
++    }
++
+     if (key !== null && typeof key === 'object') {
+       return 'object-based map does not support complex keys'
+     }
+@@ -50,11 +63,19 @@ const mapTag = defineMappingTag('tag:yaml.org,2002:map', {
+   },
+   // hasOwn, not `in`: a plain object inherits `toString` and friends.
+   has: (container, key) => {
++    if (container instanceof Map) {
++      if (RUBY !== null) return rubyHashGet(container, key) !== undefined
++      return container.has(key)
++    }
+     if (key !== null && typeof key === 'object') return false
+     return Object.prototype.hasOwnProperty.call(container, String(key))
+   },
+-  keys: (container) => Object.keys(container),
++  keys: (container) => container instanceof Map ? container.keys() : Object.keys(container),
+   get: (container, key) => {
++    if (container instanceof Map) {
++      if (RUBY !== null) return rubyHashGet(container, key)
++      return container.has(key) ? container.get(key) : null
++    }
+     const normalizedKey = String(key)
+     // key is from `keys()` only. Strong check is not needed, but leave for sure.
+     if (!Object.prototype.hasOwnProperty.call(container, normalizedKey)) return null
+diff --git b/stdlib/dependencies/js-yaml/src/tag/scalar/null_core.ts a/stdlib/dependencies/js-yaml/src/tag/scalar/null_core.ts
+index c23e0493c8e1ed925b61c168a3f63eaa18cbddc9..c07b2928c01e76dd3485c825b7c2b4d669182210 100644
+--- b/stdlib/dependencies/js-yaml/src/tag/scalar/null_core.ts
++++ a/stdlib/dependencies/js-yaml/src/tag/scalar/null_core.ts
+@@ -1,4 +1,5 @@
+ import { defineScalarTag, NOT_RESOLVED } from '../../tag.ts'
++import { rubyNil } from '../../common/ruby.ts'
+ 
+ const NULL_VALUES = ['', '~', 'null', 'Null', 'NULL']
+ 
+@@ -8,7 +9,7 @@ const nullCoreTag = defineScalarTag('tag:yaml.org,2002:null', {
+   // Superset of source.charAt(0) over all matched inputs: '' (empty), '~', 'null'/'Null'/'NULL'.
+   implicitFirstChars: ['', '~', 'n', 'N'],
+   resolve: (source) => {
+-    if (NULL_VALUES.indexOf(source) !== -1) return null
++    if (NULL_VALUES.indexOf(source) !== -1) return rubyNil()
+ 
+     return NOT_RESOLVED
+   },
+diff --git b/stdlib/dependencies/js-yaml/src/tag/scalar/null_json.ts a/stdlib/dependencies/js-yaml/src/tag/scalar/null_json.ts
+index 7c06c8ca6c3f7c03f25db69e6e22073793c0bf47..d78fd25d75db7532cce5d0cd8fa15df83b926bd9 100644
+--- b/stdlib/dependencies/js-yaml/src/tag/scalar/null_json.ts
++++ a/stdlib/dependencies/js-yaml/src/tag/scalar/null_json.ts
+@@ -1,4 +1,5 @@
+ import { defineScalarTag, NOT_RESOLVED } from '../../tag.ts'
++import { rubyNil } from '../../common/ruby.ts'
+ 
+ /** @category Tags */
+ const nullJsonTag = defineScalarTag('tag:yaml.org,2002:null', {
+@@ -6,7 +7,7 @@ const nullJsonTag = defineScalarTag('tag:yaml.org,2002:null', {
+   // Superset of source.charAt(0) over all matched inputs: null.
+   implicitFirstChars: ['n'],
+   resolve: (source, isExplicit) => {
+-    if (source === 'null' || (isExplicit && source === '')) return null
++    if (source === 'null' || (isExplicit && source === '')) return rubyNil()
+ 
+     return NOT_RESOLVED
+   },
+diff --git b/stdlib/dependencies/js-yaml/src/tag/scalar/null_yaml11.ts a/stdlib/dependencies/js-yaml/src/tag/scalar/null_yaml11.ts
+index 8c1b3e55d4e39f26833e840d79c9adc1ae29a66f..c4895d4dddfa79c798027d54ffbd80509b214f9b 100644
+--- b/stdlib/dependencies/js-yaml/src/tag/scalar/null_yaml11.ts
++++ a/stdlib/dependencies/js-yaml/src/tag/scalar/null_yaml11.ts
+@@ -1,4 +1,5 @@
+ import { defineScalarTag, NOT_RESOLVED } from '../../tag.ts'
++import { rubyNil } from '../../common/ruby.ts'
+ 
+ const NULL_VALUES = ['', '~', 'null', 'Null', 'NULL']
+ 
+@@ -8,7 +9,7 @@ const nullYaml11Tag = defineScalarTag('tag:yaml.org,2002:null', {
+   // Superset of source.charAt(0) over all matched inputs: '' (empty), '~', 'null'/'Null'/'NULL'.
+   implicitFirstChars: ['', '~', 'n', 'N'],
+   resolve: (source) => {
+-    if (NULL_VALUES.indexOf(source) !== -1) return null
++    if (NULL_VALUES.indexOf(source) !== -1) return rubyNil()
+ 
+     return NOT_RESOLVED
+   },

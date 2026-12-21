@@ -16,10 +16,10 @@ file off the tree. Relocation proven: gem.exe install faker and a
 bundler.exe bundle install from a copy in an unrelated directory.
 
 
-diff --git a/lib/opal/compiler/cli/runners/nodejs.mjs b/lib/opal/compiler/cli/runners/nodejs.mjs
-index b20f610b70682f29d6c4632ababcc5973cd090a3..7f534420811f0a138d3acd7f18d9f2531756f040 100644
---- a/lib/opal/compiler/cli/runners/nodejs.mjs
-+++ b/lib/opal/compiler/cli/runners/nodejs.mjs
+diff --git a/lib/opal/drill/runners/nodejs.mjs b/lib/opal/drill/runners/nodejs.mjs
+index 698e3ce7cdbe2c0966bf5d1b0f44ce3779fcf02c..ce1863b95cdeb52a8c6d9d844fd78973a3da1bc7 100644
+--- a/lib/opal/drill/runners/nodejs.mjs
++++ b/lib/opal/drill/runners/nodejs.mjs
 @@ -14,10 +14,9 @@ export function nodeModules() {
  }
  
@@ -34,21 +34,21 @@ index b20f610b70682f29d6c4632ababcc5973cd090a3..7f534420811f0a138d3acd7f18d9f253
    data.options = { ...(data.options || {}), env: { NODE_PATH: nodeModules(), OPAL_HOME: OPAL_ROOT } };
    const argv = [...(data.argv || [])];
    if (argv.length) argv.unshift("--");
-diff --git a/lib/opal/gems/http.mjs b/lib/opal/gems/http.cjs
-similarity index 82%
-rename from lib/opal/gems/http.mjs
-rename to lib/opal/gems/http.cjs
-index 8aef81a99cb85546869b4d35a1e3cbb63742f3c9..3b9fabac8137a343da926e9de5527428db2be7da 100644
---- a/lib/opal/gems/http.mjs
+diff --git a/lib/opal/gems/http.cjs b/lib/opal/gems/http.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b9fabac8137a343da926e9de5527428db2be7da
+--- /dev/null
 +++ b/lib/opal/gems/http.cjs
-@@ -7,12 +7,18 @@
- // alive for the process, so it keeps one connection pool warm across a
- // resolve; stdlib/open-uri.rb pays for a Node process per request instead.
- //
--// Nothing in this file knows about Opal: lib/opal/gems/http.rb is what puts it
--// in front of the Ruby side. The body comes back as a JavaScript string of one
--// character per byte, which is how Opal holds a binary String (what
--// File.binread answers), so no decoding happens this side of the boundary.
+@@ -0,0 +1,138 @@
++// The HTTP transport the gem port fetches with (GEMS.md §6.3).
++//
++// Opal's Ruby side is synchronous and Node's HTTP clients are not, so the
++// request runs on a Worker while the main thread parks on a SharedArrayBuffer
++// with Atomics.wait and reads the answer back with receiveMessageOnPort (the
++// pattern Node's own worker_threads documentation shows). One Worker stays
++// alive for the process, so it keeps one connection pool warm across a
++// resolve; stdlib/open-uri.rb pays for a Node process per request instead.
++//
 +// Nothing in this file knows about Opal: Gem::HTTPTransport in
 +// lib/rubygems/vendored_net_http.rb is what puts it in front of the Ruby side.
 +// The body comes back as a JavaScript string of one character per byte, which
@@ -59,39 +59,261 @@ index 8aef81a99cb85546869b4d35a1e3cbb63742f3c9..3b9fabac8137a343da926e9de5527428
 +// this file's source and run it through `new Function` (tasks/*/bundle.mjs),
 +// because a single-file executable has no tree to read it from and its
 +// require() answers only built-in modules.
- 
--import { MessageChannel, Worker, receiveMessageOnPort } from "node:worker_threads";
++
 +const { MessageChannel, Worker, receiveMessageOnPort } = require("node:worker_threads");
- 
- const DEFAULT_TIMEOUT = 30_000;
- 
-@@ -94,7 +100,7 @@ function start() {
- 
- // Waits for every response, so several URLs travel with one Worker round trip
- // - a compact index update asks for names, info and versions in a row.
--export function fetchAll(requests) {
++
++const DEFAULT_TIMEOUT = 30_000;
++
++// The Worker is created from a string: a SEA (exe/ruby, and later exe/gem)
++// cannot load a file from disk, and the MessagePort has to travel in
++// transferList for the same reason.
++const WORKER_SOURCE = `
++const { parentPort } = require("node:worker_threads");
++
++parentPort.on("message", async ({ port, done, requests }) => {
++  const responses = [];
++  for (const request of requests) responses.push(await answer(request));
++  port.postMessage(responses);
++  // wake the main thread, parked in Atomics.wait on this array
++  Atomics.add(done, 0, 1);
++  Atomics.notify(done, 0);
++  port.close();
++});
++
++async function answer(request) {
++  const { url, method = "GET", headers, body, timeout = ${DEFAULT_TIMEOUT} } = request;
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(new Error("timed out")), timeout);
++  timer.unref();
++  try {
++    const response = await fetch(url, {
++      method,
++      headers,
++      body,
++      // RubyGems follows redirects itself: it checks the Location header,
++      // refuses a step down from https, and keeps the origin's credentials.
++      redirect: "manual",
++      signal: controller.signal,
++    });
++    const bytes = Buffer.from(await response.arrayBuffer());
++    return {
++      url,
++      status: response.status,
++      statusText: response.statusText,
++      headers: [...response.headers.entries()],
++      body: bytes.toString("latin1"),
++    };
++  } catch (error) {
++    const cause = error && error.cause;
++    return {
++      url,
++      error: {
++        name: (error && error.name) || "Error",
++        message: (error && error.message) || String(error),
++        // undici wraps the socket failure: a refused port and a name that did
++        // not resolve both say only "fetch failed" until the cause is read.
++        cause: cause && {
++          name: cause.name,
++          message: cause.message,
++          code: cause.code || (cause.cause && cause.cause.code),
++        },
++      },
++    };
++  } finally {
++    clearTimeout(timer);
++  }
++}
++`;
++
++let worker;
++
++function start() {
++  if (!worker) {
++    worker = new Worker(WORKER_SOURCE, { eval: true });
++    // the process may exit while the Worker waits idle for the next request
++    worker.unref();
++    worker.on("error", () => {
++      worker?.terminate();
++      worker = undefined;
++    });
++  }
++  return worker;
++}
++
++// Waits for every response, so several URLs travel with one Worker round trip
++// - a compact index update asks for names, info and versions in a row.
 +function fetchAll(requests) {
-   const active = start();
-   const { port1, port2 } = new MessageChannel();
-   port1.unref();
-@@ -118,13 +124,15 @@ export function fetchAll(requests) {
-   }
- }
- 
--export function fetch(request) {
++  const active = start();
++  const { port1, port2 } = new MessageChannel();
++  port1.unref();
++  port2.unref();
++  const done = new Int32Array(new SharedArrayBuffer(4));
++  active.postMessage({ port: port2, done, requests }, [port2]);
++
++  const latest = requests.reduce((max, r) => Math.max(max, r.timeout ?? DEFAULT_TIMEOUT), 0);
++  const deadline = Date.now() + latest + 5_000;
++
++  try {
++    for (;;) {
++      const message = receiveMessageOnPort(port1);
++      if (message) return message.message;
++      const waiting = deadline - Date.now();
++      if (waiting <= 0) throw new Error(`HTTP request timed out after ${latest} ms`);
++      Atomics.wait(done, 0, 0, waiting);
++    }
++  } finally {
++    port1.close();
++  }
++}
++
 +function fetch(request) {
-   return fetchAll([request])[0];
- }
- 
- // Gem::RemoteFetcher#close_all: there is no connection pool to tear down on
- // this side of the boundary beyond the Worker itself.
--export function close() {
++  return fetchAll([request])[0];
++}
++
++// Gem::RemoteFetcher#close_all: there is no connection pool to tear down on
++// this side of the boundary beyond the Worker itself.
 +function close() {
-   worker?.terminate();
-   worker = undefined;
- }
++  worker?.terminate();
++  worker = undefined;
++}
 +
 +module.exports = { fetch, fetchAll, close };
+diff --git a/lib/opal/gems/http.mjs b/lib/opal/gems/http.mjs
+deleted file mode 100644
+index 8aef81a99cb85546869b4d35a1e3cbb63742f3c9..0000000000000000000000000000000000000000
+--- a/lib/opal/gems/http.mjs
++++ /dev/null
+@@ -1,130 +0,0 @@
+-// The HTTP transport the gem port fetches with (GEMS.md §6.3).
+-//
+-// Opal's Ruby side is synchronous and Node's HTTP clients are not, so the
+-// request runs on a Worker while the main thread parks on a SharedArrayBuffer
+-// with Atomics.wait and reads the answer back with receiveMessageOnPort (the
+-// pattern Node's own worker_threads documentation shows). One Worker stays
+-// alive for the process, so it keeps one connection pool warm across a
+-// resolve; stdlib/open-uri.rb pays for a Node process per request instead.
+-//
+-// Nothing in this file knows about Opal: lib/opal/gems/http.rb is what puts it
+-// in front of the Ruby side. The body comes back as a JavaScript string of one
+-// character per byte, which is how Opal holds a binary String (what
+-// File.binread answers), so no decoding happens this side of the boundary.
+-
+-import { MessageChannel, Worker, receiveMessageOnPort } from "node:worker_threads";
+-
+-const DEFAULT_TIMEOUT = 30_000;
+-
+-// The Worker is created from a string: a SEA (exe/ruby, and later exe/gem)
+-// cannot load a file from disk, and the MessagePort has to travel in
+-// transferList for the same reason.
+-const WORKER_SOURCE = `
+-const { parentPort } = require("node:worker_threads");
+-
+-parentPort.on("message", async ({ port, done, requests }) => {
+-  const responses = [];
+-  for (const request of requests) responses.push(await answer(request));
+-  port.postMessage(responses);
+-  // wake the main thread, parked in Atomics.wait on this array
+-  Atomics.add(done, 0, 1);
+-  Atomics.notify(done, 0);
+-  port.close();
+-});
+-
+-async function answer(request) {
+-  const { url, method = "GET", headers, body, timeout = ${DEFAULT_TIMEOUT} } = request;
+-  const controller = new AbortController();
+-  const timer = setTimeout(() => controller.abort(new Error("timed out")), timeout);
+-  timer.unref();
+-  try {
+-    const response = await fetch(url, {
+-      method,
+-      headers,
+-      body,
+-      // RubyGems follows redirects itself: it checks the Location header,
+-      // refuses a step down from https, and keeps the origin's credentials.
+-      redirect: "manual",
+-      signal: controller.signal,
+-    });
+-    const bytes = Buffer.from(await response.arrayBuffer());
+-    return {
+-      url,
+-      status: response.status,
+-      statusText: response.statusText,
+-      headers: [...response.headers.entries()],
+-      body: bytes.toString("latin1"),
+-    };
+-  } catch (error) {
+-    const cause = error && error.cause;
+-    return {
+-      url,
+-      error: {
+-        name: (error && error.name) || "Error",
+-        message: (error && error.message) || String(error),
+-        // undici wraps the socket failure: a refused port and a name that did
+-        // not resolve both say only "fetch failed" until the cause is read.
+-        cause: cause && {
+-          name: cause.name,
+-          message: cause.message,
+-          code: cause.code || (cause.cause && cause.cause.code),
+-        },
+-      },
+-    };
+-  } finally {
+-    clearTimeout(timer);
+-  }
+-}
+-`;
+-
+-let worker;
+-
+-function start() {
+-  if (!worker) {
+-    worker = new Worker(WORKER_SOURCE, { eval: true });
+-    // the process may exit while the Worker waits idle for the next request
+-    worker.unref();
+-    worker.on("error", () => {
+-      worker?.terminate();
+-      worker = undefined;
+-    });
+-  }
+-  return worker;
+-}
+-
+-// Waits for every response, so several URLs travel with one Worker round trip
+-// - a compact index update asks for names, info and versions in a row.
+-export function fetchAll(requests) {
+-  const active = start();
+-  const { port1, port2 } = new MessageChannel();
+-  port1.unref();
+-  port2.unref();
+-  const done = new Int32Array(new SharedArrayBuffer(4));
+-  active.postMessage({ port: port2, done, requests }, [port2]);
+-
+-  const latest = requests.reduce((max, r) => Math.max(max, r.timeout ?? DEFAULT_TIMEOUT), 0);
+-  const deadline = Date.now() + latest + 5_000;
+-
+-  try {
+-    for (;;) {
+-      const message = receiveMessageOnPort(port1);
+-      if (message) return message.message;
+-      const waiting = deadline - Date.now();
+-      if (waiting <= 0) throw new Error(`HTTP request timed out after ${latest} ms`);
+-      Atomics.wait(done, 0, 0, waiting);
+-    }
+-  } finally {
+-    port1.close();
+-  }
+-}
+-
+-export function fetch(request) {
+-  return fetchAll([request])[0];
+-}
+-
+-// Gem::RemoteFetcher#close_all: there is no connection pool to tear down on
+-// this side of the boundary beyond the Worker itself.
+-export function close() {
+-  worker?.terminate();
+-  worker = undefined;
+-}
 diff --git a/spec/lib/gems/cli.test.mjs b/spec/lib/gems/cli.test.mjs
 index a71850ab80724d08d324b96a9666f7c802303637..fca572820da224ff4d4e7dc7a96d66b79fda3d61 100644
 --- a/spec/lib/gems/cli.test.mjs
