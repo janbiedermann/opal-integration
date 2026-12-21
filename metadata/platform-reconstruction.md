@@ -22,6 +22,9 @@ Patch 0057335065 combines the loaded-feature API change from snapshot
 adaptations from original merge follow-up
 `b16cf5ed53e61bbf79858b3ed3a3b3ee329eaec1`, avoiding an incompatible
 intermediate API.
+Patch 0057335185 reproduces the REPL diff from original commit
+`1610509042d7efff6ea84a21f16ec308d925bb25`; it is extracted from that
+commit, rather than a separately recovered historical commit.
 Patch 0057015 includes the merge's `opal/corelib/error.rb` resolution,
 including the additional SystemExit definition retained at that boundary.
 Patches 0057335–0057335225 split the later snapshot adaptation into topical
