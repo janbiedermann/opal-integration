@@ -1,7 +1,7 @@
 # Patch series
 
 The active series under `patches/` adapts the original first-parent commits
-in chronological order, except for the topically split platform merge; see
+mostly in chronological order, with dependency-driven moves and a topically split platform merge; see
 [original history](../metadata/original-history.md). Group patches by
 subsystem and prospective PR, keeping implementation and associated specs
 and filters together. A directory is a review candidate, not a claim that
@@ -18,9 +18,9 @@ Each patch has a globally unique ID of four or more digits:
 
 An ID must not be reused by any other numbered file under `patches/`,
 including auxiliary files and sidecars, regardless of directory or extension.
-Prefer descriptive unnumbered names for auxiliary files, such as
-`chrome-lockfiles.diff`; do not give them their owning patch's ID. Preserve
-existing active patch IDs and execution order when resolving collisions.
+Changes to the applied tree must be numbered `.patch` or `.patch.sh` entries,
+not unnumbered `.diff` sidecars manually applied by scripts. Preserve existing
+active patch IDs and execution order when resolving collisions.
 
 Sort IDs as text in byte order (`LC_ALL=C`), across all folders. A shorter
 ID comes before its extensions: `0001`, `00012`, `00015`, `0002`.
