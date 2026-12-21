@@ -25,6 +25,7 @@ the Process::Tms require from original commit
 `3a29a9b29c727f0463d4f00df9b7a06b3c95fb38` are folded into their owning
 platform patches. Its unrelated Node startup snapshot adjustment remains at 0061.
 Kernel JSON convenience methods from the platform merge are separated in 0057095.
+Regexp transpiler Unicode escape handling from the merge is separated in 00570955.
 The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
 open-uri (00570455) and YAML loading (00570465); tests and filters follow
