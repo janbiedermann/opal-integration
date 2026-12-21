@@ -25,6 +25,11 @@ consolidated tree:
   throughout subsequent patches, incorporating the relocation from original
   `6b22c1080bfaf4fd8f3c8cac33eebad27303bb15`. Patch 0188 retains that
   commit's historical-layout benchmark compatibility and documentation.
+- Patch 0009 moves the base CLI support assets to their final dependency paths
+  during the JavaScript CLI migration, incorporating the relocation from
+  `263fd2a0eebeb267e881f2990500935a8adfaa74` (0182). Ruby runners use the
+  new paths until their original removal; later patches use the new paths too.
+  Patch 0182 retains the independent headless-browser documentation correction.
 - Patch 0802 adapts the VS Code manifest test to the absent changelog.
   Original commits with no remaining changes are omitted; numbering retains
   gaps to identify their original positions.
