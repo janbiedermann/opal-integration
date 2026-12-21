@@ -24,6 +24,8 @@ consolidated tree:
 - Patch 0802 adapts the VS Code manifest test to the absent changelog.
   Original commits with no remaining changes are omitted; numbering retains
   gaps to identify their original positions.
+- Patch 0100 incorporates the Integer#chr filter restoration from original
+  commit `11473a1aac2058e2affe4a76068cb1c5d8c65e77` (formerly 0116).
 - Patch 0106 incorporates removal of debug logging from original commit
   `fcd68bc398f8fea57a6867adfeb27e9218bac0e9` (formerly 0145).
 - Patch 0285 incorporates the VS Code language-client configuration fix from
