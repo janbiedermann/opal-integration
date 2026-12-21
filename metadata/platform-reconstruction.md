@@ -33,6 +33,9 @@ between snapshots `82cc024d3a695be00b1c1c9789d38614f943fae6` and
 `1610509042d7efff6ea84a21f16ec308d925bb25`; the filesystem is present in
 the earlier snapshot. Patch 0057335105 includes the later snapshot's
 write-only `IO.popen` filter with the subprocess changes.
+Patches 0057335145 and 0057335165 extract, respectively, the temporary
+`Kernel#__dir__` removal and string encoding-assignment change from that
+same snapshot difference; neither is a recovered standalone commit.
 Patches 0057125 and 0057145 incorporate the later snapshot's cosmetic
 changes to the process-status comments and `break` syntax, respectively.
 Patch 0057015 includes the merge's `opal/corelib/error.rb` resolution,
