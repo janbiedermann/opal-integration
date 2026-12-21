@@ -34,6 +34,8 @@ the Bun object-ID skip (00570947), and filter and optimization updates
 are grouped with their implementation patches. Platform-specific string,
 encoding, filesystem, Pathname, StringIO, kernel, exception and process
 filters are grouped with their corresponding implementation patches.
+The Chrome remote interface 0.33.3 package update is vendored in 0057,
+driver changes follow in 0057015, and dependency lockfiles in 0057017.
 Process implementation and its filters are separated in 0057055.
 Runtime coercion helper definitions and their runtime call sites are in
 0057019, ahead of the other patches that use them.
