@@ -11,6 +11,10 @@ The patches partition the merge diff by path, preserving its file contents,
 file modes and deletions; related source and destination paths stay together
 where Git detects a rename. The final patch of the group produces the same tree
 as the adapted merge, `efad480ac7a51f6159049a92a4819d75fedc7a9b`.
+The filesystem group keeps shared File/IO foundations together and separates
+FileUtils (00570425), Pathname (00570435), StringIO (00570445),
+open-uri (00570455) and YAML loading (00570465); tests and filters follow
+their corresponding library where they can be separated by path.
 Path-level grouping may combine distinct changes within a file and leave
 dependencies between patches. Intermediate commits have not been independently
 verified to build or pass tests and should not be assumed bisectable.

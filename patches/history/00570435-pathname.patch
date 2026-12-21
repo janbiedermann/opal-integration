@@ -1,0 +1,2401 @@
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Tue, 6 Oct 2026 15:45:46 +0000
+Subject: stdlib: extend Pathname and its tests
+
+Extracted by path from the adapted first-parent diff of original merge
+cf05a10588bfbc654c2e27e92819d67e00452f6b. This topical patch is
+not a separately recovered historical commit. See
+metadata/platform-reconstruction.md for the split and limitations.
+
+diff --git a/spec/filters/bugs/pathname.rb b/spec/filters/bugs/pathname.rb
+index 8f2dc502ce3c76bebd1f7bf513f5f0552924d306..a8ec1c3c97e5d743803fecffd9f8792f98ec9579 100644
+--- a/spec/filters/bugs/pathname.rb
++++ b/spec/filters/bugs/pathname.rb
+@@ -1,11 +1,4 @@
+ # NOTE: run bin/format-filters after changing this file
+ opal_filter "Pathname" do
+-  fails "Pathname#/ appends a pathname to self" # NoMethodError: undefined method `/' for #<Pathname:0xb5bd8 @path="/usr">
+-  fails "Pathname#inspect returns a consistent String" # Expected "#<Pathname:0x1e50 @path=\"/tmp\">" == "#<Pathname:/tmp>" to be truthy but was false
+-  fails "Pathname#realdirpath returns a Pathname" # NoMethodError: undefined method `realdirpath' for #<Pathname:0x1380 @path=".">
+-  fails "Pathname#realpath returns a Pathname" # NoMethodError: undefined method `realpath' for #<Pathname:0xaa902 @path=".">
+-  fails "Pathname#relative_path_from converts string argument to Pathname" # NoMethodError: undefined method `cleanpath' for "/usr"
+-  fails "Pathname#relative_path_from raises an error when the base directory has .." # Expected ArgumentError but no exception was raised ("a" was returned)
+-  fails "Pathname#relative_path_from raises an error when the two paths do not share a common prefix" # Expected ArgumentError but no exception was raised ("../usr" was returned)
+-  fails "Pathname#relative_path_from returns current and pattern when only those patterns are used" # Expected "." == ".." to be truthy but was false  
++  fails "Pathname.glob raises an ArgumentError when supplied a keyword argument other than :base" # Expected ArgumentError (unknown keyword: :?foo) but no exception was raised ([] was returned)
+ end
+diff --git a/stdlib/pathname.rb b/stdlib/pathname.rb
+index 22216704ae7e38565eddfb488b19fe55b16dfcd8..0c9151f71742361f74433f6366e55a62bc522eca 100644
+--- a/stdlib/pathname.rb
++++ b/stdlib/pathname.rb
+@@ -1,11 +1,78 @@
+ # backtick_javascript: true
+ 
++# originally taken from https://github.com/ruby/ruby/blob/master/ext/pathname/lib/pathname.rb
++# original Author: Tanaka Akira <akr@m17n.org>
++# adapted to Opal
++
+ require 'corelib/comparable'
++require 'tmpdir'
++require 'fileutils'
+ 
+-# Portions from Author:: Tanaka Akira <akr@m17n.org>
+ class Pathname
+   include Comparable
+-  SEPARATOR_PAT = /#{Regexp.quote File::SEPARATOR}/
++
++  SAME_PATHS = if File::FNM_SYSCASE.nonzero?
++                 # Avoid #zero? here because #casecmp can return nil.
++                 proc { |a, b| a.casecmp(b) == 0 }
++               else
++                 proc { |a, b| a == b }
++               end
++
++  if File::ALT_SEPARATOR
++    SEPARATOR_LIST = "#{Regexp.quote File::ALT_SEPARATOR}#{Regexp.quote File::SEPARATOR}"
++    SEPARATOR_PAT = /[#{SEPARATOR_LIST}]/
++  else
++    SEPARATOR_LIST = Regexp.quote File::SEPARATOR.to_s
++    SEPARATOR_PAT = /#{Regexp.quote File::SEPARATOR}/
++  end
++
++  `let absolute_path`
++  if File.dirname('A:') == 'A:.' # DOSish drive letter
++    `absolute_path = #{/\A(?:[A-Za-z]:|#{SEPARATOR_PAT})/o}`
++  else
++    `absolute_path = #{/\A#{SEPARATOR_PAT}/o}`
++  end
++
++  class << self
++    def getwd
++      # Returns the current working directory as a Pathname.
++      new(::Dir.pwd)
++    end
++
++    def glob(*args, &block)
++      # See Dir.glob. Returns or yields Pathname objects.
++      if block_given?
++        ::Dir.glob(*args) { |entry| block.call(new(entry)) }
++      else
++        ::Dir.glob(*args).map { |entry| new(entry) }
++      end
++    end
++
++    def mktmpdir(&block)
++      # Creates a tmp directory and wraps the returned path in a Pathname object. See Dir.mktmpdir
++      if block_given?
++        ::Dir.mktmpdir { |dir| block.call(new(dir)) }
++      else
++        new(::Dir.mktmpdir)
++      end
++    end
++
++    alias pwd getwd
++  end
++
++  # helpers
++
++  def chop_basename(path) # :nodoc:
++    base = File.basename(path)
++    # ruby uses /^#{SEPARATOR_PAT}?$/o but having issues with interpolation
++    if Regexp.new("^#{Pathname::SEPARATOR_PAT.source}?$") =~ base
++      return nil
++    else
++      return path[0, path.rindex(base)], base
++    end
++  end
++
++  # actual methods
+ 
+   def initialize(path)
+     if Pathname === path
+@@ -13,124 +80,421 @@ class Pathname
+     elsif path.respond_to?(:to_path)
+       @path = path.to_path
+     elsif path.is_a?(String)
+-      @path = path
++      @path = `Opal.str(path)`
+     elsif path.nil?
+       raise TypeError, 'no implicit conversion of nil into String'
+     else
+       raise TypeError, "no implicit conversion of #{path.class} into String"
+     end
+-    raise ArgumentError if @path == "\0"
++    raise ArgumentError if `self.path.endsWith("\0")`
+   end
+ 
+-  def self.pwd
+-    new(Dir.pwd)
++  attr_reader :path
++
++  def +(other)
++    # Appends a pathname fragment to self to produce a new Pathname object.
++    other = Pathname.new(other) unless Pathname === other
++
++    plus = ->(path1, path2) do
++      prefix2 = path2
++      index_list2 = []
++      basename_list2 = []
++      while (r2 = chop_basename(prefix2))
++        prefix2, basename2 = r2
++        index_list2.unshift prefix2.length
++        basename_list2.unshift basename2
++      end
++      return path2 if prefix2 != ''
++      prefix1 = path1
++      while true
++        while !basename_list2.empty? && basename_list2.first == '.'
++          index_list2.shift
++          basename_list2.shift
++        end
++        break unless (r1 = chop_basename(prefix1))
++        prefix1, basename1 = r1
++        next if basename1 == '.'
++        if basename1 == '..' || basename_list2.empty? || basename_list2.first != '..'
++          prefix1 += basename1
++          break
++        end
++        index_list2.shift
++        basename_list2.shift
++      end
++      r1 = chop_basename(prefix1)
++      if !r1 && /#{SEPARATOR_PAT}/ =~ File.basename(prefix1)
++        while !basename_list2.empty? && basename_list2.first == '..'
++          index_list2.shift
++          basename_list2.shift
++        end
++      end
++      if !basename_list2.empty?
++        suffix2 = path2[index_list2.first..-1]
++        r1 ? File.join(prefix1, suffix2) : prefix1 + suffix2
++      else
++        r1 ? prefix1 : File.dirname(prefix1)
++      end
++    end
++
++    Pathname.new(plus.call(@path, other.to_s))
+   end
+ 
+-  attr_reader :path
++  alias / +
+ 
+   def ==(other)
++    return false unless Pathname === other
+     other.path == @path
+   end
+ 
++  alias === ==
++
++  alias eql? ==
++
++  def <=>(other)
++    return unless Pathname === other
++    sp = @path
++    op = other.path
++    s = o = nil
++    i = 0
++    while `(s = sp[i]) && (o = op[i])`
++      `s = '\0'` if `s == '/'`
++      `o = '\0'` if `o == '/'`
++      if `s != o`
++        return `s < o` ? -1 : 1
++      end
++      i += 1
++    end
++    return 1 if `i < sp.length`
++    return -1 if `i < op.length`
++    0
++  end
++
++  undef =~
++
+   def absolute?
+-    !relative?
++    # Predicate method for testing whether a path is absolute.
++    `absolute_path`.match? @path
+   end
+ 
+-  def relative?
++  def ascend
++    # Iterates over and yields a new Pathname object for each element in the given path in ascending order.
++    return to_enum(:ascend) unless block_given?
+     path = @path
++    yield self
++
++    del_trailing_separator = ->(pth) do
++      if (r = chop_basename(pth))
++        pre, basename = r
++        pre + basename
++      elsif /#{SEPARATOR_PAT}+\z/o =~ pth
++        ::Regexp.last_match.pre_match + File.dirname(pth)[/#{SEPARATOR_PAT}*\z/o]
++      else
++        pth
++      end
++    end
++
+     while (r = chop_basename(path))
+       path, = r
++      break if path.empty?
++      yield Pathname.new(del_trailing_separator.call(path))
+     end
+-    path == ''
+   end
+ 
+-  def chop_basename(path) # :nodoc:
+-    base = File.basename(path)
+-    # ruby uses /^#{SEPARATOR_PAT}?$/o but having issues with interpolation
+-    if Regexp.new("^#{Pathname::SEPARATOR_PAT.source}?$") =~ base
+-      return nil
+-    else
+-      return path[0, path.rindex(base)], base
+-    end
++  def atime
++    # Returns the last access time for the file.
++    ::File.atime(@path)
+   end
+ 
+-  def root?
+-    @path == '/'
++  def basename(ext = nil)
++    # Returns the last component of the path.
++    Pathname.new(::File.basename(@path, ext))
+   end
+ 
+-  def parent
+-    new_path = @path.sub(%r{/([^/]+/?$)}, '')
+-    new_path = absolute? ? '/' : '.' if new_path == ''
+-    Pathname.new(new_path)
++  def binread(length = nil, offset = nil)
++    # Returns all the bytes from the file, or the first N if specified.
++    ::File.binread(@path, length, offset)
+   end
+ 
+-  def sub(*args)
+-    Pathname.new(@path.sub(*args))
++  def binwrite(string, offset = nil, **opts)
++    # Writes contents to the file, opening it in binary mode.
++    ::File.binwrite(@path, string, offset, **opts)
+   end
+ 
+-  def cleanpath
+-    `return Opal.normalize(#{@path})`
++  def birthtime
++    # Returns the birth time for the file.
++    ::File.birthtime(@path)
+   end
+ 
+-  def to_path
+-    @path
++  def blockdev?
++    # See FileTest.blockdev?.
++    ::File.blockdev?(@path)
+   end
+ 
+-  def hash
+-    @path.hash
++  def chardev?
++    # See FileTest.chardev?.
++    ::File.chardev?(@path)
+   end
+ 
+-  def expand_path
+-    Pathname.new(File.expand_path(@path))
++  def children(with_directory = true)
++    # Returns the children of the directory (files and subdirectories, not recursive) as an array of Pathname objects.
++    with_directory = false if @path == '.'
++    result = []
++    ::Dir.foreach(@path) do |e|
++      next if e == '.' || e == '..'
++      if with_directory
++        result << self.class.new(::File.join(@path, e))
++      else
++        result << self.class.new(e)
++      end
++    end
++    result
+   end
+ 
+-  def +(other)
+-    other = Pathname.new(other) unless Pathname === other
+-    Pathname.new(plus(@path, other.to_s))
+-  end
+-
+-  def plus(path1, path2) # -> path # :nodoc:
+-    prefix2 = path2
+-    index_list2 = []
+-    basename_list2 = []
+-    while (r2 = chop_basename(prefix2))
+-      prefix2, basename2 = r2
+-      index_list2.unshift prefix2.length
+-      basename_list2.unshift basename2
+-    end
+-    return path2 if prefix2 != ''
+-    prefix1 = path1
+-    while true
+-      while !basename_list2.empty? && basename_list2.first == '.'
+-        index_list2.shift
+-        basename_list2.shift
++  def chmod(mode)
++    # Changes file permissions.
++    ::File.chmod(mode, @path)
++  end
++
++  def chown(owner_int, group_int)
++    # Change owner and group of the file.
++    ::File.chown(owner_int, group_int, @path)
++  end
++
++  def cleanpath(consider_symlink = false)
++    # Returns clean pathname of self with consecutive slashes and useless dots removed. The filesystem is not accessed.
++
++    prepend_prefix = ->(prefix, relpath) do
++      if relpath.empty?
++        File.dirname(prefix)
++      elsif /#{SEPARATOR_PAT}/o.match?(prefix)
++        prefix = File.dirname(prefix)
++        prefix = File.join(prefix, '') if File.basename(prefix + 'a') != 'a'
++        prefix + relpath
++      else
++        prefix + relpath
+       end
+-      break unless (r1 = chop_basename(prefix1))
+-      prefix1, basename1 = r1
+-      next if basename1 == '.'
+-      if basename1 == '..' || basename_list2.empty? || basename_list2.first != '..'
+-        prefix1 += basename1
+-        break
++    end
++
++    has_trailing_separator = ->(path) do
++      if (r = chop_basename(path))
++        pre, basename = r
++        pre.length + basename.length < path.length
++      else
++        false
+       end
+-      index_list2.shift
+-      basename_list2.shift
+     end
+-    r1 = chop_basename(prefix1)
+-    if !r1 && /#{SEPARATOR_PAT}/ =~ File.basename(prefix1)
+-      while !basename_list2.empty? && basename_list2.first == '..'
+-        index_list2.shift
+-        basename_list2.shift
++
++    path = @path
++    names = []
++    pre = path
++
++    if consider_symlink
++      while (r = chop_basename(pre))
++        pre, base = r
++        names.unshift base if base != '.'
++      end
++      pre = pre.tr(File::ALT_SEPARATOR, File::SEPARATOR) if File::ALT_SEPARATOR
++      if /#{SEPARATOR_PAT}/o.match?(File.basename(pre))
++        names.shift while names[0] == '..'
++      end
++      if names.empty?
++        self.class.new(File.dirname(pre))
++      else
++        if names.last != '..' && File.basename(path) == '.'
++          names << '.'
++        end
++        result = prepend_prefix.call(pre, File.join(*names))
++        if /\A(?:\.|\.\.)\z/ !~ names.last && has_trailing_separator.call(path)
++          self.class.new(add_trailing_separator(result))
++        else
++          self.class.new(result)
++        end
++      end
++    else
++      while (r = chop_basename(pre))
++        pre, base = r
++        case base
++        when '.'
++        when '..'
++          names.unshift base
++        else
++          if names[0] == '..'
++            names.shift
++          else
++            names.unshift base
++          end
++        end
++      end
++      pre = pre.tr(File::ALT_SEPARATOR, File::SEPARATOR) if File::ALT_SEPARATOR
++      if /#{SEPARATOR_PAT}/o.match?(File.basename(pre))
++        names.shift while names[0] == '..'
++      end
++      self.class.new(prepend_prefix.call(pre, File.join(*names)))
++    end
++  end
++
++  def ctime
++    # Returns the last change time, using directory information, not the file itself.
++    ::File.ctime(@path)
++  end
++
++  def delete
++    # Removes a file or directory, using File.unlink if self is a file, or Dir.unlink as necessary.
++    begin
++      ::Dir.unlink(@path)
++    rescue ::Errno::ENOTDIR
++      ::File.unlink(@path)
++    end
++    0
++  end
++
++  def descend(&block)
++    # Iterates over and yields a new Pathname object for each element in the given path in descending order.
++    return to_enum(:descend) unless block_given?
++    vs = []
++    ascend { |v| vs << v }
++    vs.reverse_each(&block)
++    nil
++  end
++
++  def directory?
++    # See FileTest.directory?.
++    ::File.directory?(@path)
++  end
++
++  def dirname
++    # Returns all but the last component of the path.
++    ::Pathname.new(::File.dirname(@path))
++  end
++
++  def each_child(with_directory = true, &block)
++    # Iterates over the children of the directory (files and subdirectories, not recursive).
++    children(with_directory).each(&block)
++  end
++
++  def each_entry(&block)
++    # Iterates over the entries (files and subdirectories) in the directory, yielding a Pathname object for each entry.
++    return enum_for(:each_entry) unless block_given?
++    ::Dir.foreach(@path) { |entry| block.call(Pathname.new(entry)) }
++  end
++
++  def each_filename(&block)
++    # Iterates over each component of the path.
++    return to_enum(:each_filename) unless block_given?
++
++    split_names = ->(path) do
++      names = []
++      while (r = chop_basename(path))
++        path, basename = r
++        names.unshift basename
+       end
++      names
+     end
+-    if !basename_list2.empty?
+-      suffix2 = path2[index_list2.first..-1]
+-      r1 ? File.join(prefix1, suffix2) : prefix1 + suffix2
++
++    names = split_names.call(@path)
++    names.each(&block)
++    nil
++  end
++
++  def each_line(sep = $/, limit = nil, **opts, &block)
++    # Iterates over each line in the file and yields a String object for each.
++    ::File.foreach(@path, sep, limit, **opts, &block)
++  end
++
++  def empty?
++    # Tests the file is empty.
++    ::File.directory?(@path) ? ::Dir.empty?(@path) : ::File.empty?(@path)
++  end
++
++  def entries
++    # Return the entries (files and subdirectories) in the directory, each as a Pathname object.
++    ::Dir.entries(@path).map { |f| self.class.new(f) }
++  end
++
++  def executable?
++    # See FileTest.executable?.
++    ::File.executable?(@path)
++  end
++
++  def executable_real?
++    # See FileTest.executable_real?.
++    ::File.executable_real?(@path)
++  end
++
++  def exist?
++    # See FileTest.exist?.
++    ::File.exist?(@path)
++  end
++
++  def expand_path(basedir = nil)
++    # Returns the absolute path for the file.
++    ::Pathname.new(::File.expand_path(@path, basedir))
++  end
++
++  def extname
++    # Returns the file’s extension.
++    ::File.extname(@path)
++  end
++
++  def file?
++    # See FileTest.file?.
++    ::File.file?(@path)
++  end
++
++  def find
++    # Iterates over the directory tree in a depth first manner,
++    # yielding a Pathname for each file under “this” directory.
++
++    raise ::NotImplementedError # we don't have ::Find yet
++
++    # but here is the implementation anyways:
++    # return to_enum(:find, ignore_error: ignore_error) unless block_given?
++    # require 'find'
++    # if @path == '.'
++    #   ::Find.find(@path, ignore_error: ignore_error) {|f| yield self.class.new(f.delete_prefix('./')) }
++    # else
++    #   ::Find.find(@path, ignore_error: ignore_error) {|f| yield self.class.new(f) }
++    # end
++  end
++
++  def fnmatch(pattern, flags = 0)
++    # Return true if the receiver matches the given pattern.
++    ::File.fnmatch(pattern, @path, flags)
++  end
++
++  alias fnmatch? fnmatch
++
++  def ftype
++    # Returns “type” of file (“file”, “directory”, etc).
++    ::File.ftype(@path)
++  end
++
++  def glob(patterns, flags = nil, &block)
++    # Returns or yields Pathname objects. See Dir.glob.
++    path = @path
++    if block_given?
++      ::Dir.glob(patterns, base: @path, flags: flags) { |entry| block.call(Pathname.new(::File.join(path, entry))) }
+     else
+-      r1 ? prefix1 : File.dirname(prefix1)
++      ::Dir.glob(patterns, base: @path, flags: flags).map { |entry| Pathname.new(::File.join(path, entry)) }
+     end
+   end
+ 
++  def grpowned?
++    # See FileTest.grpowned?.
++    ::File.grpowned?(@path)
++  end
++
++  def hash
++    @path.hash
++  end
++
++  def inspect
++    "#<#{self.class.name}:#{@path}>"
++  end
++
+   def join(*args)
++    # Joins the given pathnames onto self to create a new Pathname object.
++    # This is effectively the same as using Pathname#+ to append self and all arguments sequentially.
+     return self if args.empty?
+     result = args.pop
+     result = Pathname.new(result) unless Pathname === result
+@@ -143,38 +507,129 @@ class Pathname
+     self + result
+   end
+ 
+-  def split
+-    [dirname, basename]
++  def lchmod(mode)
++    # Same as Pathname.chmod, but does not follow symbolic links.
++    ::File.lchmod(mode, @path)
+   end
+ 
+-  def dirname
+-    Pathname.new(File.dirname(@path))
++  def lchown(owner, group)
++    # Same as Pathname.chown, but does not follow symbolic links.
++    ::File.lchown(owner, group, @path)
+   end
+ 
+-  def basename
+-    Pathname.new(File.basename(@path))
++  def lstat
++    # See File.lstat.
++    ::File.lstat(@path)
+   end
+ 
+-  def directory?
+-    File.directory?(@path)
++  def lutime(atime, mtime)
++    # Update the access and modification times of the file.
++    ::File.lutime(atime, mtime, @path)
+   end
+ 
+-  def extname
+-    File.extname(@path)
++  def make_link(old)
++    # Creates a hard link at pathname. See File.link.
++    ::File.link(old, @path)
+   end
+ 
+-  def <=>(other)
+-    path <=> other.path
++  def make_symlink(old)
++    # Creates a symbolic link. See File.symlink.
++    ::File.symlink(old, @path)
+   end
+ 
+-  SAME_PATHS = if File::FNM_SYSCASE.nonzero?
+-                 # Avoid #zero? here because #casecmp can return nil.
+-                 proc { |a, b| a.casecmp(b) == 0 }
+-               else
+-                 proc { |a, b| a == b }
+-               end
++  def mkdir(permissions = 0o775)
++    # Create the referenced directory.
++    ::Dir.mkdir(@path, permissions)
++  end
++
++  def mkpath(mode: nil)
++    # Creates a full path, including any intermediate directories that don’t yet exist.
++    # See FileUtils.mkpath and FileUtils.mkdir_p
++    FileUtils.mkpath(@path, mode: mode)
++    self
++  end
++
++  def mountpoint?
++    # Returns true if self points to a mountpoint.
++    stat1 = lstat
++    stat2 = parent.lstat
++    stat1.dev != stat2.dev || stat1.ino == stat2.ino
++  rescue Errno::ENOENT
++    false
++  end
++
++  def mtime
++    # Returns the last modified time of the file. See File.mtime.
++    ::File.mtime(@path)
++  end
++
++  def open(mode = nil, perm = 0o666, **opts, &block)
++    # Opens the file for reading or writing. See File.open.
++    ::File.open(@path, mode, perm, **opts, &block)
++  end
++
++  def opendir(*opts, &block)
++    # Opens the referenced directory. See Dir.open.
++    ::Dir.open(@path, *opts, &block)
++  end
++
++  def owned?
++    # See FileTest.owned?.
++    ::File.owned?(@path)
++  end
++
++  def parent
++    # Returns the parent directory. This is same as self + '..'.
++    self + '..'
++  end
++
++  def pipe?
++    # See FileTest.pipe?.
++    ::File.pipe?(@path)
++  end
++
++  def read(length = nil, offset = 0, **opts)
++    # Returns all data from the file, or the first N bytes if specified. See File.read.
++    ::File.read(@path, length, offset, **opts)
++  end
++
++  def readable?
++    # See FileTest.readable?.
++    ::File.readable?(@path)
++  end
++
++  def readable_real?
++    # See FileTest.readable_real?.
++    ::File.readable_real?(@path)
++  end
++
++  def readlines(sep = $/, limit = nil, **opts)
++    # Returns all the lines from the file. See File.readlines.
++    ::File.readlines(@path, sep, limit, **opts)
++  end
++
++  def readlink
++    # Read symbolic link. See File.readlink.
++    Pathname.new(::File.readlink(@path))
++  end
++
++  def realdirpath(basedir = nil)
++    # Returns the real (absolute) pathname of self in the actual filesystem.
++    Pathname.new(::File.realdirpath(@path, basedir))
++  end
++
++  def realpath(basedir = nil)
++    # Returns the real (absolute) pathname for self in the actual filesystem.
++    Pathname.new(::File.realpath(@path, basedir))
++  end
++
++  def relative?
++    !absolute?
++  end
+ 
+   def relative_path_from(base_directory)
++    # Returns a relative path from the given base_directory to the receiver.
++    base_directory = Pathname.new(base_directory) unless base_directory.is_a? Pathname
+     dest_directory = cleanpath.to_s
+     base_directory = base_directory.cleanpath.to_s
+     dest_prefix = dest_directory
+@@ -210,18 +665,143 @@ class Pathname
+     end
+   end
+ 
+-  def entries
+-    Dir.entries(@path).map { |f| self.class.new(f) }
++  def rename(to)
++    # Rename the file. See File.rename.
++    to = to.to_path if Pathname === to
++    ::File.rename(@path, to)
++  end
++
++  def rmdir
++    # Remove the referenced directory. See Dir.rmdir.
++    ::Dir.rmdir(@path)
++  end
++
++  def rmtree(noop: nil, verbose: nil, secure: nil)
++    # Recursively deletes a directory, including all directories beneath it. See FileUtils.rm_rf
++    FileUtils.rm_rf(@path, noop: noop, verbose: verbose, secure: secure)
++    self
++  end
++
++  def root?
++    # Predicate method for root directories. Returns true if the pathname consists of consecutive slashes.
++    chop_basename(@path).nil? && /#{SEPARATOR_PAT}/o.match?(@path)
++  end
++
++  def setgid?
++    # See FileTest.setgid?.
++    ::File.setgid?(@path)
++  end
++
++  def setuid?
++    # See FileTest.setuid?.
++    ::File.setuid?(@path)
++  end
++
++  def size
++    # See FileTest.size.
++    ::File.size(@path)
++  end
++
++  def size?
++    # See FileTest.size?.
++    ::File.size?(@path)
++  end
++
++  def socket?
++    # See FileTest.socket?.
++    ::File.socket?(@path)
++  end
++
++  def split
++    # Returns the dirname and the basename in an Array.
++    [dirname, basename]
++  end
++
++  def stat
++    # Returns a File::Stat object. See File.stat.
++    ::File.stat(@path)
++  end
++
++  def sticky?
++    # See FileTest.sticky?.
++    ::File.sticky?(@path)
++  end
++
++  def sub(*args, &block)
++    # Return a pathname which is substituted by String#sub.
++    str = @path.sub(*args, &block)
++    Pathname.new(str)
++  end
++
++  def sub_ext(repl)
++    # Return a pathname with repl added as a suffix to the basename.
++    ext = extname
++    str = ext ? `self.path.slice(0, self.path.length - ext.length)` : @path
++    Pathname.new(str + repl)
++  end
++
++  def symlink?
++    # See FileTest.symlink?.
++    ::File.symlink?(@path)
++  end
++
++  def sysopen(mode = nil, perm = nil)
++    # See IO.sysopen.
++    ::IO.sysopen(@path, mode, perm)
++  end
++
++  def to_path
++    `Opal.str(self.path)`
+   end
+ 
+-  alias === ==
+-  alias eql? ==
+   alias to_s to_path
+-  alias to_str to_path
++
++  def truncate(length)
++    # Truncates the file to length bytes. See File.truncate.
++    ::File.truncate(@path, length)
++  end
++
++  alias unlink delete
++
++  def utime(atime, mtime)
++    # Update the access and modification times of the file. See File.utime.
++    ::File.utime(atime, mtime, @path)
++  end
++
++  def world_readable?
++    # See FileTest.world_readable?.
++    ::File.world_readable?(@path)
++  end
++
++  def world_writable?
++    # See FileTest.world_writable?.
++    ::File.world_writable?(@path)
++  end
++
++  def writable?
++    # See FileTest.writable?.
++    ::File.writable?(@path)
++  end
++
++  def writable_real?
++    # See FileTest.writable_real?.
++    ::File.writable_real?(@path)
++  end
++
++  def write(data, offset = nil, **opts)
++    # Writes contents to the file. See File.write.
++    ::File.write(@path, data, offset, **opts)
++  end
++
++  def zero?
++    # See FileTest.zero?.
++    ::File.zero?(@path)
++  end
+ end
+ 
+ module Kernel
+   def Pathname(path)
++    return path if Pathname === path
+     Pathname.new(path)
+   end
+ end
+diff --git a/test/opal/test_pathname.rb b/test/opal/test_pathname.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0fd545a96754b8f1c82f334236d12a645995585
+--- /dev/null
++++ b/test/opal/test_pathname.rb
+@@ -0,0 +1,1496 @@
++# frozen_string_literal: true
++
++require 'test/unit'
++require 'pathname'
++
++require 'fileutils'
++require 'tmpdir'
++
++
++class TestPathname < Test::Unit::TestCase
++  def self.define_assertion(name, linenum, &block)
++    name = "test_#{name}_#{linenum}"
++    define_method(name, &block)
++  end
++
++  def self.get_linenum
++    if loc = caller_locations(2, 1)
++      loc[0].lineno
++    else
++      nil
++    end
++  end
++
++  def self.defassert(name, result, *args)
++    define_assertion(name, get_linenum) {
++      mesg = "#{name}(#{args.map {|a| a.inspect }.join(', ')})"
++      assert_nothing_raised(mesg) {
++        assert_equal(result, self.send(name, *args), mesg)
++      }
++    }
++  end
++
++  def self.defassert_raise(name, exc, *args)
++    define_assertion(name, get_linenum) {
++      message = "#{name}(#{args.map {|a| a.inspect }.join(', ')})"
++      assert_raise(exc, message) { self.send(name, *args) }
++    }
++  end
++
++  DOSISH = File::ALT_SEPARATOR != nil
++  DOSISH_DRIVE_LETTER = File.dirname("A:") == "A:."
++  DOSISH_UNC = File.dirname("//") == "//"
++
++  def cleanpath_aggressive(path)
++    Pathname.new(path).cleanpath.to_s
++  end
++
++  defassert(:cleanpath_aggressive, '/',       '/')
++  defassert(:cleanpath_aggressive, '.',       '')
++  defassert(:cleanpath_aggressive, '.',       '.')
++  defassert(:cleanpath_aggressive, '..',      '..')
++  defassert(:cleanpath_aggressive, 'a',       'a')
++  defassert(:cleanpath_aggressive, '/',       '/.')
++  defassert(:cleanpath_aggressive, '/',       '/..')
++  defassert(:cleanpath_aggressive, '/a',      '/a')
++  defassert(:cleanpath_aggressive, '.',       './')
++  defassert(:cleanpath_aggressive, '..',      '../')
++  defassert(:cleanpath_aggressive, 'a',       'a/')
++  defassert(:cleanpath_aggressive, 'a/b',     'a//b')
++  defassert(:cleanpath_aggressive, 'a',       'a/.')
++  defassert(:cleanpath_aggressive, 'a',       'a/./')
++  defassert(:cleanpath_aggressive, '.',       'a/..')
++  defassert(:cleanpath_aggressive, '.',       'a/../')
++  defassert(:cleanpath_aggressive, '/a',      '/a/.')
++  defassert(:cleanpath_aggressive, '..',      './..')
++  defassert(:cleanpath_aggressive, '..',      '../.')
++  defassert(:cleanpath_aggressive, '..',      './../')
++  defassert(:cleanpath_aggressive, '..',      '.././')
++  defassert(:cleanpath_aggressive, '/',       '/./..')
++  defassert(:cleanpath_aggressive, '/',       '/../.')
++  defassert(:cleanpath_aggressive, '/',       '/./../')
++  defassert(:cleanpath_aggressive, '/',       '/.././')
++  defassert(:cleanpath_aggressive, 'a/b/c',   'a/b/c')
++  defassert(:cleanpath_aggressive, 'b/c',     './b/c')
++  defassert(:cleanpath_aggressive, 'a/c',     'a/./c')
++  defassert(:cleanpath_aggressive, 'a/b',     'a/b/.')
++  defassert(:cleanpath_aggressive, '.',       'a/../.')
++  defassert(:cleanpath_aggressive, '/a',      '/../.././../a')
++  defassert(:cleanpath_aggressive, '../../d', 'a/b/../../../../c/../d')
++
++  if DOSISH_UNC
++    defassert(:cleanpath_aggressive, '//a/b/c', '//a/b/c/')
++  else
++    defassert(:cleanpath_aggressive, '/',       '///')
++    defassert(:cleanpath_aggressive, '/a',      '///a')
++    defassert(:cleanpath_aggressive, '/',       '///..')
++    defassert(:cleanpath_aggressive, '/',       '///.')
++    defassert(:cleanpath_aggressive, '/',       '///a/../..')
++  end
++
++  if DOSISH
++    defassert(:cleanpath_aggressive, 'c:/foo/bar', 'c:\\foo\\bar')
++  end
++
++  def cleanpath_conservative(path)
++    Pathname.new(path).cleanpath(true).to_s
++  end
++
++  defassert(:cleanpath_conservative, '/',      '/')
++  defassert(:cleanpath_conservative, '.',      '')
++  defassert(:cleanpath_conservative, '.',      '.')
++  defassert(:cleanpath_conservative, '..',     '..')
++  defassert(:cleanpath_conservative, 'a',      'a')
++  defassert(:cleanpath_conservative, '/',      '/.')
++  defassert(:cleanpath_conservative, '/',      '/..')
++  defassert(:cleanpath_conservative, '/a',     '/a')
++  defassert(:cleanpath_conservative, '.',      './')
++  defassert(:cleanpath_conservative, '..',     '../')
++  defassert(:cleanpath_conservative, 'a/',     'a/')
++  defassert(:cleanpath_conservative, 'a/b',    'a//b')
++  defassert(:cleanpath_conservative, 'a/.',    'a/.')
++  defassert(:cleanpath_conservative, 'a/.',    'a/./')
++  defassert(:cleanpath_conservative, 'a/..',   'a/../')
++  defassert(:cleanpath_conservative, '/a/.',   '/a/.')
++  defassert(:cleanpath_conservative, '..',     './..')
++  defassert(:cleanpath_conservative, '..',     '../.')
++  defassert(:cleanpath_conservative, '..',     './../')
++  defassert(:cleanpath_conservative, '..',     '.././')
++  defassert(:cleanpath_conservative, '/',      '/./..')
++  defassert(:cleanpath_conservative, '/',      '/../.')
++  defassert(:cleanpath_conservative, '/',      '/./../')
++  defassert(:cleanpath_conservative, '/',      '/.././')
++  defassert(:cleanpath_conservative, 'a/b/c',  'a/b/c')
++  defassert(:cleanpath_conservative, 'b/c',    './b/c')
++  defassert(:cleanpath_conservative, 'a/c',    'a/./c')
++  defassert(:cleanpath_conservative, 'a/b/.',  'a/b/.')
++  defassert(:cleanpath_conservative, 'a/..',   'a/../.')
++  defassert(:cleanpath_conservative, '/a',     '/../.././../a')
++  defassert(:cleanpath_conservative, 'a/b/../../../../c/../d', 'a/b/../../../../c/../d')
++
++  if DOSISH
++    defassert(:cleanpath_conservative, 'c:/foo/bar', 'c:\\foo\\bar')
++  end
++
++  if DOSISH_UNC
++    defassert(:cleanpath_conservative, '//',     '//')
++  else
++    defassert(:cleanpath_conservative, '/',      '//')
++  end
++
++  def test_plus
++    assert_kind_of(Pathname, Pathname("a") + Pathname("b"))
++  end
++
++  def plus(path1, path2) # -> path
++    (Pathname.new(path1) + Pathname.new(path2)).to_s
++  end
++
++  defassert(:plus, '/', '/', '/')
++  defassert(:plus, 'a/b', 'a', 'b')
++  defassert(:plus, 'a', 'a', '.')
++  defassert(:plus, 'b', '.', 'b')
++  defassert(:plus, '.', '.', '.')
++  defassert(:plus, '/b', 'a', '/b')
++
++  defassert(:plus, '/', '/', '..')
++  defassert(:plus, '.', 'a', '..')
++  defassert(:plus, 'a', 'a/b', '..')
++  defassert(:plus, '../..', '..', '..')
++  defassert(:plus, '/c', '/', '../c')
++  defassert(:plus, 'c', 'a', '../c')
++  defassert(:plus, 'a/c', 'a/b', '../c')
++  defassert(:plus, '../../c', '..', '../c')
++
++  defassert(:plus, 'a//b/d//e', 'a//b/c', '../d//e')
++
++  defassert(:plus, '//foo/var/bar', '//foo/var', 'bar')
++
++  def test_slash
++    assert_kind_of(Pathname, Pathname("a") / Pathname("b"))
++  end
++
++  def test_parent
++    assert_equal(Pathname("."), Pathname("a").parent)
++  end
++
++  def parent(path) # -> path
++    Pathname.new(path).parent.to_s
++  end
++
++  defassert(:parent, '/', '/')
++  defassert(:parent, '/', '/a')
++  defassert(:parent, '/a', '/a/b')
++  defassert(:parent, '/a/b', '/a/b/c')
++  defassert(:parent, '.', 'a')
++  defassert(:parent, 'a', 'a/b')
++  defassert(:parent, 'a/b', 'a/b/c')
++  defassert(:parent, '..', '.')
++  defassert(:parent, '../..', '..')
++
++  def test_join
++    r = Pathname("a").join(Pathname("b"), Pathname("c"))
++    assert_equal(Pathname("a/b/c"), r)
++    r = Pathname("/a").join(Pathname("b"), Pathname("c"))
++    assert_equal(Pathname("/a/b/c"), r)
++    r = Pathname("/a").join(Pathname("/b"), Pathname("c"))
++    assert_equal(Pathname("/b/c"), r)
++    r = Pathname("/a").join(Pathname("/b"), Pathname("/c"))
++    assert_equal(Pathname("/c"), r)
++    r = Pathname("/a").join("/b", "/c")
++    assert_equal(Pathname("/c"), r)
++    r = Pathname("/foo/var").join()
++    assert_equal(Pathname("/foo/var"), r)
++  end
++
++  def test_absolute
++    assert_equal(true, Pathname("/").absolute?)
++    assert_equal(false, Pathname("a").absolute?)
++  end
++
++  def relative?(path)
++    Pathname.new(path).relative?
++  end
++
++  defassert(:relative?, true, '')
++  defassert(:relative?, false, '/')
++  defassert(:relative?, false, '/a')
++  defassert(:relative?, false, '/..')
++  defassert(:relative?, true, 'a')
++  defassert(:relative?, true, 'a/b')
++
++  defassert(:relative?, !DOSISH_DRIVE_LETTER, 'A:.')
++  defassert(:relative?, !DOSISH_DRIVE_LETTER, 'A:')
++  defassert(:relative?, !DOSISH_DRIVE_LETTER, 'A:/')
++  defassert(:relative?, !DOSISH_DRIVE_LETTER, 'A:/a')
++
++  if File.dirname('//') == '//'
++    defassert(:relative?, false, '//')
++    defassert(:relative?, false, '//a')
++    defassert(:relative?, false, '//a/')
++    defassert(:relative?, false, '//a/b')
++    defassert(:relative?, false, '//a/b/')
++    defassert(:relative?, false, '//a/b/c')
++  end
++
++  def relative_path_from(dest_directory, base_directory)
++    Pathname.new(dest_directory).relative_path_from(base_directory).to_s
++  end
++
++  defassert(:relative_path_from, "../a", Pathname.new("a"), "b")
++  defassert(:relative_path_from, "../a", "a", "b")
++  defassert(:relative_path_from, "../a", "a", "b/")
++  defassert(:relative_path_from, "../a", "a/", "b")
++  defassert(:relative_path_from, "../a", "a/", "b/")
++  defassert(:relative_path_from, "../a", "/a", "/b")
++  defassert(:relative_path_from, "../a", "/a", "/b/")
++  defassert(:relative_path_from, "../a", "/a/", "/b")
++  defassert(:relative_path_from, "../a", "/a/", "/b/")
++
++  defassert(:relative_path_from, "../b", "a/b", "a/c")
++  defassert(:relative_path_from, "../a", "../a", "../b")
++
++  defassert(:relative_path_from, "a", "a", ".")
++  defassert(:relative_path_from, "..", ".", "a")
++
++  defassert(:relative_path_from, ".", ".", ".")
++  defassert(:relative_path_from, ".", "..", "..")
++  defassert(:relative_path_from, "..", "..", ".")
++
++  defassert(:relative_path_from, "c/d", "/a/b/c/d", "/a/b")
++  defassert(:relative_path_from, "../..", "/a/b", "/a/b/c/d")
++  defassert(:relative_path_from, "../../../../e", "/e", "/a/b/c/d")
++  defassert(:relative_path_from, "../b/c", "a/b/c", "a/d")
++
++  defassert(:relative_path_from, "../a", "/../a", "/b")
++  defassert(:relative_path_from, "../../a", "../a", "b")
++  defassert(:relative_path_from, ".", "/a/../../b", "/b")
++  defassert(:relative_path_from, "..", "a/..", "a")
++  defassert(:relative_path_from, ".", "a/../b", "b")
++
++  defassert(:relative_path_from, "a", "a", "b/..")
++  defassert(:relative_path_from, "b/c", "b/c", "b/..")
++
++  defassert_raise(:relative_path_from, ArgumentError, "/", ".")
++  defassert_raise(:relative_path_from, ArgumentError, ".", "/")
++  defassert_raise(:relative_path_from, ArgumentError, "a", "..")
++  defassert_raise(:relative_path_from, ArgumentError, ".", "..")
++
++  def with_tmpchdir(base=nil)
++    Dir.mktmpdir(base) {|d|
++      d = Pathname.new(d).realpath.to_s
++      Dir.chdir(d) {
++        yield d
++      }
++    }
++  end
++
++  def has_symlink?
++    begin
++      File.symlink("", "")
++    rescue NotImplementedError
++      return false
++    rescue Errno::ENOENT
++      return false
++    rescue Errno::EACCES
++      return false
++    end
++    return true
++  end
++
++  def has_hardlink?
++    begin
++      with_tmpchdir("rubytest-pathname") {|dir|
++        File.write("dummy", "dummy")
++        File.link("dummy", "hardlink")
++      }
++    rescue NotImplementedError
++      return false
++    rescue Errno::EACCES
++      return false
++    end
++    return true
++  end
++
++  def realpath(path, basedir=nil)
++    Pathname.new(path).realpath(basedir).to_s
++  end
++
++  def test_realpath
++    return if !has_symlink?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      assert_raise(Errno::ENOENT) { realpath("#{dir}/not-exist") }
++      File.symlink("not-exist-target", "#{dir}/not-exist")
++      assert_raise(Errno::ENOENT) { realpath("#{dir}/not-exist") }
++
++      File.symlink("loop", "#{dir}/loop")
++      assert_raise(Errno::ELOOP) { realpath("#{dir}/loop") }
++      assert_raise(Errno::ELOOP) { realpath("#{dir}/loop", dir) }
++
++      File.symlink("../#{File.basename(dir)}/./not-exist-target", "#{dir}/not-exist2")
++      assert_raise(Errno::ENOENT) { realpath("#{dir}/not-exist2") }
++
++      File.open("#{dir}/exist-target", "w") {}
++      File.symlink("../#{File.basename(dir)}/./exist-target", "#{dir}/exist2")
++      assert_nothing_raised { realpath("#{dir}/exist2") }
++
++      File.symlink("loop-relative", "loop-relative")
++      assert_raise(Errno::ELOOP) { realpath("#{dir}/loop-relative") }
++
++      Dir.mkdir("exist")
++      assert_equal("#{dir}/exist", realpath("exist"))
++      assert_raise(Errno::ELOOP) { realpath("../loop", "#{dir}/exist") }
++
++      File.symlink("loop1/loop1", "loop1")
++      assert_raise(Errno::ELOOP) { realpath("#{dir}/loop1") }
++
++      File.symlink("loop2", "loop3")
++      File.symlink("loop3", "loop2")
++      assert_raise(Errno::ELOOP) { realpath("#{dir}/loop2") }
++
++      Dir.mkdir("b")
++
++      File.symlink("b", "c")
++      assert_equal("#{dir}/b", realpath("c"))
++      assert_equal("#{dir}/b", realpath("c/../c"))
++      assert_equal("#{dir}/b", realpath("c/../c/../c/."))
++
++      File.symlink("..", "b/d")
++      assert_equal("#{dir}/b", realpath("c/d/c/d/c"))
++
++      File.symlink("#{dir}/b", "e")
++      assert_equal("#{dir}/b", realpath("e"))
++
++      Dir.mkdir("f")
++      Dir.mkdir("f/g")
++      File.symlink("f/g", "h")
++      assert_equal("#{dir}/f/g", realpath("h"))
++      File.chmod(0000, "f")
++      next if File.readable?("f")
++      assert_raise(Errno::EACCES) { realpath("h") }
++      File.chmod(0755, "f")
++    }
++  end
++
++  def realdirpath(path)
++    Pathname.new(path).realdirpath.to_s
++  end
++
++  def test_realdirpath
++    return if !has_symlink?
++    Dir.mktmpdir('rubytest-pathname') {|dir|
++      rdir = realpath(dir)
++      assert_equal("#{rdir}/not-exist", realdirpath("#{dir}/not-exist"))
++      assert_raise(Errno::ENOENT) { realdirpath("#{dir}/not-exist/not-exist-child") }
++      File.symlink("not-exist-target", "#{dir}/not-exist")
++      assert_equal("#{rdir}/not-exist-target", realdirpath("#{dir}/not-exist"))
++      File.symlink("../#{File.basename(dir)}/./not-exist-target", "#{dir}/not-exist2")
++      assert_equal("#{rdir}/not-exist-target", realdirpath("#{dir}/not-exist2"))
++      File.open("#{dir}/exist-target", "w") {}
++      File.symlink("../#{File.basename(dir)}/./exist-target", "#{dir}/exist")
++      assert_equal("#{rdir}/exist-target", realdirpath("#{dir}/exist"))
++      File.symlink("loop", "#{dir}/loop")
++      assert_raise(Errno::ELOOP) { realdirpath("#{dir}/loop") }
++    }
++  end
++
++  def descend(path)
++    Pathname.new(path).descend.map(&:to_s)
++  end
++
++  defassert(:descend, %w[/ /a /a/b /a/b/c], "/a/b/c")
++  defassert(:descend, %w[a a/b a/b/c], "a/b/c")
++  defassert(:descend, %w[. ./a ./a/b ./a/b/c], "./a/b/c")
++  defassert(:descend, %w[a/], "a/")
++
++  def ascend(path)
++    Pathname.new(path).ascend.map(&:to_s)
++  end
++
++  defassert(:ascend, %w[/a/b/c /a/b /a /], "/a/b/c")
++  defassert(:ascend, %w[a/b/c a/b a], "a/b/c")
++  defassert(:ascend, %w[./a/b/c ./a/b ./a .], "./a/b/c")
++  defassert(:ascend, %w[a/], "a/")
++
++  def test_blockless_ascend_is_enumerator
++    assert_kind_of(Enumerator, Pathname.new('a').ascend)
++  end
++
++  def test_blockless_descend_is_enumerator
++    assert_kind_of(Enumerator, Pathname.new('a').descend)
++  end
++
++  def test_initialize
++    p1 = Pathname.new('a')
++    assert_equal('a', p1.to_s)
++    p2 = Pathname.new(p1)
++    assert_equal(p1, p2)
++  end
++
++  def test_initialize_nul
++    assert_raise(ArgumentError) { Pathname.new("a\0") }
++  end
++
++  def test_global_constructor
++    p = Pathname.new('a')
++    assert_equal(p, Pathname('a'))
++    assert_same(p, Pathname(p))
++  end
++
++  class AnotherStringLike # :nodoc:
++    def initialize(s) @s = s end
++    def to_str() @s end
++    def ==(other) @s == other end
++  end
++
++  def test_equality
++    obj = Pathname.new("a")
++    str = "a"
++    sym = :a
++    ano = AnotherStringLike.new("a")
++    assert_equal(false, obj == str)
++    assert_equal(false, str == obj)
++    assert_equal(false, obj == ano)
++    assert_equal(false, ano == obj)
++    assert_equal(false, obj == sym)
++    assert_equal(false, sym == obj)
++
++    obj2 = Pathname.new("a")
++    assert_equal(true, obj == obj2)
++    assert_equal(true, obj === obj2)
++    assert_equal(true, obj.eql?(obj2))
++  end
++
++  def test_hashkey
++    h = {}
++    h[Pathname.new("a")] = 1
++    h[Pathname.new("a")] = 2
++    assert_equal(1, h.size)
++  end
++
++  def assert_pathname_cmp(e, s1, s2)
++    p1 = Pathname.new(s1)
++    p2 = Pathname.new(s2)
++    r = p1 <=> p2
++    assert(e == r,
++      "#{p1.inspect} <=> #{p2.inspect}: <#{e}> expected but was <#{r}>")
++  end
++  def test_comparison
++    assert_pathname_cmp( 0, "a", "a")
++    assert_pathname_cmp( 1, "b", "a")
++    assert_pathname_cmp(-1, "a", "b")
++    ss = %w(
++      a
++      a/
++      a/b
++      a.
++      a0
++    )
++    s1 = ss.shift
++    ss.each {|s2|
++      assert_pathname_cmp(-1, s1, s2)
++      s1 = s2
++    }
++  end
++
++  def test_comparison_string
++    assert_equal(nil, Pathname.new("a") <=> "a")
++    assert_equal(nil, "a" <=> Pathname.new("a"))
++  end
++
++  def pathsub(path, pat, repl) Pathname.new(path).sub(pat, repl).to_s end
++  defassert(:pathsub, "a.o", "a.c", /\.c\z/, ".o")
++
++  def pathsubext(path, repl) Pathname.new(path).sub_ext(repl).to_s end
++  defassert(:pathsubext, 'a.o', 'a.c', '.o')
++  defassert(:pathsubext, 'a.o', 'a.c++', '.o')
++  defassert(:pathsubext, 'a.png', 'a.gif', '.png')
++  defassert(:pathsubext, 'ruby.tar.bz2', 'ruby.tar.gz', '.bz2')
++  defassert(:pathsubext, 'd/a.o', 'd/a.c', '.o')
++  defassert(:pathsubext, 'foo', 'foo.exe', '')
++  defassert(:pathsubext, 'lex.yy.o', 'lex.yy.c', '.o')
++  defassert(:pathsubext, 'fooaa.o', 'fooaa', '.o')
++  defassert(:pathsubext, 'd.e/aa.o', 'd.e/aa', '.o')
++  defassert(:pathsubext, 'long_enough.bug-3664', 'long_enough.not_to_be_embedded[ruby-core:31640]', '.bug-3664')
++
++  def test_sub_matchdata
++    result = Pathname("abc.gif").sub(/\..*/) {
++      assert !($~).nil?
++      assert_equal(".gif", $~[0])
++      ".png"
++    }
++    assert_equal("abc.png", result.to_s)
++  end
++
++  def root?(path)
++    Pathname.new(path).root?
++  end
++
++  defassert(:root?, true, "/")
++  defassert(:root?, true, "//")
++  defassert(:root?, true, "///")
++  defassert(:root?, false, "")
++  defassert(:root?, false, "a")
++
++  def test_mountpoint?
++    r = Pathname("/").mountpoint?
++    assert_include([true, false], r)
++  end
++
++  def test_mountpoint_enoent
++    r = Pathname("/nonexistent").mountpoint?
++    assert_equal false, r
++  end
++
++  def test_destructive_update
++    path = Pathname.new("a")
++    path.to_s.replace "b"
++    assert_equal(Pathname.new("a"), path)
++  end
++
++  def test_null_character
++    assert_raise(ArgumentError) { Pathname.new("\0") }
++  end
++
++  def test_freeze
++    obj = Pathname.new("a"); assert_same(obj, obj.freeze)
++
++    assert_equal(false, Pathname.new("a"       )            .frozen?)
++    assert_equal(false, Pathname.new("a".freeze)            .frozen?)
++    assert_equal(true,  Pathname.new("a"       ).freeze     .frozen?)
++    assert_equal(true,  Pathname.new("a".freeze).freeze     .frozen?)
++    assert_equal(false, Pathname.new("a"       )       .to_s.frozen?)
++    assert_equal(false, Pathname.new("a".freeze)       .to_s.frozen?)
++    assert_equal(false, Pathname.new("a"       ).freeze.to_s.frozen?)
++    assert_equal(false, Pathname.new("a".freeze).freeze.to_s.frozen?)
++  end
++
++  def test_to_s
++    str = "a"
++    obj = Pathname.new(str)
++    assert_equal(str, obj.to_s)
++    assert_not_same(str, obj.to_s)
++    assert_not_same(obj.to_s, obj.to_s)
++  end
++
++  def test_kernel_open
++    count = 0
++    result = Kernel.open(Pathname.new(__FILE__)) {|f|
++      assert ::File.identical?(__FILE__, f)
++      count += 1
++      2
++    }
++    assert_equal(1, count)
++    assert_equal(2, result)
++  end
++
++  def test_each_filename
++    result = []
++    Pathname.new("/usr/bin/ruby").each_filename {|f| result << f }
++    assert_equal(%w[usr bin ruby], result)
++    assert_equal(%w[usr bin ruby], Pathname.new("/usr/bin/ruby").each_filename.to_a)
++  end
++
++  def test_kernel_pathname
++    assert_equal(Pathname.new("a"), Pathname("a"))
++  end
++
++  def test_children
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {}
++      open("b", "w") {}
++      Dir.mkdir("d")
++      open("d/x", "w") {}
++      open("d/y", "w") {}
++      assert_equal([Pathname("a"), Pathname("b"), Pathname("d")], Pathname(".").children.sort)
++      assert_equal([Pathname("d/x"), Pathname("d/y")], Pathname("d").children.sort)
++      assert_equal([Pathname("x"), Pathname("y")], Pathname("d").children(false).sort)
++    }
++  end
++
++  def test_each_child
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {}
++      open("b", "w") {}
++      Dir.mkdir("d")
++      open("d/x", "w") {}
++      open("d/y", "w") {}
++      a = []; Pathname(".").each_child {|v| a << v }; a.sort!
++      assert_equal([Pathname("a"), Pathname("b"), Pathname("d")], a)
++      a = []; Pathname("d").each_child {|v| a << v }; a.sort!
++      assert_equal([Pathname("d/x"), Pathname("d/y")], a)
++      a = []; Pathname("d").each_child(false) {|v| a << v }; a.sort!
++      assert_equal([Pathname("x"), Pathname("y")], a)
++    }
++  end
++
++  def test_each_line
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.puts 1, 2 }
++      a = []
++      Pathname("a").each_line {|line| a << line }
++      assert_equal(["1\n", "2\n"], a)
++
++      a = []
++      Pathname("a").each_line("2") {|line| a << line }
++      assert_equal(["1\n2", "\n"], a)
++
++      a = []
++      Pathname("a").each_line(1) {|line| a << line }
++      assert_equal(["1", "\n", "2", "\n"], a)
++
++      a = []
++      Pathname("a").each_line("2", 1) {|line| a << line }
++      assert_equal(["1", "\n", "2", "\n"], a)
++
++      a = []
++      enum = Pathname("a").each_line
++      enum.each {|line| a << line }
++      assert_equal(["1\n", "2\n"], a)
++    }
++  end
++
++  def test_each_line_opts
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.puts 1, 2 }
++      a = []
++      Pathname("a").each_line(chomp: true) {|line| a << line }
++      assert_equal(["1", "2"], a)
++
++      a = []
++      Pathname("a").each_line("2", chomp: true) {|line| a << line }
++      assert_equal(["1\n", "\n"], a)
++
++      a = []
++      Pathname("a").each_line(1, chomp: true) {|line| a << line }
++      assert_equal(["1", "", "2", ""], a)
++
++      a = []
++      Pathname("a").each_line("2", 1, chomp: true) {|line| a << line }
++      assert_equal(["1", "\n", "", "\n"], a)
++
++      a = []
++      enum = Pathname("a").each_line(chomp: true)
++      enum.each {|line| a << line }
++      assert_equal(["1", "2"], a)
++    }
++  end
++
++  def test_readlines
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.puts 1, 2 }
++      a = Pathname("a").readlines
++      assert_equal(["1\n", "2\n"], a)
++    }
++  end
++
++  def test_readlines_opts
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.puts 1, 2 }
++      a = Pathname("a").readlines 1, chomp: true
++      assert_equal(["1", "", "2", ""], a)
++    }
++  end
++
++  def test_read
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.puts 1, 2 }
++      assert_equal("1\n2\n", Pathname("a").read)
++    }
++  end
++
++  def test_binread
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      str = Pathname("a").binread
++      assert_equal("abc", str)
++      assert_equal(Encoding::ASCII_8BIT, str.encoding)
++    }
++  end
++
++  def test_write
++    with_tmpchdir('rubytest-pathname') {|dir|
++      path = Pathname("a")
++      path.write "abc"
++      assert_equal("abc", path.read)
++    }
++  end
++
++  def test_write_opts
++    with_tmpchdir('rubytest-pathname') {|dir|
++      path = Pathname("a")
++      path.write "abc", mode: "w"
++      assert_equal("abc", path.read)
++    }
++  end
++
++  def test_binwrite
++    with_tmpchdir('rubytest-pathname') {|dir|
++      path = Pathname("a")
++      path.binwrite "abc\x80"
++      assert_equal("abc\x80".b, path.binread)
++    }
++  end
++
++  def test_binwrite_opts
++    with_tmpchdir('rubytest-pathname') {|dir|
++      path = Pathname("a")
++      path.binwrite "abc\x80", mode: 'w'
++      assert_equal("abc\x80".b, path.binread)
++    }
++  end
++
++  def test_sysopen
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      fd = Pathname("a").sysopen
++      io = IO.new(fd)
++      begin
++        assert_equal("abc", io.read)
++      ensure
++        io.close
++      end
++    }
++  end
++
++  def test_atime
++    assert_kind_of(Time, Pathname(__FILE__).atime)
++  end
++
++  def test_birthtime
++    skip if RUBY_PLATFORM =~ /android/
++    # Check under a (probably) local filesystem.
++    # Remote filesystems often may not support birthtime.
++    with_tmpchdir('rubytest-pathname') do |dir|
++      open("a", "w") {}
++      assert_kind_of(Time, Pathname("a").birthtime)
++    rescue Errno::EPERM
++      # Docker prohibits statx syscall by the default.
++      skip("statx(2) is prohibited by seccomp")
++    rescue Errno::ENOSYS
++      skip("statx(2) is not supported on this filesystem")
++    rescue NotImplementedError
++      # assert_raise(NotImplementedError) do
++      #   File.birthtime("a")
++      # end
++    end
++  end
++
++  def test_ctime
++    assert_kind_of(Time, Pathname(__FILE__).ctime)
++  end
++
++  def test_mtime
++    assert_kind_of(Time, Pathname(__FILE__).mtime)
++  end
++
++  def test_chmod
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      path = Pathname("a")
++      old = path.stat.mode
++      path.chmod(0444)
++      assert_equal(0444, path.stat.mode & 0777)
++      path.chmod(old)
++    }
++  end
++
++  def test_lchmod
++    return if !has_symlink?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      File.symlink("a", "l")
++      path = Pathname("l")
++      old = path.lstat.mode
++      begin
++        path.lchmod(0444)
++      rescue NotImplementedError, Errno::EOPNOTSUPP
++        next
++      end
++      assert_equal(0444, path.lstat.mode & 0777)
++      path.chmod(old)
++    }
++  end
++
++  def test_chown
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      path = Pathname("a")
++      old_uid = path.stat.uid
++      old_gid = path.stat.gid
++      begin
++        path.chown(0, 0)
++      rescue Errno::EPERM
++        next
++      end
++      assert_equal(0, path.stat.uid)
++      assert_equal(0, path.stat.gid)
++      path.chown(old_uid, old_gid)
++    }
++  end
++
++  def test_lchown
++    return if !has_symlink?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      File.symlink("a", "l")
++      path = Pathname("l")
++      old_uid = path.stat.uid
++      old_gid = path.stat.gid
++      begin
++        path.lchown(0, 0)
++      rescue Errno::EPERM
++        next
++      end
++      assert_equal(0, path.stat.uid)
++      assert_equal(0, path.stat.gid)
++      path.lchown(old_uid, old_gid)
++    }
++  end
++
++  def test_fnmatch
++    path = Pathname("a")
++    assert_equal(true, path.fnmatch("*"))
++    assert_equal(false, path.fnmatch("*.*"))
++    assert_equal(false, Pathname(".foo").fnmatch("*"))
++    assert_equal(true, Pathname(".foo").fnmatch("*", File::FNM_DOTMATCH))
++  end
++
++  def test_fnmatch?
++    path = Pathname("a")
++    assert_equal(true, path.fnmatch?("*"))
++    assert_equal(false, path.fnmatch?("*.*"))
++  end
++
++  def test_ftype
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal("file", Pathname("f").ftype)
++      Dir.mkdir("d")
++      assert_equal("directory", Pathname("d").ftype)
++    }
++  end
++
++  def test_make_link
++    return if !has_hardlink?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      Pathname("l").make_link(Pathname("a"))
++      assert_equal("abc", Pathname("l").read)
++    }
++  end
++
++  def test_open
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      path = Pathname("a")
++
++      path.open {|f|
++        assert_equal("abc", f.read)
++      }
++
++      path.open("r") {|f|
++        assert_equal("abc", f.read)
++      }
++
++      path.open(mode: "r") {|f|
++        assert_equal("abc", f.read)
++      }
++
++      Pathname("b").open("w", 0444) {|f| f.write "def" }
++      assert_equal(0444 & ~File.umask, File.stat("b").mode & 0777)
++      assert_equal("def", File.read("b"))
++
++      Pathname("c").open("w", 0444, **{}) {|f| f.write "ghi" }
++      assert_equal(0444 & ~File.umask, File.stat("c").mode & 0777)
++      assert_equal("ghi", File.read("c"))
++
++      g = path.open
++      assert_equal("abc", g.read)
++      g.close
++
++      g = path.open(mode: "r")
++      assert_equal("abc", g.read)
++      g.close
++    }
++  end
++
++  def test_readlink
++    return if !has_symlink?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      File.symlink("a", "l")
++      assert_equal(Pathname("a"), Pathname("l").readlink)
++    }
++  end
++
++  def test_rename
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      Pathname("a").rename(Pathname("b"))
++      assert_equal("abc", File.read("b"))
++    }
++  end
++
++  def test_stat
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      s = Pathname("a").stat
++      assert_equal(3, s.size)
++    }
++  end
++
++  def test_lstat
++    return if !has_symlink?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      File.symlink("a", "l")
++      s = Pathname("l").lstat
++      assert_equal(true, s.symlink?)
++      s = Pathname("l").stat
++      assert_equal(false, s.symlink?)
++      assert_equal(3, s.size)
++      s = Pathname("a").lstat
++      assert_equal(false, s.symlink?)
++      assert_equal(3, s.size)
++    }
++  end
++
++  def test_make_symlink
++    return if !has_symlink?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      Pathname("l").make_symlink(Pathname("a"))
++      s = Pathname("l").lstat
++      assert_equal(true, s.symlink?)
++    }
++  end
++
++  def test_truncate
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      Pathname("a").truncate(2)
++      assert_equal("ab", File.read("a"))
++    }
++  end
++
++  def test_utime
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      atime = Time.utc(2000)
++      mtime = Time.utc(1999)
++      Pathname("a").utime(atime, mtime)
++      s = File.stat("a")
++      assert_equal(atime, s.atime)
++      assert_equal(mtime, s.mtime)
++    }
++  end
++
++  def test_lutime
++    return if !has_symlink?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {|f| f.write "abc" }
++      atime = File.atime("a")
++      mtime = File.mtime("a")
++      latime = Time.utc(2000)
++      lmtime = Time.utc(1999)
++      File.symlink("a", "l")
++      Pathname("l").utime(latime, lmtime)
++      s = File.lstat("a")
++      ls = File.lstat("l")
++      assert_equal(atime, s.atime)
++      assert_equal(mtime, s.mtime)
++      assert_equal(latime, ls.atime)
++      assert_equal(lmtime, ls.mtime)
++    }
++  end
++
++  def test_basename
++    assert_equal(Pathname("basename"), Pathname("dirname/basename").basename)
++    assert_equal(Pathname("bar"), Pathname("foo/bar.x").basename(".x"))
++  end
++
++  def test_dirname
++    assert_equal(Pathname("dirname"), Pathname("dirname/basename").dirname)
++  end
++
++  def test_extname
++    assert_equal(".ext", Pathname("basename.ext").extname)
++  end
++
++  def test_expand_path
++    drv = DOSISH_DRIVE_LETTER ? Dir.pwd.sub(%r(/.*), '') : ""
++    assert_equal(Pathname(drv + "/a"), Pathname("/a").expand_path)
++    assert_equal(Pathname(drv + "/a"), Pathname("a").expand_path("/"))
++    assert_equal(Pathname(drv + "/a"), Pathname("a").expand_path(Pathname("/")))
++    assert_equal(Pathname(drv + "/b"), Pathname("/b").expand_path(Pathname("/a")))
++    assert_equal(Pathname(drv + "/a/b"), Pathname("b").expand_path(Pathname("/a")))
++  end
++
++  def test_split
++    assert_equal([Pathname("dirname"), Pathname("basename")], Pathname("dirname/basename").split)
++
++    # assert_separately([], <<-'end;')
++    #   require 'pathname'
++
++    #   mod = Module.new do
++    #     def split(_arg)
++    #     end
++    #   end
++
++    #   File.singleton_class.prepend(mod)
++
++    #   assert_raise(TypeError) do
++    #     Pathname('/').split
++    #   end
++    # end;
++  end
++
++  def test_blockdev?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").blockdev?)
++    }
++  end
++
++  def test_chardev?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").chardev?)
++    }
++  end
++
++  def test_executable?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").executable?)
++    }
++  end
++
++  def test_executable_real?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").executable_real?)
++    }
++  end
++
++  def test_exist?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(true, Pathname("f").exist?)
++    }
++  end
++
++  def test_grpowned?
++    skip "Unix file owner test" if DOSISH
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      File.chown(-1, Process.gid, "f")
++      assert_equal(true, Pathname("f").grpowned?)
++    }
++  end
++
++  def test_directory?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").directory?)
++      Dir.mkdir("d")
++      assert_equal(true, Pathname("d").directory?)
++    }
++  end
++
++  def test_file?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(true, Pathname("f").file?)
++      Dir.mkdir("d")
++      assert_equal(false, Pathname("d").file?)
++    }
++  end
++
++  def test_pipe?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").pipe?)
++    }
++  end
++
++  def test_socket?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").socket?)
++    }
++  end
++
++  def test_owned?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(true, Pathname("f").owned?)
++    }
++  end
++
++  def test_readable?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(true, Pathname("f").readable?)
++    }
++  end
++
++  def test_world_readable?
++    skip "Unix file mode bit test" if DOSISH
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      File.chmod(0400, "f")
++      assert_equal(nil, Pathname("f").world_readable?)
++      File.chmod(0444, "f")
++      assert_equal(0444, Pathname("f").world_readable?)
++    }
++  end
++
++  def test_readable_real?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(true, Pathname("f").readable_real?)
++    }
++  end
++
++  def test_setuid?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").setuid?)
++    }
++  end
++
++  def test_setgid?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").setgid?)
++    }
++  end
++
++  def test_size
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(3, Pathname("f").size)
++      open("z", "w") {|f| }
++      assert_equal(0, Pathname("z").size)
++      assert_raise(Errno::ENOENT) { Pathname("not-exist").size }
++    }
++  end
++
++  def test_size?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(3, Pathname("f").size?)
++      open("z", "w") {|f| }
++      assert_equal(nil, Pathname("z").size?)
++      assert_equal(nil, Pathname("not-exist").size?)
++    }
++  end
++
++  def test_sticky?
++    skip "Unix file mode bit test" if DOSISH
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").sticky?)
++    }
++  end
++
++  def test_symlink?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").symlink?)
++    }
++  end
++
++  def test_writable?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(true, Pathname("f").writable?)
++    }
++  end
++
++  def test_world_writable?
++    skip "Unix file mode bit test" if DOSISH
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      File.chmod(0600, "f")
++      assert_equal(nil, Pathname("f").world_writable?)
++      File.chmod(0666, "f")
++      assert_equal(0666, Pathname("f").world_writable?)
++    }
++  end
++
++  def test_writable_real?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(true, Pathname("f").writable?)
++    }
++  end
++
++  def test_zero?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      assert_equal(false, Pathname("f").zero?)
++      open("z", "w") {|f| }
++      assert_equal(true, Pathname("z").zero?)
++      assert_equal(false, Pathname("not-exist").zero?)
++    }
++  end
++
++  def test_empty?
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("nonemptyfile", "w") {|f| f.write "abc" }
++      open("emptyfile", "w") {|f| }
++      Dir.mkdir("nonemptydir")
++      open("nonemptydir/somefile", "w") {|f| }
++      Dir.mkdir("emptydir")
++      assert_equal(true, Pathname("emptyfile").empty?)
++      assert_equal(false, Pathname("nonemptyfile").empty?)
++      assert_equal(true, Pathname("emptydir").empty?)
++      assert_equal(false, Pathname("nonemptydir").empty?)
++    }
++  end
++
++  def test_s_glob
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      Dir.mkdir("d")
++      assert_equal([Pathname("d"), Pathname("f")], Pathname.glob("*").sort)
++      a = []
++      Pathname.glob("*") {|path| a << path }
++      a.sort!
++      assert_equal([Pathname("d"), Pathname("f")], a)
++    }
++  end
++
++  def test_s_glob_3args
++    expect = RUBY_VERSION >= "3.1" ? [Pathname("."), Pathname("f")] : [Pathname("."), Pathname(".."), Pathname("f")]
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      Dir.chdir("/") {
++        assert_equal(
++          expect,
++          Pathname.glob("*", File::FNM_DOTMATCH, base: dir).sort)
++      }
++    }
++  end
++
++  def test_s_getwd
++    wd = Pathname.getwd
++    assert_kind_of(Pathname, wd)
++  end
++
++  def test_s_pwd
++    wd = Pathname.pwd
++    assert_kind_of(Pathname, wd)
++  end
++
++  def test_glob
++    with_tmpchdir('rubytest-pathname') {|dir|
++      Dir.mkdir("d")
++      open("d/f", "w") {|f| f.write "abc" }
++      Dir.mkdir("d/e")
++      assert_equal([Pathname("d/e"), Pathname("d/f")], Pathname("d").glob("*").sort)
++      a = []
++      Pathname("d").glob("*") {|path| a << path }
++      a.sort!
++      assert_equal([Pathname("d/e"), Pathname("d/f")], a)
++    }
++  end
++
++  def test_entries
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {}
++      open("b", "w") {}
++      assert_equal([Pathname("."), Pathname(".."), Pathname("a"), Pathname("b")], Pathname(".").entries.sort)
++    }
++  end
++
++  def test_each_entry
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {}
++      open("b", "w") {}
++      a = []
++      Pathname(".").each_entry {|v| a << v }
++      assert_equal([Pathname("."), Pathname(".."), Pathname("a"), Pathname("b")], a.sort)
++    }
++  end
++
++  def test_each_entry_enumerator
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {}
++      open("b", "w") {}
++      a = []
++      e = Pathname(".").each_entry
++      assert_kind_of(Enumerator, e)
++      e.each {|v| a << v }
++      assert_equal([Pathname("."), Pathname(".."), Pathname("a"), Pathname("b")], a.sort)
++    }
++  end
++
++  def test_mkdir
++    with_tmpchdir('rubytest-pathname') {|dir|
++      Pathname("d").mkdir
++      assert ::File.directory?("d")
++      Pathname("e").mkdir(0770)
++      assert ::File.directory?("e")
++    }
++  end
++
++  def test_rmdir
++    with_tmpchdir('rubytest-pathname') {|dir|
++      Pathname("d").mkdir
++      assert ::File.directory?("d")
++      Pathname("d").rmdir
++      assert !::File.exist?("d")
++    }
++  end
++
++  def test_opendir
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {}
++      open("b", "w") {}
++      a = []
++      Pathname(".").opendir {|d|
++        d.each {|e| a << e }
++      }
++      assert_equal([".", "..", "a", "b"], a.sort)
++    }
++  end
++
++  def test_find
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("a", "w") {}
++      open("b", "w") {}
++      Dir.mkdir("d")
++      open("d/x", "w") {}
++      open("d/y", "w") {}
++      a = []; Pathname(".").find {|v| a << v }; a.sort!
++      assert_equal([Pathname("."), Pathname("a"), Pathname("b"), Pathname("d"), Pathname("d/x"), Pathname("d/y")], a)
++      a = []; Pathname("d").find {|v| a << v }; a.sort!
++      assert_equal([Pathname("d"), Pathname("d/x"), Pathname("d/y")], a)
++      a = Pathname(".").find.sort
++      assert_equal([Pathname("."), Pathname("a"), Pathname("b"), Pathname("d"), Pathname("d/x"), Pathname("d/y")], a)
++      a = Pathname("d").find.sort
++      assert_equal([Pathname("d"), Pathname("d/x"), Pathname("d/y")], a)
++
++      begin
++        File.unlink("d/y")
++        File.chmod(0600, "d")
++        a = []; Pathname(".").find(ignore_error: true) {|v| a << v }; a.sort!
++        assert_equal([Pathname("."), Pathname("a"), Pathname("b"), Pathname("d"), Pathname("d/x")], a)
++        a = []; Pathname("d").find(ignore_error: true) {|v| a << v }; a.sort!
++        assert_equal([Pathname("d"), Pathname("d/x")], a)
++
++        skip "no meaning test on Windows" if /mswin|mingw/ =~ RUBY_PLATFORM
++        skip 'skipped in root privilege' if Process.uid == 0
++        a = [];
++        assert_raise_with_message(Errno::EACCES, %r{d/x}) do
++          Pathname(".").find(ignore_error: false) {|v| a << v }
++        end
++        a.sort!
++        assert_equal([Pathname("."), Pathname("a"), Pathname("b"), Pathname("d"), Pathname("d/x")], a)
++        a = [];
++        assert_raise_with_message(Errno::EACCES, %r{d/x}) do
++          Pathname("d").find(ignore_error: false) {|v| a << v }
++        end
++        a.sort!
++        assert_equal([Pathname("d"), Pathname("d/x")], a)
++      ensure
++        File.chmod(0700, "d")
++      end
++    }
++  end
++
++  def assert_mode(val, mask, path, mesg = nil)
++    st = File.stat(path)
++    assert_equal(val.to_s(8), (st.mode & mask).to_s(8), st.inspect)
++  end
++
++  def test_mkpath
++    with_tmpchdir('rubytest-pathname') {|dir|
++      Pathname("a/b/c/d").mkpath
++      assert ::File.directory?("a/b/c/d")
++      unless File.stat(dir).world_readable?
++        # mktmpdir should make unreadable
++        Pathname("x/y/z").mkpath(mode: 0775)
++        assert_mode(0775, 0777, "x")
++        assert_mode(0775, 0777, "x/y")
++        assert_mode(0775, 0777, "x/y/z")
++      end
++    }
++  end
++
++  def test_rmtree
++    with_tmpchdir('rubytest-pathname') {|dir|
++      Pathname("a/b/c/d").mkpath
++      assert ::File.exist?("a/b/c/d")
++      Pathname("a").rmtree
++      assert !::File.exist?("a")
++    }
++  end
++
++  def test_unlink
++    with_tmpchdir('rubytest-pathname') {|dir|
++      open("f", "w") {|f| f.write "abc" }
++      Pathname("f").unlink
++      assert !::File.exist?("f")
++      Dir.mkdir("d")
++      Pathname("d").unlink
++      assert !::File.exist?("d")
++    }
++  end
++
++  def test_matchop
++    assert_raise(NoMethodError) { Pathname("a") =~ /a/ }
++  end
++
++  def test_file_basename
++    assert_equal("bar", File.basename(Pathname.new("foo/bar")))
++  end
++
++  def test_file_dirname
++    assert_equal("foo", File.dirname(Pathname.new("foo/bar")))
++  end
++
++  def test_file_split
++    assert_equal(["foo", "bar"], File.split(Pathname.new("foo/bar")))
++  end
++
++  def test_file_extname
++    assert_equal(".baz", File.extname(Pathname.new("bar.baz")))
++  end
++
++  def test_file_fnmatch
++    assert ::File.fnmatch("*.*", Pathname.new("bar.baz"))
++  end
++
++  def test_relative_path_from_casefold
++    assert_separately([], <<-'end;') #    do
++      module File::Constants
++        remove_const :FNM_SYSCASE
++        FNM_SYSCASE = FNM_CASEFOLD
++      end
++      require 'pathname'
++      foo = Pathname.new("fo\u{f6}")
++      bar = Pathname.new("b\u{e4}r".encode("ISO-8859-1"))
++      assert_instance_of(Pathname, foo.relative_path_from(bar))
++    end;
++  end
++
++  def test_relative_path_from_mock
++    assert_equal(
++      Pathname.new("../bar"),
++      Pathname.new("/foo/bar").relative_path_from(Pathname.new("/foo/baz")))
++    assert_equal(
++      Pathname.new("../bar"),
++      Pathname.new("/foo/bar").relative_path_from("/foo/baz"))
++    obj = Object.new
++    def obj.cleanpath() Pathname.new("/foo/baz") end
++    def obj.is_a?(m) m == Pathname end
++    assert_equal(
++      Pathname.new("../bar"),
++      Pathname.new("/foo/bar").relative_path_from(obj))
++  end
++end
