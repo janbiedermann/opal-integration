@@ -4,6 +4,9 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 patches=$(cd "${PATCHES_DIR:-$root/patches}" && pwd)
+case "$patches/" in
+  */FOLLOWUP/*) echo "FOLLOWUP patches must be applied separately with git am" >&2; exit 1 ;;
+esac
 cache="$root/tmp/patch_sh"
 target=${1:?usage: ./scripts/apply.sh <opal-checkout-dir>}
 cd "$target"
@@ -12,7 +15,8 @@ trap 'rm -rf "$tmp"' EXIT
 mailbox=$tmp/series
 
 # In byte order, '-' precedes digits, so 0001- sorts before 00012-.
-find "$patches" -type f \( -name '[0-9]*.patch' -o -name '[0-9]*.patch.sh' \) \
+find "$patches" -path "$patches/FOLLOWUP" -prune -o \
+  -type f \( -name '[0-9]*.patch' -o -name '[0-9]*.patch.sh' \) \
   -printf '%f\t%p\n' | LC_ALL=C sort > "$tmp/order"
 
 normalize_mail() {
@@ -59,7 +63,8 @@ apply_script() {
       stat -c '%y' "$path"
       sha256sum "$path"
       if [[ -f $root/scripts/download.sh ]]; then sha256sum "$root/scripts/download.sh"; fi
-      find "$patches" -type f ! -name '*.patch' ! -name '*.patch.sh' -print0 |
+      find "$patches" -path "$patches/FOLLOWUP" -prune -o \
+        -type f ! -name '*.patch' ! -name '*.patch.sh' -print0 |
         LC_ALL=C sort -z | xargs -0 -r sha256sum
     } | sha256sum | cut -d' ' -f1
   )

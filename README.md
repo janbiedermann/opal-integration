@@ -29,7 +29,7 @@ It applies `.patch` files with `git am` and executes
 target checkout. Configure a Git committer identity there first.
 Script results are cached as patches in the gitignored `tmp/patch_sh/`
 directory, keyed by the input tree, script mtime and contents, and auxiliary
-files under `patches/`. Touch the script after changing other inputs, or remove
+active files under `patches/` (excluding `patches/FOLLOWUP/`). Touch the script after changing other inputs, or remove
 `tmp/patch_sh/` to regenerate all. Vendoring scripts independently cache
 checksum-verified archives in `tmp/downloads/`, so regeneration reuses them.
 Uncached downloads require `curl` and network access; extraction requires
@@ -42,3 +42,6 @@ later scripts and batches do not run automatically.
 Afterwards, in the Opal checkout, run `git submodule update --init` to sync the new
 `spec/ruby`/`spec/mspec` pointers (`test/cruby` is removed by the series),
 then verify with `git write-tree` against the hash above.
+
+Separately applicable changes in `patches/FOLLOWUP/` are excluded from this
+replay; see [follow-up patches](docs/patches.md#follow-up-patches).

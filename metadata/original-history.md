@@ -17,6 +17,12 @@ consolidated tree:
 - The 12 branch working-note files absent from the consolidated tree and
   their historical edits are excluded from the series. Their omission is
   not an original deletion commit.
+- The root `GEMS.md` and `LSP.md` plans and their in-series edits are also
+  omitted, including their removal in original commit
+  `2df68e5123bc17679e562f09860f83a44bbc9a5b` (formerly 0341). Unrelated
+  changes remain at their original positions. References in historical source
+  comments refer to the original plans, available before that commit in the
+  original history. The distinct as-built `docs/LSP.md` remains in patch 0800.
 - Historical `AGENTS.md` edits are excluded. Patch 0014 incorporates the
   consolidated guide from `f229426cc04bff5fe88ab9a4907f47ebebfe3f5e`
   alongside the Node-only toolchain change. This placement is an adaptation,
@@ -58,7 +64,7 @@ consolidated tree:
 - Patch 0014 introduces the fixture-generation script under the final name
   from original commit `86f94bd5f28bd0017310256657f65c54e0d2377d` (formerly
   0325); intervening patch context uses the same name.
-- Patches 0297–0304 and the rebuilt bundle in 0316 use the final JavaScript
+- Patches 0298–0304 and the rebuilt bundle in 0316 use the final JavaScript
   language-server layout and associated paths from original commits
   `79615932b7ba29809291514156640c62b71d85ee` (formerly 0321) and
   `468798e1001b256ec05b8fd82b14bdd4a728619e` (formerly 0322). Their
