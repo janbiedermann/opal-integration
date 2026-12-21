@@ -129,6 +129,7 @@ correctness, or the absence of reconstruction artifacts elsewhere.
 | Patch ID | Original source commit or reconstruction |
 | --- | --- |
 | `0057` | `72bed9d48c46ac639b52efb236510070e4002ef8` |
+| `005700001`–`005700007` | Directory, file, IO, process, spec harness, kernel and platform entrypoint changes extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `005700025` | IO extensions extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `005700035`, `005700045` | Binding and numeric changes extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `005700075` | Edge runner extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
@@ -139,6 +140,7 @@ correctness, or the absence of reconstruction artifacts elsewhere.
 | `00570025` | osascript automation adapters extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `0057005` | Cocoa application example extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `0057015` | `f5373f5ab9c0b21b35e2ccc0cce891fcd8ab9e9e` |
+| `0057015001`–`0057015005` | File, IO, process, compatibility and spec harness changes extracted from `f5373f5ab9c0b21b35e2ccc0cce891fcd8ab9e9e` |
 | `0057025` | `c19872f1b22baf359d2c3f492173f0b602309b5c` |
 | `0057035` | `a21ef591ecd75b4c1fb0e837bcab8ea2865f6961` |
 | `0057045` | `a08e5ab1863607553bbe213e5b22bbe0d2167315` |
