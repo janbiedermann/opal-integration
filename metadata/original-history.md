@@ -57,6 +57,9 @@ consolidated tree:
   commit `6bb924255f085667390914c3b2833d29b0ad089a` (formerly 0122).
 - Patch 0167 incorporates the benchmark measurement correction from original
   commit `237068b8913bd7e6253c7bccfe194ac9d1bc073d` (formerly 0168).
+- Patch 0190 incorporates the test semicolon correction and regenerated
+  compiler key from original commit `50d7bc75030d3188eb5e9d0545479586f349d01e`
+  (formerly 0194).
 - Patch 0782 incorporates the browser test guard fix from original commit
   `64c73f909e5b3c6efe4e352b921c3325db156757` (formerly 0833).
 - Patch 0801 incorporates the absolute-entry source-map correction from
