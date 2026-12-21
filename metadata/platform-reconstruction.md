@@ -19,7 +19,8 @@ rescue and SystemExit filters. Patch 0057055 preserves a Time filter restored
 by the merge.
 Patch 0057015 includes the merge's `opal/corelib/error.rb` resolution,
 including the additional SystemExit definition retained at that boundary.
-Snapshot patch 0057335 incorporates the merge's runtime class and constant
+Patches 0057335–0057335225 split the later snapshot adaptation into topical
+reconstruction patches, including the merge's runtime class and constant
 resolution. Patch 005733475 extracts the coercion-helper definitions and
 runtime helper call sites corresponding to original commit
 `f35af25ac9176b645e533ed98deedfa274f26e31`; patches 005733485 and
@@ -29,7 +30,7 @@ Patch 0057075 also omits a QuickJS runner that the merge removed, despite
 the original commit subject mentioning its reintroduction; it also leaves
 `test/nodejs/test_dir.rb` in place, as restored by the merge.
 Its original RuboCop exclusions are restored, adapted to the staging parent's
-existing runtime-wide exclusion; later exclusions are in snapshot patch 0057335.
+existing runtime-wide exclusion; later exclusions are in patch 0057335205.
 Patches 00570945 and 0057095 capture the removal of Bun and Deno support
 and related filters from the historical baseline. Patches 00570955,
 005709575 and 005709585 isolate FreeBSD recognition, obsolete lint exclusions,
@@ -40,12 +41,11 @@ It also incorporates the merge's additions to `docs/encoding.md`.
 Patches 0057, 0057015 and 0057055 preserve the original platform compatibility
 entry points rather than replacing them and then restoring them at the merge.
 
-Two snapshot adaptations cover differences without a recovered
+These snapshot-derived patches cover differences without a recovered
 commit-by-commit correspondence: the change to baseline
 `82cc024d3a695be00b1c1c9789d38614f943fae6`, and
 the changes between `00f1bb9e3da528da86bfa342f8e14ea26756d9e5` and
-`1610509042d7efff6ea84a21f16ec308d925bb25`. The latter also contains
-the remaining RuboCop exclusions from that snapshot. Intermediate trees must
+`1610509042d7efff6ea84a21f16ec308d925bb25`. Intermediate trees must
 not be assumed equivalent to original history or independently functional.
 
 ## Patch provenance
@@ -94,4 +94,4 @@ not be assumed equivalent to original history or independently functional.
 | `005733485` | Core and standard library coercion call sites adapted from `f35af25ac9176b645e533ed98deedfa274f26e31` |
 | `005733495` | Further coercion call sites adapted from `f35af25ac9176b645e533ed98deedfa274f26e31` |
 | `005733497` | Console and IO wait changes extracted from snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` |
-| `0057335` | Reconstruction: platform: incorporate revisions between recovered snapshots |
+| `0057335`–`0057335225` | Topical reconstructions from the later snapshot adaptation; each patch identifies its subject |
