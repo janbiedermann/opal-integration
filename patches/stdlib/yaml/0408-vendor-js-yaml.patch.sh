@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-source "${PATCH_DOWNLOAD_HELPER:-$(dirname "$0")/../../scripts/download.sh}"
+source "${PATCH_DOWNLOAD_HELPER:-$(dirname "$0")/../../../scripts/download.sh}"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

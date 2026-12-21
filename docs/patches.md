@@ -6,7 +6,8 @@ in chronological order, except for the topically split platform merge; see
 subsystem and prospective PR, keeping implementation and associated specs
 and filters together. A directory is a review candidate, not a claim that
 its contents are independently applicable or ready to submit.
-`patches/history/` holds patches awaiting classification.
+Cross-subsystem patches remain grouped by their primary purpose; classification
+does not imply that they are independent.
 
 ## Patch IDs
 
