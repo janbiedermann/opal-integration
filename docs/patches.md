@@ -1,7 +1,7 @@
 # Patch series
 
 The active series under `patches/` adapts the original first-parent commits
-in chronological order, except for the topically split platform merge; see
+mostly in chronological order, with dependency-driven moves and a topically split platform merge; see
 [original history](../metadata/original-history.md). Group patches by
 subsystem and prospective PR, keeping implementation and associated specs
 and filters together. A directory is a review candidate, not a claim that

@@ -6,7 +6,7 @@ from base `abf15821c36dbc0fbc04ad53226deeb156c669d8` through tip
 `207ee96d087d8516c97c256830563d9e55c91fd0`, not the consolidated staging
 tree described in the repository README.
 
-The active series under `patches/` follows the original first-parent
+The active series under `patches/` generally follows the original first-parent
 changes in order, including changes later reverted or overwritten. The
 platform merge at patch 0057 is an exception: its adapted first-parent diff
 is split into topical patches rather than reproduced as one commit; see
@@ -25,6 +25,11 @@ consolidated tree:
   throughout subsequent patches, incorporating the relocation from original
   `6b22c1080bfaf4fd8f3c8cac33eebad27303bb15`. Patch 0188 retains that
   commit's historical-layout benchmark compatibility and documentation.
+- Patches 00282 and 00284 move the parser build task (formerly 0323,
+  original `25e499f82cad98137105141deb8859b4ab4313c8`) and Prism config
+  vendoring (formerly 0324, original `1bcc54365458576accf3e59e4871fa8bdb7b3dee`)
+  immediately after converter introduction 0028. They remain separate and
+  ordered by dependency; intervening package script contexts are adapted.
 - Patch 0802 adapts the VS Code manifest test to the absent changelog.
   Original commits with no remaining changes are omitted; numbering retains
   gaps to identify their original positions.
