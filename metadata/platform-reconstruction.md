@@ -36,7 +36,8 @@ encoding, filesystem, Pathname, StringIO, kernel, exception and process
 filters are grouped with their corresponding implementation patches.
 The Opal test and fixture changes for runtime, string and encoding,
 filesystem, and exception behavior are grouped with those implementations.
-The remaining mixed unsupported-test filters stay in 005708.
+The mixed unsupported-test filters are grouped with their corresponding
+runtime, filesystem, FileUtils, Pathname, open-uri, and exception changes.
 The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
 open-uri (00570455) and YAML loading (00570465); tests and filters follow
