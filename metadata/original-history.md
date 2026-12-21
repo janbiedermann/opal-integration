@@ -43,6 +43,10 @@ consolidated tree:
   `79615932b7ba29809291514156640c62b71d85ee` (formerly 0321) and
   `468798e1001b256ec05b8fd82b14bdd4a728619e` (formerly 0322). Their
   intermediate relocation and generated-bundle path changes are omitted.
+- The gem port is introduced at its final `stdlib/` paths in patches 0202
+  onward, incorporating the relocation from original commit
+  `a4fb8fe83eefe1ad331bd9056a0afa48e96f5f71`. Patch 0339 retains that
+  commit's unrelated dependency, test and explanatory changes.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
 - Patch 0403 incorporates the removal of the obsolete `/o` language-server
