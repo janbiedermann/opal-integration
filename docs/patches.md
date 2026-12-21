@@ -1,7 +1,7 @@
 # Patch series
 
 The active `patches/history/` series adapts the original first-parent
-commits in chronological order, except for the reconstructed platform merge;
+commits in chronological order, except for the topically split platform merge;
 see [original history](../metadata/original-history.md).
 The following conventions describe the archived topical series under
 `archive/consolidated/patches/`; its IDs remain useful for existing reviews.

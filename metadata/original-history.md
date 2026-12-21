@@ -8,8 +8,8 @@ tree described in the repository README.
 
 The active `patches/history/` series follows the original first-parent
 changes in order, including changes later reverted or overwritten. The
-platform merge at patch 0057 is an exception: it is replaced by a linear
-reconstruction of recovered commits and adaptations; see
+platform merge at patch 0057 is an exception: its adapted first-parent diff
+is split into topical patches rather than reproduced as one commit; see
 [platform reconstruction](platform-reconstruction.md). Together with three
 added vendoring scripts, the series produces the previously documented
 consolidated tree:
@@ -55,5 +55,5 @@ not in the consolidated staging tree. The earlier topical series remains under
 The original tip's reachable graph has 915 commits after the base. First-parent
 replay alone is not a full graph reconstruction: 44 commits are reachable
 through the two second parents rather than the first-parent chain. The active
-series reconstructs part of one merge; consult the original graph for full
-merge ancestry.
+series splits one adapted merge diff by topic; consult the original graph for
+full merge ancestry.
