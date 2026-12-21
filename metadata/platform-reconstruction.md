@@ -72,6 +72,8 @@ Patch 005700265 extracts runtime platform detection, Node-compatible driver,
 and their runtime loading from the same original commit.
 Patch 005700025 extracts the console, nonblocking and wait IO extensions
 from the same original commit, after the shared IO foundation.
+Patches 005700035 and 005700045 extract binding string conversion and numeric
+infinity detection from that commit.
 Patch 0057001 incorporates the merge's additions to `docs/encoding.md`.
 Patch 0057 omits three uppercase-named encoding tables that were previously introduced
 by the reconstruction and then removed by patch 0057335155. Neither the base
@@ -123,6 +125,7 @@ correctness, or the absence of reconstruction artifacts elsewhere.
 | --- | --- |
 | `0057` | `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `005700025` | IO extensions extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
+| `005700035`, `005700045` | Binding and numeric changes extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `005700075` | Edge runner extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
 | `0057001` | String and encoding changes extracted from `72bed9d48c46ac639b52efb236510070e4002ef8`, with merge documentation |
 | `00570015` | Kernel formatting and filters extracted from `72bed9d48c46ac639b52efb236510070e4002ef8` |
