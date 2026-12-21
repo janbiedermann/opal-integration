@@ -13,7 +13,9 @@ the platform drivers and `spec/ruby_specs` remain in place rather than being
 deleted and restored by original commits `83f5485cf641e314dbb8b53ac19886fad1cf9b17`
 and `b16cf5ed53e61bbf79858b3ed3a3b3ee329eaec1`. The platform YAML and
 spec-selection files are introduced as copies where the merge used renames.
-The remaining changes from the latter commit are retained in patch 0059.
+The runtime and builder corrections from `b16cf5ed53e61bbf79858b3ed3a3b3ee329eaec1`
+are folded into 005702; the duplicate exception cleanup is folded into 005705.
+The temporary merge notes that were later removed are omitted at both ends.
 The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
 open-uri (00570455) and YAML loading (00570465); tests and filters follow
