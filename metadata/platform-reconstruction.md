@@ -54,6 +54,8 @@ open-uri (00570455) and YAML loading (00570465); tests and filters follow
 their corresponding library where they can be separated by path.
 Environment variables (00570405), ARGF (005704075) and system account
 lookup (005704085) are separated with their path-specific tests and filters.
+Directory and temporary-directory support is separated in 005704015, and IO
+extensions in 005704025, with their path-specific tests and filters.
 Path-level grouping may combine distinct changes within a file and leave
 dependencies between patches. Intermediate commits have not been independently
 verified to build or pass tests and should not be assumed bisectable.
