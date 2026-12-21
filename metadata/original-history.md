@@ -53,6 +53,8 @@ consolidated tree:
   `e5918b870456fb4a139a9e94aea96f2415bea153` (formerly 0539).
 - Patch 0558 incorporates the lint directive cleanup from original commit
   `022d87773909c86690ff17ec2fc2248fec0c18df` (formerly 0576).
+- Patch 0652 incorporates the associated deprecation spec-filter updates from
+  original commit `eb716ed85b739973ed02b9766c9bd12bb2bf6b20` (formerly 0653).
 - Patch 0710 incorporates the browser realpath fallback from original commit
   `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
 - Patches 0731 and 0733 incorporate the process lint corrections from original
