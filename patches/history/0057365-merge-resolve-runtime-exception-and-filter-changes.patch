@@ -1,0 +1,331 @@
+From fdb18cc2423232edb43b40d5d681a32461342dca Mon Sep 17 00:00:00 2001
+From: hmdne <54514036+hmdne@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:21:18 +0100
+Subject: [PATCH 37/38] merge: resolve runtime exception and filter changes
+
+---
+ opal/corelib/error.rb                        | 29 ++++++++++--
+ opal/runtime/class.rb                        | 47 +++++++++++++-------
+ opal/runtime/const.rb                        | 13 +++---
+ spec/filters/bugs/exception.rb               |  6 ---
+ spec/filters/bugs/language.rb                |  3 +-
+ spec/filters/bugs/time.rb                    |  1 +
+ spec/filters/platform/node/windows/kernel.rb |  4 --
+ 7 files changed, 68 insertions(+), 35 deletions(-)
+
+diff --git a/opal/corelib/error.rb b/opal/corelib/error.rb
+index 66d3c65705d71e4f4afa2c7ee27159b197f7d6f4..29dcc31abd69ca2f7e83fa6c427c803f228ab79a 100644
+--- a/opal/corelib/error.rb
++++ b/opal/corelib/error.rb
+@@ -234,7 +234,6 @@ class ::SyntaxError         < ::ScriptError; end
+ class ::LoadError           < ::ScriptError; end
+ class ::NotImplementedError < ::ScriptError; end
+ 
+-class ::SystemExit        < ::Exception; end
+ class ::NoMemoryError     < ::Exception; end
+ class ::SecurityError     < ::Exception; end
+ class ::SystemStackError  < ::Exception; end
+@@ -253,7 +252,6 @@ class ::UncaughtThrowError    < ::ArgumentError; end
+ class ::IndexError          < ::StandardError; end
+ class ::StopIteration         < ::IndexError; end
+ class ::ClosedQueueError        < ::StopIteration; end
+-class ::KeyError              < ::IndexError; end
+ class ::RangeError          < ::StandardError; end
+ class ::FloatDomainError      < ::RangeError; end
+ class ::IOError             < ::StandardError; end
+@@ -265,6 +263,29 @@ class ::FiberError          < ::StandardError; end
+ 
+ ::Object.autoload :Errno, 'corelib/error/errno'
+ 
++class ::SystemExit < ::Exception
++  attr_reader :status
++
++  def initialize(status = true, message = nil)
++    if message.nil? && status.is_a?(::String)
++      message = status
++      status = 0
++    end
++    super(message || 'SystemExit')
++    @status = if status == true
++                0
++              elsif status == false
++                1
++              else
++                `Opal.coerce_to(status, #{::Integer}, 'to_int')`
++              end
++  end
++
++  def success?
++    @status.nil? ? nil : @status == 0
++  end
++end
++
+ class ::SignalException < ::Exception
+   attr_reader :signo, :signm
+ 
+@@ -356,7 +377,7 @@ class ::StopIteration
+   attr_reader :result
+ end
+ 
+-class ::KeyError
++class ::KeyError < ::IndexError
+   def initialize(message, receiver: nil, key: nil)
+     super(message)
+     @receiver = receiver
+@@ -387,6 +408,8 @@ module ::Opal
+     class Error
+     end
+   end
++
++  class RetryException < ::Exception; end
+ end
+ 
+ module ::JS
+diff --git a/opal/runtime/class.rb b/opal/runtime/class.rb
+index 49709773b5f919ee3785735d6f21a3234d70e06d..3929aec07c055ffdaed02d2bdbebca1edcc1cec0 100644
+--- a/opal/runtime/class.rb
++++ b/opal/runtime/class.rb
+@@ -1,7 +1,7 @@
+ # backtick_javascript: true
+ # use_strict: true
+ # opal_runtime_mode: true
+-# helpers: raise, prop, Object, BasicObject, Class, Module, set_proto, allocate_class, const_get_name, const_set, has_own, ancestors, jsid
++# helpers: raise, prop, Object, BasicObject, Class, Module, set_proto, allocate_class, const_get_name, const_set, has_own, ancestors, jsid, invoke_tracers_for_class, type_error
+ 
+ module ::Opal
+   def self.find_existing_class(scope, name)
+@@ -105,12 +105,11 @@ module ::Opal
+   # @return [Object]
+   def self.class_variables(mod)
+     %x{
+-      var ancestors = $ancestors(mod),
+-          i, length = ancestors.length,
++      var ancestor, ancestors = $ancestors(mod), i, length = ancestors.length,
+           result = {};
+ 
+       for (i = length - 1; i >= 0; i--) {
+-        var ancestor = ancestors[i];
++        ancestor = ancestors[i];
+ 
+         for (var cvar in ancestor.$$cvars) {
+           result[cvar] = ancestor.$$cvars[cvar];
+@@ -129,11 +128,10 @@ module ::Opal
+   # @param value [Object]
+   def self.class_variable_set(mod, name, value)
+     %x{
+-      var ancestors = $ancestors(mod),
+-          i, length = ancestors.length;
++      var ancestor, ancestors = $ancestors(mod), i, length = ancestors.length;
+ 
+       for (i = length - 2; i >= 0; i--) {
+-        var ancestor = ancestors[i];
++        ancestor = ancestors[i];
+ 
+         if ($has_own(ancestor.$$cvars, name)) {
+           ancestor.$$cvars[name] = value;
+@@ -156,11 +154,10 @@ module ::Opal
+       if ($has_own(mod.$$cvars, name))
+         return mod.$$cvars[name];
+ 
+-      var ancestors = $ancestors(mod),
+-        i, length = ancestors.length;
++      var ancestor, ancestors = $ancestors(mod), i, length = ancestors.length;
+ 
+       for (i = 0; i < length; i++) {
+-        var ancestor = ancestors[i];
++        ancestor = ancestors[i];
+ 
+         if ($has_own(ancestor.$$cvars, name)) {
+           return ancestor.$$cvars[name];
+@@ -338,8 +335,6 @@ module ::Opal
+ 
+   def self.coerce_to(object, type, method, args)
+     %x{
+-      var body;
+-
+       if (method === 'to_int' && type === Opal.Integer && object.$$is_number)
+         return object < 0 ? Math.ceil(object) : Math.floor(object);
+ 
+@@ -350,13 +345,13 @@ module ::Opal
+ 
+       // Fast path for the most common situation
+       if ((object['$respond_to?'].$$pristine && object.$method_missing.$$pristine) || object['$respond_to?'].$$stub) {
+-        body = object[$jsid(method)];
+-        if (body == null || body.$$stub) Opal.type_error(object, type);
++        const body = object[$jsid(method)];
++        if (body == null || body.$$stub) $type_error(object, type);
+         return body.apply(object, args);
+       }
+ 
+       if (!object['$respond_to?'](method)) {
+-        Opal.type_error(object, type);
++        $type_error(object, type);
+       }
+ 
+       if (args == null) args = [];
+@@ -364,13 +359,33 @@ module ::Opal
+     }
+   end
+ 
++  `const $coerce_to = Opal.coerce_to`
++
++  def self.coerce_to_or_raise(object, type, method, args)
++    coerced = `$coerce_to(object, type, method, args)`
++
++    return coerced if type === coerced
++
++    `Opal.Kernel.$raise($type_error(object, type, method, coerced))`
++  end
++
++  def self.coerce_to_or_nil(object, type, method, args)
++    return if `object['$respond_to?'].$$stub` || !object.respond_to?(method)
++
++    coerced = `$coerce_to(object, type, method, args)`
++
++    return coerced if type === coerced || coerced.nil?
++
++    `Opal.Kernel.$raise($type_error(object, type, method, coerced))`
++  end
++
+   def self.respond_to(obj, jsid, include_all)
+     %x{
+       if (obj == null || !obj.$$class) return false;
+       include_all = !!include_all;
+-      var body = obj[jsid];
+ 
+       if (obj['$respond_to?'].$$pristine) {
++        const body = obj[jsid];
+         if (typeof(body) === "function" && !body.$$stub) {
+           return true;
+         }
+diff --git a/opal/runtime/const.rb b/opal/runtime/const.rb
+index a7adf5aaf71537d3b7e8bc2edeef9951b4c035db..7fb3a4d8d44b2e08831783cc43f544dbe691c917 100644
+--- a/opal/runtime/const.rb
++++ b/opal/runtime/const.rb
+@@ -93,8 +93,6 @@ module ::Opal
+   # Look for the constant just in the current cref or call `#const_missing`
+   def self.const_get_local(cref, name, skip_missing)
+     %x{
+-      var result;
+-
+       if (cref == null) return;
+ 
+       if (cref === '::') cref = $Object;
+@@ -103,7 +101,7 @@ module ::Opal
+         $raise(Opal.TypeError, cref.toString() + " is not a class/module");
+       }
+ 
+-      result = Opal.const_get_name(cref, name);
++      const result = Opal.const_get_name(cref, name);
+       return result != null || skip_missing ? result : Opal.const_missing(cref, name);
+     }
+   end
+@@ -131,7 +129,7 @@ module ::Opal
+       }
+ 
+       if ((cache = cref.$$const_cache) == null) {
+-        $prop(cref, '$$const_cache', Object.create(null));
++        $prop(cref, '$$const_cache', { __proto__: null });
+         cache = cref.$$const_cache;
+       }
+       cached = cache[name];
+@@ -155,7 +153,7 @@ module ::Opal
+       var cref = nesting[0], result, current_version = Opal.const_cache_version, cache, cached;
+ 
+       if ((cache = nesting.$$const_cache) == null) {
+-        $prop(nesting, '$$const_cache', Object.create(null));
++        $prop(nesting, '$$const_cache', { __proto__: null });
+         cache = nesting.$$const_cache;
+       }
+       cached = cache[name];
+@@ -263,6 +261,11 @@ module ::Opal
+     %x{
+       if (!mod) { return []; }
+ 
++      if (!$has_own(mod, '$$ancestors')) {
++        $prop(mod, '$$ancestors', []);
++        $prop(mod, '$$ancestors_cache_version', null);
++      }
++
+       if (mod.$$ancestors_cache_version === Opal.const_cache_version) {
+         return mod.$$ancestors;
+       }
+diff --git a/spec/filters/bugs/exception.rb b/spec/filters/bugs/exception.rb
+index 7623200c22b687895c0644924841e14c40192a5c..fc5adc4b7839cf8b4b2009a87e16237e046971f5 100644
+--- a/spec/filters/bugs/exception.rb
++++ b/spec/filters/bugs/exception.rb
+@@ -59,7 +59,6 @@ opal_filter "Exception" do
+   fails "NameError.new accepts a :receiver keyword argument" # ArgumentError: [NameError#initialize] wrong number of arguments (given 3, expected -2)
+   fails "NoMethodError#dup copies the name, arguments and receiver" # NoMethodError: undefined method `receiver' for #<NoMethodError: undefined method `foo' for #<Object:0x11274>>
+   fails "NoMethodError.new accepts a :receiver keyword argument" # NoMethodError: undefined method `receiver' for #<NoMethodError: msg>
+-  fails "SignalException can be rescued" # NotImplementedError: NotImplementedError
+   fails "SignalException cannot be trapped with Signal.trap" # NotImplementedError: NotImplementedError
+   fails "SignalException runs after at_exit" # NotImplementedError: NotImplementedError
+   fails "SignalException self-signals for USR1" # NotImplementedError: NotImplementedError
+@@ -81,9 +80,4 @@ opal_filter "Exception" do
+   fails "SystemCallError.new raises TypeError if errno is not an Integer" # Expected TypeError (/no implicit conversion of String into Integer/) but no exception was raised (#<SystemCallError: foo> was returned)
+   fails "SystemCallError.new raises TypeError if message is not a String" # Expected TypeError (/no implicit conversion of Symbol into String/) but no exception was raised (#<SystemCallError: foo> was returned)
+   fails "SystemCallError.new requires at least one argument" # Expected ArgumentError but no exception was raised (#<SystemCallError: SystemCallError> was returned)
+-  fails "SystemExit sets the exit status and exits silently when raised when subclassed" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x9fe6a>
+-  fails "SystemExit sets the exit status and exits silently when raised" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x9fe6a>
+-  fails_badly "SystemExit#status returns the exit status"
+-  fails_badly "SystemExit#success? returns false if the process exited unsuccessfully"
+-  fails_badly "SystemExit#success? returns true if the process exited successfully"
+ end
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index b8cb84b707a5bd1580c687b1e729e96ddcf2ae64..b050052357df87d8244413cab5011764fcd164cf 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -79,7 +79,6 @@ opal_filter "language" do
+   fails "Global variable $-p is read-only" # Expected NameError but no exception was raised (true was returned)
+   fails "Global variable $-v is an alias of $VERBOSE" # Expected nil to be true
+   fails "Global variable $-w is an alias of $VERBOSE" # Expected nil to be true
+-  fails "Global variable $0 actually sets the program name" # Expected "" to include "rubyspec-dollar0-test"
+   fails "Global variable $0 is the path given as the main script and the same as __FILE__" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0xa7382 @old_stdout=#<IO:0xa @fd=1 @flags="w" @eof=false @closed="read" @write_proc=#<Proc:0xaa7e6> @tty=true> @verbose=nil @dollar_slash="\n" @dollar_dash_zero=nil @dollar_backslash=nil @debug=false @method=nil @object=nil @orig_program_name=nil>
+   fails "Global variable $0 raises a TypeError when not given an object that can be coerced to a String" # Expected TypeError but no exception was raised (nil was returned)
+   fails "Global variable $< is read-only" # Expected NameError but no exception was raised (nil was returned)
+@@ -253,6 +252,8 @@ opal_filter "language" do
+   fails "The alias keyword operates on the object's metaclass when used in instance_eval" # NameError: undefined method `value' for class `Object'
+   fails "The alias keyword supports aliasing twice the same global variables" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x1c9ba @obj=#<AliasObject:0x1ce06> @meta=#<Class:#<AliasObject:0x1ce06>>>
+   fails "The break statement in a captured block from another thread raises a LocalJumpError when getting the value from another thread" # NotImplementedError: Thread creation not available
++  fails "The break statement in a lambda created at the toplevel returns a value when invoking from a block" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0xa5de4 @program=#<BreakSpecs::Lambda:0xa5ea2 @ensures=false>>
++  fails "The break statement in a lambda created at the toplevel returns a value when invoking from the toplevel" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0xa5de4 @program=#<BreakSpecs::Lambda:0xa5eaa @ensures=false>>
+   fails "The class keyword does not raise a SyntaxError when opening a class without a semicolon" # NameError: uninitialized constant ClassSpecsKeywordWithoutSemicolon
+   fails "The def keyword within a closure looks outside the closure for the visibility" # Expected DefSpecsLambdaVisibility to have private instance method 'some_method' but it does not
+   fails "The defined? keyword for a scoped constant returns nil when a constant is defined on top-level but not on the class" # Expected "constant" to be nil
+diff --git a/spec/filters/bugs/time.rb b/spec/filters/bugs/time.rb
+index 7b513d6e7b3c19a752978ed5db9b4a2986f95e81..b37cd42751cef09dbc72205fb57a4f420488b5ec 100644
+--- a/spec/filters/bugs/time.rb
++++ b/spec/filters/bugs/time.rb
+@@ -89,6 +89,7 @@ opal_filter "Time" do
+   fails "Time.at passed Numeric passed Rational returns Time with correct nanoseconds" # Expected 0 == 539759 to be truthy but was false
+   fails "Time.at passed Numeric roundtrips a Rational produced by #to_r" # NoMethodError: undefined method `to_r' for 2022-12-07 05:21:14 +0100
+   fails "Time.at passed [Time, Numeric, format] :microsecond format treats second argument as microseconds" # ArgumentError: [Time.at] wrong number of arguments (given 3, expected -2)
++  fails "Time.at passed [Time, Numeric, format] :millisecond format treats second argument as milliseconds" # ArgumentError: [Time.at] wrong number of arguments (given 3, expected -2)
+   fails "Time.at passed [Time, Numeric, format] :nanosecond format treats second argument as nanoseconds" # ArgumentError: [Time.at] wrong number of arguments (given 3, expected -2)
+   fails "Time.at passed [Time, Numeric, format] :nsec format treats second argument as nanoseconds" # ArgumentError: [Time.at] wrong number of arguments (given 3, expected -2)
+   fails "Time.at passed [Time, Numeric, format] :usec format treats second argument as microseconds" # ArgumentError: [Time.at] wrong number of arguments (given 3, expected -2)
+diff --git a/spec/filters/platform/node/windows/kernel.rb b/spec/filters/platform/node/windows/kernel.rb
+index 007d99b00cc158d9b768094a144b6dc89a68fba3..dcd23ff6de27da7501f22fb63b14255b1c45f5ec 100644
+--- a/spec/filters/platform/node/windows/kernel.rb
++++ b/spec/filters/platform/node/windows/kernel.rb
+@@ -4,16 +4,12 @@ opal_filter "Kernel" do
+   fails "Kernel#` returns the standard output of the executed sub-process" # Expected  "disc world\r " ==  "disc world " to be truthy but was false
+   fails "Kernel#exec runs the specified command, replacing current process" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal -Rnode C:/Users/Administrator/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
+   fails "Kernel#system does expand shell variables when given multiples arguments" # Expected (STDOUT): "foo\n"           but got: "\"foo\"\r\n" Backtrace
+-  fails "Kernel#system does not write to stderr when command execution fails" # Expected (STDERR): ""           but got: "'sad' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n" Backtrace
+-  fails "Kernel#system does expand shell variables when given multiples arguments" # Expected (STDOUT): "foo\n"           but got: "\"foo\"\r\n" Backtrace
+   fails "Kernel#system executes the specified command in a subprocess" # Expected (STDOUT): "a\n"           but got: "a\r\n" Backtrace
+   fails "Kernel#system expands shell variables when given a single string argument" # Expected (STDOUT): "foo\n"           but got: "foo\r\n" Backtrace
+   fails "Kernel#system returns nil when command execution fails" # Expected false to be nil
+   fails "Kernel#system runs commands starting with any number of @ using shell" # Expected "false" == "nil" to be truthy but was false
+   fails "Kernel.` tries to convert the given argument to String using #to_str" # Expected  "test\r " ==  "test " to be truthy but was false
+   fails "Kernel.system does expand shell variables when given multiples arguments" # Expected (STDOUT): "foo\n"           but got: "\"foo\"\r\n" Backtrace
+-  fails "Kernel.system does not write to stderr when command execution fails" # Expected (STDERR): ""           but got: "'sad' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n" Backtrace
+-  fails "Kernel.system does expand shell variables when given multiples arguments" # Expected (STDOUT): "foo\n"           but got: "\"foo\"\r\n" Backtrace
+   fails "Kernel.system executes the specified command in a subprocess" # Expected (STDOUT): "a\n"           but got: "a\r\n" Backtrace
+   fails "Kernel.system expands shell variables when given a single string argument" # Expected (STDOUT): "foo\n"           but got: "foo\r\n" Backtrace
+   fails "Kernel.system returns nil when command execution fails" # Expected false to be nil
+-- 
+2.56.1
+

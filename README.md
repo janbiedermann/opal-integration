@@ -1,8 +1,8 @@
 # opal-integration
 
-Historical `handle_rack` first-parent patches, adapted to produce the
-previously documented consolidated tree. Changes remain in original order,
-including later revisions; merge diffs are linearized.
+Historical `handle_rack` patches, adapted to produce the previously
+documented consolidated tree. The first-parent series retains later revisions;
+the platform merge has been reconstructed as a linear sequence.
 
 - Base: `abf15821c36dbc0fbc04ad53226deeb156c669d8` (opal-js/opal master, 2026-05-01)
 - Result: exactly the tree of consolidated commit `f229426cc`

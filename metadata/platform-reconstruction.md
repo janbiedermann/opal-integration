@@ -1,0 +1,68 @@
+# Platform merge reconstruction
+
+The former patch 0057 represented the first-parent diff of merge
+`cf05a10588bfbc654c2e27e92819d67e00452f6b`. The patches below replace
+that diff with a linear reconstruction; they apply at the same point and
+produce the same merge-result tree `efad480ac7a51f6159049a92a4819d75fedc7a9b`.
+The complete series still produces the tree in the README.
+
+Original author and dates are retained for adapted source commits. They are
+not verbatim cherry-picks: conflicts were resolved against the staging parent.
+The first platform commit remains broad and these patches are not all
+independently reviewed or known to pass tests. The Process priority patch
+includes a larger Node driver conflict resolution, not solely the original
+priority change. Patches attributed to hmdne are reconstruction changes,
+not original commits.
+
+Two snapshot adaptations cover differences without a recovered
+commit-by-commit correspondence: the change to baseline
+`82cc024d3a695be00b1c1c9789d38614f943fae6`, and
+the changes between `00f1bb9e3da528da86bfa342f8e14ea26756d9e5` and
+`1610509042d7efff6ea84a21f16ec308d925bb25`. The remaining four adaptation
+patches reconcile the recovered sequence with the staged merge result,
+including removal of toolchain files temporarily reintroduced by the snapshot
+changes. Intermediate trees must not be assumed equivalent to original
+history or independently functional.
+
+## Patch provenance
+
+| Patch ID | Original source commit or reconstruction |
+| --- | --- |
+| `0057` | `72bed9d48c46ac639b52efb236510070e4002ef8` |
+| `0057015` | `f5373f5ab9c0b21b35e2ccc0cce891fcd8ab9e9e` |
+| `0057025` | `c19872f1b22baf359d2c3f492173f0b602309b5c` |
+| `0057035` | `a21ef591ecd75b4c1fb0e837bcab8ea2865f6961` |
+| `0057045` | `a08e5ab1863607553bbe213e5b22bbe0d2167315` |
+| `0057055` | `b36cbe6629e638a452c130bbe2061d85c40709f2` |
+| `0057065` | `29c27e6e629320519f0945a73b1915dee619a425` |
+| `0057075` | `d363593c9b5b261b4d35e626046ed1a0a60917b7` |
+| `0057085` | `db1e5e094f4bd7fc27c21957f2a2909c9d9cfe62` |
+| `0057095` | Reconstruction: platform: adapt recovered series to subsequent platform baseline |
+| `0057105` | `a9b57145d9fa55279a3e4dc05b77783d0008519b` |
+| `0057115` | `95c030272df5794258fe7019da6de7a3c123ab3a` |
+| `0057125` | `37f839af9fe0ecbce61c20baf3aed481467e638f` |
+| `0057135` | `5234d76f9dce921c689e7e7113703a0903b651c4` |
+| `0057145` | `be72823dd388357f884dba6cd2742772c9124fe0` |
+| `0057155` | `b70ef21d6bd1ee6017ef8ed5a3d6344ed7779bfa` |
+| `0057165` | `9e4e0e52c62afce2e78e115412019d76c0175ad0` |
+| `0057175` | `00f1bb9e3da528da86bfa342f8e14ea26756d9e5` |
+| `0057185` | `53ccaf66464cb4818488f4c6915c0bfaf8f960da` |
+| `0057195` | `61b4a47e82b688258d626a8313b72363c1494b1c` |
+| `0057205` | `a8f635ceddd8a68389dc08f68cec98ed59be6043` |
+| `0057215` | `7de760f8dedaba960dc9830ab99e4dde895aeb7d` |
+| `0057225` | `1d83e163e532be8dfca502c686463c095376b5cd` |
+| `0057235` | `dcd0d6ec33e3b1217355021c6a61a5fa21d492fe` |
+| `0057245` | `0b2305dc0304d62af74a39c32aa8668fe42b2cd7` |
+| `0057255` | `fec9ee3f6aab417eb2204e33d76b2d5c4417c35c` |
+| `0057265` | `93d346aa53a32a07b172a19db322f8e0e124640b` |
+| `0057275` | `39215757b534ed1c3443ac305a59f1e19dbd1a6c` |
+| `0057285` | `76648140cb3ff14b0b58312dc030999a402857c5` |
+| `0057295` | `b11dff8e1fcb241a462f763c145b5ae8a5b93f74` |
+| `0057305` | `879c74e8c2e6b03c55635f2e5cd02c820ecbd438` |
+| `0057315` | `4b077d5602b892bbd0b02f35ed9a1652bdbf8a86` |
+| `0057325` | `eea347705bcd871581a272eaa4ad8fbe26aac05e` |
+| `0057335` | Reconstruction: platform: incorporate revisions between recovered snapshots |
+| `0057345` | Reconstruction: merge: preserve prior toolchain and dependency removals |
+| `0057355` | Reconstruction: merge: integrate string implementation and benchmark revisions |
+| `0057365` | Reconstruction: merge: resolve runtime exception and filter changes |
+| `0057375` | Reconstruction: merge: preserve platform compatibility and test layout |

@@ -1,0 +1,482 @@
+From 6ad0973c62b920fbfd2f9c1991432de20b04c03b Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@isomorfeus.com>
+Date: Wed, 2 Jul 2025 08:53:02 +0200
+Subject: [PATCH 16/38] Use common spawn opts helper
+
+---
+ opal/corelib/kernel.rb                       |  47 +------
+ opal/corelib/process.rb                      | 131 +-----------------
+ opal/runtime/misc.rb                         | 137 ++++++++++++++++++-
+ spec/filters/bugs/kernel.rb                  |   6 +-
+ spec/filters/platform/node/freebsd/kernel.rb |   5 -
+ spec/filters/platform/node/linux/kernel.rb   |   5 -
+ spec/filters/platform/node/macos/kernel.rb   |   5 -
+ spec/filters/platform/node/windows/kernel.rb |   2 -
+ 8 files changed, 147 insertions(+), 191 deletions(-)
+ delete mode 100644 spec/filters/platform/node/freebsd/kernel.rb
+ delete mode 100644 spec/filters/platform/node/linux/kernel.rb
+ delete mode 100644 spec/filters/platform/node/macos/kernel.rb
+
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index 60c7ef028463e1ab12bad1f9a636e9d089d6c7b1..c0779335859ce82d91ac767f4d49844c68d9f859 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -677,44 +677,10 @@ module ::Kernel
+       # Creates a new child process by doing one of the following in that process:
+       #   Passing string command_line to the shell.
+       #   Invoking the executable at exe_path.
+-      env = {}
+-      env = argv.shift if argv.first.is_a? ::Hash
+-      env = ::ENV.to_h.merge!(env)
+-      js_env = `{}`
+-      env.each { |k, v| `js_env[k] = v.toString()` }
+-      `delete js_env["SHELL"]`
+-      js_opts = `{ stdio: 'pipe', env: js_env, wait: true }`
+-
+-      cmdname = argv.shift
+-      if Array === cmdname
+-        `js_opts.argv0 = #{cmdname[1]}`
+-        cmdname = cmdname[0]
+-      end
+-
+-      args = []
+-
+-      shell = if ::File.absolute_path?(cmdname)
+-                false
+-              else
+-                true
+-              end
+-
+-      while argv[0].is_a?(::String)
+-        args << argv.shift
+-      end
+-
+-      opts = argv.shift
+-
+-      if opts.is_a?(::Hash)
+-        `js_opts.cwd = #{opts[:chdir]}` if opts.key?(:chdir)
+-        so = opts[:out]
+-        se = opts[:err]
+-      end
+-
+-      `js_opts.shell = shell`
+-
+-      out = `$platform.process_spawn(#{cmdname}, #{args}, js_opts)`
+-
++      cmdname, out = ::Opal.process_spawn_opts_and_execute(
++        argv,
++        `{ stdio: [#{$stdin.fileno}, #{$stdout.fileno}, #{$stderr.fileno}], wait: true }`
++      )
+       status = `out.status > 128 ? out.status - 128 : out.status`
+       pid = `out.pid == null ? nil : out.pid`
+       $? = ::Process::Status.new(`{ status: status, flags: 4 }`, pid)
+@@ -727,11 +693,6 @@ module ::Kernel
+ 
+       return nil if `out.error || out.status > 125`
+ 
+-      (so || $stdout).write(`out.stdout`) if `out.stdout`
+-      if `out.stderr` && ((`$platform.windows` && se != 'NUL') || (`!$platform.windows` && se != '/dev/null'))
+-        (se || $stderr).write(`out.stderr`)
+-      end
+-
+       status == 0
+     end
+   else
+diff --git a/opal/corelib/process.rb b/opal/corelib/process.rb
+index a1d825ecaf0ad1b885cb8367dc0b69dde7b2a5c8..319dd2c481f91856a7402d5272c930fd6ce27b6a 100644
+--- a/opal/corelib/process.rb
++++ b/opal/corelib/process.rb
+@@ -513,131 +513,10 @@ module ::Process
+         # - Passing string command_line to the shell.
+         # - Invoking the executable at exe_path
+ 
+-        env = {}
+-        js_opts = `{ stdio: [#{$stdin.fileno}, #{$stdout.fileno}, #{$stderr.fileno}], wait: false }`
+-        arg = args.shift
+-        coe_arg = ::Opal.coerce_to?(arg, ::Hash, :to_hash)
+-        if coe_arg
+-          env = coe_arg.to_h do |k, v|
+-            if v.nil?
+-              [k, nil]
+-            else
+-              k = ::Opal.coerce_to!(k, ::String, :to_str)
+-              raise(::ArgumentError, 'invalid env key') if `k.includes("\x00")` || `k.includes("=")`
+-              v = ::Opal.coerce_to!(v, ::String, :to_str)
+-              raise(::ArgumentError, 'env value contains null byte') if `v.includes("\x00")`
+-              [k, v]
+-            end
+-          end
+-          arg = coe_arg = nil
+-        end
+-
+-        arg ||= args.shift
+-        coe_arg = ::Opal.coerce_to?(arg, ::Array, :to_ary)
+-        if coe_arg
+-          raise(::ArgumentError, 'array must have 2 elements') unless coe_arg.size == 2
+-          `js_opts.argv0 = #{::Opal.coerce_to!(coe_arg[1], ::String, :to_str)}`
+-          raise(::ArgumentError, 'cmd contains null byte') if `js_opts.argv0.includes("\x00")`
+-          cmdname = ::Opal.coerce_to!(coe_arg[0], ::String, :to_str)
+-          arg = coe_arg = nil
+-        else
+-          raise(::ArgumentError, 'no cmd given') if !arg || arg.is_a?(::Hash)
+-          cmdname = ::Opal.coerce_to!(arg, ::String, :to_str)
+-        end
+-        raise Errno::ENOENT if cmdname.empty?
+-
+-        raise(::ArgumentError, 'no command given') unless cmdname
+-        raise(::ArgumentError, 'cmd contains null byte') if `cmdname.includes("\x00")`
+-
+-        opened_files = []
+-        merge_env = true
+-        coe_arg = ::Opal.coerce_to?(args.last, ::Hash, :to_hash)
+-        if coe_arg
+-          args.pop
+-          opts = coe_arg
+-
+-          handle_value = ->(v, i, m) do
+-            if v.is_a?(::IO)
+-              `js_opts.stdio[i] = #{v.fileno}`
+-            elsif v.is_a?(::Integer)
+-              `js_opts.stdio[i] = #{v}`
+-            elsif v.is_a?(::String)
+-              f = File.open(v, m)
+-              opened_files.push(f)
+-              `js_opts.stdio[i] = #{f.fileno}`
+-            elsif v == :close
+-              `js_opts.stdio[i] = 'ignore'`
+-            elsif f = ::Opal.coerce_to?(v, ::IO, :to_io)
+-              `js_opts.stdio[i] = #{f.fileno}`
+-            else
+-              raise(::ArgumentError, "cannot handle #{v.inspect}")
+-            end
+-          end
+-
+-          opts.each do |k,v|
+-            case k
+-            when :chdir
+-              arg = ::Opal.coerce_to?(opts[:chdir], ::String, :to_path)
+-              arg ||= ::Opal.coerce_to!(opts[:chdir], ::String, :to_str)
+-              raise(::ArgumentError, 'chdir contains null byte') if `arg.includes("\x00")`
+-              `js_opts.cwd = #{arg}`
+-            when :close_others
+-              raise ::NotImplementedError, ':close_others option is not available'
+-            when :in
+-              handle_value.call(v, 0, 'r')
+-            when :out
+-              handle_value.call(v, 1, 'w')
+-            when :err
+-              handle_value.call(v, 2, 'w')
+-            when :pgroup
+-              raise(::ArgumentError) if v.is_a?(::Integer) && v < 0
+-              raise ::NotImplementedError, ':pgroup option is not available'
+-            when :new_group
+-              raise ::NotImplementedError, ':new_group option is not available'
+-            when :umask
+-              raise ::NotImplementedError, ':umask option is not available'
+-            when :unsetenv_others
+-              merge_env = false if v
+-            else
+-              if k.to_s.start_with?('rlimit_')
+-                # todo
+-              elsif k.is_a?(::Integer)
+-                if 0 <= k && k <= 2
+-                  if v.is_a?(::Integer)
+-                    `js_opts.stdio[k] = v`
+-                  else
+-                    handle_value.call(v, k, k == 0 ? 'r' : 'w')
+-                  end
+-                else
+-                  raise ::NotImplementedError, 'only limited redirection possible for fd 0, 1, 2'
+-                end
+-              elsif k.is_a?(::Array)
+-                k.each { |ky| raise(::ArgumentError, 'invalid stdio key') unless ky == :err || ky == :out }
+-                handle_value.call(v, 1, 'w')
+-                `js_opts.stdio[2] = js_opts.stdio[1]`
+-              else
+-                raise ::ArgumentError, 'unknown option given'
+-              end
+-            end
+-          end
+-        end
+-
+-        args.map! do |ag|
+-          ag = ::Opal.coerce_to!(ag, ::String, :to_str)
+-          raise(::ArgumentError, 'arg contains null byte') if `ag.includes("\x00")`
+-          ag.inspect
+-        end
+-
+-        env = ::ENV.to_h.merge!(env) if merge_env
+-        js_env = `{}`
+-        env.each { |k, v| `js_env[k.toString()] = v.toString()` if v }
+-        `delete js_env["SHELL"]`
+-        `js_opts.env = js_env`
+-        `js_opts.shell = true` unless cmdname.match?(/^(\.\/|\/)/)
+-        if `$platform.alt_sep && !js_opts.shell`
+-          `js_opts.shell = true` unless cmdname.match?("^(\.\\#{`$plaform.alt_sep`}|\\#{`$plaform.alt_sep`})")
+-        end
+-        out = `$platform.process_spawn(#{cmdname}, #{args}, js_opts)`
++        _cmdname, out = ::Opal.process_spawn_opts_and_execute(
++          args,
++          `{ stdio: [#{$stdin.fileno}, #{$stdout.fileno}, #{$stderr.fileno}], wait: false }`
++        )
+         if `out.status`
+           status = `out.status > 128 ? out.status - 128 : out.status`
+           raise(::Error::ENOENT) if `js_opts.shell && out.status == 127`
+@@ -649,8 +528,6 @@ module ::Process
+         return nil if `out.error || out.status > 125`
+ 
+         pid
+-      ensure
+-        opened_files&.each(&:close)
+       end
+     else
+       alias spawn __not_implemented__
+diff --git a/opal/runtime/misc.rb b/opal/runtime/misc.rb
+index f6501c6bee3550a84dd33f4efeadd1423d482e8b..28c1129fe14e752c1f2a890f1aa1c4b9f27975b8 100644
+--- a/opal/runtime/misc.rb
++++ b/opal/runtime/misc.rb
+@@ -1,7 +1,7 @@
+ # backtick_javascript: true
+ # use_strict: true
+ # opal_runtime_mode: true
+-# helpers: return_val, Object
++# helpers: return_val, Object, platform
+ 
+ module ::Opal
+   # Create a new range instance with first and last values, and whether the
+@@ -47,7 +47,140 @@ module ::Opal
+       end
+     end
+ 
+-    `Opal.platform.exit(status)`
++    `$platform.exit(status)`
++  end
++
++  def self.process_spawn_opts_and_execute(args, js_opts)
++    arg = args.shift
++    coe_arg = ::Opal.coerce_to?(arg, ::Hash, :to_hash)
++    if coe_arg
++      env = coe_arg.to_h do |k, v|
++        if v.nil?
++          [k, nil]
++        else
++          k = ::Opal.coerce_to!(k, ::String, :to_str)
++          raise(::ArgumentError, 'invalid env key') if `k.includes("\x00")` || `k.includes("=")`
++          v = ::Opal.coerce_to!(v, ::String, :to_str)
++          raise(::ArgumentError, 'env value contains null byte') if `v.includes("\x00")`
++          [k, v]
++        end
++      end
++      arg = coe_arg = nil
++    else
++      env = {}
++    end
++
++    arg ||= args.shift
++    coe_arg = ::Opal.coerce_to?(arg, ::Array, :to_ary)
++    if coe_arg
++      raise(::ArgumentError, 'array must have 2 elements') unless coe_arg.size == 2
++      `js_opts.argv0 = #{::Opal.coerce_to!(coe_arg[1], ::String, :to_str)}`
++      raise(::ArgumentError, 'cmd contains null byte') if `js_opts.argv0.includes("\x00")`
++      cmdname = ::Opal.coerce_to!(coe_arg[0], ::String, :to_str)
++      arg = coe_arg = nil
++    else
++      raise(::ArgumentError, 'no cmd given') if !arg || arg.is_a?(::Hash)
++      cmdname = ::Opal.coerce_to!(arg, ::String, :to_str)
++    end
++    raise Errno::ENOENT if cmdname.empty?
++
++    raise(::ArgumentError, 'no command given') unless cmdname
++    raise(::ArgumentError, 'cmd contains null byte') if `cmdname.includes("\x00")`
++
++    opened_files = []
++    merge_env = true
++    coe_arg = ::Opal.coerce_to?(args.last, ::Hash, :to_hash)
++    if coe_arg
++      args.pop
++      opts = coe_arg
++
++      handle_value = ->(v, i, m) do
++        if v.is_a?(::IO)
++          `js_opts.stdio[i] = #{v.fileno}`
++        elsif v.is_a?(::Integer)
++          `js_opts.stdio[i] = #{v}`
++        elsif v.is_a?(::String)
++          f = File.open(v, m)
++          opened_files.push(f)
++          `js_opts.stdio[i] = #{f.fileno}`
++        elsif v == :close
++          `js_opts.stdio[i] = 'ignore'`
++        elsif f = ::Opal.coerce_to?(v, ::IO, :to_io)
++          `js_opts.stdio[i] = #{f.fileno}`
++        else
++          raise(::ArgumentError, "cannot handle #{v.inspect}")
++        end
++      end
++
++      opts.each do |k,v|
++        case k
++        when :chdir
++          arg = ::Opal.coerce_to?(opts[:chdir], ::String, :to_path)
++          arg ||= ::Opal.coerce_to!(opts[:chdir], ::String, :to_str)
++          raise(::ArgumentError, 'chdir contains null byte') if `arg.includes("\x00")`
++          `js_opts.cwd = #{arg}`
++        when :close_others
++          raise ::NotImplementedError, ':close_others option is not available'
++        when :in
++          handle_value.call(v, 0, 'r')
++        when :out
++          handle_value.call(v, 1, 'w')
++        when :err
++          handle_value.call(v, 2, 'w')
++        when :pgroup
++          raise(::ArgumentError) if v.is_a?(::Integer) && v < 0
++          raise ::NotImplementedError, ':pgroup option is not available'
++        when :new_group
++          raise ::NotImplementedError, ':new_group option is not available'
++        when :umask
++          raise ::NotImplementedError, ':umask option is not available'
++        when :unsetenv_others
++          merge_env = false if v
++        else
++          if k.to_s.start_with?('rlimit_')
++            # todo
++          elsif k.is_a?(::Integer)
++            if 0 <= k && k <= 2
++              if v.is_a?(::Integer)
++                `js_opts.stdio[k] = v`
++              else
++                handle_value.call(v, k, k == 0 ? 'r' : 'w')
++              end
++            else
++              raise ::NotImplementedError, 'only limited redirection possible for fd 0, 1, 2'
++            end
++          elsif k.is_a?(::Array)
++            k.each { |ky| raise(::ArgumentError, 'invalid stdio key') unless ky == :err || ky == :out }
++            handle_value.call(v, 1, 'w')
++            `js_opts.stdio[2] = js_opts.stdio[1]`
++          else
++            raise ::ArgumentError, 'unknown option given'
++          end
++        end
++      end
++    end
++
++    args.map! do |ag|
++      ag = ::Opal.coerce_to!(ag, ::String, :to_str)
++      raise(::ArgumentError, 'arg contains null byte') if `ag.includes("\x00")`
++      ag.inspect
++    end
++
++    env = ::ENV.to_h.merge!(env) if merge_env
++    js_env = `{}`
++    env.each { |k, v| `js_env[k.toString()] = v.toString()` if v }
++    `delete js_env["SHELL"]`
++    `js_opts.env = js_env`
++    `js_opts.shell = true` unless cmdname.match?(/^(\.\/|\/)/)
++    if `$platform.alt_sep && !js_opts.shell`
++      `js_opts.shell = true` unless cmdname.match?("^(\.\\#{`$plaform.alt_sep`}|\\#{`$plaform.alt_sep`})")
++    end
++
++    # without out raises error 'Unsupported xstr part: js_return (RuntimeError)', so we need to set out
++    out = `$platform.process_spawn(#{cmdname}, #{args}, js_opts)`
++    [cmdname, out]
++  ensure
++    opened_files&.each(&:close)
+   end
+ end
+ 
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index 2fbf909cc61fd60f669a62db7bce29ca201ee9fd..5b7e6ec1b006755f2c22042619635a06cf3b0e80 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -19,7 +19,6 @@ opal_filter "Kernel" do
+   fails "Kernel#__dir__ returns the real name of the directory containing the currently-executing file" # Expected "ruby/core/kernel" == "/home/jan/workspace/opal/spec/ruby/core/kernel" to be truthy but was false
+   fails "Kernel#__dir__ when used in eval with top level binding returns nil" # Expected "." == nil to be truthy but was false
+   fails "Kernel#` is a private method" # Expected Kernel to have private instance method '`' but it does not
+-  fails "Kernel#` sets $? to the exit status of the executed sub-process" # NotImplementedError: NotImplementedError
+   fails "Kernel#abort is a private method" # Expected Kernel to have private instance method 'abort' but it does not
+   fails "Kernel#autoload calls main.require(path) to load the file" # Expected NameError but got: LoadError (cannot load such file -- main_autoload_not_exist)
+   fails "Kernel#autoload can autoload in instance_eval" # NoMethodError: undefined method `autoload' for #<Object:0x4b3d2>
+@@ -142,7 +141,6 @@ opal_filter "Kernel" do
+   fails "Kernel#singleton_methods when not passed an argument does not return private singleton methods for an object extended with a module including a module" # Expected ["n_pub", "n_pro", "n_pri", "m_pub", "m_pro", "m_pri", "pub", "pro", "pri"] not to include "m_pri"
+   fails "Kernel#singleton_methods when passed true does not return private singleton methods for an object extended with a module including a module" # Expected ["n_pub", "n_pro", "n_pri", "m_pub", "m_pro", "m_pri", "pub", "pro", "pri"] not to include "m_pri"
+   fails "Kernel#sleep accepts any Object that reponds to divmod" # TypeError: can't convert Object into time interval
+-  fails "Kernel#spawn executes the given command" # Expected (STDOUT): "spawn\n"           but got: "" Backtrace
+   fails "Kernel#spawn is a private method" # Expected Kernel to have private instance method 'spawn' but it does not
+   fails "Kernel#sprintf %c raises error when a codepoint isn't representable in an encoding of a format string" # Expected RangeError (out of char range) but no exception was raised ("Ԇ" was returned)
+   fails "Kernel#sprintf %c uses the encoding of the format string to interpret codepoints" # Exception: Invalid code point 9415601
+@@ -157,6 +155,8 @@ opal_filter "Kernel" do
+   fails "Kernel#sprintf returns a String in the same encoding as the format String if compatible" # Expected #<Encoding:UTF-8> to be identical to #<Encoding:KOI8_U (dummy)>
+   fails "Kernel#srand is a private method" # Expected Kernel to have private instance method 'srand' but it does not
+   fails "Kernel#srand returns the system-initialized seed value on the first call" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x46d76 @seed=6933182541716747>
++  fails "Kernel#system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "foo\n" Backtrace
++  fails "Kernel#system does not write to stderr when command execution fails" # Expected (STDERR): ""           but got: "sh: sad: not found\n" Backtrace
+   fails "Kernel#system is a private method" # Expected Kernel to have private instance method 'system' but it does not
+   fails "Kernel#test is a private method" # Expected Kernel to have private instance method 'test' but it does not
+   fails "Kernel#trap is a private method" # Expected Kernel to have private instance method 'trap' but it does not
+@@ -310,6 +310,8 @@ opal_filter "Kernel" do
+   fails "Kernel.sprintf other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (can't convert BasicObject to String) but no exception was raised ("f" was returned)
+   fails "Kernel.sprintf raises Encoding::CompatibilityError if both encodings are ASCII compatible and there are not ASCII characters" # Expected CompatibilityError but no exception was raised ("Ä Ђ" was returned)
+   fails "Kernel.sprintf returns a String in the same encoding as the format String if compatible" # Expected #<Encoding:UTF-8> to be identical to #<Encoding:KOI8_U (dummy)>
++  fails "Kernel.system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "foo\n" Backtrace
++  fails "Kernel.system does not write to stderr when command execution fails" # Expected (STDERR): ""           but got: "sh: sad: not found\n" Backtrace
+   fails_badly "Kernel#autoload registers a file to load the first time the named constant is accessed" # NoMethodError: undefined method `autoload?' for #<MSpecEnv:0x5b168>
+   fails_badly "Kernel#autoload when called from included module's method setups the autoload on the included module"
+   fails_badly "Kernel#autoload when called from included module's method the autoload is reachable from the class too"
+diff --git a/spec/filters/platform/node/freebsd/kernel.rb b/spec/filters/platform/node/freebsd/kernel.rb
+deleted file mode 100644
+index 81dd650e09d11286184b05f93f380aca609f7245..0000000000000000000000000000000000000000
+--- a/spec/filters/platform/node/freebsd/kernel.rb
++++ /dev/null
+@@ -1,5 +0,0 @@
+-# NOTE: run bin/format-filters after changing this file
+-opal_filter "Kernel" do
+-  fails "Kernel#system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "\n" Backtrace
+-  fails "Kernel.system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "\n" Backtrace
+-end
+diff --git a/spec/filters/platform/node/linux/kernel.rb b/spec/filters/platform/node/linux/kernel.rb
+deleted file mode 100644
+index 81dd650e09d11286184b05f93f380aca609f7245..0000000000000000000000000000000000000000
+--- a/spec/filters/platform/node/linux/kernel.rb
++++ /dev/null
+@@ -1,5 +0,0 @@
+-# NOTE: run bin/format-filters after changing this file
+-opal_filter "Kernel" do
+-  fails "Kernel#system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "\n" Backtrace
+-  fails "Kernel.system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "\n" Backtrace
+-end
+diff --git a/spec/filters/platform/node/macos/kernel.rb b/spec/filters/platform/node/macos/kernel.rb
+deleted file mode 100644
+index 81dd650e09d11286184b05f93f380aca609f7245..0000000000000000000000000000000000000000
+--- a/spec/filters/platform/node/macos/kernel.rb
++++ /dev/null
+@@ -1,5 +0,0 @@
+-# NOTE: run bin/format-filters after changing this file
+-opal_filter "Kernel" do
+-  fails "Kernel#system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "\n" Backtrace
+-  fails "Kernel.system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "\n" Backtrace
+-end
+diff --git a/spec/filters/platform/node/windows/kernel.rb b/spec/filters/platform/node/windows/kernel.rb
+index 0522d7c7534e75cd6f3a2b3ebdbd72d32427fad5..770e381a760f8021b9ea23bbce7950faff3a4ba7 100644
+--- a/spec/filters/platform/node/windows/kernel.rb
++++ b/spec/filters/platform/node/windows/kernel.rb
+@@ -2,7 +2,6 @@
+ opal_filter "Kernel" do
+   fails "Kernel#` returns the standard output of the executed sub-process" # Expected  "disc world\r " ==  "disc world " to be truthy but was false
+   fails "Kernel#exec runs the specified command, replacing current process" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal -Rnode C:/Users/Administrator/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
+-  fails "Kernel#system does expand shell variables when given multiples arguments" # Expected (STDOUT): "foo\n"           but got: "ECHO is on.\r\n" Backtrace
+   fails "Kernel#system does not write to stderr when command execution fails" # Expected (STDERR): ""           but got: "'sad' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n" Backtrace
+   fails "Kernel#system executes the specified command in a subprocess" # Expected (STDOUT): "a\n"           but got: "a\r\n" Backtrace
+   fails "Kernel#system expands shell variables when given a single string argument" # Expected (STDOUT): "foo\n"           but got: "foo\r\n" Backtrace
+@@ -10,7 +9,6 @@ opal_filter "Kernel" do
+   fails "Kernel#system returns nil when command execution fails" # Expected false to be nil
+   fails "Kernel#system runs commands starting with any number of @ using shell" # Expected "false" == "nil" to be truthy but was false
+   fails "Kernel.` tries to convert the given argument to String using #to_str" # Expected  "test\r " ==  "test " to be truthy but was false
+-  fails "Kernel.system does expand shell variables when given multiples arguments" # Expected (STDOUT): "foo\n"           but got: "ECHO is on.\r\n" Backtrace
+   fails "Kernel.system does not write to stderr when command execution fails" # Expected (STDERR): ""           but got: "'sad' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n" Backtrace
+   fails "Kernel.system executes the specified command in a subprocess" # Expected (STDOUT): "a\n"           but got: "a\r\n" Backtrace
+   fails "Kernel.system expands shell variables when given a single string argument" # Expected (STDOUT): "foo\n"           but got: "foo\r\n" Backtrace
+-- 
+2.56.1
+

@@ -7,9 +7,12 @@ from base `abf15821c36dbc0fbc04ad53226deeb156c669d8` through tip
 tree described in the repository README.
 
 The active `patches/history/` series follows the original first-parent
-changes in order, including changes later reverted or overwritten. Its 778
-historical patches and three added vendoring scripts produce the previously
-documented consolidated tree:
+changes in order, including changes later reverted or overwritten. The
+platform merge at patch 0057 is an exception: it is replaced by a linear
+reconstruction of recovered commits and adaptations; see
+[platform reconstruction](platform-reconstruction.md). Together with three
+added vendoring scripts, the series produces the previously documented
+consolidated tree:
 
 - Changes to the 12 documentation files absent from that tree are omitted.
 - Historical `AGENTS.md` changes are omitted; patch 0014 instead updates the
@@ -51,6 +54,6 @@ not in the consolidated staging tree. The earlier topical series remains under
 
 The original tip's reachable graph has 915 commits after the base. First-parent
 replay alone is not a full graph reconstruction: 44 commits are reachable
-through the two second parents rather than the first-parent chain. The two
-first-parent merge diffs incorporate their changes. Consult the original graph
-for those commits and merge ancestry.
+through the two second parents rather than the first-parent chain. The active
+series reconstructs part of one merge; consult the original graph for full
+merge ancestry.

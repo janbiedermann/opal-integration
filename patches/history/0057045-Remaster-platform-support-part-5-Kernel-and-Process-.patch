@@ -1,0 +1,3783 @@
+From 52b1849b97c7ae7ba6e6d87273f86f195f2b4c26 Mon Sep 17 00:00:00 2001
+From: Jan Biedermann <jan@isomorfeus.com>
+Date: Mon, 28 Apr 2025 03:26:27 +0200
+Subject: [PATCH 05/38] Remaster platform support part 5: Kernel and Process
+ process spawning methods; IO.popen improvements; new exit code based on
+ SystemExit, remove MSpec platform rewriters; set backtick default to false
+
+---
+ opal/corelib/binding.rb                     |    2 +-
+ opal/corelib/dir.rb                         |   18 +-
+ opal/corelib/env.rb                         |    2 +-
+ opal/corelib/error/errno.rb                 |    2 +
+ opal/corelib/file.rb                        |    2 +-
+ opal/corelib/file_test.rb                   |   45 +-
+ opal/corelib/io.rb                          |   29 +-
+ opal/corelib/kernel.rb                      | 1466 +++++++++++--------
+ opal/corelib/kernel/format.rb               |   10 +
+ opal/corelib/process.rb                     |  276 +++-
+ opal/corelib/process/gid.rb                 |   57 +
+ opal/corelib/process/status.rb              |   58 +-
+ opal/corelib/process/sys.rb                 |   70 +
+ opal/corelib/process/uid.rb                 |   57 +
+ opal/corelib/string/encoding.rb             |   18 +-
+ opal/corelib/string/encoding/dummy.rb       |    1 +
+ opal/corelib/time.rb                        |   11 +-
+ opal/corelib/variables.rb                   |    1 -
+ opal/opal/full.rb                           |    5 +-
+ opal/runtime/misc.rb                        |   20 +
+ opal/runtime/platforms/node_compatible.js   |  195 ++-
+ spec/filters/bugs/encoding.rb               |    5 +-
+ spec/filters/bugs/etc.rb                    |    2 +-
+ spec/filters/bugs/io.rb                     |   17 +-
+ spec/filters/bugs/kernel.rb                 |   29 +
+ spec/filters/bugs/language.rb               |    1 +
+ spec/filters/bugs/process.rb                |  134 ++
+ spec/filters/platform/node/linux/file.rb    |    2 +
+ spec/filters/platform/node/linux/kernel.rb  |   10 +
+ spec/filters/platform/node/linux/process.rb |   25 +
+ spec/ruby_specs                             |   13 +-
+ stdlib/etc.rb                               |    6 +-
+ stdlib/json.rb                              |   20 +
+ 33 files changed, 1764 insertions(+), 845 deletions(-)
+ create mode 100644 opal/corelib/process/gid.rb
+ create mode 100644 opal/corelib/process/sys.rb
+ create mode 100644 opal/corelib/process/uid.rb
+ create mode 100644 spec/filters/bugs/process.rb
+ create mode 100644 spec/filters/platform/node/linux/process.rb
+
+diff --git a/opal/corelib/binding.rb b/opal/corelib/binding.rb
+index 22efd3a9a73f8012b3a7c0ab8dd7b1264e90098b..ac3c86c9f4ba4b51828797e081f34d46b5653f47 100644
+--- a/opal/corelib/binding.rb
++++ b/opal/corelib/binding.rb
+@@ -50,7 +50,7 @@ end
+ 
+ module ::Kernel
+   def binding
+-    ::Kernel.raise "Opal doesn't support dynamic calls to binding"
++    ::Kernel.raise ::NotImplementedError, "Opal doesn't support dynamic calls to binding"
+   end
+ end
+ 
+diff --git a/opal/corelib/dir.rb b/opal/corelib/dir.rb
+index 85fee6a7db2aa1c93977824418c57a9c5103e590..51189332027c43758477b7b3ac83a01f1c83c8b7 100644
+--- a/opal/corelib/dir.rb
++++ b/opal/corelib/dir.rb
+@@ -123,7 +123,7 @@ class ::Dir
+               nil
+             elsif base.nil?
+               getwd
+-            else base
++            else
+               base = ::Opal.coerce_to!(base, ::String, :to_path)
+               base == '.' || base == '' ? getwd : base
+             end
+@@ -646,9 +646,19 @@ class ::Dir
+ 
+     def home(user_name = nil)
+       # Returns the home directory path of the user specified with user_name if it is not nil, or the current login user
+-      h = ::ENV['HOME'] || `$platform.dir_home()` || '.'
+-      h = h.gsub('\\', '/') if `$platform.windows`
+-      `$str(h)`
++      if user_name
++        ::File.open('/etc/passwd', 'r') do |passwd_file|
++          passwd_file.each_line do |entry|
++            next if entry.start_with?('#')
++            name_s, _passwd, _uid_s, _gid_s, _gecos, h, _shell = entry.split(':')
++            return h if name_s == user_name
++          end
++        end
++      else
++        h = ::ENV['HOME'] || `$platform.dir_home()` || '.'
++        h = h.gsub('\\', '/') if `$platform.windows`
++        `$str(h)`
++      end
+     end
+ 
+     def mkdir(path, permissions = 0o775)
+diff --git a/opal/corelib/env.rb b/opal/corelib/env.rb
+index 51ff4d3d45b46e9a402130aa952ab3688941f083..5019d89b9465fefc37c14155db4784fa9d7bbf09 100644
+--- a/opal/corelib/env.rb
++++ b/opal/corelib/env.rb
+@@ -27,7 +27,7 @@ class << ENV
+   def delete(name)
+     %x{
+       let value = $platform.env_get(name) || nil;
+-      delete $platform.env_del(name);
++      $platform.env_del(name);
+       return value;
+     }
+   end
+diff --git a/opal/corelib/error/errno.rb b/opal/corelib/error/errno.rb
+index 4fffda6e6c2b4127ab43e953700eaa30ec56d5ab..cad4ade29f7401661a8904d7b92416637378b60e 100644
+--- a/opal/corelib/error/errno.rb
++++ b/opal/corelib/error/errno.rb
+@@ -5,8 +5,10 @@ module ::Errno
+   errors = [
+     [:EPERM, 'Operation not permitted', 1],
+     [:ENOENT, 'No such file or directory', 2],
++    [:ESRCH, 'No such process', 3],
+     [:ENXIO, 'No such device or address', 6],
+     [:EBADF, 'Bad file descriptor', 9],
++    [:ECHILD, 'No child processes', 10],
+     [:EACCES, 'Permission denied', 13],
+     [:EBUSY, 'resource busy or locked', 16],
+     [:EEXIST, 'File exists', 17],
+diff --git a/opal/corelib/file.rb b/opal/corelib/file.rb
+index 93238b5e1eeeefc1e586b5b1117e1c5df1fc706e..bdadcfe402d5f9a6e5022682595c9707d464231c 100644
+--- a/opal/corelib/file.rb
++++ b/opal/corelib/file.rb
+@@ -987,7 +987,7 @@ class ::File < ::IO
+     end
+ 
+     def readable_real?(file_name)
+-      # Returns true if the named file is readable by the effective user
++      # Returns true if the named file is readable by the real user
+       # and group id of this process.
+       file_name = `coerce_to_path(file_name)`
+       stat(file_name).readable_real?
+diff --git a/opal/corelib/file_test.rb b/opal/corelib/file_test.rb
+index 0cc3b4403f7fcbf5f8ff074fb5487b91edcfdb9b..4fc38e8f563c1c91f1c9ed267db83d80e8835c5d 100644
+--- a/opal/corelib/file_test.rb
++++ b/opal/corelib/file_test.rb
+@@ -71,7 +71,7 @@ module ::FileTest
+     end
+ 
+     def readable_real?(file_name)
+-      # Returns true if the named file is readable by the effective user
++      # Returns true if the named file is readable by the real user
+       # and group id of this process.
+       ::File.readable_real?(file_name)
+     end
+@@ -136,3 +136,46 @@ module ::FileTest
+     alias zero? empty?
+   end
+ end
++
++# For other specs not to break, Kernel.test must be a private method.
++# So for the moment, until we got private methods, we cannot use it.
++
++# module ::Kernel
++#   def test(char, path0, path1 = nil)
++#     # Performs a test on one or both of the filesystem entities at the given paths path0 and path1:
++#     #  Each path path0 or path1 points to a file, directory, device, pipe, etc.
++#     #  Character char selects a specific test.
++#     path1 = ::Opal.coerce_to!(path1, :String, :to_path) if path1
++#     case char
++#     when '-' then ::File.identical?(path0, path1)
++#     when '<' then ::File.mtime(path0) < ::File.mtime(path1)
++#     when '=' then ::File.mtime(path0) == ::File.mtime(path1)
++#     when '>' then ::File.mtime(path0) > ::File.mtime(path1)
++#     when 'A' then ::File.atime(path0)
++#     when 'b' then ::File.blockdev?(path0)
++#     when 'c' then ::File.chardev?(path0)
++#     when 'C' then ::File.ctime(path0)
++#     when 'd' then ::File.directory?(path0)
++#     when 'e' then ::File.exist?(path0)
++#     when 'f' then ::File.file?(path0)
++#     when 'g' then ::File.setgid?(path0)
++#     when 'G' then ::File.grpowned?(path0)
++#     when 'k' then ::File.sticky?(path0)
++#     when 'l' then ::File.symlink?(path0)
++#     when 'M' then ::File.mtime(path0)
++#     when 'o' then ::File.owned?(path0)
++#     when 'O' then ::File.stat.uid == ::Process.uid
++#     when 'p' then ::File.pipe?(path0)
++#     when 'r' then ::File.readable?(path0)
++#     when 'R' then ::File.readable_real?(path0)
++#     when 's' then ::File.exist?(path0) ? (((s = ::File.size(path0)) > 0) ? s : nil) : nil
++#     when 'S' then ::File.socket?(path0)
++#     when 'u' then ::File.setuid?(path0)
++#     when 'w' then ::File.writable?(path0)
++#     when 'W' then ::File.writable_real?(path0)
++#     when 'x' then ::File.executable?(path0)
++#     when 'X' then ::File.executable_real?(path0)
++#     when 'z' then ::File.zero?(path0)
++#     end
++#   end
++# end
+diff --git a/opal/corelib/io.rb b/opal/corelib/io.rb
+index 1cc430c605f5f3274ab705f75e2b82c37b82773f..4560bfa96c237cabb326f475d5be8a0d5b9d7c46 100644
+--- a/opal/corelib/io.rb
++++ b/opal/corelib/io.rb
+@@ -75,6 +75,7 @@ class ::IO
+         begin
+           path = `p`; length = `l`; offset = `f`; opts = `o`
+           path = ::Opal.coerce_to!(path, String, :to_path)
++          raise(::NotImplementedError, "read with '|' is not available") if path[0] == '|'
+ 
+           open_args = opts[:open_args]
+           opts = `open_args_to_opts(open_args)` if open_args
+@@ -99,6 +100,7 @@ class ::IO
+         begin
+           path = `p`; data = `d`; offset = `f`; opts = `o`
+           path = ::Opal.coerce_to!(path, ::String, :to_path)
++          raise(::NotImplementedError, "write with '|' is not available") if path[0] == '|'
+ 
+           if offset.is_a?(::Hash) && !opts.empty?
+             offset = nil
+@@ -336,25 +338,22 @@ class ::IO
+         args = cmd.map { |a| `a.toString()` }
+         cmd = command
+       end
++      raise(::NotImplementedError, "popen with fork '-' is not available") if cmd == '-'
+       mode = mode ? ::Opal.coerce_to!(mode, ::String, :to_str) : 'r'
+       `js_opts.shell = true`
+       `js_opts.cwd = #{opts[:chdir]}` if opts.key?(:chdir)
+-      %x{
+-        // options.argv0;
+-        // options.detached;
+-        // options.uid;
+-        // options.gid;
+-        // options.serialization;
+-        // options.signal;
+-        // options.timeout;
+-        // options.killSignal;
+-      }
+-      fd, pid = `$platform.io_popen(cmd, args, js_opts)`
++      if opts.key?(:err)
++        err = opts[:err]
++        `js_opts.err = 'out'` if err.is_a?(::Array) && err[0] == :child && (err[1] == :out || err[1] == 1)
++      end
++      fd, pid = `$platform.io_popen(cmd, args, mode, js_opts)`
++      # $? = ::Process::Status.new(nil, pid)
+       io = new(fd, mode, **opts)
+       `io.pid = pid`
++      `io.pipe = true`
+       return io unless block_given?
+       begin
+-        $? = yield io
++        yield io
+       ensure
+         io.close
+       end
+@@ -609,7 +608,11 @@ class ::IO
+   def close
+     # Closes the stream for both reading and writing if open for either or both; returns nil.
+     return if closed?
+-    `$platform.io_close(self.fd)` if @fd && autoclose?
++    status = `$platform.io_close(self.fd)` if @fd && autoclose?
++    if status
++      # must have been a #popen
++      $? = ::Process::Status.new(status, @pid)
++    end
+     @closed = :both
+     @pid = nil
+     nil
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+index d57fd23ba6b8405a3802157365380d9fd5b725cd..a2f4245f96096ec4913032a71da97ec2443e26dc 100644
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -4,6 +4,27 @@
+ require 'corelib/process/status'
+ 
+ module ::Kernel
++  # TODO: This is just here as a workaround, must be removed before merge/release
++  def __dir__
++    # Returns the canonicalized absolute path of the directory of the file from which this method is called.
++    File.realpath(File.dirname(__FILE__))
++  end
++
++  def `(cmdline)
++    # Returns the $stdout output from running command in a subshell; sets global variable $? to the process status.
++    cmdline = ::Opal.coerce_to!(cmdline, ::String, :to_str)
++    out = `$platform.process_spawn(#{cmdline}, [], { shell: true, stdio: 'pipe', wait: true })`
++
++    status = `out.status > 128 ? out.status - 128 : out.status`
++    pid = `out.pid == null ? nil : out.pid`
++    $? = ::Process::Status.new(status, pid)
++
++    raise ::Errno::ENOENT if `out.status == 126 || out.status == 127`
++
++    $stderr.write(`out.stderr`) if `out.stderr`
++    `Opal.str(out.stdout, #{::Encoding.default_external})`
++  end
++
+   def =~(obj)
+     false
+   end
+@@ -31,86 +52,256 @@ module ::Kernel
+     }
+   end
+ 
+-  def method(name)
++  def Array(object)
++    # Returns an array converted from object.
+     %x{
+-      var meth = self[$jsid(name)];
++      var coerced;
+ 
+-      if (meth && !meth.$$stub) {
+-        return #{::Method.new(self, `meth.$$owner || #{self.class}`, `meth`, name)};
++      if (object === nil) {
++        return [];
+       }
+ 
+-      var respond_to_missing = self['$respond_to_missing?'];
+-      if (respond_to_missing.$$pristine || !respond_to_missing.call(self, name, true)) {
+-        #{::Kernel.raise ::NameError.new("undefined method `#{name}' for class `#{self.class}'", name)};
++      if (object.$$is_array) {
++        return object;
+       }
+ 
+-      meth = function wrapper() {
+-        var method_missing = self.$method_missing;
+-        if (method_missing == null) {
+-          #{::Kernel.raise ::NameError.new("undefined method `#{name}' for class `#{self.class}'", name)};
+-        }
+-        method_missing.$$p = wrapper.$$p;
+-        return method_missing.apply(self, [name].concat($slice(arguments)));
+-      };
+-      meth.$$parameters = [['rest']]
+-      meth.$$arity = -1;
+-      return #{::Method.new(self, self.class, `meth`, name)};
++      coerced = #{::Opal.coerce_to?(object, ::Array, :to_ary)};
++      if (coerced !== nil) { return coerced; }
++
++      coerced = #{::Opal.coerce_to?(object, ::Array, :to_a)};
++      if (coerced !== nil) { return coerced; }
++
++      return [object];
+     }
+   end
+ 
+-  def methods(all = true)
++  # Complex - is in corelib/complex/base.rb
++
++  def Float(value, exception: true)
++    # Returns value converted to a float.
+     %x{
+-      if ($truthy(#{all})) {
+-        return Opal.methods(self);
+-      } else {
+-        return Opal.own_methods(self);
++      var str;
++
++      exception = $truthy(#{exception});
++
++      if (value === nil) {
++        if (exception) {
++          #{::Kernel.raise ::TypeError, "can't convert nil into Float"}
++        } else {
++          return nil;
++        }
+       }
+-    }
+-  end
+ 
+-  def public_methods(all = true)
+-    %x{
+-      if ($truthy(#{all})) {
+-        return Opal.methods(self);
++      if (value.$$is_string) {
++        str = value.toString();
++
++        str = str.replace(/(\d)_(?=\d)/g, '$1');
++
++        //Special case for hex strings only:
++        if (/^\s*[-+]?0[xX][0-9a-fA-F]+\s*$/.test(str)) {
++          return #{::Kernel.Integer(`str`)};
++        }
++
++        if (!/^\s*[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?\s*$/.test(str)) {
++          if (exception) {
++            #{::Kernel.raise ::ArgumentError, "invalid value for Float(): \"#{value}\""}
++          } else {
++            return nil;
++          }
++        }
++
++        return parseFloat(str);
++      }
++
++      if (exception) {
++        return #{::Opal.coerce_to!(value, ::Float, :to_f)};
+       } else {
+-        return Opal.receiver_methods(self);
++        return $coerce_to(value, #{::Float}, 'to_f');
+       }
+     }
+   end
+ 
+-  def Array(object)
++  def Hash(arg)
++    # Returns a hash converted from object.
++    return {} if arg.nil? || arg == []
++    return arg if ::Hash === arg
++    ::Opal.coerce_to!(arg, ::Hash, :to_hash)
++  end
++
++  def Integer(value, base = undefined, exception: true)
++    # Returns an integer converted from object.
+     %x{
+-      var coerced;
++      var i, str, base_digits;
+ 
+-      if (object === nil) {
+-        return [];
++      exception = $truthy(#{exception});
++
++      if (!value.$$is_string) {
++        if (base !== undefined) {
++          if (exception) {
++            #{::Kernel.raise ::ArgumentError, 'base specified for non string value'}
++          } else {
++            return nil;
++          }
++        }
++        if (value === nil) {
++          if (exception) {
++            #{::Kernel.raise ::TypeError, "can't convert nil into Integer"}
++          } else {
++            return nil;
++          }
++        }
++        if (value.$$is_number) {
++          if (value === Infinity || value === -Infinity || isNaN(value)) {
++            if (exception) {
++              #{::Kernel.raise ::FloatDomainError, value}
++            } else {
++              return nil;
++            }
++          }
++          return Math.floor(value);
++        }
++        if (#{value.respond_to?(:to_int)}) {
++          i = #{value.to_int};
++          if (Opal.is_a(i, #{::Integer})) {
++            return i;
++          }
++        }
++        if (#{value.respond_to?(:to_i)}) {
++          i = #{value.to_i};
++          if (Opal.is_a(i, #{::Integer})) {
++            return i;
++          }
++        }
++
++        if (exception) {
++          #{::Kernel.raise ::TypeError, "can't convert #{value.class} into Integer"}
++        } else {
++          return nil;
++        }
+       }
+ 
+-      if (object.$$is_array) {
+-        return object;
++      if (value === "0") {
++        return 0;
+       }
+ 
+-      coerced = #{::Opal.coerce_to?(object, ::Array, :to_ary)};
+-      if (coerced !== nil) { return coerced; }
++      if (base === undefined) {
++        base = 0;
++      } else {
++        base = $coerce_to(base, #{::Integer}, 'to_int');
++        if (base === 1 || base < 0 || base > 36) {
++          if (exception) {
++            #{::Kernel.raise ::ArgumentError, "invalid radix #{base}"}
++          } else {
++            return nil;
++          }
++        }
++      }
+ 
+-      coerced = #{::Opal.coerce_to?(object, ::Array, :to_a)};
+-      if (coerced !== nil) { return coerced; }
++      str = value.toLowerCase();
+ 
+-      return [object];
++      str = str.replace(/(\d)_(?=\d)/g, '$1');
++
++      str = str.replace(/^(\s*[+-]?)(0[bodx]?)/, function (_, head, flag) {
++        switch (flag) {
++        case '0b':
++          if (base === 0 || base === 2) {
++            base = 2;
++            return head;
++          }
++          // no-break
++        case '0':
++        case '0o':
++          if (base === 0 || base === 8) {
++            base = 8;
++            return head;
++          }
++          // no-break
++        case '0d':
++          if (base === 0 || base === 10) {
++            base = 10;
++            return head;
++          }
++          // no-break
++        case '0x':
++          if (base === 0 || base === 16) {
++            base = 16;
++            return head;
++          }
++          // no-break
++        }
++        if (exception) {
++          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
++        } else {
++          return nil;
++        }
++      });
++
++      base = (base === 0 ? 10 : base);
++
++      base_digits = '0-' + (base <= 10 ? base - 1 : '9a-' + String.fromCharCode(97 + (base - 11)));
++
++      if (!(new RegExp('^\\s*[+-]?[' + base_digits + ']+\\s*$')).test(str)) {
++        if (exception) {
++          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
++        } else {
++          return nil;
++        }
++      }
++
++      i = parseInt(str, base);
++
++      if (isNaN(i)) {
++        if (exception) {
++          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
++        } else {
++          return nil;
++        }
++      }
++
++      return i;
+     }
+   end
+ 
+-  def __dir__
+-    File.realpath(File.dirname(__FILE__))
++  # JSON - is in stdlib/json.rb
++
++  # Pathname - is in stdlib/pathname.rb
++
++  # Rational - is in corelib/rational/base.rb
++
++  def String(str)
++    ::Opal.coerce_to?(str, ::String, :to_str) || ::Opal.coerce_to!(str, ::String, :to_s)
++  end
++
++  # URI - is not implemented yet
++
++  def abort(msg = nil)
++    # Terminates execution immediately, effectively by calling Kernel.exit(false).
++    ::Process.abort(msg)
+   end
+ 
+   def at_exit(&block)
++    # Converts block to a Proc object (and therefore binds it at the point of call)
++    # and registers it for execution when the program exits.
++    # If multiple handlers are registered,
++    # they are executed in reverse order of registration.
++    raise(::ArgumentError, 'called without a block') unless block_given?
+     $__at_exit__ ||= []
+     $__at_exit__ << block
+     block
+   end
+ 
++  # autoload - early stage is in corelib/main.rb and normal stage is in corelib/module.rb
++
++  # autoload? - is in corelib/module.rb
++
++  # binding - is in corelib/binding.rb
++
++  # block_given? - is handled by the compiler
++
++  # callcc - is obsolete and we don't have a 'continuation' module
++
+   def caller(start = 1, length = nil)
++    # Returns the current execution stack—an array containing strings in the form file:line or file:line: in `method'.
+     %x{
+       var stack, result;
+ 
+@@ -128,60 +319,36 @@ module ::Kernel
+   end
+ 
+   def caller_locations(*args)
++    # Returns the current execution stack—an array containing backtrace location objects.
+     caller(*args).map do |loc|
+       ::Thread::Backtrace::Location.new(loc)
+     end
+   end
+ 
++  def catch(tag = nil)
++    # catch executes its block. If throw is not called, the block executes normally
++    # and catch returns the value of the last expression evaluated.
++    # If throw(tag2, val) is called, Ruby searches up its stack for a catch block
++    # whose tag has the same object_id as tag2. When found, the block stops
++    # executing and returns val (or nil if no second argument was given to throw).
++    tag ||= ::Object.new
++    yield(tag)
++  rescue ::UncaughtThrowError => e
++    return e.value if e.tag == tag
++    ::Kernel.raise
++  end
++
++  # chomp - not supported
++
++  # chop - not supported
++
+   def class
++    # Returns the class of obj.
+     `self.$$class`
+   end
+ 
+-  def copy_instance_variables(other)
+-    %x{
+-      var keys = Object.keys(other), i, ii, name;
+-      for (i = 0, ii = keys.length; i < ii; i++) {
+-        name = keys[i];
+-        if (name.charAt(0) !== '$' && other.hasOwnProperty(name)) {
+-          self[name] = other[name];
+-        }
+-      }
+-    }
+-  end
+-
+-  def copy_singleton_methods(other)
+-    %x{
+-      var i, name, names, length;
+-
+-      if (other.hasOwnProperty('$$meta') && other.$$meta !== null) {
+-        var other_singleton_class = Opal.get_singleton_class(other);
+-        var self_singleton_class = Opal.get_singleton_class(self);
+-        names = Object.getOwnPropertyNames(other_singleton_class.$$prototype);
+-
+-        for (i = 0, length = names.length; i < length; i++) {
+-          name = names[i];
+-          if (Opal.is_method(name)) {
+-            self_singleton_class.$$prototype[name] = other_singleton_class.$$prototype[name];
+-          }
+-        }
+-
+-        self_singleton_class.$$const = Object.assign({}, other_singleton_class.$$const);
+-        Object.setPrototypeOf(
+-          self_singleton_class.$$prototype,
+-          Object.getPrototypeOf(other_singleton_class.$$prototype)
+-        );
+-      }
+-
+-      for (i = 0, names = Object.getOwnPropertyNames(other), length = names.length; i < length; i++) {
+-        name = names[i];
+-        if (name.charAt(0) === '$' && name.charAt(1) !== '$' && other.hasOwnProperty(name)) {
+-          self[name] = other[name];
+-        }
+-      }
+-    }
+-  end
+-
+   def clone(freeze: nil)
++    # Produces a shallow copy of obj—the instance variables of obj are copied, but not the objects they reference.
+     unless freeze.nil? || freeze == true || freeze == false
+       raise ArgumentError, "unexpected value for freeze: #{freeze.class}"
+     end
+@@ -199,116 +366,43 @@ module ::Kernel
+     copy
+   end
+ 
+-  def initialize_clone(other, freeze: nil)
+-    initialize_copy(other)
+-    self
+-  end
+-
+   def define_singleton_method(name, method = undefined, &block)
++    # Defines a public singleton method in the receiver.
+     singleton_class.define_method(name, method, &block)
+   end
+ 
+-  def dup
+-    copy = self.class.allocate
+-
+-    copy.copy_instance_variables(self)
+-    copy.initialize_dup(self)
+-
+-    copy
+-  end
+-
+-  def initialize_dup(other)
+-    initialize_copy(other)
+-  end
+-
+-  def enum_for(method = :each, *args, &block)
+-    ::Enumerator.for(self, method, *args, &block)
+-  end
++  # eval - is in corelib/unsupported.rb
+ 
+-  def equal?(other)
+-    `self === other`
++  def exec(*argv)
++    # Replaces the current process by doing one of the following:
++    #   Passing string command_line to the shell.
++    #   Invoking the executable at exe_path.
++    ::Process.exec(*argv)
+   end
+ 
+   def exit(status = true)
+-    $__at_exit__ ||= []
+-
+-    until $__at_exit__.empty?
+-      block = $__at_exit__.pop
+-      block.call
+-    end
+-
+-    %x{
+-      if (status.$$is_boolean) {
+-        status = status ? 0 : 1;
+-      } else {
+-        status = $coerce_to(status, #{::Integer}, 'to_int')
+-      }
+-
+-      $platform.exit(status);
+-    }
+-    nil
+-  end
+-
+-  def extend(*mods)
+-    %x{
+-      if (mods.length == 0) {
+-        #{raise ::ArgumentError, 'wrong number of arguments (given 0, expected 1+)'}
+-      }
+-
+-      $deny_frozen_access(self);
+-
+-      var singleton = #{singleton_class};
+-
+-      for (var i = mods.length - 1; i >= 0; i--) {
+-        var mod = mods[i];
+-
+-        if (!mod.$$is_module) {
+-          #{::Kernel.raise ::TypeError, "wrong argument type #{`mod`.class} (expected Module)"};
+-        }
+-
+-        #{`mod`.append_features `singleton`};
+-        #{`mod`.extend_object self};
+-        #{`mod`.extended self};
+-      }
+-    }
+-
+-    self
++    # Initiates termination of the Ruby script by raising SystemExit; the exception may be caught.
++    # Returns exit status status to the underlying operating system.
++    ::Process.exit(status)
+   end
+ 
+-  def fork
+-    `var worker`
+-    if block_given?
+-      %x{
+-        if ($platform.process_is_primary()) {
+-          worker = $platform.process_fork();
+-          return $platform.process_worker_pid(worker);
+-        } else if ($platform.process_is_worker()) {
+-          #{yield}
+-        }
+-      }
+-    else
+-      %x{
+-        if ($platform.process_is_primary()) {
+-          worker = $platform.process_fork();
+-          return $platform.process_worker_pid(worker);
+-        }
+-      }
+-    end
++  def exit!(status = false)
++    # Exits the process immediately; no exit handlers are called.
++    # Returns exit status status to the underlying operating system.
++    ::Process.exit!(status)
+   end
+ 
+-  def freeze
+-    return self if frozen?
++  # fail - aliased to raise below
+ 
+-    %x{
+-      if (typeof(self) === "object") {
+-        $freeze_props(self);
+-        return $freeze(self);
+-      }
+-      return self;
+-    }
++  def fork(&block)
++    # Creates a child process.
++    ::Process.fork(&block)
+   end
+ 
++  # format - is in corelib/kernel/format.rb
++
+   def frozen?
++    # Returns the freeze status of obj.
+     %x{
+       switch (typeof(self)) {
+       case "string":
+@@ -325,456 +419,609 @@ module ::Kernel
+     }
+   end
+ 
++  # gem - not supported yet
++
+   def gets(*args)
+-    $stdin.gets(*args)
++    # Returns (and assigns to $_) the next line from the list of files in ARGV (or $*), or from standard input.
++    ::ARGF.gets(*args)
+   end
+ 
+-  def hash
+-    __id__
++  def global_variables
++    # Returns an array of the names of global variables.
++    `Object.keys(Opal.gvars)`
+   end
+ 
+-  def initialize_copy(other)
++  # gsub - not supported
++
++  # iterator? - deprecated, not supported
++
++  # j - in stdlib/json.rb
++
++  # jj - in stdlib/json.rb; not
++
++  def lambda(&block)
++    # Equivalent to Proc.new, except the resulting Proc objects check the number of parameters passed when called.
++    `Opal.lambda(block)`
+   end
+ 
+-  `var inspect_stack = []`
++  def load(file)
++    # Loads and executes the Ruby program in the file filename.
++    file = ::Opal.coerce_to!(file, ::String, :to_str)
++    `Opal.load(#{file})`
++  end
+ 
+-  def inspect
+-    ivs = ''
+-    id = __id__
+-    if `inspect_stack`.include? id
+-      ivs = ' ...'
+-    else
+-      `inspect_stack` << id
+-      pushed = true
+-      instance_variables.each do |i|
+-        ivar = instance_variable_get(i)
+-        inspect = Opal.inspect(ivar)
+-        ivs += " #{i}=#{inspect}"
++  # local_variables - handled by the compiler
++
++  def loop
++    # Repeatedly executes the block.
++    return enum_for(:loop) { ::Float::INFINITY } unless block_given?
++
++    while true
++      begin
++        yield
++      rescue ::StopIteration => e
++        return e.result
+       end
+     end
+-    "#<#{self.class}:0x#{id.to_s(16)}#{ivs}>"
+-  rescue => e
+-    "#<#{self.class}:0x#{id.to_s(16)}>"
+-  ensure
+-    `inspect_stack`.pop if pushed
+-  end
+ 
+-  def instance_of?(klass)
+-    %x{
+-      if (!klass.$$is_class && !klass.$$is_module) {
+-        #{::Kernel.raise ::TypeError, 'class or module required'};
+-      }
++    self
++  end
+ 
+-      return self.$$class === klass;
+-    }
++  def open(obj, *args, &block)
++    # Creates an IO object connected to the given file.
++    if obj.respond_to?(:to_open)
++      obj = obj.to_open(*args)
++      return yield obj if block_given?
++      obj
++    elsif obj.is_a?(Numeric)
++      raise TypeError
++    else
++      ::File.open(obj, *args, &block)
++    end
+   end
+ 
+-  def instance_variable_defined?(name)
+-    name = ::Opal.instance_variable_name!(name)
++  def p(*args)
++    # For each object obj, executes: $stdout.write(obj.inspect, "\n")
++    args.each { |obj| $stdout.puts obj.inspect }
+ 
+-    `Opal.hasOwnProperty.call(self, name.substr(1))`
++    args.length <= 1 ? args[0] : args
+   end
+ 
+-  def instance_variable_get(name)
+-    name = ::Opal.instance_variable_name!(name)
++  # pp - is in stdlib/pp.rb
+ 
+-    %x{
+-      var ivar = self[Opal.ivar(name.substr(1))];
++  # pretty_inspect - is in stdlib/pp.rb
+ 
+-      return ivar == null ? nil : ivar;
+-    }
++  def print(*strs)
++    # Equivalent to $stdout.print(*objects)
++    $stdout.print(*strs)
+   end
+ 
+-  def instance_variable_set(name, value)
+-    `$deny_frozen_access(self)`
++  # printf - is in corelib/kernel/format.rb
+ 
+-    name = ::Opal.instance_variable_name!(name)
++  def proc(&block)
++    # Equivalent to Proc.new.
++    unless block
++      ::Kernel.raise ::ArgumentError, 'tried to create Proc object without a block'
++    end
+ 
+-    `self[Opal.ivar(name.substr(1))] = value`
++    `block.$$is_lambda = false`
++    block
+   end
+ 
+-  def remove_instance_variable(name)
+-    name = ::Opal.instance_variable_name!(name)
++  def putc(object)
++    # Equivalent to: $stdout.putc(int)
++    $stdout.putc(object)
++  end
++
++  def puts(*strs)
++    # Equivalent to $stdout.puts(objects)
++    $stdout.puts(*strs)
++  end
+ 
++  def raise(exception = undefined, string = nil, backtrace = nil)
++    # Raises an exception
+     %x{
+-      var key = Opal.ivar(name.substr(1)),
+-          val;
+-      if (self.hasOwnProperty(key)) {
+-        val = self[key];
+-        delete self[key];
+-        return val;
++      if (exception == null && #{$!} !== nil) {
++        throw #{$!};
++      }
++      if (exception == null) {
++        exception = #{::RuntimeError.new ''};
++      }
++      else if ($respond_to(exception, '$to_str')) {
++        exception = #{::RuntimeError.new exception.to_str};
++      }
++      // using respond_to? and not an undefined check to avoid method_missing matching as true
++      else if (exception.$$is_class && $respond_to(exception, '$exception')) {
++        exception = #{exception.exception string};
++      }
++      else if (exception.$$is_exception) {
++        // exception is fine
++      }
++      else {
++        exception = #{::TypeError.new 'exception class/object expected'};
+       }
+-    }
+ 
+-    ::Kernel.raise ::NameError, "instance variable #{name} not defined"
+-  end
++      if (backtrace !== nil) {
++        exception.$set_backtrace(backtrace);
++      }
+ 
+-  def instance_variables
+-    %x{
+-      var result = [], name;
++      if (#{$!} !== nil) {
++        Opal.exceptions.push(#{$!});
++      }
+ 
+-      $each_ivar(self, function(name) {
+-        if (name[name.length-1] === '$') {
+-          name = name.slice(0, name.length - 1);
+-        }
+-        result.push('@' + name);
+-      });
++      #{$!} = exception;
+ 
+-      return result;
++      throw exception;
+     }
+   end
+ 
+-  def Integer(value, base = undefined, exception: true)
+-    %x{
+-      var i, str, base_digits;
++  alias fail raise
+ 
+-      exception = $truthy(#{exception});
++  def rand(max = undefined)
++    # If called without an argument, or if max.to_i.abs == 0,
++    # rand returns a pseudo-random floating point number between 0.0 and 1.0, including 0.0 and excluding 1.0.
++    # When max.abs is greater than or equal to 1,
++    # rand returns a pseudo-random integer greater than or equal to 0 and less than max.to_i.abs.
++    %x{
++      if (max === undefined) {
++        return #{::Random::DEFAULT.rand};
++      }
+ 
+-      if (!value.$$is_string) {
+-        if (base !== undefined) {
+-          if (exception) {
+-            #{::Kernel.raise ::ArgumentError, 'base specified for non string value'}
+-          } else {
+-            return nil;
+-          }
+-        }
+-        if (value === nil) {
+-          if (exception) {
+-            #{::Kernel.raise ::TypeError, "can't convert nil into Integer"}
+-          } else {
+-            return nil;
+-          }
+-        }
+-        if (value.$$is_number) {
+-          if (value === Infinity || value === -Infinity || isNaN(value)) {
+-            if (exception) {
+-              #{::Kernel.raise ::FloatDomainError, value}
+-            } else {
+-              return nil;
+-            }
+-          }
+-          return Math.floor(value);
+-        }
+-        if (#{value.respond_to?(:to_int)}) {
+-          i = #{value.to_int};
+-          if (Opal.is_a(i, #{::Integer})) {
+-            return i;
+-          }
++      if (max.$$is_number) {
++        if (max < 0) {
++          max = Math.abs(max);
+         }
+-        if (#{value.respond_to?(:to_i)}) {
+-          i = #{value.to_i};
+-          if (Opal.is_a(i, #{::Integer})) {
+-            return i;
+-          }
++
++        if (max % 1 !== 0) {
++          max = max.$to_i();
+         }
+ 
+-        if (exception) {
+-          #{::Kernel.raise ::TypeError, "can't convert #{value.class} into Integer"}
+-        } else {
+-          return nil;
++        if (max === 0) {
++          max = undefined;
+         }
+       }
++    }
++    ::Random::DEFAULT.rand(max)
++  end
+ 
+-      if (value === "0") {
+-        return 0;
+-      }
++  def readline(*args)
++    # Equivalent to method Kernel#gets, except that it raises an exception if called at end-of-stream.
++    $stdin.readline(*args)
++  end
+ 
+-      if (base === undefined) {
+-        base = 0;
+-      } else {
+-        base = $coerce_to(base, #{::Integer}, 'to_int');
+-        if (base === 1 || base < 0 || base > 36) {
+-          if (exception) {
+-            #{::Kernel.raise ::ArgumentError, "invalid radix #{base}"}
+-          } else {
+-            return nil;
+-          }
+-        }
++  def readlines(*args)
++    # Returns an array containing the lines returned by calling Kernel#gets until the end-of-stream is reached.
++    $stdin.readlines(*args)
++  end
++
++  def require(file)
++    # If the file can be loaded from the existing Ruby loadpath as crystallized in Opal.modules, it is.
++    %x{
++      // As Object.require refers to Kernel.require once Kernel has been loaded the String
++      // class may not be available yet, the coercion requires both String and Array to be loaded.
++      if (typeof #{file} !== 'string' && Opal.String && Opal.Array) {
++        #{file = ::Opal.coerce_to!(file, ::String, :to_str) }
+       }
++      return Opal.require(#{file})
++    }
++  end
+ 
+-      str = value.toLowerCase();
++  def require_relative(file)
++    # Ruby tries to load the library named string relative to the directory containing the requiring file.
++    ::Opal.try_convert!(file, ::String, :to_str)
++    file = ::File.expand_path ::File.join(`Opal.current_file`, '..', file)
+ 
+-      str = str.replace(/(\d)_(?=\d)/g, '$1');
++    `Opal.require(#{file})`
++  end
+ 
+-      str = str.replace(/^(\s*[+-]?)(0[bodx]?)/, function (_, head, flag) {
+-        switch (flag) {
+-        case '0b':
+-          if (base === 0 || base === 2) {
+-            base = 2;
+-            return head;
+-          }
+-          // no-break
+-        case '0':
+-        case '0o':
+-          if (base === 0 || base === 8) {
+-            base = 8;
+-            return head;
+-          }
+-          // no-break
+-        case '0d':
+-          if (base === 0 || base === 10) {
+-            base = 10;
+-            return head;
+-          }
+-          // no-break
+-        case '0x':
+-          if (base === 0 || base === 16) {
+-            base = 16;
+-            return head;
+-          }
+-          // no-break
+-        }
+-        if (exception) {
+-          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
+-        } else {
+-          return nil;
+-        }
+-      });
++  # select - not supported
+ 
+-      base = (base === 0 ? 10 : base);
++  # set_trace_func - obsolete
+ 
+-      base_digits = '0-' + (base <= 10 ? base - 1 : '9a-' + String.fromCharCode(97 + (base - 11)));
++  def singleton_class
++    # Returns the singleton class of obj.
++    `Opal.get_singleton_class(self)`
++  end
+ 
+-      if (!(new RegExp('^\\s*[+-]?[' + base_digits + ']+\\s*$')).test(str)) {
+-        if (exception) {
+-          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
+-        } else {
+-          return nil;
+-        }
++  def sleep(seconds = nil)
++    # Suspends execution of the current thread for the number of seconds specified by numeric argument secs,
++    # or forever if secs is nil; returns the integer number of seconds suspended (rounded)
++    %x{
++      if (seconds === nil) {
++        #{::Kernel.raise ::TypeError, "can't convert NilClass into time interval"}
+       }
+-
+-      i = parseInt(str, base);
+-
+-      if (isNaN(i)) {
+-        if (exception) {
+-          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
+-        } else {
+-          return nil;
+-        }
++      if (!seconds.$$is_number) {
++        #{::Kernel.raise ::TypeError, "can't convert #{seconds.class} into time interval"}
++      }
++      if (seconds < 0) {
++        #{::Kernel.raise ::ArgumentError, 'time interval must be positive'}
+       }
++      if (typeof(Opal.global.Atomics) === "object") {
++        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.round(seconds * 1000));
++      } else {
++        var get_time = Opal.global.performance ?
++          function() {return performance.now()} :
++          function() {return new Date()}
+ 
+-      return i;
++        var t = get_time();
++        while (get_time() - t <= seconds * 1000);
++      }
++      return Math.round(seconds);
+     }
+   end
+ 
+-  def Float(value, exception: true)
+-    %x{
+-      var str;
++  def spawn(*argv)
++    # Creates a new child process by doing one of the following in that process:
++    #   Passing string command_line to the shell.
++    #   Invoking the executable at exe_path.
++    ::Process.spawn(*argv)
++  end
+ 
+-      exception = $truthy(#{exception});
++  # sprintf - is in corelib/kernel/format.rb
+ 
+-      if (value === nil) {
+-        if (exception) {
+-          #{::Kernel.raise ::TypeError, "can't convert nil into Float"}
+-        } else {
+-          return nil;
+-        }
+-      }
++  def srand(seed = ::Random.new_seed)
++    # Seeds the system pseudo-random number generator, with number. The previous seed value is returned.
++    ::Random.srand(seed)
++  end
+ 
+-      if (value.$$is_string) {
+-        str = value.toString();
++  # sub - not supported
+ 
+-        str = str.replace(/(\d)_(?=\d)/g, '$1');
++  # syscall - not supported
+ 
+-        //Special case for hex strings only:
+-        if (/^\s*[-+]?0[xX][0-9a-fA-F]+\s*$/.test(str)) {
+-          return #{::Kernel.Integer(`str`)};
+-        }
++  def system(*argv, exception: false)
++    # Creates a new child process by doing one of the following in that process:
++    #   Passing string command_line to the shell.
++    #   Invoking the executable at exe_path.
++    env = {}
++    env = argv.shift if argv.first.is_a? ::Hash
++    env = ::ENV.merge(env)
++    js_env = `{}`
++    env.each { |k, v| `js_env[k] = v.toString()` }
++    `delete js_env["SHELL"]`
++    js_opts = `{ stdio: 'pipe', env: js_env, wait: true }`
+ 
+-        if (!/^\s*[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?\s*$/.test(str)) {
+-          if (exception) {
+-            #{::Kernel.raise ::ArgumentError, "invalid value for Float(): \"#{value}\""}
+-          } else {
+-            return nil;
+-          }
+-        }
++    cmdname = argv.shift
++    if Array === cmdname
++      `js_opts.argv0 = #{cmdname[1]}`
++      cmdname = cmdname[0]
++    end
+ 
+-        return parseFloat(str);
+-      }
++    opts = argv.shift
+ 
+-      if (exception) {
+-        return #{::Opal.coerce_to!(value, ::Float, :to_f)};
+-      } else {
+-        return $coerce_to(value, #{::Float}, 'to_f');
+-      }
+-    }
+-  end
++    if opts.is_a?(::Hash)
++      `js_opts.cwd = #{opts[:chdir]}` if opts.key?(:chdir)
++      so = opts[:out]
++      se = opts[:err]
++    end
+ 
+-  def Hash(arg)
+-    return {} if arg.nil? || arg == []
+-    return arg if ::Hash === arg
+-    ::Opal.coerce_to!(arg, ::Hash, :to_hash)
+-  end
++    `js_opts.shell = true` unless ::File.absolute_path?(cmdname)
+ 
+-  def is_a?(klass)
+-    %x{
+-      if (!klass.$$is_class && !klass.$$is_module) {
+-        #{::Kernel.raise ::TypeError, 'class or module required'};
+-      }
++    out = `$platform.process_spawn(#{cmdname}, #{argv}, js_opts)`
+ 
+-      return Opal.is_a(self, klass);
+-    }
++    status = `out.status > 128 ? out.status - 128 : out.status`
++    pid = `out.pid == null ? nil : out.pid`
++    $? = ::Process::Status.new(status, pid)
++
++    if exception
++      raise ::Errno::ENOENT if `out.status == 126 || out.status == 127`
++      raise "Command failed with exit #{status}: #{cmdname}" if status != 0
++      raise `out.error` if `out.error`
++    end
++
++    return nil if `out.error || out.status > 125`
++
++    (so || $stdout).write(`out.stdout`) if `out.stdout`
++    (se || $stderr).write(`out.stderr`) if `out.stderr`
++
++    status == 0
+   end
+ 
+-  def itself
++  def tap(&block)
++    # Yields self to the block and then returns self.
++    yield self
+     self
+   end
+ 
+-  def lambda(&block)
+-    `Opal.lambda(block)`
++  # test - in corelib/file_test.rb
++
++  # then - aliased to yield_self below
++
++  def throw(tag, obj = nil)
++    # Transfers control to the end of the active catch block waiting for tag.
++    ::Kernel.raise ::UncaughtThrowError.new(tag, obj)
+   end
+ 
+-  def load(file)
+-    file = ::Opal.coerce_to!(file, ::String, :to_str)
+-    `Opal.load(#{file})`
++  # trace_var - not supported
++
++  def trap(signal, command = nil, &block)
++    if signal.is_a?(::Integer)
++      signal = ::Signal.list.key(signal)
++      raise(::ArgumentError, 'unknown signal') unless signal
++    elsif signal.is_a?(::String)
++      signal = signal[1..] if signal[0] == '-'
++      raise(::ArgumentError, 'unknown signal') if signal != signal.upcase
++      signal = signal[3..] if signal.start_with?('SIG')
++      raise(::ArgumentError, 'unknown signal') unless ::Signal.list.key?(signal)
++    else
++      raise(::ArgumentError, 'signal must be Integer or String')
++    end
++    command ||= 'USETHEBLOCK'
++    `$platform.process_trap(signal, command, block)` || nil
+   end
+ 
+-  def loop
+-    return enum_for(:loop) { ::Float::INFINITY } unless block_given?
++  # untrace_var - not supported
+ 
+-    while true
+-      begin
+-        yield
+-      rescue ::StopIteration => e
+-        return e.result
+-      end
++  def warn(*strs, uplevel: nil)
++    # If warnings have been disabled (for example with the -W0 flag), does nothing.
++    # Otherwise, converts each of the messages to strings,
++    # appends a newline character to the string if the string does not end in a newline,
++    # and calls Warning.warn with the string.
++    if uplevel
++      uplevel = ::Opal.coerce_to!(uplevel, ::Integer, :to_str)
++      ::Kernel.raise ::ArgumentError, "negative level (#{uplevel})" if uplevel < 0
++      location = caller(uplevel + 1, 1).first&.split(':in `')&.first
++      location = "#{location}: " if location
++      strs = strs.map { |s| "#{location}warning: #{s}" }
+     end
+ 
+-    self
++    $stderr.puts(*strs) unless $VERBOSE.nil? || strs.empty?
+   end
+ 
+-  def nil?
+-    false
++  # y - not supported
++
++  def yield_self
++    # Yields self to the block and returns the result of the block.
++    return enum_for(:yield_self) { 1 } unless block_given?
++    yield self
+   end
+ 
+-  def open(obj, *args, &block)
+-    if obj.respond_to?(:to_open)
+-      obj = obj.to_open(*args)
+-      return yield obj if block_given?
+-      obj
+-    elsif obj.is_a?(Numeric)
+-      raise TypeError
+-    else
+-      ::File.open(obj, *args, &block)
+-    end
++  alias then yield_self
++
++  #
++  # methods of BasicObject
++  #
++
++  def equal?(other)
++    # Equality — At the Object level, == returns true only if obj and other are the same object. Typically,
++    # this method is overridden in descendant classes to provide class-specific meaning.
++    `self === other`
+   end
+ 
+-  def printf(*args)
+-    return if args.empty?
++  #
++  # methods of Object
++  #
+ 
+-    io = `args[0].$$is_string` ? $stdout : args.shift
+-    io.write format(*args)
++  def dup
++    # Produces a shallow copy of obj—the instance variables of obj are copied, but not the objects they reference.
++    copy = self.class.allocate
++
++    copy.copy_instance_variables(self)
++    copy.initialize_dup(self)
+ 
+-    nil
++    copy
+   end
+ 
+-  def proc(&block)
+-    unless block
+-      ::Kernel.raise ::ArgumentError, 'tried to create Proc object without a block'
+-    end
++  def enum_for(method = :each, *args, &block)
++    # Creates a new Enumerator which will enumerate by calling method on obj, passing args if any.
++    ::Enumerator.for(self, method, *args, &block)
++  end
+ 
+-    `block.$$is_lambda = false`
+-    block
++  def extend(*mods)
++    # Adds to obj the instance methods from each module given as a parameter.
++    %x{
++      if (mods.length == 0) {
++        #{raise ::ArgumentError, 'wrong number of arguments (given 0, expected 1+)'}
++      }
++
++      $deny_frozen_access(self);
++
++      var singleton = #{singleton_class};
++
++      for (var i = mods.length - 1; i >= 0; i--) {
++        var mod = mods[i];
++
++        if (!mod.$$is_module) {
++          #{::Kernel.raise ::TypeError, "wrong argument type #{`mod`.class} (expected Module)"};
++        }
++
++        #{`mod`.append_features `singleton`};
++        #{`mod`.extend_object self};
++        #{`mod`.extended self};
++      }
++    }
++
++    self
+   end
+ 
+-  def putc(object)
+-    $stdout.putc(object)
++  def freeze
++    # Prevents further modifications to obj.
++    return self if frozen?
++
++    %x{
++      if (typeof(self) === "object") {
++        $freeze_props(self);
++        return $freeze(self);
++      }
++      return self;
++    }
+   end
+ 
+-  def puts(*strs)
+-    $stdout.puts(*strs)
++  `var inspect_stack = []`
++
++  def inspect
++    # Returns a string containing a human-readable representation of obj.
++    ivs = ''
++    id = __id__
++    if `inspect_stack`.include? id
++      ivs = ' ...'
++    else
++      `inspect_stack` << id
++      pushed = true
++      instance_variables.each do |i|
++        ivar = instance_variable_get(i)
++        inspect = Opal.inspect(ivar)
++        ivs += " #{i}=#{inspect}"
++      end
++    end
++    "#<#{self.class}:0x#{id.to_s(16)}#{ivs}>"
++  rescue => e
++    "#<#{self.class}:0x#{id.to_s(16)}>"
++  ensure
++    `inspect_stack`.pop if pushed
+   end
+ 
+-  def p(*args)
+-    args.each { |obj| $stdout.puts obj.inspect }
++  def instance_of?(klass)
++    # Returns true if obj is an instance of the given class.
++    %x{
++      if (!klass.$$is_class && !klass.$$is_module) {
++        #{::Kernel.raise ::TypeError, 'class or module required'};
++      }
+ 
+-    args.length <= 1 ? args[0] : args
++      return self.$$class === klass;
++    }
+   end
+ 
+-  def print(*strs)
+-    $stdout.print(*strs)
++  def instance_variable_defined?(name)
++    # Returns true if the given instance variable is defined in obj.
++    name = ::Opal.instance_variable_name!(name)
++
++    `Opal.hasOwnProperty.call(self, name.substr(1))`
+   end
+ 
+-  def readline(*args)
+-    $stdin.readline(*args)
++  def instance_variable_get(name)
++    # Returns the value of the given instance variable, or nil if the instance variable is not set.
++    name = ::Opal.instance_variable_name!(name)
++
++    %x{
++      var ivar = self[Opal.ivar(name.substr(1))];
++
++      return ivar == null ? nil : ivar;
++    }
+   end
+ 
+-  def readlines(*args)
+-    $stdin.readlines(*args)
++  def instance_variable_set(name, value)
++    # Sets the instance variable named by symbol to the given object.
++    `$deny_frozen_access(self)`
++
++    name = ::Opal.instance_variable_name!(name)
++
++    `self[Opal.ivar(name.substr(1))] = value`
+   end
+ 
+-  def warn(*strs, uplevel: nil)
+-    if uplevel
+-      uplevel = ::Opal.coerce_to!(uplevel, ::Integer, :to_str)
+-      ::Kernel.raise ::ArgumentError, "negative level (#{uplevel})" if uplevel < 0
+-      location = caller(uplevel + 1, 1).first&.split(':in `')&.first
+-      location = "#{location}: " if location
+-      strs = strs.map { |s| "#{location}warning: #{s}" }
+-    end
++  def instance_variables
++    # Returns an array of instance variable names for the receiver.
++    %x{
++      var result = [], name;
+ 
+-    $stderr.puts(*strs) unless $VERBOSE.nil? || strs.empty?
++      $each_ivar(self, function(name) {
++        if (name[name.length-1] === '$') {
++          name = name.slice(0, name.length - 1);
++        }
++        result.push('@' + name);
++      });
++
++      return result;
++    }
+   end
+ 
+-  def raise(exception = undefined, string = nil, backtrace = nil)
++  def is_a?(klass)
++    # Returns true if class is the class of obj,
++    # or if class is one of the superclasses of obj or modules included in obj.
+     %x{
+-      if (exception == null && #{$!} !== nil) {
+-        throw #{$!};
+-      }
+-      if (exception == null) {
+-        exception = #{::RuntimeError.new ''};
+-      }
+-      else if ($respond_to(exception, '$to_str')) {
+-        exception = #{::RuntimeError.new exception.to_str};
+-      }
+-      // using respond_to? and not an undefined check to avoid method_missing matching as true
+-      else if (exception.$$is_class && $respond_to(exception, '$exception')) {
+-        exception = #{exception.exception string};
+-      }
+-      else if (exception.$$is_exception) {
+-        // exception is fine
+-      }
+-      else {
+-        exception = #{::TypeError.new 'exception class/object expected'};
++      if (!klass.$$is_class && !klass.$$is_module) {
++        #{::Kernel.raise ::TypeError, 'class or module required'};
+       }
+ 
+-      if (backtrace !== nil) {
+-        exception.$set_backtrace(backtrace);
++      return Opal.is_a(self, klass);
++    }
++  end
++
++  def itself
++    # Returns the receiver.
++    self
++  end
++
++  alias kind_of? is_a?
++
++  def method(name)
++    # Looks up the named method as a receiver in obj, returning a Method object (or raising NameError).
++    %x{
++      var meth = self[$jsid(name)];
++
++      if (meth && !meth.$$stub) {
++        return #{::Method.new(self, `meth.$$owner || #{self.class}`, `meth`, name)};
+       }
+ 
+-      if (#{$!} !== nil) {
+-        Opal.exceptions.push(#{$!});
++      var respond_to_missing = self['$respond_to_missing?'];
++      if (respond_to_missing.$$pristine || !respond_to_missing.call(self, name, true)) {
++        #{::Kernel.raise ::NameError.new("undefined method `#{name}' for class `#{self.class}'", name)};
+       }
+ 
+-      #{$!} = exception;
++      meth = function wrapper() {
++        var method_missing = self.$method_missing;
++        if (method_missing == null) {
++          #{::Kernel.raise ::NameError.new("undefined method `#{name}' for class `#{self.class}'", name)};
++        }
++        method_missing.$$p = wrapper.$$p;
++        return method_missing.apply(self, [name].concat($slice(arguments)));
++      };
++      meth.$$parameters = [['rest']]
++      meth.$$arity = -1;
++      return #{::Method.new(self, self.class, `meth`, name)};
++    }
++  end
+ 
+-      throw exception;
++  def methods(all = true)
++    # Returns a list of the names of public and protected methods of obj.
++    %x{
++      if ($truthy(#{all})) {
++        return Opal.methods(self);
++      } else {
++        return Opal.own_methods(self);
++      }
+     }
+   end
+ 
+-  def rand(max = undefined)
++  def nil?
++    # Only the object nil responds true to nil?.
++    false
++  end
++
++  alias object_id __id__ # Returns an integer identifier for obj.
++
++  def public_methods(all = true)
++    # Returns the list of public methods accessible to obj.
+     %x{
+-      if (max === undefined) {
+-        return #{::Random::DEFAULT.rand};
++      if ($truthy(#{all})) {
++        return Opal.methods(self);
++      } else {
++        return Opal.receiver_methods(self);
+       }
++    }
++  end
+ 
+-      if (max.$$is_number) {
+-        if (max < 0) {
+-          max = Math.abs(max);
+-        }
++  alias public_send __send__ # Invokes the method identified by symbol, passing it any arguments specified.
+ 
+-        if (max % 1 !== 0) {
+-          max = max.$to_i();
+-        }
++  def remove_instance_variable(name)
++    # Removes the named instance variable from obj, returning that variable’s value.
++    name = ::Opal.instance_variable_name!(name)
+ 
+-        if (max === 0) {
+-          max = undefined;
+-        }
++    %x{
++      var key = Opal.ivar(name.substr(1)),
++          val;
++      if (self.hasOwnProperty(key)) {
++        val = self[key];
++        delete self[key];
++        return val;
+       }
+     }
+-    ::Random::DEFAULT.rand(max)
++
++    ::Kernel.raise ::NameError, "instance variable #{name} not defined"
+   end
+ 
+   def respond_to?(name, include_all = false)
++    # Returns true if obj responds to the given method.
++    # Private and protected methods are included in the search only if the optional second parameter evaluates to true.
+     %x{
+       var body = self[$jsid(name)];
+ 
+@@ -791,56 +1038,17 @@ module ::Kernel
+   end
+ 
+   def respond_to_missing?(method_name, include_all = false)
++    # Hook method to return whether the obj can respond to id method or not.
+     false
+   end
+ 
+   ::Opal.pristine(self, :respond_to?, :respond_to_missing?)
+ 
+-  def require(file)
+-    %x{
+-      // As Object.require refers to Kernel.require once Kernel has been loaded the String
+-      // class may not be available yet, the coercion requires both  String and Array to be loaded.
+-      if (typeof #{file} !== 'string' && Opal.String && Opal.Array) {
+-        #{file = ::Opal.coerce_to!(file, ::String, :to_str) }
+-      }
+-      return Opal.require(#{file})
+-    }
+-  end
+-
+-  def require_relative(file)
+-    ::Opal.try_convert!(file, ::String, :to_str)
+-    file = ::File.expand_path ::File.join(`Opal.current_file`, '..', file)
+-
+-    `Opal.require(#{file})`
+-  end
+-
+-  # `path` should be the full path to be found in registered modules (`Opal.modules`)
+-  def require_tree(path, autoload: false)
+-    %x{
+-      var result = [];
+-
+-      path = Opal.expand_module_path(path);
+-      path = Opal.normalize(path);
+-      if (path === '.') path = '';
+-      for (var name in Opal.modules) {
+-        if (#{`name`.start_with?(path)}) {
+-          if(!#{autoload}) {
+-            result.push([name, Opal.require(name)]);
+-          } else {
+-            result.push([name, true]); // do nothing, delegated to a autoloading
+-          }
+-        }
+-      }
+-
+-      return result;
+-    }
+-  end
+-
+-  def singleton_class
+-    `Opal.get_singleton_class(self)`
+-  end
++  alias send __send__ # Invokes the method identified by symbol, passing it any arguments specified.
+ 
+   def singleton_methods(all = true)
++    # Returns an array of the names of singleton methods for obj. If the optional all parameter is true, the list will include methods in modules included in obj.
++    # Only public and protected singleton methods are returned.
+     res = []
+     origin = self.class
+     singleton = singleton_class
+@@ -863,124 +1071,108 @@ module ::Kernel
+     res
+   end
+ 
+-  def sleep(seconds = nil)
+-    %x{
+-      if (seconds === nil) {
+-        #{::Kernel.raise ::TypeError, "can't convert NilClass into time interval"}
+-      }
+-      if (!seconds.$$is_number) {
+-        #{::Kernel.raise ::TypeError, "can't convert #{seconds.class} into time interval"}
+-      }
+-      if (seconds < 0) {
+-        #{::Kernel.raise ::ArgumentError, 'time interval must be positive'}
+-      }
+-      var get_time = Opal.global.performance ?
+-        function() {return performance.now()} :
+-        function() {return new Date()}
+-
+-      var t = get_time();
+-      while (get_time() - t <= seconds * 1000);
+-      return Math.round(seconds);
+-    }
+-  end
++  alias to_enum enum_for
+ 
+-  def srand(seed = ::Random.new_seed)
+-    ::Random.srand(seed)
++  def to_s
++    # Returns a string representing obj.
++    `Opal.fallback_to_s(self)`
+   end
+ 
+-  def system(*argv, exception: false)
+-    env = {}
+-    env = argv.shift if argv.first.is_a? ::Hash
+-    env = ::ENV.merge(env)
+-    js_env = `{}`
+-    env.each { |k, v| `js_env[k] = v.toString()` }
+-    `delete js_env["SHELL"]`
+-    js_opts = `{ stdio: 'pipe', env: js_env }`
+-
+-    cmdname = argv.shift
+-    if Array === cmdname
+-      cmdname = cmdname[0]
+-      `js_opts.argv0 = #{cmdname[1]}`
+-    end
+-
+-    opts = argv.shift
+-
+-    if opts.is_a?(::Hash)
+-      `js_opts.cwd = #{opts[:chdir]}` if opts.key?(:chdir)
+-      so = opts[:out]
+-      se = opts[:err]
+-    end
++  #
++  # Opal specific helpers
++  #
+ 
+-    `js_opts.shell = true` unless ::File.absolute_path?(cmdname)
++  def __not_implemented__(*args)
++    # convenience method to be aliased to, to save some code, e.g:
++    #   alias fancy_method __not_implemented__
++    raise ::NotImplementedError
++  end
+ 
+-    out = `$platform.process_spawn(#{cmdname}, #{argv}, js_opts)`
++  def copy_instance_variables(other)
++    %x{
++      var keys = Object.keys(other), i, ii, name;
++      for (i = 0, ii = keys.length; i < ii; i++) {
++        name = keys[i];
++        if (name.charAt(0) !== '$' && other.hasOwnProperty(name)) {
++          self[name] = other[name];
++        }
++      }
++    }
++  end
+ 
+-    status = `out.status > 128 ? out.status - 128 : out.status`
+-    pid = `out.pid == null ? nil : out.pid`
+-    $? = ::Process::Status.new(status, pid)
++  def copy_singleton_methods(other)
++    %x{
++      var i, name, names, length;
+ 
+-    if exception
+-      raise ::Errno::ENOENT if status == 127
+-      raise "Command failed with exit #{status}: #{cmdname}" if status != 0
+-      raise `out.error` if `out.error`
+-    end
++      if (other.hasOwnProperty('$$meta') && other.$$meta !== null) {
++        var other_singleton_class = Opal.get_singleton_class(other);
++        var self_singleton_class = Opal.get_singleton_class(self);
++        names = Object.getOwnPropertyNames(other_singleton_class.$$prototype);
+ 
+-    return nil if `out.error || out.status > 125`
++        for (i = 0, length = names.length; i < length; i++) {
++          name = names[i];
++          if (Opal.is_method(name)) {
++            self_singleton_class.$$prototype[name] = other_singleton_class.$$prototype[name];
++          }
++        }
+ 
+-    so ||= $stdout
+-    se ||= $stderr
+-    so.write(`out.stdout`)
+-    se.write(`out.stderr`)
++        self_singleton_class.$$const = Object.assign({}, other_singleton_class.$$const);
++        Object.setPrototypeOf(
++          self_singleton_class.$$prototype,
++          Object.getPrototypeOf(other_singleton_class.$$prototype)
++        );
++      }
+ 
+-    status == 0
++      for (i = 0, names = Object.getOwnPropertyNames(other), length = names.length; i < length; i++) {
++        name = names[i];
++        if (name.charAt(0) === '$' && name.charAt(1) !== '$' && other.hasOwnProperty(name)) {
++          self[name] = other[name];
++        }
++      }
++    }
+   end
+ 
+-  def `(cmdline)
+-    `$platform.process_exec(#{cmdline}).toString('utf-8')`
++  def initialize_clone(other, freeze: nil)
++    initialize_copy(other)
++    self
+   end
+ 
+-  def String(str)
+-    ::Opal.coerce_to?(str, ::String, :to_str) ||
+-      ::Opal.coerce_to!(str, ::String, :to_s)
++  def initialize_copy(other)
+   end
+ 
+-  def tap(&block)
+-    yield self
+-    self
++  def initialize_dup(other)
++    initialize_copy(other)
+   end
+ 
+-  def to_proc
+-    self
++  def hash
++    __id__
+   end
+ 
+-  def to_s
+-    `Opal.fallback_to_s(self)`
+-  end
++  # `path` should be the full path to be found in registered modules (`Opal.modules`)
++  def require_tree(path, autoload: false)
++    %x{
++      var result = [];
+ 
+-  def catch(tag = nil)
+-    tag ||= ::Object.new
+-    yield(tag)
+-  rescue ::UncaughtThrowError => e
+-    return e.value if e.tag == tag
+-    ::Kernel.raise
+-  end
++      path = Opal.expand_module_path(path);
++      path = Opal.normalize(path);
++      if (path === '.') path = '';
++      for (var name in Opal.modules) {
++        if (#{`name`.start_with?(path)}) {
++          if(!#{autoload}) {
++            result.push([name, Opal.require(name)]);
++          } else {
++            result.push([name, true]); // do nothing, delegated to a autoloading
++          }
++        }
++      }
+ 
+-  def throw(tag, obj = nil)
+-    ::Kernel.raise ::UncaughtThrowError.new(tag, obj)
++      return result;
++    }
+   end
+ 
+-  def yield_self
+-    return enum_for(:yield_self) { 1 } unless block_given?
+-    yield self
++  def to_proc
++    self
+   end
+-
+-  alias fail raise
+-  alias kind_of? is_a?
+-  alias object_id __id__
+-  alias public_send __send__
+-  alias send __send__
+-  alias then yield_self
+-  alias to_enum enum_for
+ end
+ 
+ class ::Object
+diff --git a/opal/corelib/kernel/format.rb b/opal/corelib/kernel/format.rb
+index 979d7c8e571f73a782903ea0a4ff4f916ca0a732..82518d68e612ae35a7253c9bcc2cb998766beb3d 100644
+--- a/opal/corelib/kernel/format.rb
++++ b/opal/corelib/kernel/format.rb
+@@ -779,5 +779,15 @@ module ::Kernel
+     sprint_exit.()
+   end
+ 
++  def printf(*args)
++    # Equivalent to: io.write(sprintf(format_string, *objects))
++    return if args.empty?
++
++    io = `args[0].$$is_string` ? $stdout : args.shift
++    io.write format(*args)
++
++    nil
++  end
++
+   alias sprintf format
+ end
+diff --git a/opal/corelib/process.rb b/opal/corelib/process.rb
+index 3c830e01a42981712d1613d2dcd651b833e66b1a..691bc5e6b4ab9bf4900539c798384626aa4acaed 100644
+--- a/opal/corelib/process.rb
++++ b/opal/corelib/process.rb
+@@ -1,7 +1,8 @@
+ # backtick_javascript: true
+-# helpers: platform
++# helpers: platform, coerce_to
+ 
+ module ::Process
++  WNOHANG = 1
+   @__clocks__ = []
+ 
+   class << self
+@@ -10,15 +11,13 @@ module ::Process
+       @__clocks__ << func
+     end
+ 
+-    def _fork
+-      # An internal API for fork. Do not call this method directly.
+-      # Currently, this is called via Kernel#fork, Process.fork, and IO.popen with "-".
+-    end
++    # _fork - not supported, An internal API for fork. Do not call this method directly. But specs test it anyway ...
+ 
+     def abort(msg = nil)
+       # Terminates execution immediately, effectively by calling Kernel.exit(false).
++      msg = ::Opal.coerce_to!(msg, ::String, :to_str) if msg
+       $stderr << msg if msg
+-      ::Kernel.exit(false)
++      raise(::SystemExit.new(false, msg))
+     end
+ 
+     def argv0
+@@ -33,6 +32,7 @@ module ::Process
+ 
+     def clock_gettime(clock_id, unit = :float_second)
+       (clock = @__clocks__[clock_id]) || ::Kernel.raise(::Errno::EINVAL, "clock_gettime(#{clock_id}) #{@__clocks__[clock_id]}")
++      unit ||= :float_second
+       %x{
+         var ms = clock();
+         switch (unit) {
+@@ -48,16 +48,12 @@ module ::Process
+       }
+     end
+ 
+-    def daemon(nochdir = nil, noclose = nil)
+-      # Detaches the current process from its controlling terminal and runs
+-      # it in the background as system daemon; returns zero.
+-      raise ::NotImplementedError
+-    end
++    # Detaches the current process from its controlling terminal and runs
++    # it in the background as system daemon; returns zero.
++    alias daemon __not_implemented__
+ 
+-    def detach(pid)
+-      # Avoids the potential for a child process to become a zombie process.
+-      raise ::NotImplementedError
+-    end
++    # Avoids the potential for a child process to become a zombie process.
++    alias detach __not_implemented__
+ 
+     def egid
+       # Returns the effective group ID for the current process.
+@@ -66,6 +62,9 @@ module ::Process
+ 
+     def egid=(new_egid)
+       # Sets the effective group ID for the current process.
++      unless new_egid.is_a?(::Integer) || new_egid.is_a?(::String)
++        raise ::TypeError, 'new_egid must be a Integer or a String'
++      end
+       `$platform.process_setegid(new_egid)`
+       new_egid
+     end
+@@ -77,54 +76,99 @@ module ::Process
+ 
+     def euid=(new_euid)
+       # Sets the effective user ID for the current process.
++      unless new_euid.is_a?(::Integer) || new_euid.is_a?(::String)
++        raise ::TypeError, 'new_euid must be a Integer or a String'
++      end
+       `$platform.process_seteuid(new_euid)`
+       new_euid
+     end
+ 
+     def exec(*args)
+       # Replaces the current process by doing one of the following:
+-      raise ::NotImplementedError
++      env = {}
++      env = argv.shift if argv.first.is_a? ::Hash
++      env = ::ENV.merge(env)
++      js_env = `{}`
++      env.each { |k, v| `js_env[k] = v.toString()` }
++      `delete js_env["SHELL"]`
++      js_opts = `{ stdio: 'pipe', env: js_env }`
++
++      cmdname = argv.shift
++      if Array === cmdname
++        `js_opts.argv0 = #{cmdname[1]}`
++        cmdname = cmdname[0]
++      end
++
++      opts = argv.shift
++
++      if opts.is_a?(::Hash)
++        `js_opts.cwd = #{opts[:chdir]}` if opts.key?(:chdir)
++        so = opts[:out]
++        se = opts[:err]
++      end
++
++      `js_opts.shell = true` unless ::File.absolute_path?(cmdname)
++
++      `$platform.process_exec(#{cmdname}, #{argv}, js_opts)`
+     end
+ 
+     def exit(status = true)
+       # Initiates termination of the Ruby script by raising SystemExit;
+       # the exception may be caught.
+       # Returns exit status status to the underlying operating system.
+-      raise ::NotImplementedError
++      raise(::SystemExit.new(status, 'exit'))
+     end
+ 
+     def exit!(status = false)
+       # Exits the process immediately; no exit handlers are called.
+       # Returns exit status status to the underlying operating system.
+-      raise ::NotImplementedError
++
++      status = if status == true
++                 0
++               elsif status == false
++                 1
++               else
++                 `$coerce_to(status, #{::Integer}, 'to_int')`
++               end
++
++      `$platform.exit(status)`
+     end
+ 
+     def fork(&block)
+       # Creates a child process.
+-      raise ::NotImplementedError
++      `var worker`
++      if block_given?
++        %x{
++          if ($platform.process_is_primary()) {
++            worker = $platform.process_fork();
++            return $platform.process_worker_pid(worker);
++          } else if ($platform.process_is_worker()) {
++            #{yield}
++          }
++        }
++      else
++        %x{
++          if ($platform.process_is_primary()) {
++            worker = $platform.process_fork();
++            return $platform.process_worker_pid(worker);
++          }
++        }
++      end
+     end
+ 
+-    def getpgid(p_id)
+-      # Returns the process group ID for the given process ID +pid+
+-      raise ::NotImplementedError
+-    end
++    # Returns the process group ID for the given process ID +pid+
++    alias getpgid __not_implemented__
+ 
+-    def getpriority(kind, id)
+-      # Returns the scheduling priority for specified process, process group, or user.
+-      raise ::NotImplementedError
+-    end
++    # Returns the scheduling priority for specified process, process group, or user.
++    alias getpriority __not_implemented__
+ 
+-    def getrlimit(resource)
+-      # Returns a 2-element array of the current (soft) limit and
+-      # maximum (hard) limit for the given resource.
+-      raise ::NotImplementedError
+-    end
++    # Returns a 2-element array of the current (soft) limit and
++    # maximum (hard) limit for the given resource.
++    alias getrlimit __not_implemented__
+ 
+-    def getsid(pid = nil)
+-      # Returns the session ID of the given process ID pid,
+-      # or of the current process if not given.
+-      raise ::NotImplementedError
+-    end
++    # Returns the session ID of the given process ID pid,
++    # or of the current process if not given.
++    alias getsid __not_implemented__
+ 
+     def gid
+       # Returns the (real) group ID for the current process
+@@ -133,6 +177,9 @@ module ::Process
+ 
+     def gid=(new_gid)
+       # Sets the group ID for the current process to new_gid.
++      unless new_gid.is_a?(::Integer) || new_gid.is_a?(::String)
++        raise ::TypeError, 'new_gid must be a Integer or a String'
++      end
+       `$platform.process_setgid(new_gid)`
+     end
+ 
+@@ -142,13 +189,17 @@ module ::Process
+       `$platform.process_getgroups()`
+     end
+ 
+-    def initgroups(username, gid)
+-      # Sets the supplemental group access list; the new list includes:
+-      # The group IDs of those groups to which the user given by username belongs.
+-      # The group ID gid
+-      raise ::NotImplementedError
++    def groups=(ary)
++      # Sets the supplemental group access list to the given array of group IDs.
++      `$platform.process_setgroups(ary)`
++      ary
+     end
+ 
++    # Sets the supplemental group access list; the new list includes:
++    # The group IDs of those groups to which the user given by username belongs.
++    # The group ID gid
++    alias initgroups __not_implemented__
++
+     def kill(signal, *ids)
+       # Sends a signal to each process specified by ids
+       # (which must specify at least one ID);
+@@ -156,17 +207,20 @@ module ::Process
+       if signal.is_a?(::Integer)
+         signal = ::Signal.list.key(signal)
+         raise(::ArgumentError, 'unknown signal') unless signal
+-      else
++      elsif signal.is_a?(::String)
+         signal = signal[1..] if signal[0] == '-'
+-        signal = signal.upcase
++        raise(::ArgumentError, 'unknown signal') if signal != signal.upcase
+         signal = signal[3..] if signal.start_with?('SIG')
+         raise(::ArgumentError, 'unknown signal') unless ::Signal.list.key?(signal)
++      else
++        raise(::ArgumentError, 'signal must be Integer or String')
+       end
+       own_pid = pid
+       ids.each do |pd|
+         if pd == own_pid
+           raise(::SignalException, 'TERM') if signal == 'TERM'
+           raise(::Interrupt) if signal == 'INT'
++          next if signal == 'EXIT'
+         end
+         `$platform.process_kill(pd, signal)` rescue nil
+       end
+@@ -177,21 +231,17 @@ module ::Process
+       ids.size
+     end
+ 
++    # Returns a Process::Status object representing the most recently
++    # exited child process in the current thread, or nil if none.
+     def last_status
+-      # Returns a Process::Status object representing the most recently
+-      # exited child process in the current thread, or nil if none.
+-      raise ::NotImplementedError
++      $?
+     end
+ 
+-    def maxgroups
+-      # Returns the maximum number of group IDs allowed in the supplemental group access list
+-      raise ::NotImplementedError
+-    end
++    # Returns the maximum number of group IDs allowed in the supplemental group access list
++    alias maxgroups __not_implemented__
+ 
+-    def maxgroups=(new_max)
+-      # Sets the maximum number of group IDs allowed in the supplemental group access list.
+-      raise ::NotImplementedError
+-    end
++    # Sets the maximum number of group IDs allowed in the supplemental group access list.
++    alias maxgroups __not_implemented__
+ 
+     def pid
+       # Returns the process ID of the current process.
+@@ -203,20 +253,16 @@ module ::Process
+       `$platform.process_ppid()`
+     end
+ 
+-    def setpgid(pid, pgid)
+-      # Sets the process group ID for the process given by process ID pid to pgid.
+-      raise ::NotImplementedError
+-    end
++    # Sets the process group ID for the process given by process ID pid to pgid.
++    alias setpgid __not_implemented__
+ 
+     def setpgrp
+       # Equivalent to setpgid(0, 0)
+       setpgid(0, 0)
+     end
+ 
+-    def setpriority(kind, integer, priority)
+-      # See Process.getpriority.
+-      raise ::NotImplementedError
+-    end
++    # See Process.getpriority.
++    alias setpriority __not_implemented__
+ 
+     def setproctitle(string)
+       # Sets the process title that appears on the ps(1) command.
+@@ -225,23 +271,94 @@ module ::Process
+       string
+     end
+ 
+-    def setrlimit(resource, cur_limit, max_limit = nil)
+-      # Sets limits for the current process for the given resource
+-      # to cur_limit (soft limit) and max_limit (hard limit); returns nil.
+-      raise ::NotImplementedError
+-    end
++    # Sets limits for the current process for the given resource
++    # to cur_limit (soft limit) and max_limit (hard limit); returns nil.
++    alias setrlimit __not_implemented__
+ 
+-    def setsid
+-      # Establishes the current process as a new session and process group leader,
+-      # with no controlling tty; returns the session ID.
+-      raise ::NotImplementedError
+-    end
++    # Establishes the current process as a new session and process group leader,
++    # with no controlling tty; returns the session ID.
++    alias setsid __not_implemented__
+ 
+-    def spawn(*args)
++    def spawn(*argv)
+       # Creates a new child process by doing one of the following in that process
+       # - Passing string command_line to the shell.
+       # - Invoking the executable at exe_path
+-      raise ::NotImplementedError
++
++      env = {}
++      arg = argv.shift
++      coe_arg = ::Opal.coerce_to!(arg, ::Hash, :to_hash) if arg.respond_to?(:to_hash)
++      if coe_arg
++        env = coe_arg.to_h do |k, v|
++          k = ::Opal.coerce_to!(k, ::String, :to_str)
++          raise(::ArgumentError, 'env key contains null byte') if `k.includes("\x00")`
++          v = ::Opal.coerce_to!(v, ::String, :to_str)
++          raise(::ArgumentError, 'env value contains null byte') if `v.includes("\x00")`
++          [k, v]
++        end
++        arg = coe_arg = nil
++      end
++
++      arg = argv.shift unless arg
++      coe_arg = ::Opal.coerce_to!(arg, ::Array, :to_ary) if arg.respond_to?(:to_ary)
++      if coe_arg
++        raise(::ArgumentError, 'array must have 2 elements') unless coe_arg.size == 2
++        `js_opts.argv0 = #{::Opal.coerce_to!(coe_arg[1], ::String, :to_str)}`
++        raise(::ArgumentError, 'cmd contains null byte') if `js_opts.argv0.includes("\x00")`
++        cmdname = ::Opal.coerce_to!(coe_arg[0], ::String, :to_str)
++        arg = coe_arg = nil
++      end
++
++      arg = argv.shift unless arg
++      coe_arg = ::Opal.coerce_to!(arg, ::String, :to_str) if arg.respond_to?(:to_str)
++      if coe_arg
++        cmdname = coe_arg
++        arg = coe_arg = nil
++      end
++
++      raise(::ArgumentError, 'no command given') unless cmdname
++      raise(::ArgumentError, 'cmd contains null byte') if `cmdname.includes("\x00")`
++
++      arg = argv.shift unless arg
++      coe_arg = ::Opal.coerce_to!(arg, ::Hash, :to_hash) if arg.respond_to?(:to_hash)
++      if coe_arg
++        opts = coe_arg
++        if opts.key?(:chdir)
++          arg = ::Opal.coerce_to!(opts[:chdir], ::String, :to_path) rescue nil
++          arg = ::Opal.coerce_to!(opts[:chdir], ::String, :to_str) unless arg
++          raise(::ArgumentError, 'chdir contains null byte') if `arg.includes("\x00")`
++          `js_opts.cwd = #{arg}`
++        end
++        so = opts[:out]
++        se = opts[:err]
++        arg = coe_arg = nil
++      end
++
++      env = ::ENV.merge(env)
++      js_env = `{}`
++      env.each { |k, v| `js_env[k.toString()] = v.toString()` }
++      `delete js_env["SHELL"]`
++      js_opts = `{ stdio: 'pipe', env: js_env, wait: false }`
++
++      argv.map! do |arg|
++        arg = ::Opal.coerce_to!(arg, ::String, :to_str)
++        raise(::ArgumentError, 'arg contains null byte') if `arg.includes("\x00")`
++        arg
++      end
++
++      `js_opts.shell = true` unless ::File.absolute_path?(cmdname)
++
++      out = `$platform.process_spawn(#{cmdname}, #{argv}, js_opts, false)`
++
++      if `out.status`
++        status = `out.status > 128 ? out.status - 128 : out.status`
++      end
++
++      pid = `out.pid == null ? nil : out.pid`
++      $? = ::Process::Status.new(status, pid)
++
++      return nil if `out.error || out.status > 125`
++
++      pid
+     end
+ 
+     def times
+@@ -258,6 +375,7 @@ module ::Process
+ 
+     def uid=(new_uid)
+       # Sets the (user) user ID for the current process to new_uid.
++      new_uid = ::Opal.coerce_to!(new_uid, ::Integer, :to_int)
+       `$platform.process_setuid(new_uid)`
+     end
+ 
+@@ -265,21 +383,23 @@ module ::Process
+       # Waits for a suitable child process to exit, returns its process ID,
+       # and sets $? to a Process::Status object containing information on
+       # that process. Which child it waits for depends on the value of the given pid.
+-      raise ::NotImplementedError
++      pid, $? = wait2(pid, flags)
++      pid
+     end
+     alias waitpid wait
+ 
+     def wait2(pid = -1, flags = 0)
+       # Like Process.waitpid, but returns an array containing
+       # the child process pid and Process::Status status.
+-      raise ::NotImplementedError
++      status = `$platform.process_wait(pid, flags)`
++      [pid, ::Process::Status.new(status, pid)]
+     end
+ 
+     def waitall
+       # Waits for all children, returns an array of 2-element arrays;
+       # each subarray contains the integer pid and Process::Status
+       # status for one of the reaped child processes
+-      raise ::NotImplementedError
++      `$platform.process_waitall()`
+     end
+ 
+     def warmup
+diff --git a/opal/corelib/process/gid.rb b/opal/corelib/process/gid.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..0441686eb4f532bd4c4a786b7f3637115670d640
+--- /dev/null
++++ b/opal/corelib/process/gid.rb
+@@ -0,0 +1,57 @@
++require 'etc'
++
++module ::Process
++  module GID
++    def change_privilege(gid)
++      ::Process.gid = gid
++      ::Process.egid = gid
++    end
++    module_function :change_privilege
++
++    def eid
++      ::Process.egid
++    end
++    module_function :eid
++
++    def from_name(name)
++      Etc.getgrnam(name).gid
++    end
++    module_function :from_name
++
++    def grant_privilege(gid)
++      ::Process.egid = gid
++    end
++    module_function :grant_privilege
++
++    def re_exchange
++      gid = ::Process.gid
++      Process.gid = ::Process.egid
++      Process.egid = gid
++    end
++    module_function :re_exchange
++
++    def re_exchangeable?
++      true
++    end
++    module_function :re_exchangeable?
++
++    def rid
++      ::Process.gid
++    end
++    module_function :rid
++
++    def sid_available?
++      false
++    end
++
++    def switch(&block)
++      return re_exchange unless block_given?
++      begin
++        return yield
++      ensure
++        re_exchange
++      end
++    end
++    module_function :switch
++  end
++end
+diff --git a/opal/corelib/process/status.rb b/opal/corelib/process/status.rb
+index 4859eb2f9a40dc6d116eed5ba6180f31f2fd9c78..d9d875e203e407c2b421884a952437ae2a998d35 100644
+--- a/opal/corelib/process/status.rb
++++ b/opal/corelib/process/status.rb
+@@ -1,25 +1,75 @@
+ module ::Process
+   class Status
++    def self.wait(pid = -1, flags = 0)
++      # Like Process.wait, but returns a Process::Status object (instead of an integer pid or nil)
++      _pid, status = ::Process.wait2(pid, flag)
++      status
++    end
++
+     def initialize(status, pid)
+       @status, @pid = status, pid
+     end
+ 
+-    attr_reader :pid
++    def ==(other)
++      # Returns whether the value of to_i == other
++      to_i == other
++    end
++
++    # Returns true if the process generated a coredump when it terminated, false if not.
++    def coredump?
++      __not_implemented__
++    end
++
++    # Returns true if the process exited normally (for example using an exit()
++    # call or finishing the program), false if not.
++    def exited?
++      !@status.nil?
++    end
+ 
+     def exitstatus
+-      @status
++      # Returns the least significant eight bits of the return code of the process if it has exited
++      @status & 0xFF if exited?
+     end
+ 
+     def inspect
++      # Returns a string representation of self
+       "#<Process::Status: pid #{@pid} exit #{@status}>"
+     end
+ 
++    attr_reader :pid # Returns the process ID of the process
++
++    # Returns true if the process terminated because of an uncaught signal, false otherwise.
+     def signaled?
+-      @signaled
++      __not_implemented__
++    end
++
++    # Returns true if this process is stopped, and if the corresponding wait call
++    # had the Process::WUNTRACED flag set, false otherwise.
++    def stopped?
++      __not_implemented__
++    end
++
++    # Returns the number of the signal that caused the process to stop, or nil if the process is not stopped.
++    def stopsig
++      __not_implemented__
+     end
+ 
+     def success?
+-      @status == 0
++      # Returns:
++      #   true if the process has completed successfully and exited.
++      #   false if the process has completed unsuccessfully and exited.
++      #   nil if the process has not exited.
++      @status == 0 if exited?
++    end
++
++    # Returns the number of the signal that caused the process to terminate
++    # or nil if the process was not terminated by an uncaught signal.
++    def termsig
++      __not_implemented__
++    end
++
++    def to_s
++      "pid #{@pid} exit #{@status}"
+     end
+   end
+ end
+diff --git a/opal/corelib/process/sys.rb b/opal/corelib/process/sys.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ae7d3600cb45d31a36dc0749076908f3f254e87
+--- /dev/null
++++ b/opal/corelib/process/sys.rb
+@@ -0,0 +1,70 @@
++module ::Process
++  module Sys
++    def getegid
++      ::Process.egid
++    end
++    module_function :getegid
++
++    def geteuid
++      ::Process.euid
++    end
++    module_function :geteuid
++
++    def getgid
++      ::Process.gid
++    end
++    module_function :getgid
++
++    def getuid
++      ::Process.uid
++    end
++    module_function :getuid
++
++    alias issetugid __not_implemented__
++    module_function :issetugid
++
++    def setegid(gid)
++      ::Process.egid = gid
++      nil
++    end
++    module_function :setegid
++
++    def seteuid(uid)
++      ::Process.euid = uid
++      nil
++    end
++    module_function :seteuid
++
++    def setgid(gid)
++      ::Process.gid = gid
++      nil
++    end
++    module_function :setgid
++
++    def setregid(rid, eid)
++      setgid(rid) unless rid == -1
++      setegid(eid) unless eid == -1
++      nil
++    end
++    module_function :setregid
++
++    alias setresgid __not_implemented__
++    module_function :setresgid
++
++    alias setresuid __not_implemented__
++    module_function :setresuid
++
++    def setreuid(rid, eid)
++      setuid(rid) unless rid == -1
++      seteuid(eid) unless eid == -1
++      nil
++    end
++    module_function :setreuid
++
++    def setuid(uid)
++      ::Process.uid = uid
++      nil
++    end
++    module_function :setuid
++  end
++end
+diff --git a/opal/corelib/process/uid.rb b/opal/corelib/process/uid.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..e40785b5a3b54a0f84d7cea007df96384b71c500
+--- /dev/null
++++ b/opal/corelib/process/uid.rb
+@@ -0,0 +1,57 @@
++require 'etc'
++
++module ::Process
++  module UID
++    def change_privilege(uid)
++      ::Process.uid = uid
++      ::Process.euid = uid
++    end
++    module_function :change_privilege
++
++    def eid
++      ::Process.euid
++    end
++    module_function :eid
++
++    def from_name(name)
++      Etc.getpwnam(name).uid
++    end
++    module_function :from_name
++
++    def grant_privilege(id)
++      ::Process.euid = uid
++    end
++    module_function :grant_privilege
++
++    def re_exchange
++      uid = ::Process.uid
++      Process.uid = ::Process.euid
++      Process.euid = uid
++    end
++    module_function :re_exchange
++
++    def re_exchangeable?
++      true
++    end
++    module_function :re_exchangeable?
++
++    def rid
++      ::Process.uid
++    end
++    module_function :rid
++
++    def sid_available?
++      false
++    end
++
++    def switch(&block)
++      return re_exchange unless block_given?
++      begin
++        return yield
++      ensure
++        re_exchange
++      end
++    end
++    module_function :switch
++  end
++end
+diff --git a/opal/corelib/string/encoding.rb b/opal/corelib/string/encoding.rb
+index fe2888dc55187878d23856d77e5e0430b6772884..072f3527ee615f0b8d08eebdd6f4858a015728fc 100644
+--- a/opal/corelib/string/encoding.rb
++++ b/opal/corelib/string/encoding.rb
+@@ -131,27 +131,27 @@ class ::Encoding
+ 
+   # methods to implement per encoding
+   def bytes(str)
+-    ::Kernel.raise ::NotImplementedError
++    __not_implemented__
+   end
+ 
+   def bytesize(str, index)
+-    ::Kernel.raise ::NotImplementedError
++    __not_implemented__
+   end
+ 
+   def byteslice(str, index, length)
+-    ::Kernel.raise ::NotImplementedError
++    __not_implemented__
+   end
+ 
+   def decode(io_buffer)
+-    ::Kernel.raise ::NotImplementedError
++    __not_implemented__
+   end
+ 
+   def decode!(io_buffer)
+-    ::Kernel.raise ::NotImplementedError
++    __not_implemented__
+   end
+ 
+   def each_byte(str, &block)
+-    ::Kernel.raise ::NotImplementedError
++    __not_implemented__
+   end
+ 
+   # Fills io_buffer with bytes of str and yields the number
+@@ -159,15 +159,15 @@ class ::Encoding
+   # Repeats until end of str while reusing io_buffer.
+   # In other words: io_buffer is used as a sliding window over str.
+   def each_byte_buffer(str, io_buffer, &block)
+-    ::Kernel.raise ::NotImplementedError
++    __not_implemented__
+   end
+ 
+   def scrub(str, replacement, &block)
+-    ::Kernel.raise ::NotImplementedError
++    __not_implemented__
+   end
+ 
+   def valid_encoding?(str)
+-    ::Kernel.raise ::NotImplementedError
++    __not_implemented__
+   end
+ 
+   class ::EncodingError < ::StandardError; end
+diff --git a/opal/corelib/string/encoding/dummy.rb b/opal/corelib/string/encoding/dummy.rb
+index f0593eb5510385c9278169edd3806f73ca6d3796..3cd5dd170954a3d9039f4c0f0d5fcefba8c10dbc 100644
+--- a/opal/corelib/string/encoding/dummy.rb
++++ b/opal/corelib/string/encoding/dummy.rb
+@@ -12,6 +12,7 @@ require 'corelib/string/encoding/sjis'
+ ::Encoding.register 'IBM720', inherits: ::Encoding::UTF_16LE, dummy: true
+ ::Encoding.register 'IBM866', inherits: ::Encoding::UTF_16LE, dummy: true
+ ::Encoding.register 'ISO-8859-15', inherits: ::Encoding::UTF_16LE, dummy: true
++::Encoding.register 'ISO-8859-16', inherits: ::Encoding::UTF_16LE, dummy: true
+ ::Encoding.register 'ISO-8859-2', inherits: ::Encoding::UTF_16LE, dummy: true
+ ::Encoding.register 'ISO-8859-5', inherits: ::Encoding::UTF_16LE, dummy: true
+ ::Encoding.register 'KOI8_U', inherits: ::Encoding::UTF_16LE, dummy: true
+diff --git a/opal/corelib/time.rb b/opal/corelib/time.rb
+index 243de615fbcbc75a1ced552d8987a92be8f178d6..c63ca3d8e4d3704b316ceaa2d835330b4a6a60b7 100644
+--- a/opal/corelib/time.rb
++++ b/opal/corelib/time.rb
+@@ -402,11 +402,12 @@ class ::Time < `Date`
+   end
+ 
+   def inspect
+-    if utc?
+-      strftime '%Y-%m-%d %H:%M:%S UTC'
+-    else
+-      strftime '%Y-%m-%d %H:%M:%S %z'
+-    end
++    str = if utc?
++            strftime '%Y-%m-%d %H:%M:%S UTC'
++          else
++            strftime '%Y-%m-%d %H:%M:%S %z'
++          end
++    `Opal.str(str, Opal.Encoding.US_ASCII)`
+   end
+ 
+   def succ
+diff --git a/opal/corelib/variables.rb b/opal/corelib/variables.rb
+index 1685910545c40326faf21f77c75276ab452deaa1..ed413dbe1df1d1607b0745ff2414973739df7813 100644
+--- a/opal/corelib/variables.rb
++++ b/opal/corelib/variables.rb
+@@ -13,7 +13,6 @@ $/ = "\n"
+ $, = nil
+ 
+ ::ARGV = `Opal.platform.argv`
+-::ARGV.shift if ::ARGV.first == '--'
+ ::ARGF = ::Object.new
+ 
+ $VERBOSE = false
+diff --git a/opal/opal/full.rb b/opal/opal/full.rb
+index 8a613e7c0021fa1e462ffd635f67ef05adc2bc61..157c79b9b699503c9e87a576ca7db7696a1d1c93 100644
+--- a/opal/opal/full.rb
++++ b/opal/opal/full.rb
+@@ -1,4 +1,4 @@
+-::Object.autoload :FileTest, 'corelib/file_test'
++::Object.require 'corelib/file_test'
+ ::Object.autoload :Marshal, 'corelib/marshal'
+ ::Object.require 'corelib/string/encoding/dummy'
+ ::Object.require 'corelib/string/encoding/eucjp'
+@@ -12,3 +12,6 @@
+ ::Object.autoload :TracePoint, 'corelib/trace_point'
+ ::Object.require 'io/buffer'
+ ::Object.require 'runtime/platforms/vsvfs'
++::Object.require 'corelib/process/gid'
++::Object.require 'corelib/process/uid'
++::Object.require 'corelib/process/sys'
+diff --git a/opal/runtime/misc.rb b/opal/runtime/misc.rb
+index 23cb02e4a183411199d4fad4943db403405939db..f6501c6bee3550a84dd33f4efeadd1423d482e8b 100644
+--- a/opal/runtime/misc.rb
++++ b/opal/runtime/misc.rb
+@@ -29,6 +29,26 @@ module ::Opal
+       return Opal.send($Object, 'define_method', arguments, block)
+     };
+   }
++
++  # Exit handler, see #create_builder in lib/opal/cli.rb
++  def self.run_end_procs_and_exit(system_exit)
++    status = system_exit.status
++
++    $__at_exit__ ||= []
++
++    until $__at_exit__.empty?
++      block = $__at_exit__.pop
++      begin
++        block.call
++      rescue ::SystemExit => e
++        status = e.status
++      rescue => e
++        # ignore
++      end
++    end
++
++    `Opal.platform.exit(status)`
++  end
+ end
+ 
+ ::Opal
+diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
+index 27aa6736799c3f336c0b690bf73cb4cf253a4a1d..1cea2d435da6ca961bf44cccb3546da321c1ba06 100644
+--- a/opal/runtime/platforms/node_compatible.js
++++ b/opal/runtime/platforms/node_compatible.js
+@@ -23,7 +23,7 @@ function not_available(fun) {
+   return Opal.nil;
+ }
+ // IO helper function to raise correct Ruby Error instead of platform specific error
+-function io_action(action, ...args) {
++function action(action, ...args) {
+   try { return action(...args); }
+   catch (error) {
+     let code = error.code;
+@@ -38,6 +38,7 @@ function io_action(action, ...args) {
+ };
+ 
+ function ary_toString(ary) {
++  if (!ary) return;
+   for(let i = 0; i < ary.length; i++) {
+     if (ary[i] instanceof String) ary[i] = ary[i].toString();
+     else if (ary[i] instanceof Array) ary[i] = ary_toString(ary[i]);
+@@ -81,6 +82,7 @@ platform.exit = process.exit;
+ 
+ // ARGV
+ platform.argv = process.argv.slice(2)
++if (platform.argv.length == 0) platform.argv[0] = process.argv[1];
+ 
+ // ENV
+ platform.env_keys = ()=>Object.keys(process.env);
+@@ -115,15 +117,27 @@ platform.env_set = (key, value)=> {
+ 
+ // Process
+ // Some of the functions are not available on all platforms node runs on.
++const children = { __proto__: null };
++const traps = { __proto__: null };
++
++function process_set_any_id(id, fun) {
++  if (id instanceof String) id = id.toString();
++  if (typeof fun === "function") return action(fun, id);
++  return -1;
++}
+ platform.process_getegid = (typeof process.getegid === "function") ? process.getegid : ()=>-1;
+-platform.process_setegid = (typeof process.setegid === "function") ? process.setegid : ()=>-1;
++platform.process_setegid = (gid)=>process_set_any_id(gid, process.setegid);
+ platform.process_geteuid = (typeof process.geteuid === "function") ? process.geteuid : ()=>-1;
+-platform.process_seteuid = (typeof process.seteuid === "function") ? process.seteuid : ()=>-1;
++platform.process_seteuid = (uid)=>process_set_any_id(uid, process.seteuid);
+ platform.process_getgid = (typeof process.getgid === "function") ? process.getgid : ()=>-1;
+-platform.process_setgid = (typeof process.setgid === "function") ? process.setgid : ()=>-1;
++platform.process_setgid = (gid)=>process_set_any_id(gid, process.seteid);
+ platform.process_getgroups = (typeof process.getgroups === "function") ? process.getgroups : ()=>[];
++platform.process_setgroups = (grps)=>{
++  if (typeof process.setgroups === "function") return action(process.setgroups, grps);
++  return [];
++}
+ platform.process_getuid = (typeof process.getuid === "function") ? process.getuid : ()=>-1;
+-platform.process_setuid = (typeof process.setuid === "function") ? process.setuid : ()=>-1;
++platform.process_setuid = (uid)=>process_set_any_id(uid, process.setuid);
+ platform.process_sig_list = (new Map()).set("EXIT",0).set("HUP",1).set("INT",2).set("ILL",4).set("TRAP",5).set("ABRT",6)
+                                     .set("IOT",6).set("FPE",8).set("KILL",9).set("BUS",7).set("SEGV",11).set("SYS",31)
+                                     .set("PIPE",13).set("ALRM",14).set("TERM",15).set("URG",23).set("STOP",19)
+@@ -131,7 +145,14 @@ platform.process_sig_list = (new Map()).set("EXIT",0).set("HUP",1).set("INT",2).
+                                     .set("TTOU",22).set("IO",29).set("XCPU",24).set("XFSZ",25).set("VTALRM",26)
+                                     .set("PROF",27).set("WINCH",28).set("USR1",10).set("USR2",12).set("PWR",30)
+                                     .set("POLL",29);
+-platform.process_kill = (pid, signal)=>process.kill(pid, 'SIG' + signal.toString());
++platform.process_kill = (pid, signal)=>{
++  if (children[pid]) {
++    children[pid].kill(platform.process_sig_list.get('SIG' + signal.toString()));
++    delete children[pid];
++  } else {
++    action(process.kill, pid, platform.process_sig_list.get('SIG' + signal.toString()));
++  }
++}
+ platform.process_pid = ()=>process.pid;
+ platform.process_ppid = ()=>process.ppid;
+ platform.process_set_title = (title)=> { process.title = title.toString(); }
+@@ -139,13 +160,32 @@ platform.process_is_primary = ()=>cluster.isPrimary;
+ platform.process_is_worker = ()=>cluster.isWorker;
+ platform.process_fork = ()=>cluster.fork();
+ platform.process_worker_pid = (worker)=>worker.process.pid;
+-platform.process_exec = (cmd)=>child_process.execSync(cmd.toString());
++platform.process_exec = ()=>not_available("Kernel#exec");
+ platform.process_spawn = function() {
+-  let res = child_process.spawnSync.apply(null, ary_toString(arguments));
+-  return { status: res.status, pid: res.pid, error: res.error,
+-           stdout: res.stdout ? res.stdout.toString() : null,
+-           stderr: res.stderr ? res.stderr.toString() : null };
++  let res, opts = arguments[arguments.length - 1], wait = opts.wait;
++  delete opts.wait;
++  if (opts.cwd) opts.cwd = opts.cwd.toString();
++  if (wait) {
++    res = child_process.spawnSync.apply(null, ary_toString(arguments));
++    return { status: res.status, pid: res.pid, error: res.error,
++      stdout: res.stdout ? res.stdout.toString() : null,
++      stderr: res.stderr ? res.stderr.toString() : null };
++  } else {
++    res = child_process.spawn.apply(null, ary_toString(arguments));
++    children[res.pid] = res;
++    return { status: res.exitCode, pid: res.pid, error: null, stdout: '', stderr: '' }
++  }
++}
++platform.process_trap = (signal, command, block)=>{
++  if (block == Opal.nil) block = null;
++  signal = 'SIG' + signal.toString();
++  let last = traps[signal];
++  traps[signal] = block || command;
++  process.on(signal, (_s)=>{ if (block) block.$call(); })
++  return last;
+ }
++platform.process_wait = ()=>not_available("Process#wait");
++platform.process_waitall = ()=>not_available("Process#waitall");
+ 
+ // IO.pipe
+ // In process pipe, because Nodejs does not support real pipes, so lets emulate them.
+@@ -224,32 +264,59 @@ platform.io_pipe_eof = (fd)=>platform.pipes[fd].eof(fd);
+ 
+ // IO.popen
+ class SpawnPipe {
+-  constructor(buff_size, cmd, args, options)  {
+-    this.data_view = new DataView(new ArrayBuffer(buff_size));
++  constructor(buff_size, cmd, args, mode, options)  {
+     this.write_pos = 0;
+     this.closed = false;
+     [this.pfd, this.ptd] = Pipe.get_fd();
+-    this.tencoder = new TextEncoder();
+-    let pipe = this;
+-    function process_data(data) {
+-      if (!data) return; // On Bun 1.2.8 data is undefined
+-      let uint8ary = pipe.tencoder.encode(data.toString('utf8')),
+-          i = 0;
+-      if ((pipe.data_view.byte_length - pipe.write_pos) < uint8ary.byteLength) {
+-        let buffer = pipe.data_view.buffer.transfer(pipe.write_pos + uint8ary.byteLength)
+-        pipe.data_view = new DataView(buffer);
++    if (options.err) {
++      this.err = options.err;
++      delete options.err;
++    }
++    if (mode == 'r') {
++      // simply spawnSync and read data afterwards
++      this.chpr = child_process.spawnSync(cmd, args, options);
++      if (this.chpr.stdout) {
++        let length = this.chpr.stdout.byteLength;
++        if (this.err == 'out') length += this.chpr.stderr.byteLength
++        let a = new ArrayBuffer(length),
++            u = new Uint8Array(a);
++        this.chpr.stdout.copy(u);
++        if (this.err == 'out') this.chpr.stderr.copy(u, this.chpr.stdout.byteLength);
++        this.data_view = new DataView(a);
++        this.write_pos = a.byteLength;
++      } else {
++        this.data_view = new DataView(new ArrayBuffer(buff_size))
++      }
++    } else {
++      this.data_view = new DataView(new ArrayBuffer(buff_size));
++      this.tencoder = new TextEncoder();
++      let pipe = this;
++      function process_data(data) {
++        if (!data) return; // On Bun 1.2.8 data is undefined
++        let uint8ary = pipe.tencoder.encode(data.toString('utf8')),
++            i = 0;
++        if ((pipe.data_view.byte_length - pipe.write_pos) < uint8ary.byteLength) {
++          let buffer = pipe.data_view.buffer.transfer(pipe.write_pos + uint8ary.byteLength)
++          pipe.data_view = new DataView(buffer);
++        }
++        for (; i < uint8ary.byteLength;) {
++          pipe.data_view.setUint8(pipe.write_pos++, uint8ary[i++]);
++        }
+       }
+-      for (; i < uint8ary.byteLength;) {
+-        pipe.data_view.setUint8(pipe.write_pos++, uint8ary[i++]);
++      this.chpr = child_process.spawn(cmd, args, options);
++      if (this.chpr.stdout) {
++        this.chpr.stdout.on('data', process_data);
++        this.chpr.stdout.on('end', process_data);
++        if (this.err == 'out') {
++          this.chpr.stderr.on('data', process_data);
++          this.chpr.stderr.on('end', process_data);
++        }
+       }
++      this.chpr.on('exit', function(_code) { pipe.closed = true; });
+     }
+-    this.chpr = child_process.spawn(cmd, args, options);
+-    if (this.chpr.stdout) {
+-      this.chpr.stdout.on('data', process_data);
+-      this.chpr.stdout.on('end', process_data);
+-    }
+-    this.chpr.on('exit', function(_code) { pipe.closed = true; });
+   }
++  get fd() { return this.pfd; }
++  get pid() { return this.chpr.pid; }
+   read(io_buffer, buffer_offset, count) {
+     if (this.write_pos === 0) return 0; // nothing to read
+     if (count == null) count = Infinity;
+@@ -274,21 +341,20 @@ class SpawnPipe {
+     this.chpr.stdin.write(uint8ary);
+     return max_write;
+   }
++  eof(_fd) { return this.write_pos < 1; }
+   close(_fd) {
+     if (!this.closed) {
+       this.closed = true;
+-      try { this.chpr.kill(); }
+-      catch {}
++      try { if (this.chpr) this.chpr.kill(); } catch {}
+       try { fs.closeSync(this.pfd) } catch {}
+       fs.rmdirSync(this.ptd, { recursive: true });
+     }
++    return this.chpr.status == null ? this.chpr.exitCode : this.chpr.status;
+   }
+-  get fd() { return this.pfd; }
+-  get pid() { return this.chpr.pid; }
+ }
+ 
+-platform.io_popen = function(cmd, args, options) {
+-  let pp = new SpawnPipe(1024, cmd.toString(), args, options);
++platform.io_popen = function(cmd, args, mode, options) {
++  let pp = new SpawnPipe(1024, cmd.toString(), ary_toString(args), mode.toString(), options);
+   platform.pipes[pp.fd] = pp;
+   return [pp.fd, pp.pid];
+ }
+@@ -333,29 +399,30 @@ function flags_to_mode(flags) {
+ platform.io_close = (fd)=>{
+   if (fd < 3) return; // closing fd < 3 will confuse node, so we don't do it
+   if (platform.pipes[fd]) {
+-    platform.pipes[fd].close(fd);
++    let status = platform.pipes[fd].close(fd);
+     delete platform.pipes[fd];
++    return status;
+   } else {
+     // Guard against double close from shared fd.
+     // This can happen e.g. via ::IO#reopen.
+     try { fs.closeSync(fd); } catch {}
+   }
+ }
+-platform.io_fdatasync = (fd)=>{ if (fd > 2) io_action(fs.fdatasyncSync, fd); }
+-platform.io_fstat = (fd)=>io_action(fs.fstatSync, fd);
+-platform.io_fsync = (fd)=>{ if (fd > 2) io_action(fs.fsyncSync, fd); }
++platform.io_fdatasync = (fd)=>{ if (fd > 2) action(fs.fdatasyncSync, fd); }
++platform.io_fstat = (fd)=>action(fs.fstatSync, fd);
++platform.io_fsync = (fd)=>{ if (fd > 2) action(fs.fsyncSync, fd); }
+ platform.io_ioctl = (_cmd, _arg)=>not_available("IO#ioctl");
+ platform.io_open = (fd)=>{ return fd < 3 ? true : false };
+ platform.io_open_path = (path_name, flags, perm)=>{
+   path_name = path_name.toString();
+   let mode = flags_to_mode(flags);
+   if (!mode) mode = emulated_flags_to_mode(flags, path_name, perm);
+-  return io_action(fs.openSync, path_name, mode, perm);
++  return action(fs.openSync, path_name, mode, perm);
+ }
+ platform.io_read = (fd, io_buffer, buffer_offset, pos, count)=>{
+   let pp = platform.pipes[fd];
+   if (pp) return pp.read(io_buffer, buffer_offset, count);
+-  return io_action(fs.readSync, fd, io_buffer.data_view, buffer_offset, count, pos);
++  return action(fs.readSync, fd, io_buffer.data_view, buffer_offset, count, pos);
+ };
+ platform.io_write = (fd, io_buffer, buffer_offset, pos, count)=>{
+   let data = io_buffer.data_view;
+@@ -375,32 +442,32 @@ platform.io_write = (fd, io_buffer, buffer_offset, pos, count)=>{
+   }
+   let pp = platform.pipes[fd];
+   if(pp) return pp.write(io_buffer, buffer_offset, count);
+-  return io_action(fs.writeSync, fd, data, buffer_offset, count, pos);
++  return action(fs.writeSync, fd, data, buffer_offset, count, pos);
+ };
+ 
+ // File
+ let file_umask = 18;
+-platform.file_chmod = (file_name, mode)=>io_action(fs.chmodSync, file_name.toString(), mode);
+-platform.file_chown = (file_name, uid, gid)=>io_action(fs.chownSync, file_name.toString(), uid, gid);
++platform.file_chmod = (file_name, mode)=>action(fs.chmodSync, file_name.toString(), mode);
++platform.file_chown = (file_name, uid, gid)=>action(fs.chownSync, file_name.toString(), uid, gid);
+ platform.file_fchmod = (fd, mode)=>{
+   if (!fs.fchmodSync) Opal.Kernel.$raise(Opal.NotImplementedError, "File#chmod is not available on " + platform.name);
+-  io_action(fs.fchmodSync, fd, mode);
++  action(fs.fchmodSync, fd, mode);
+ }
+ platform.file_fchown = (fd, uid, gid)=>{
+   if (!fs.fchownSync) Opal.Kernel.$raise(Opal.NotImplementedError, "File#chown is not available on " + platform.name);
+-  io_action(fs.fchownSync, fd, uid, gid);
++  action(fs.fchownSync, fd, uid, gid);
+ }
+ platform.file_flock = (_fd, _lock)=>not_available("File#flock");
+-platform.file_ftruncate = (fd, len)=>io_action(fs.ftruncateSync, fd, len);
++platform.file_ftruncate = (fd, len)=>action(fs.ftruncateSync, fd, len);
+ platform.file_get_umask = ()=>file_umask; // process.umask() without args in node is deprecated, lets emulate
+ platform.file_set_umask = function(umask) {
+   file_umask = umask;
+   return process.umask(umask);
+ }
+ platform.file_lchmod = (_file_name, _mode)=>not_available("File.lchmod");
+-platform.file_link = (path_name, new_path_name)=>io_action(fs.linkSync, path_name.toString(), new_path_name.toString());
+-platform.file_lstat = (file_name)=>io_action(fs.lstatSync, file_name.toString());
+-platform.file_lutime = (file_name, atime, mtime)=>io_action(fs.lutimesSync, file_name.toString(), atime, mtime);
++platform.file_link = (path_name, new_path_name)=>action(fs.linkSync, path_name.toString(), new_path_name.toString());
++platform.file_lstat = (file_name)=>action(fs.lstatSync, file_name.toString());
++platform.file_lutime = (file_name, atime, mtime)=>action(fs.lutimesSync, file_name.toString(), atime, mtime);
+ platform.file_mkfifo = (file_name, mode)=>{
+   if (platform.windows) return not_available("On Windows File.mkfifo");
+   let mode_s = mode.toString(8);
+@@ -408,18 +475,18 @@ platform.file_mkfifo = (file_name, mode)=>{
+   let res = child_process.spawnSync('mkfifo', ['-m', mode_s, file_name.toString()]);
+   return res.status;
+ }
+-platform.file_readlink = (path_name)=>io_action(fs.readlinkSync, path_name.toString());
++platform.file_readlink = (path_name)=>action(fs.readlinkSync, path_name.toString());
+ platform.file_realpath = (path_name, sep)=>{
+-  return io_action(fs.realpathSync, path_name.toString()).replaceAll(path.sep, sep.toString());
++  return action(fs.realpathSync, path_name.toString()).replaceAll(path.sep, sep.toString());
+ }
+-platform.file_rename = (old_name, new_name)=>io_action(fs.renameSync, old_name.toString(), new_name.toString());
+-platform.file_stat = (file_name)=>io_action(fs.statSync, file_name.toString());
++platform.file_rename = (old_name, new_name)=>action(fs.renameSync, old_name.toString(), new_name.toString());
++platform.file_stat = (file_name)=>action(fs.statSync, file_name.toString());
+ platform.file_symlink = (path_name, new_path_name)=>{
+-  io_action(fs.symlinkSync, path_name.toString(), new_path_name.toString());
++  action(fs.symlinkSync, path_name.toString(), new_path_name.toString());
+ }
+-platform.file_truncate = (file_name, len)=>io_action(fs.truncateSync, file_name.toString(), len);
+-platform.file_unlink = (file_name)=>io_action(fs.unlinkSync, file_name.toString());
+-platform.file_utime = (file_name, atime, mtime)=>io_action(fs.utimesSync, file_name.toString(), atime, mtime);
++platform.file_truncate = (file_name, len)=>action(fs.truncateSync, file_name.toString(), len);
++platform.file_unlink = (file_name)=>action(fs.unlinkSync, file_name.toString());
++platform.file_utime = (file_name, atime, mtime)=>action(fs.utimesSync, file_name.toString(), atime, mtime);
+ 
+ // Dir
+ // As node cannot handle dirs with file descriptors, we need to emulate them.
+@@ -427,7 +494,7 @@ platform.file_utime = (file_name, atime, mtime)=>io_action(fs.utimesSync, file_n
+ // Specifically with Dir.fchdir, but otherwise we would need to allocate a real fd,
+ // like above in Pipe.get_fd(), which is a bit overkill.
+ let directories = { __proto__: null, last: 0 }
+-platform.dir_chdir = (dir_name)=>io_action(process.chdir, dir_name.toString());
++platform.dir_chdir = (dir_name)=>action(process.chdir, dir_name.toString());
+ platform.dir_chroot = (_dir_name)=>not_available("Dir.chroot");
+ platform.dir_close = (fd)=>{
+   let dir = directories[fd];
+@@ -437,14 +504,14 @@ platform.dir_close = (fd)=>{
+ }
+ platform.dir_home = ()=>os.homedir();
+ platform.dir_open = (dir_name)=>{
+-  let handle = io_action(fs.opendirSync, dir_name.toString()),
++  let handle = action(fs.opendirSync, dir_name.toString()),
+       fd = ++directories.last;
+   directories[fd] = { __proto__: null, handle: handle, eof: false, dot: false, dotdot: false };
+   return fd;
+ }
+ platform.dir_mkdir = (dir_name, mode)=>{
+   dir_name = dir_name.toString()
+-  io_action(fs.mkdirSync, dir_name, { mode: mode });
++  action(fs.mkdirSync, dir_name, { mode: mode });
+   // Deno and other engines on Windows don't set mode correctly in mkdirSync
+   fs.chmodSync(dir_name, mode);
+ }
+@@ -466,7 +533,7 @@ platform.dir_next = (fd)=>{
+ platform.dir_path = (fd)=>directories[fd].handle.path;
+ platform.dir_rewind = (fd)=>{
+   let dir = directories[fd];
+-  dir.handle = io_action(fs.opendirSync, dir.handle.path);
++  dir.handle = action(fs.opendirSync, dir.handle.path);
+   dir.eof = dir.dot = dir.dotdot = false;
+ }
+ platform.dir_unlink = (dir_name)=>{
+@@ -479,7 +546,7 @@ platform.dir_unlink = (dir_name)=>{
+       Opal.Kernel.$raise(error_class.$new('not a directory'));
+     }
+   }
+-  io_action(fs.rmdirSync, dir_name);
++  action(fs.rmdirSync, dir_name);
+ }
+ platform.dir_wd = ()=>process.cwd();
+ 
+diff --git a/spec/filters/bugs/encoding.rb b/spec/filters/bugs/encoding.rb
+index 72a8d99c9836bde8a13e3b35a5eceff3fd96bab1..80370c6db9642050241b4e6ca3cf4c2a2f706ea8 100644
+--- a/spec/filters/bugs/encoding.rb
++++ b/spec/filters/bugs/encoding.rb
+@@ -189,16 +189,13 @@ opal_filter "Encoding" do
+   fails "String#valid_encoding? returns false if self contains a character invalid in the associated encoding" # Expected true to be false
+   fails "String#valid_encoding? returns true for all encodings self is valid in" # Expected true to be false
+   fails "String#valid_encoding? returns true if an invalid string is appended another invalid one but both make a valid string" # Expected true to be false
+-  fails "The predefined global constant ARGV contains Strings encoded in locale Encoding" # NoMethodError: undefined method `default_internal' for Encoding
++  fails "The predefined global constant ARGV contains Strings encoded in locale Encoding" # NotImplementedError: NotImplementedError
+   fails "The predefined global constant STDERR has nil for the external encoding despite Encoding.default_external being changed" # Expected #<Encoding:ASCII-8BIT> to be nil
+   fails "The predefined global constant STDERR has nil for the external encoding" # Expected #<Encoding:ASCII-8BIT> to be nil
+   fails "The predefined global constant STDERR has the encodings set by #set_encoding" # NotImplementedError: NotImplementedError
+   fails "The predefined global constant STDIN has the encodings set by #set_encoding" # NotImplementedError: NotImplementedError
+-  fails "The predefined global constant STDIN has the same external encoding as Encoding.default_external when that encoding is changed" # NameError: uninitialized constant Encoding::ISO_8859_16
+   fails "The predefined global constant STDIN retains the encoding set by #set_encoding when Encoding.default_external is changed" # NotImplementedError: NotImplementedError
+   fails "The predefined global constant STDOUT has nil for the external encoding despite Encoding.default_external being changed" # Expected #<Encoding:ASCII-8BIT> to be nil
+   fails "The predefined global constant STDOUT has nil for the external encoding" # Expected #<Encoding:ASCII-8BIT> to be nil
+   fails "The predefined global constant STDOUT has the encodings set by #set_encoding" # NotImplementedError: NotImplementedError
+-  fails "Time#inspect returns a US-ASCII encoded string" # Expected #<Encoding:UTF-8> to be identical to #<Encoding:US-ASCII>
+-  fails "Time#to_s returns a US-ASCII encoded string" # Expected #<Encoding:UTF-8> to be identical to #<Encoding:US-ASCII>
+ end
+diff --git a/spec/filters/bugs/etc.rb b/spec/filters/bugs/etc.rb
+index 157a44b7a0b85897875be2ba63270690054d8555..08fa4cd559017843ca65387bd8aad8bb274aa6a6 100644
+--- a/spec/filters/bugs/etc.rb
++++ b/spec/filters/bugs/etc.rb
+@@ -2,7 +2,7 @@
+ opal_filter "Etc" do
+   fails "Etc.confstr raises Errno::EINVAL for unknown configuration variables" # Expected Errno::EINVAL but no exception was raised (nil was returned)
+   fails "Etc.confstr returns a String for Etc::CS_PATH" # NameError: uninitialized constant Etc::CS_PATH
+-  fails "Etc.getlogin returns the name associated with the current login activity" # Exception: logname is not defined
++  fails "Etc.getgrgid can be called safely by multiple threads" # NotImplementedError: Thread creation not available
+   fails "Etc.sysconf returns the value of POSIX.1 system configuration variable SC_ARG_MAX" # NameError: uninitialized constant Etc::SC_ARG_MAX
+   fails "Etc.sysconf returns the value of POSIX.1 system configuration variable SC_CHILD_MAX" # NameError: uninitialized constant Etc::SC_CHILD_MAX
+   fails "Etc.sysconf returns the value of POSIX.1 system configuration variable SC_CLK_TCK" # NameError: uninitialized constant Etc::SC_CLK_TCK
+diff --git a/spec/filters/bugs/io.rb b/spec/filters/bugs/io.rb
+index 235f14ba0a4c7f1441a100b630cf4186f6eacad1..63401a1fac8f4d52401742f22a4644b876f05b15 100644
+--- a/spec/filters/bugs/io.rb
++++ b/spec/filters/bugs/io.rb
+@@ -188,13 +188,11 @@ opal_filter "IO" do
+   fails "IO.open ignores the :encoding option when the :external_encoding option is present" # Expected warning to match: /Ignoring encoding parameter/ but got: ""
+   fails "IO.open ignores the :encoding option when the :internal_encoding option is present" # Expected warning to match: /Ignoring encoding parameter/ but got: ""
+   fails "IO.open raises an Errno::EINVAL if the new mode is not compatible with the descriptor's current mode" # Expected Errno::EINVAL but no exception was raised (<IO:fd 2> was returned)
+-  fails "IO.popen does not throw an exception if child exited and has been waited for" # NoMethodError: undefined method `exited?' for #<Process::Status: pid 10824 exit 0>
+-  fails "IO.popen raises IOError when writing a read-only pipe" # Expected "" ==  "foo " to be truthy but was false
+-  fails "IO.popen reads a read-only pipe" # Expected "" ==  "foo " to be truthy but was false
++  fails "IO.popen does not throw an exception if child exited and has been waited for" # NotImplementedError: NotImplementedError
+   fails "IO.popen reads and writes a read/write pipe" # Expected nil == "bar" to be truthy but was false
+-  fails "IO.popen sees an infinitely looping subprocess exit when read pipe is closed" # NoMethodError: undefined method `exitstatus' for nil
+-  fails "IO.popen starts returns a forked process if the command is -" # Expected nil ==  "hello from child " to be truthy but was false
+-  fails "IO.popen waits for the child to finish" # NoMethodError: undefined method `exitstatus' for nil
++  fails "IO.popen sees an infinitely looping subprocess exit when read pipe is closed" # Expected 0 == 0 to be falsy but was true
++  fails "IO.popen starts returns a forked process if the command is -" # NotImplementedError: popen with fork '-' is not available
++  fails "IO.popen waits for the child to finish" # Expected "" == "bar" to be truthy but was false
+   fails "IO.popen with a leading Array argument accepts '[env, command, arg1, arg2, ..., exec options], mode'" # Expected "" ==  "bar " to be truthy but was false
+   fails "IO.popen with a leading Array argument accepts '[env, command, arg1, arg2, ..., exec options], mode, IO options'" # Expected "" ==  "bar " to be truthy but was false
+   fails "IO.popen with a leading Array argument accepts '[env, command, arg1, arg2, ...], mode, IO + exec options'" # Expected "" ==  "bar " to be truthy but was false
+@@ -202,16 +200,14 @@ opal_filter "IO" do
+   fails "IO.popen with a leading Array argument accepts a leading ENV Hash" # Expected "" ==  "bar " to be truthy but was false
+   fails "IO.popen with a leading Array argument accepts a trailing Hash of Process.exec options" # Expected "" =~ /LoadError/ to be truthy but was nil
+   fails "IO.popen with a leading Array argument accepts an IO mode argument following the Array" # Expected "" =~ /LoadError/ to be truthy but was nil
+-  fails "IO.popen with a leading Array argument uses the Array as command plus args for the child process" # Expected "" ==  "hello " to be truthy but was false
++  fails "IO.popen with a leading Array argument uses the Array as command plus args for the child process" # Expected  " " ==  "hello " to be truthy but was false
+   fails "IO.popen with a leading ENV Hash accepts a single String command with a trailing Hash of Process.exec options" # Expected "" ==  "bar " to be truthy but was false
+   fails "IO.popen with a leading ENV Hash accepts a single String command with a trailing Hash of Process.exec options, and an IO mode" # Expected "" ==  "bar " to be truthy but was false
+-  fails "IO.popen with a leading ENV Hash accepts a single String command" # Expected "" ==  "bar " to be truthy but was false
+-  fails "IO.popen with a leading ENV Hash accepts a single String command, and an IO mode" # Expected "" ==  "bar " to be truthy but was false
+   fails "IO.popen with a leading ENV Hash accepts an Array command with a separate trailing Hash of Process.exec options" # Expected "" ==  "bar " to be truthy but was false
+   fails "IO.popen with a leading ENV Hash accepts an Array command with a separate trailing Hash of Process.exec options, and an IO mode" # Expected "" ==  "bar " to be truthy but was false
+   fails "IO.popen with a leading ENV Hash accepts an Array of command and arguments" # Expected "" ==  "bar " to be truthy but was false
+   fails "IO.popen with a leading ENV Hash accepts an Array of command and arguments, and an IO mode" # Expected "" ==  "bar " to be truthy but was false
+-  fails "IO.popen writes to a write-only pipe" # Errno::ENOENT: No such file or directory - ENOENT: no such file or directory, open 'C:\Users\jan\workspace\opal\tmp\rubyspec_temp\IO_popen_spec'
++  fails "IO.popen writes to a write-only pipe" # Expected "" == "bar" to be truthy but was false
+   fails "IO.read accepts options as keyword arguments" # Expected ArgumentError (wrong number of arguments) but no exception was raised ("123" was returned)
+   fails "IO.read from a pipe opens a pipe to a fork if the rest is -" # Errno::ENOENT: No such file or directory - ENOENT: no such file or directory, open '|-'
+   fails "IO.read from a pipe raises Errno::ESPIPE if passed an offset" # Expected Errno::ESPIPE but got: Errno::ENOENT (No such file or directory - ENOENT: no such file or directory, open '|sh -c 'echo hello'')
+@@ -248,4 +244,5 @@ opal_filter "IO" do
+   fails "IO::EAGAINWaitWritable is the same as IO::EWOULDBLOCKWaitWritable if Errno::EAGAIN is the same as Errno::EWOULDBLOCK" # NameError: uninitialized constant Errno::EAGAIN
+   fails "IO::EWOULDBLOCKWaitReadable combines Errno::EWOULDBLOCK and IO::WaitReadable" # NameError: uninitialized constant IO::EWOULDBLOCKWaitReadable
+   fails "IO::EWOULDBLOCKWaitWritable combines Errno::EWOULDBLOCK and IO::WaitWritable" # NameError: uninitialized constant IO::EWOULDBLOCKWaitWritable
++  fails_badly "IO#close on an IO.popen stream clears #pid"
+ end
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index 8b7dc734f68a0afb667c7007f4f276bceaf1a287..3348e733cbec135bf4bdeef498ef9b7fb45ab63a 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -18,6 +18,10 @@ opal_filter "Kernel" do
+   fails "Kernel#__dir__ returns the expanded path of the directory when used in the main script" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x2b0e6>
+   fails "Kernel#__dir__ returns the real name of the directory containing the currently-executing file" # Expected "ruby/core/kernel" == "/home/jan/workspace/opal/spec/ruby/core/kernel" to be truthy but was false
+   fails "Kernel#__dir__ when used in eval with top level binding returns nil" # Expected "." == nil to be truthy but was false
++  fails "Kernel#` is a private method" # Expected Kernel to have private instance method '`' but it does not
++  fails "Kernel#` lets the standard error stream pass through to the inherited stderr" # Expected (STDERR): "error stream"           but got: "error stream<internal:runtime/misc.rb>:50:23:in `exit': \e[1mexit (\e[1;4mSystemExit\e[m\e[1m)\e[m\n\tfrom <internal:corelib/process.rb>:118:13:in `exit'\n\tfrom <internal:corelib/kernel.rb>:385:14:in `exit'\n\tfrom (exit):1:9:in `undefined'\n\tfrom <internal:runtime/boot.js>:529:9:in `undefined'\n\n" Backtrace
++  fails "Kernel#` sets $? to the exit status of the executed sub-process" # NotImplementedError: NotImplementedError
++  fails "Kernel#abort is a private method" # Expected Kernel to have private instance method 'abort' but it does not
+   fails "Kernel#autoload calls main.require(path) to load the file" # Expected NameError but got: LoadError (cannot load such file -- main_autoload_not_exist)
+   fails "Kernel#autoload can autoload in instance_eval" # NoMethodError: undefined method `autoload' for #<Object:0x4b3d2>
+   fails "Kernel#autoload inside a Class.new method body should define on the new anonymous class" # NoMethodError: undefined method `autoload' for #<#<Class:0x4b3ee>:0x4b3ec>
+@@ -64,9 +68,19 @@ opal_filter "Kernel" do
+   fails "Kernel#eval with a magic encoding comment uses the magic comment encoding for parsing constants" # Expected ["A", "CoercedObject"] to include "Vπ"
+   fails "Kernel#eval with refinements activates refinements from the binding" # NoMethodError: undefined method `foo' for #<EvalSpecs::A:0x4f966>
+   fails "Kernel#eval with refinements activates refinements from the eval scope" # NoMethodError: undefined method `foo' for #<EvalSpecs::A:0x4fa98>
++  fails "Kernel#exec is a private method" # Expected Kernel to have private instance method 'exec' but it does not
++  fails "Kernel#exit is a private method" # Expected Kernel to have private instance method 'exit' but it does not
++  fails "Kernel#exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
++  fails "Kernel#exit! exits when called from a fiber" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:   <internal:corelib/module.rb>:386:31:in `<top (required)>': uninitialized constant Fiber (NameError)       from <internal:runtime/const.rb>:36:1:in `const_get_relative'     from <internal:runtime/const.rb>:172:1:in `const_get_relative_factory'          from <internal:runtime/const.rb>:231:1:in `Fiber'         from __main__:1:1:in `Opal.modules.__main__'    from <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'           from <internal:runtime/boot.js>:513:5:in `require'      from <internal:corelib/kernel.rb>:605:1:in `require'      from (entry):2:3:in `undefined'         from <internal:runtime/boot.js>:529:9:in `undefined'
++  fails "Kernel#exit! exits when called from a thread" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:   <internal:corelib/module.rb>:386:31:in `<top (required)>': uninitialized constant Thread (NameError)     from <internal:runtime/const.rb>:36:1:in `const_get_relative'     from <internal:runtime/const.rb>:172:1:in `const_get_relative_factory'          from <internal:runtime/const.rb>:231:1:in `Thread'        from __main__:1:1:in `Opal.modules.__main__'    from <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'           from <internal:runtime/boot.js>:513:5:in `require'      from <internal:corelib/kernel.rb>:605:1:in `require'      from (entry):2:3:in `undefined'         from <internal:runtime/boot.js>:529:9:in `undefined'
++  fails "Kernel#exit! is a private method" # Expected Kernel to have private instance method 'exit!' but it does not
++  fails "Kernel#exit! overrides the original exception and exit status when called from #at_exit" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:   <internal:corelib/kernel.rb>:531:37:in `raise': original error (RuntimeError)         from __main__:6:5:in `Opal.modules.__main__'      from <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'         from <internal:runtime/boot.js>:513:5:in `require'        from <internal:corelib/kernel.rb>:605:1:in `require'    from (entry):2:3:in `undefined'         from <internal:runtime/boot.js>:529:9:in `undefined'
+   fails "Kernel#extend does not calls append_features on arguments metaclass" # Expected true == false to be truthy but was false
+   fails "Kernel#fail accepts an Object with an exception method returning an Exception" # Expected StandardError (...) but got: TypeError (exception class/object expected)
++  fails "Kernel#fork is a private method" # Expected Kernel to have private instance method 'fork' but it does not
++  fails "Kernel#fork marks threads from the parent as killed" # NotImplementedError: Thread creation not available
+   fails "Kernel#freeze causes mutative calls to raise RuntimeError" # Expected RuntimeError but no exception was raised (1 was returned)
++  fails "Kernel#gets is a private method" # Expected Kernel to have private instance method 'gets' but it does not
+   fails "Kernel#initialize_copy does nothing if the argument is the same as the receiver" # Expected nil.equal? #<Object:0x3cb42> to be truthy but was false
+   fails "Kernel#initialize_copy raises FrozenError if the receiver is frozen" # Expected FrozenError but no exception was raised (nil was returned)
+   fails "Kernel#initialize_copy raises TypeError if the objects are of different class" # Expected TypeError (initialize_copy should take same class object) but no exception was raised (nil was returned)
+@@ -130,6 +144,8 @@ opal_filter "Kernel" do
+   fails "Kernel#singleton_methods when not passed an argument does not return private singleton methods for an object extended with a module including a module" # Expected ["n_pub", "n_pro", "n_pri", "m_pub", "m_pro", "m_pri", "pub", "pro", "pri"] not to include "m_pri"
+   fails "Kernel#singleton_methods when passed true does not return private singleton methods for an object extended with a module including a module" # Expected ["n_pub", "n_pro", "n_pri", "m_pub", "m_pro", "m_pri", "pub", "pro", "pri"] not to include "m_pri"
+   fails "Kernel#sleep accepts any Object that reponds to divmod" # TypeError: can't convert Object into time interval
++  fails "Kernel#spawn executes the given command" # Expected (STDOUT): "spawn\n"           but got: "" Backtrace
++  fails "Kernel#spawn is a private method" # Expected Kernel to have private instance method 'spawn' but it does not
+   fails "Kernel#sprintf %c raises error when a codepoint isn't representable in an encoding of a format string" # Expected RangeError (out of char range) but no exception was raised ("Ԇ" was returned)
+   fails "Kernel#sprintf %c uses the encoding of the format string to interpret codepoints" # Exception: Invalid code point 9415601
+   fails "Kernel#sprintf can produce a string with invalid encoding" # Expected #<Encoding:ASCII-8BIT> == #<Encoding:UTF-8> to be truthy but was false
+@@ -144,6 +160,8 @@ opal_filter "Kernel" do
+   fails "Kernel#srand is a private method" # Expected Kernel to have private instance method 'srand' but it does not
+   fails "Kernel#srand returns the system-initialized seed value on the first call" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x46d76 @seed=6933182541716747>
+   fails "Kernel#system is a private method" # Expected Kernel to have private instance method 'system' but it does not
++  fails "Kernel#test is a private method" # Expected Kernel to have private instance method 'test' but it does not
++  fails "Kernel#trap is a private method" # Expected Kernel to have private instance method 'trap' but it does not
+   fails "Kernel#warn :uplevel keyword argument converts first arg using to_s" # Expected:   $stderr: /core\/kernel\/fixtures\/classes.rb:453: warning: false/       got:   $stderr:  "ruby/core/kernel/fixtures/classes.rb:453:7: warning: false "
+   fails "Kernel#warn :uplevel keyword argument converts value to Integer" # TypeError: no implicit conversion of Number into Integer
+   fails "Kernel#warn :uplevel keyword argument prepends a message with specified line from the backtrace" # Expected:   $stderr: /core\/kernel\/fixtures\/classes.rb:453: warning: foo/       got:   $stderr:  "ruby/core/kernel/fixtures/classes.rb:453:7: warning: foo "
+@@ -250,9 +268,19 @@ opal_filter "Kernel" do
+   fails "Kernel.__method__ returns the caller from block inside define_method too" # Expected [nil, nil] == ["dm_block", "dm_block"] to be truthy but was false
+   fails "Kernel.__method__ returns the caller from blocks too" # Expected [nil, nil] == ["in_block", "in_block"] to be truthy but was false
+   fails "Kernel.__method__ returns the caller from define_method too" # Expected nil == "dm" to be truthy but was false
++  fails "Kernel.at_exit both exceptions in a handler and in the main script are printed" # Expected  "<internal:corelib/kernel.rb>:531:37:in `raise': main_script_error (RuntimeError) \tfrom __main__:1:36:in `Opal.modules.__main__' \tfrom <internal:runtime/boot.js>:478:7:in `Opal.load_normalized' \tfrom <internal:runtime/boot.js>:513:5:in `require' \tfrom <internal:corelib/kernel.rb>:605:1:in `require' \tfrom (entry):2:3:in `undefined' \tfrom <internal:runtime/boot.js>:529:9:in `undefined'  ".include? "at_exit_error (RuntimeError)" to be truthy but was false
++  fails "Kernel.at_exit gives access to the last raised exception - global variables $! and $@" # Expected ["<internal:corelib/kernel.rb>:531:37:in `raise': foo (RuntimeError)\n",  "\tfrom __main__:6:9:in `Opal.modules.__main__'\n",  "\tfrom <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'\n",  "\tfrom <internal:runtime/boot.js>:513:5:in `require'\n",  "\tfrom <internal:corelib/kernel.rb>:605:1:in `require'\n",  "\tfrom (entry):2:3:in `undefined'\n",  "\tfrom <internal:runtime/boot.js>:529:9:in `undefined'\n",  "\n"].include?  "The exception matches: true (message=foo) " to be truthy but was false
++  fails "Kernel.at_exit is a private method" # Expected Kernel to have private instance method 'at_exit' but it does not
++  fails "Kernel.at_exit runs handlers even if the main script fails to parse" # Expected  "__main__:2:1: error: unex...
+   fails "Kernel.autoload calls #to_path on non-String filenames" # Mock 'path' expected to receive to_path("any_args") exactly 1 times but received it 0 times
+   fails "Kernel.autoload when called from included module's method setups the autoload on the included module" # Expected nil == "ruby/core/kernel/fixtures/autoload_from_included_module2.rb" to be truthy but was false
+   fails "Kernel.autoload when called from included module's method the autoload relative to the included module works" # NameError: uninitialized constant KernelSpecs::AutoloadMethod2::AutoloadFromIncludedModule2
++  fails "Kernel.exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
++  fails "Kernel.exit! exits when called from a fiber" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! exits when called from a thread" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! overrides the original exception and exit status when called from #at_exit" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
++  fails "Kernel.exit! skips ensure clauses" # Expected "" ==  "before " to be truthy but was false
++  fails "Kernel.fork marks threads from the parent as killed" # NotImplementedError: Thread creation not available
+   fails "Kernel.global_variables finds subset starting with std" # NoMethodError: undefined method `global_variables' for #<MSpecEnv:0xb3298 @i=0>
+   fails "Kernel.lambda does not create lambda-style Procs when captured with #method" # Expected true to be false
+   fails "Kernel.lambda raises an ArgumentError when no block is given" # Expected ArgumentError but got: Exception (Cannot add property $$is_lambda, object is not extensible)
+@@ -272,6 +300,7 @@ opal_filter "Kernel" do
+   fails "Kernel.printf formatting io is specified other formats c raises TypeError if converting to Integer with to_int returns non-Integer" # Expected TypeError (can't convert BasicObject to Integer) but got: TypeError (can't convert BasicObject into Integer (BasicObject#to_int gives String))
+   fails "Kernel.printf formatting io is specified other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (can't convert BasicObject to String) but no exception was raised ("f" was returned)
+   fails "Kernel.proc returned the passed Proc if given an existing Proc" # Expected false to be true
++  fails "Kernel.spawn executes the given command" # Expected (STDOUT): "spawn\n"           but got: "" Backtrace
+   fails "Kernel.sprintf %c raises error when a codepoint isn't representable in an encoding of a format string" # Expected RangeError (out of char range) but no exception was raised ("Ԇ" was returned)
+   fails "Kernel.sprintf %c uses the encoding of the format string to interpret codepoints" # Exception: Invalid code point 9415601
+   fails "Kernel.sprintf can produce a string with invalid encoding" # Expected #<Encoding:ASCII-8BIT> == #<Encoding:UTF-8> to be truthy but was false
+diff --git a/spec/filters/bugs/language.rb b/spec/filters/bugs/language.rb
+index b050052357df87d8244413cab5011764fcd164cf..807ba52ae15fde4fa0981cf3c8bee2a1a5eb9313 100644
+--- a/spec/filters/bugs/language.rb
++++ b/spec/filters/bugs/language.rb
+@@ -79,6 +79,7 @@ opal_filter "language" do
+   fails "Global variable $-p is read-only" # Expected NameError but no exception was raised (true was returned)
+   fails "Global variable $-v is an alias of $VERBOSE" # Expected nil to be true
+   fails "Global variable $-w is an alias of $VERBOSE" # Expected nil to be true
++  fails "Global variable $0 actually sets the program name" # Expected "" to include "rubyspec-dollar0-test"
+   fails "Global variable $0 is the path given as the main script and the same as __FILE__" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0xa7382 @old_stdout=#<IO:0xa @fd=1 @flags="w" @eof=false @closed="read" @write_proc=#<Proc:0xaa7e6> @tty=true> @verbose=nil @dollar_slash="\n" @dollar_dash_zero=nil @dollar_backslash=nil @debug=false @method=nil @object=nil @orig_program_name=nil>
+   fails "Global variable $0 raises a TypeError when not given an object that can be coerced to a String" # Expected TypeError but no exception was raised (nil was returned)
+   fails "Global variable $< is read-only" # Expected NameError but no exception was raised (nil was returned)
+diff --git a/spec/filters/bugs/process.rb b/spec/filters/bugs/process.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..88ce6e5db8ef71210815348f98aaf0f340c35b7f
+--- /dev/null
++++ b/spec/filters/bugs/process.rb
+@@ -0,0 +1,134 @@
++# NOTE: run bin/format-filters after changing this file
++opal_filter "Process" do
++  fails "Process#last_status returns nil if no child process has been ever executed in the current thread" # NotImplementedError: Thread creation not available
++  fails "Process#last_status returns the status of the last executed child process in the current thread" # NotImplementedError: NotImplementedError
++  fails "Process.argv0 is the path given as the main script and the same as __FILE__" # NotImplementedError: NotImplementedError
++  fails "Process.clock_getres with :GETRUSAGE_BASED_CLOCK_PROCESS_CPUTIME_ID reports 1 microsecond" # NotImplementedError: NotImplementedError
++  fails "Process.clock_getres with :GETTIMEOFDAY_BASED_CLOCK_REALTIME reports 1 microsecond" # NotImplementedError: NotImplementedError
++  fails "Process.clock_getres with :TIME_BASED_CLOCK_REALTIME reports 1 second" # NotImplementedError: NotImplementedError
++  fails "Process.clock_getres with Process::CLOCK_MONOTONIC reports at least 10 millisecond" # NotImplementedError: NotImplementedError
++  fails "Process.clock_getres with Process::CLOCK_REALTIME reports at least 10 millisecond" # NotImplementedError: NotImplementedError
++  fails "Process.clock_gettime supports the platform clocks mentioned in the documentation CLOCK_MONOTONIC_COARSE" # NameError: uninitialized constant Process::CLOCK_MONOTONIC_COARSE
++  fails "Process.clock_gettime supports the platform clocks mentioned in the documentation CLOCK_MONOTONIC_RAW" # NameError: uninitialized constant Process::CLOCK_MONOTONIC_RAW
++  fails "Process.clock_gettime supports the platform clocks mentioned in the documentation CLOCK_PROCESS_CPUTIME_ID" # NameError: uninitialized constant Process::CLOCK_PROCESS_CPUTIME_ID
++  fails "Process.clock_gettime supports the platform clocks mentioned in the documentation CLOCK_REALTIME_COARSE" # NameError: uninitialized constant Process::CLOCK_REALTIME_COARSE
++  fails "Process.clock_gettime supports the platform clocks mentioned in the documentation CLOCK_THREAD_CPUTIME_ID" # NameError: uninitialized constant Process::CLOCK_THREAD_CPUTIME_ID
++  fails "Process.daemon changes directory to the root directory if the first argument is false" # NotImplementedError: NotImplementedError
++  fails "Process.daemon changes directory to the root directory if the first argument is nil" # NotImplementedError: NotImplementedError
++  fails "Process.daemon changes directory to the root directory if the first argument is not given" # NotImplementedError: NotImplementedError
++  fails "Process.daemon does not change to the root directory if the first argument is true" # NotImplementedError: NotImplementedError
++  fails "Process.daemon does not run existing at_exit handlers when daemonizing" # NotImplementedError: NotImplementedError
++  fails "Process.daemon has a different PID after daemonizing" # NotImplementedError: NotImplementedError
++  fails "Process.daemon has a different process group after daemonizing" # NotImplementedError: NotImplementedError
++  fails "Process.daemon returns 0" # NotImplementedError: NotImplementedError
++  fails "Process.daemon runs at_exit handlers when the daemon exits" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is false does not close open files" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is false redirects stderr to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is false redirects stdin to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is false redirects stdout to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is nil does not close open files" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is nil redirects stderr to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is nil redirects stdin to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is nil redirects stdout to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is not given does not close open files" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is not given redirects stderr to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is not given redirects stdin to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is not given redirects stdout to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is true does not close open files" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is true does not redirect stderr to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is true does not redirect stdin to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.daemon when the second argument is true does not redirect stdout to /dev/null" # NotImplementedError: NotImplementedError
++  fails "Process.detach calls #to_int to implicitly convert non-Integer pid to Integer" # Mock 'mock-enumerable' expected to receive to_int("any_args") exactly 1 times but received it 0 times
++  fails "Process.detach produces the exit Process::Status as the thread value" # NotImplementedError: NotImplementedError
++  fails "Process.detach provides a #pid method on the returned thread which returns the PID" # NotImplementedError: NotImplementedError
++  fails "Process.detach raises TypeError when #to_int returns non-Integer value" # Expected TypeError (can't convert MockObject to Integer (MockObject#to_int gives Symbol)) but got: NotImplementedError (NotImplementedError)
++  fails "Process.detach raises TypeError when pid argument does not have #to_int method" # Expected TypeError (no implicit conversion of Object into Integer) but got: NotImplementedError (NotImplementedError)
++  fails "Process.detach reaps the child process's status automatically" # NotImplementedError: NotImplementedError
++  fails "Process.detach returns a thread" # NotImplementedError: NotImplementedError
++  fails "Process.detach sets the :pid thread-local to the PID" # NotImplementedError: NotImplementedError
++  fails "Process.detach tolerates not existing child process pid" # NameError: uninitialized constant Errno::ESRCH
++  fails "Process.exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
++  fails "Process.exit! exits when called from a fiber" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
++  fails "Process.exit! exits when called from a thread" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
++  fails "Process.exit! overrides the original exception and exit status when called from #at_exit" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
++  fails "Process.exit! skips ensure clauses" # Expected "" ==  "before " to be truthy but was false
++  fails "Process.getpgid coerces the argument to an Integer" # NoMethodError: undefined method `arguments' for #<MockIntObject:0x144 @value=39456 @calls=0>
++  fails "Process.getpgid returns the process group ID for the calling process id when passed 0" # NotImplementedError: NotImplementedError
++  fails "Process.getpgid returns the process group ID for the given process id" # NotImplementedError: NotImplementedError
++  fails "Process.getpriority coerces arguments to Integers" # NameError: uninitialized constant Process::PRIO_PROCESS
++  fails "Process.getpriority gets the scheduling priority for a specified process group" # NameError: uninitialized constant Process::PRIO_PGRP
++  fails "Process.getpriority gets the scheduling priority for a specified process" # NameError: uninitialized constant Process::PRIO_PROCESS
++  fails "Process.getpriority gets the scheduling priority for a specified user" # NameError: uninitialized constant Process::PRIO_USER
++  fails "Process.getrlimit returns a two-element Array of Integers" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.getrlimit when passed a String coerces the short name into the full RLIMIT_ prefixed name" # No behavior expectation was found in the example
++  fails "Process.getrlimit when passed a String raises ArgumentError when passed an unknown resource" # Expected ArgumentError but got: NotImplementedError (NotImplementedError)
++  fails "Process.getrlimit when passed a Symbol coerces the short name into the full RLIMIT_ prefixed name" # No behavior expectation was found in the example
++  fails "Process.getrlimit when passed a Symbol raises ArgumentError when passed an unknown resource" # Expected ArgumentError but got: NotImplementedError (NotImplementedError)
++  fails "Process.getrlimit when passed an Object calls #to_int to convert to an Integer" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.getrlimit when passed an Object raises a TypeError if #to_int does not return an Integer" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.getrlimit when passed on Object calls #to_int if #to_str does not return a String" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.getrlimit when passed on Object calls #to_str to convert to a String" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.initgroups initializes the supplemental group access list" # Expected Errno::EPERM but got: NotImplementedError (NotImplementedError)
++  fails "Process.kill accepts a String as signal name" # NotImplementedError: Thread creation not available
++  fails "Process.kill accepts a Symbol as a signal name" # NotImplementedError: Thread creation not available
++  fails "Process.kill accepts a signal name with the 'SIG' prefix" # NotImplementedError: Thread creation not available
++  fails "Process.kill accepts a signal name without the 'SIG' prefix" # NotImplementedError: Thread creation not available
++  fails "Process.kill accepts an Integer as a signal value" # NotImplementedError: Thread creation not available
++  fails "Process.kill calls #to_int to coerce the pid to an Integer" # NotImplementedError: Thread creation not available
++  fails "Process.kill raises Errno::ESRCH if the process does not exist" # NotImplementedError: NotImplementedError
++  fails "Process.kill returns the number of processes signaled" # NotImplementedError: Thread creation not available
++  fails "Process.kill signals multiple processes" # NotImplementedError: Thread creation not available
++  fails "Process.kill signals the process group if the PID is zero" # NotImplementedError: Thread creation not available
++  fails "Process.kill signals the process group if the full signal name starts with a minus sign" # NotImplementedError: Thread creation not available
++  fails "Process.kill signals the process group if the short signal name starts with a minus sign" # NotImplementedError: Thread creation not available
++  fails "Process.kill signals the process group if the signal number is negative" # NotImplementedError: Thread creation not available
++  fails "Process.maxgroups returns the maximum number of gids allowed in the supplemental group access list" # NotImplementedError: NotImplementedError
++  fails "Process.maxgroups sets the maximum number of gids allowed in the supplemental group access list" # NotImplementedError: NotImplementedError
++  fails "Process.ppid returns the process id of the parent of this process" # NotImplementedError: NotImplementedError
++  fails "Process.setpgid sets the process group id of the specified process" # NotImplementedError: NotImplementedError
++  fails "Process.setpgrp and Process.getpgrp sets and gets the process group ID of the calling process" # NotImplementedError: NotImplementedError
++  fails "Process.setpriority sets the scheduling priority for a specified process group" # NameError: uninitialized constant Process::PRIO_PGRP
++  fails "Process.setpriority sets the scheduling priority for a specified process" # NameError: uninitialized constant Process::PRIO_PROCESS
++  fails "Process.setrlimit when passed a String coerces 'AS' into RLIMIT_AS" # NameError: uninitialized constant Process::RLIMIT_AS
++  fails "Process.setrlimit when passed a String coerces 'CORE' into RLIMIT_CORE" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.setrlimit when passed a String coerces 'CPU' into RLIMIT_CPU" # NameError: uninitialized constant Process::RLIMIT_CPU
++  fails "Process.setrlimit when passed a String coerces 'DATA' into RLIMIT_DATA" # NameError: uninitialized constant Process::RLIMIT_DATA
++  fails "Process.setrlimit when passed a String coerces 'FSIZE' into RLIMIT_FSIZE" # NameError: uninitialized constant Process::RLIMIT_FSIZE
++  fails "Process.setrlimit when passed a String coerces 'MEMLOCK' into RLIMIT_MEMLOCK" # NameError: uninitialized constant Process::RLIMIT_MEMLOCK
++  fails "Process.setrlimit when passed a String coerces 'MSGQUEUE' into RLIMIT_MSGQUEUE" # NameError: uninitialized constant Process::RLIMIT_MSGQUEUE
++  fails "Process.setrlimit when passed a String coerces 'NICE' into RLIMIT_NICE" # NameError: uninitialized constant Process::RLIMIT_NICE
++  fails "Process.setrlimit when passed a String coerces 'NOFILE' into RLIMIT_NOFILE" # NameError: uninitialized constant Process::RLIMIT_NOFILE
++  fails "Process.setrlimit when passed a String coerces 'NPROC' into RLIMIT_NPROC" # NameError: uninitialized constant Process::RLIMIT_NPROC
++  fails "Process.setrlimit when passed a String coerces 'RSS' into RLIMIT_RSS" # NameError: uninitialized constant Process::RLIMIT_RSS
++  fails "Process.setrlimit when passed a String coerces 'RTPRIO' into RLIMIT_RTPRIO" # NameError: uninitialized constant Process::RLIMIT_RTPRIO
++  fails "Process.setrlimit when passed a String coerces 'SIGPENDING' into RLIMIT_SIGPENDING" # NameError: uninitialized constant Process::RLIMIT_SIGPENDING
++  fails "Process.setrlimit when passed a String coerces 'STACK' into RLIMIT_STACK" # NameError: uninitialized constant Process::RLIMIT_STACK
++  fails "Process.setrlimit when passed a String raises ArgumentError when passed an unknown resource" # Expected ArgumentError but got: NotImplementedError (NotImplementedError)
++  fails "Process.setrlimit when passed a Symbol coerces :AS into RLIMIT_AS" # NameError: uninitialized constant Process::RLIMIT_AS
++  fails "Process.setrlimit when passed a Symbol coerces :CORE into RLIMIT_CORE" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.setrlimit when passed a Symbol coerces :CPU into RLIMIT_CPU" # NameError: uninitialized constant Process::RLIMIT_CPU
++  fails "Process.setrlimit when passed a Symbol coerces :DATA into RLIMIT_DATA" # NameError: uninitialized constant Process::RLIMIT_DATA
++  fails "Process.setrlimit when passed a Symbol coerces :FSIZE into RLIMIT_FSIZE" # NameError: uninitialized constant Process::RLIMIT_FSIZE
++  fails "Process.setrlimit when passed a Symbol coerces :MEMLOCK into RLIMIT_MEMLOCK" # NameError: uninitialized constant Process::RLIMIT_MEMLOCK
++  fails "Process.setrlimit when passed a Symbol coerces :MSGQUEUE into RLIMIT_MSGQUEUE" # NameError: uninitialized constant Process::RLIMIT_MSGQUEUE
++  fails "Process.setrlimit when passed a Symbol coerces :NICE into RLIMIT_NICE" # NameError: uninitialized constant Process::RLIMIT_NICE
++  fails "Process.setrlimit when passed a Symbol coerces :NOFILE into RLIMIT_NOFILE" # NameError: uninitialized constant Process::RLIMIT_NOFILE
++  fails "Process.setrlimit when passed a Symbol coerces :NPROC into RLIMIT_NPROC" # NameError: uninitialized constant Process::RLIMIT_NPROC
++  fails "Process.setrlimit when passed a Symbol coerces :RSS into RLIMIT_RSS" # NameError: uninitialized constant Process::RLIMIT_RSS
++  fails "Process.setrlimit when passed a Symbol coerces :RTPRIO into RLIMIT_RTPRIO" # NameError: uninitialized constant Process::RLIMIT_RTPRIO
++  fails "Process.setrlimit when passed a Symbol coerces :SIGPENDING into RLIMIT_SIGPENDING" # NameError: uninitialized constant Process::RLIMIT_SIGPENDING
++  fails "Process.setrlimit when passed a Symbol coerces :STACK into RLIMIT_STACK" # NameError: uninitialized constant Process::RLIMIT_STACK
++  fails "Process.setrlimit when passed a Symbol raises ArgumentError when passed an unknown resource" # Expected ArgumentError but got: NotImplementedError (NotImplementedError)
++  fails "Process.setrlimit when passed an Object calls #to_int to convert resource to an Integer" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.setrlimit when passed an Object calls #to_int to convert the hard limit to an Integer" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.setrlimit when passed an Object calls #to_int to convert the soft limit to an Integer" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.setrlimit when passed an Object raises a TypeError if #to_int for resource does not return an Integer" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.setrlimit when passed on Object calls #to_int if #to_str does not return a String" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.setrlimit when passed on Object calls #to_str to convert to a String" # NameError: uninitialized constant Process::RLIMIT_CORE
++  fails "Process.setsid establishes this process as a new session and process group leader" # NotImplementedError: NotImplementedError
++  fails "Process.uid= raises Errno::ERPERM if run by a non privileged user trying to set the superuser id from username" # Expected Errno::EPERM but got: TypeError (no implicit conversion of String into Integer)
++  fails "Process.waitall returns an array of pid/status pairs" # Expected nil (NilClass) to be kind of Array
++  fails "Process.waitall returns an empty array when there are no children" # Expected nil == [] to be truthy but was false
++  fails "Process.waitall waits for all children" # Expected Errno::ESRCH but no exception was raised (1 was returned)
++  fails "Process.waitpid returns nil when the process has not yet completed and WNOHANG is specified" # NameError: uninitialized constant Process::WNOHANG
++end
+diff --git a/spec/filters/platform/node/linux/file.rb b/spec/filters/platform/node/linux/file.rb
+index 5c5f55093f5ba2f328e0b536564cfb76a1d2db9c..1a7b8581dd5614ed2d35ce52a7a91acd6944925e 100644
+--- a/spec/filters/platform/node/linux/file.rb
++++ b/spec/filters/platform/node/linux/file.rb
+@@ -1,5 +1,6 @@
+ # NOTE: run bin/format-filters after changing this file
+ opal_filter "File" do
++  fails "File.atime returns the last access time for the named file with microseconds" # Expected 122000 == 123000 to be truthy but was false
+   fails "File.expand_path raises an ArgumentError if the path is not valid" # Expected ArgumentError but no exception was raised ("/home/jan" was returned)
+   fails "File.expand_path raises an Encoding::CompatibilityError if the external encoding is not compatible" # Expected CompatibilityError but no exception was raised ("/home/jan/workspace/opal/spec/a" was returned)
+   fails "File.extname for a filename ending with a dot returns '.'" # Expected "" == "." to be truthy but was false
+@@ -7,6 +8,7 @@ opal_filter "File" do
+   fails "File.ftype returns 'socket' when the file is a socket" # NameError: uninitialized constant SocketSpecs::Socket
+   fails "File.mkfifo creates a FIFO file with passed mode & ~umask" # Expected 4589 == 4580 to be truthy but was false
+   fails "File.mkfifo when path passed is not a String value raises a TypeError" # Expected TypeError but got: Errno::ENOENT (No such file or directory - No such file or directory /tmp/fifo)
++  fails "File.mtime returns the modification Time of the file with microseconds" # Expected 122000 == 123000 to be truthy but was false
+   fails "File.new can't alter mode or permissions when opening a file" # Expected Errno::EINVAL but no exception was raised (false was returned)
+   fails "File.open on a FIFO opens it as a normal file" # NotImplementedError: Thread creation not available
+   fails "File.socket? returns true if the file is a socket" # NameError: uninitialized constant UNIXServer
+diff --git a/spec/filters/platform/node/linux/kernel.rb b/spec/filters/platform/node/linux/kernel.rb
+index 0723e7f7df53739bb728c693fb05fd5d46ba7615..d1498f353dffb6883cec50bb4c14e4aecb1b694a 100644
+--- a/spec/filters/platform/node/linux/kernel.rb
++++ b/spec/filters/platform/node/linux/kernel.rb
+@@ -1,8 +1,18 @@
+ # NOTE: run bin/format-filters after changing this file
+ opal_filter "Kernel" do
++  fails "Kernel#exec runs the specified command, replacing current process" # NotImplementedError: NotImplementedError
++  fails "Kernel#fork returns nil for the child process" # Expected File.exist? "/home/jan/workspace/opal/tmp/rubyspec_temp/i_exist" to be truthy but was false
++  fails "Kernel#fork returns status non-zero" # Expected false == 42 to be truthy but was false
++  fails "Kernel#fork returns status zero" # Expected false == 0 to be truthy but was false
++  fails "Kernel#fork runs a block in a child process" # Expected File.exist? "/home/jan/workspace/opal/tmp/rubyspec_temp/i_exist" to be truthy but was false
+   fails "Kernel#system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "\n" Backtrace
+   fails "Kernel#system executes with `sh` if the command contains shell characters" # Expected (STDOUT): "sh\n"           but got: "/bin/sh\n" Backtrace
+   fails "Kernel#system ignores SHELL env var and always uses `sh`" # Expected (STDOUT): "sh\n"           but got: "/bin/sh\n" Backtrace
++  fails "Kernel.exec runs the specified command, replacing current process" # NotImplementedError: NotImplementedError
++  fails "Kernel.fork returns nil for the child process" # Expected File.exist? "/home/jan/workspace/opal/tmp/rubyspec_temp/i_exist" to be truthy but was false
++  fails "Kernel.fork returns status non-zero" # Expected false == 42 to be truthy but was false
++  fails "Kernel.fork returns status zero" # Expected false == 0 to be truthy but was false
++  fails "Kernel.fork runs a block in a child process" # Expected File.exist? "/home/jan/workspace/opal/tmp/rubyspec_temp/i_exist" to be truthy but was false
+   fails "Kernel.system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "\n" Backtrace
+   fails "Kernel.system executes with `sh` if the command contains shell characters" # Expected (STDOUT): "sh\n"           but got: "/bin/sh\n" Backtrace
+   fails "Kernel.system ignores SHELL env var and always uses `sh`" # Expected (STDOUT): "sh\n"           but got: "/bin/sh\n" Backtrace
+diff --git a/spec/filters/platform/node/linux/process.rb b/spec/filters/platform/node/linux/process.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e7986503b2d8be4bbc00bd1319cf4405d04b725
+--- /dev/null
++++ b/spec/filters/platform/node/linux/process.rb
+@@ -0,0 +1,25 @@
++# NOTE: run bin/format-filters after changing this file
++opal_filter "Process" do
++  fails "Process.exec (environment variables) coerces environment argument using to_hash" # NotImplementedError: NotImplementedError
++  fails "Process.exec (environment variables) sets environment variables in the child environment" # NotImplementedError: NotImplementedError
++  fails "Process.exec (environment variables) unsets environment variables whose value is nil" # NotImplementedError: NotImplementedError
++  fails "Process.exec (environment variables) unsets other environment variables when given a true :unsetenv_others option" # NotImplementedError: NotImplementedError
++  fails "Process.exec flushes STDERR upon exit when it's not set to sync" # NotImplementedError: NotImplementedError
++  fails "Process.exec flushes STDOUT upon exit when it's not set to sync" # NotImplementedError: NotImplementedError
++  fails "Process.exec raises Errno::EACCES when passed a directory" # Expected Errno::EACCES but got: Exception (not_availabe is not defined)
++  fails "Process.exec raises Errno::EACCES when the file does not have execute permissions" # Expected Errno::EACCES but got: Exception (not_availabe is not defined)
++  fails "Process.exec raises Errno::ENOENT for a command which does not exist" # Expected Errno::ENOENT but got: Exception (not_availabe is not defined)
++  fails "Process.exec raises Errno::ENOENT for an empty string" # Expected Errno::ENOENT but got: Exception (not_availabe is not defined)
++  fails "Process.exec runs the specified command, replacing current process" # NotImplementedError: NotImplementedError
++  fails "Process.exec sets the current directory when given the :chdir option" # NotImplementedError: NotImplementedError
++  fails "Process.exec with a command array coerces the argument using to_ary" # NotImplementedError: NotImplementedError
++  fails "Process.exec with a command array uses the first element as the command name and the second as the argv[0] value" # NotImplementedError: NotImplementedError
++  fails "Process.exec with a single argument creates an argument array with shell parsing semantics for whitespace" # NotImplementedError: NotImplementedError
++  fails "Process.exec with a single argument subjects the specified command to shell expansion" # NotImplementedError: NotImplementedError
++  fails "Process.exec with an options Hash with Integer option keys lets the process after exec have specified file descriptor despite close_on_exec" # NotImplementedError: NotImplementedError
++  fails "Process.exec with an options Hash with Integer option keys maps the key to a file descriptor in the child that inherits the file descriptor from the parent specified by the value" # NotImplementedError: NotImplementedError
++  fails "Process.exec with an options Hash with Integer option keys sets close_on_exec to false on specified fd even when it fails" # NotImplementedError: NotImplementedError
++  fails "Process.exec with multiple arguments does not subject the arguments to shell expansion" # NotImplementedError: NotImplementedError
++  fails "Process.setproctitle should set the process title" # Expected "" to include "rubyspec-proctitle-test"
++  fails "Process::Constants has the correct constant values on Linux" # NameError: uninitialized constant Process::WNOHANG
++end
+diff --git a/spec/ruby_specs b/spec/ruby_specs
+index dbb1d1d3d4053e28c39d1fd3bc3347e8a0dda297..6b0356fa5795403ef180f4f5608039118d809b84 100644
+--- a/spec/ruby_specs
++++ b/spec/ruby_specs
+@@ -61,31 +61,23 @@ ruby/core/hash
+ ruby/core/integer
+ 
+ ruby/core/kernel
+-!ruby/core/kernel/abort_spec
+-!ruby/core/kernel/at_exit_spec
+-!ruby/core/kernel/backtick_spec
+ !ruby/core/kernel/binding_spec
+ !ruby/core/kernel/callcc_spec
+ !ruby/core/kernel/caller_locations_spec
+ !ruby/core/kernel/catch_spec
+ !ruby/core/kernel/chomp_spec
+ !ruby/core/kernel/chop_spec
+-!ruby/core/kernel/exec_spec
+-!ruby/core/kernel/exit_spec
+ !ruby/core/kernel/fork_spec
+-!ruby/core/kernel/gets_spec
+ !ruby/core/kernel/load_spec
+ !ruby/core/kernel/require_relative_spec
+ !ruby/core/kernel/require_spec
+ !ruby/core/kernel/select_spec
+ !ruby/core/kernel/set_trace_func_spec
+-!ruby/core/kernel/spawn_spec
+ !ruby/core/kernel/syscall_spec
+ !ruby/core/kernel/system_spec
+ !ruby/core/kernel/test_spec
+ !ruby/core/kernel/throw_spec
+ !ruby/core/kernel/trace_var_spec
+-!ruby/core/kernel/trap_spec
+ !ruby/core/kernel/trust_spec
+ !ruby/core/kernel/untrace_var_spec
+ !ruby/core/kernel/untrusted_spec
+@@ -114,6 +106,11 @@ ruby/core/objectspace/weakmap
+ 
+ ruby/core/proc
+ 
++ruby/core/process
++!ruby/core/process/_fork_spec
++!ruby/core/process/fork_spec
++!ruby/core/process/spawn_spec
++
+ ruby/core/range
+ ruby/core/rational
+ ruby/core/regexp
+diff --git a/stdlib/etc.rb b/stdlib/etc.rb
+index cdd2ad1191b012a686876a5502149ce8ede515c2..3c3d3afe86e31acbba76825eefec131623a000b4 100644
+--- a/stdlib/etc.rb
++++ b/stdlib/etc.rb
+@@ -1,4 +1,5 @@
+ # helpers: platform
++# backtick_javascript: true
+ 
+ module Etc
+   Group = ::Struct.new(:name, :passwd, :gid, :mem)
+@@ -47,10 +48,10 @@ module Etc
+       nil
+     end
+ 
+-    def getgrgid(gid = nil)
++    def getgrgid(gid = ::Process.gid)
+       # Returns information about the group with specified integer group_id, as found in /etc/group.
+       return nil if `$platform.windows` || !::File.exist?('/etc/group')
+-      gid ||= ::Process.gid
++      gid = ::Opal.coerce_to!(gid, ::Integer, :to_int)
+       ::File.open('/etc/group', 'r') do |group_file|
+         group_file.each_line do |entry|
+           next if entry.start_with?('#')
+@@ -118,6 +119,7 @@ module Etc
+     def getpwuid(uid = nil)
+       # Returns the /etc/passwd information for the user with the given integer uid.
+       return nil if `$platform.windows` || !::File.exist?('/etc/passwd')
++      uid = ::Opal.coerce_to!(uid, ::Integer, :to_int) if uid
+       uid ||= ::Process.uid
+       ::File.open('/etc/passwd', 'r') do |passwd_file|
+         passwd_file.each_line do |entry|
+diff --git a/stdlib/json.rb b/stdlib/json.rb
+index 00d9f122b036ec4c27ad6ffca8559b3a79626c0b..37d4b3ff8897ba046baa75f7df3b6337c66be941 100644
+--- a/stdlib/json.rb
++++ b/stdlib/json.rb
+@@ -200,3 +200,23 @@ class Date
+     to_s
+   end
+ end
++
++module ::Kernel
++  def JSON(object, opts = nil)
++    # If object is string-like, parse the string and return the parsed result as a Ruby data structure.
++    # Otherwise, generate a JSON text from the Ruby data structure object and return it.
++    if object.is_a?(::String)
++      JSON.parse(object)
++    else
++      object.to_json(opts)
++    end
++  end
++
++  def j(*objs)
++    objs.each { |o| puts JSON.generate(o) }
++  end
++
++  # def jj(**objs)
++  #   objs.each { |o| puts JSON.pretty_generate(o) }
++  # end
++end
+-- 
+2.56.1
+
