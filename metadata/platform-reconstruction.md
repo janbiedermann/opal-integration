@@ -19,6 +19,9 @@ rescue and SystemExit filters. Patch 0057055 preserves a Time filter restored
 by the merge.
 Patch 0057015 includes the merge's `opal/corelib/error.rb` resolution,
 including the additional SystemExit definition retained at that boundary.
+Snapshot patch 0057335 incorporates the merge's runtime class and constant
+resolution; its coercion helpers correspond to original commit
+`f35af25ac9176b645e533ed98deedfa274f26e31`.
 Patches 0057045 and 0057075 likewise preserve the merge's language filters.
 Patch 0057075 also omits a QuickJS runner that the merge removed, despite
 the original commit subject mentioning its reintroduction; it also leaves
@@ -33,11 +36,10 @@ Two snapshot adaptations cover differences without a recovered
 commit-by-commit correspondence: the change to baseline
 `82cc024d3a695be00b1c1c9789d38614f943fae6`, and
 the changes between `00f1bb9e3da528da86bfa342f8e14ea26756d9e5` and
-`1610509042d7efff6ea84a21f16ec308d925bb25`. The remaining two adaptation
-patches reconcile the recovered sequence with the staged merge result,
-including removal of toolchain files temporarily reintroduced by the snapshot
-changes. Intermediate trees must not be assumed equivalent to original
-history or independently functional.
+`1610509042d7efff6ea84a21f16ec308d925bb25`. One remaining adaptation patch
+reconciles the RuboCop configuration with the staged merge result.
+Intermediate trees must not be assumed equivalent to original history or
+independently functional.
 
 ## Patch provenance
 
@@ -77,5 +79,4 @@ history or independently functional.
 | `0057315` | `4b077d5602b892bbd0b02f35ed9a1652bdbf8a86` |
 | `0057325` | `eea347705bcd871581a272eaa4ad8fbe26aac05e` |
 | `0057335` | Reconstruction: platform: incorporate revisions between recovered snapshots |
-| `0057365` | Reconstruction: merge: resolve runtime exception and filter changes |
 | `0057375` | Reconstruction: merge: preserve platform compatibility and test layout |
