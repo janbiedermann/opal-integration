@@ -81,4 +81,5 @@ not be assumed equivalent to original history or independently functional.
 | `0057305` | `879c74e8c2e6b03c55635f2e5cd02c820ecbd438` |
 | `0057315` | `4b077d5602b892bbd0b02f35ed9a1652bdbf8a86` |
 | `0057325` | `eea347705bcd871581a272eaa4ad8fbe26aac05e` |
+| `00573345` | String and encoding documentation extracted from snapshot `1610509042d7efff6ea84a21f16ec308d925bb25` |
 | `0057335` | Reconstruction: platform: incorporate revisions between recovered snapshots |
