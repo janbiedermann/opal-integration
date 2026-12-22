@@ -62,6 +62,9 @@ consolidated tree:
   retained-filter explanation updates remain in 0579.
 - Patch 0643 incorporates the visibility filter updates from original commit
   `be4e2e5bffd3670db1f061e717d57a0159bb1bf6` (formerly 0644).
+- Patch 0694 incorporates Float filter changes from original commit
+  `cd3b3e6b0059d1628156bbd6445a043d11de615e` (0695); unrelated Complex
+  filter explanation updates remain in 0695.
 - Patch 00570525 incorporates the browser TestOpalError test-class fix from
   original `6c80da93f911b11ee75432e4432085f5be76ed60` (formerly 0117),
   alongside the exclusions that require it.
