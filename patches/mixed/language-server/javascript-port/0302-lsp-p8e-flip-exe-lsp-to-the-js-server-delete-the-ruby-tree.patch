@@ -23,8 +23,8 @@ imports only), the entry's shebang parses inside a module body (no
 shebangs in linked modules), terser drops console.* from the bundle
 (the CLI answers via process.stdout.write), and name-keyed record
 maps met Object.prototype through plain literals - the ported gems
-call a real method constructor - so live maps are null-prototype and
-bucket reads guard with Object.hasOwn.
+call a real method constructor. The live-map and bucket corrections
+are folded into their introduction at 0299.
 
 Post-flip bench_lsp (Ruby baseline in parens): s5_639kb keystroke
 57.7ms (498), documentSymbol 14.6ms (307); total keystroke/parse
@@ -2940,68 +2940,6 @@ index 0000000000000000000000000000000000000000..2088b9d0c569cd10a0b25f1b1cf8ae7e
 +function writeModule(fsModule, path, data) {
 +  fsModule.writeFileSync(path, `export default ${JSON.stringify(data)};\n`);
 +}
-diff --git a/lib/opal/language-server/indexer/declaration_listener.mjs b/lib/opal/language-server/indexer/declaration_listener.mjs
-index 1992916dc864fdc3a0ed7a953ff1c2e2cbce428c..e13bc3d6227fc10512fc98374025fddb1524cb35 100644
---- a/lib/opal/language-server/indexer/declaration_listener.mjs
-+++ b/lib/opal/language-server/indexer/declaration_listener.mjs
-@@ -11,13 +11,17 @@ import { walk } from "../node.mjs";
- export class DeclarationListener {
-   // file: the record's file key (a document uri for live documents, a
-   // checkout-relative path for the bake).
-+  // Prototype-free objects: corelib calls methods named "constructor" (and
-+  // friends), and an inherited Object.prototype key would masquerade as a
-+  // record list (or shadow one). Reads use Object.hasOwn where they might
-+  // test membership; plain `?? []` guards cover the rest.
-   constructor(file, parseResult) {
-     this.file = file;
-     this.parseResult = parseResult;
--    this.modules = {};             // fqcn => [module record]
--    this.constants = {};           // CONST => [location] (non-module constant writes)
--    this.constantReferences = {};  // NAME => [location]
--    this.methodReferences = {};    // name => [location]; live only - the bake
-+    this.modules = Object.create(null);   // fqcn => [module record]
-+    this.constants = Object.create(null); // CONST => [location] (non-module constant writes)
-+    this.constantReferences = Object.create(null); // NAME => [location]
-+    this.methodReferences = Object.create(null);   // name => [location]; live only - the bake
-                                    // skips it (corelib call sites would triple
-                                    // the payload for a scope the references
-                                    // request does not cover)
-@@ -84,6 +88,9 @@ export class DeclarationListener {
-         if (args == null) return;
-         const names = argumentNames(args);
-         const target = this.currentModule();
-+        // Buckets on the module record: the bake payload has no
-+        // "constructor"-named module/class, so plain literals are safe
-+        // there; the name->key map is the only prototype hazard.
-         const key = { include: "includes", extend: "extends", prepend: "prepends" }[node.name];
-         for (const name of names) (target[key] ??= []).push(name);
-         break;
-@@ -103,7 +110,11 @@ export class DeclarationListener {
-     if (this.nesting.length === 0) return;
-     const singleton = node.receiver != null;
-     const record = this.currentModule();
--    const bucket = singleton ? (record.singleton_methods ??= {}) : (record.methods ??= {});
-+    // null-prototype buckets: a `def constructor` (or toString) would
-+    // otherwise meet Object.prototype through `??=` on a plain literal.
-+    const bucket = singleton
-+      ? (record.singleton_methods ??= Object.create(null))
-+      : (record.methods ??= Object.create(null));
-     (bucket[node.name] ??= []).push({
-       file: this.file,
-       range: this.parseResult.rangeForLoc(node.name_loc) ?? this.parseResult.rangeForNode(node),
-@@ -131,8 +142,10 @@ export class DeclarationListener {
-       includes: [],
-       prepends: [],
-       extends: [],
--      methods: {},
--      singleton_methods: {},
-+      // null-prototype method tables (see onDefNode): prototype key names
-+      // like "constructor" are ordinary Ruby methods in the ported gems.
-+      methods: Object.create(null),
-+      singleton_methods: Object.create(null),
-     };
-     (this.modules[fqcn] ??= []).push(record);
-     this.nesting.push(fqcn);
 diff --git a/lib/opal/language-server/indexer/declaration_listener.rb b/lib/opal/language-server/indexer/declaration_listener.rb
 deleted file mode 100644
 index cf4867847324f5356af62a41099fb55ee8a822a7..0000000000000000000000000000000000000000
@@ -3882,26 +3820,16 @@ diff --git a/lib/opal/language-server/indexer/index.mjs b/lib/opal/language-serv
 index b1dbb2d7b6684eaaef007af50dc80e6310f9ee51..f899be51438327a0a8701752610cce491bb46549 100644
 --- a/lib/opal/language-server/indexer/index.mjs
 +++ b/lib/opal/language-server/indexer/index.mjs
-@@ -64,7 +64,7 @@ export class Index {
-       if (Object.hasOwn(listener.modules, name)) return true;
-     }
-     if (this.bakedAbsent(this.bakedModules)) return false;
--    return this.bakedModules[name] != null;
-+    return Object.hasOwn(this.bakedModules, name);
-   }
- 
-   // Ruby's lookup order, specialized to Opal's runtime core:
-@@ -267,6 +267,11 @@ export class Index {
+@@ -271,10 +271,11 @@ export class Index {
  
  // {method_name => [record, ...]} bucket lookup: one list per name,
  // multiple definitions (corelib reopens classes across files) all listed.
-+// Object.hasOwn first: a methods bucket is a plain object, so a name like
-+// "constructor" would otherwise reach through to Object.prototype (the
-+// Ruby hashes had no such keys - JS objects do).
+ // Object.hasOwn first: a methods bucket is a plain object, so a name like
+ // "constructor" would otherwise reach through to Object.prototype (the
+ // Ruby hashes had no such keys - JS objects do).
  function methodDefinitions(record, name, singleton) {
--  return (record[singleton ? "singleton_methods" : "methods"] ?? {})[name] ?? [];
-+  const bucket = record[singleton ? "singleton_methods" : "methods"] ?? {};
-+  return Object.hasOwn(bucket, name) ? bucket[name] : [];
+   const bucket = record[singleton ? "singleton_methods" : "methods"] ?? {};
+   return Object.hasOwn(bucket, name) ? bucket[name] : [];
  }
 +export { methodDefinitions };
 diff --git a/lib/opal/language-server/indexer/index.rb b/lib/opal/language-server/indexer/index.rb
