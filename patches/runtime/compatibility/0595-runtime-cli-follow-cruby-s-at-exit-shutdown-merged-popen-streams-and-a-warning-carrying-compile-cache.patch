@@ -39,6 +39,11 @@ kernel leg 1671/68 (all names pre-existing visibility ones), process
 full92: 21677 examples / 235 failures / 232 names, 0 new vs full91,
 exactly the END warn name retired.
 
+Fold raw JavaScript throw normalization and regression tests from original
+a59f92b149f9cdc5d1e98fa666de4e7ac2eea0a4 into the shutdown introduction.
+Non-Error throws become RuntimeError before the at_exit walk; native Errors
+retain their bridged exception shape.
+
 diff --git a/lib/opal/exe/ruby.rb b/lib/opal/exe/ruby.rb
 index 95cf04b2993741314e9c13f1734478d2786e680f..97085cdc87a1c801c3c967cb91dd56bcc4d3982f 100644
 --- a/lib/opal/exe/ruby.rb
@@ -176,7 +181,7 @@ index f38bed9dd52d0f842e68f9717f9385e9747a2c9f..58c7fa611a9f47783acfc059f7e3486f
        return if total <= MAX_CACHE_BYTES
        entries.sort!
 diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
-index 35e98dbc1d8207f4f8e19d05c4432d1ef38e5ac2..88458bf681ba0de3b4a66b7e35ac616017956da4 100644
+index 35e98dbc1d8207f4f8e19d05c4432d1ef38e5ac2..619058a9049a14cb61b0a4bcf53b74eac1d11f83 100644
 --- a/opal/runtime/boot.js
 +++ b/opal/runtime/boot.js
 @@ -593,11 +593,17 @@
@@ -201,7 +206,7 @@ index 35e98dbc1d8207f4f8e19d05c4432d1ef38e5ac2..88458bf681ba0de3b4a66b7e35ac6160
      }
    };
  
-@@ -606,7 +612,27 @@
+@@ -606,23 +612,69 @@
  
    // Uncaught exception handling, shared by the synchronous and the queued
    // path: SystemExit runs the at_exit blocks, a listener takes over if there
@@ -230,7 +235,33 @@ index 35e98dbc1d8207f4f8e19d05c4432d1ef38e5ac2..88458bf681ba0de3b4a66b7e35ac6160
    function $uncaught_exception(error) {
      if (error instanceof Opal.SystemExit) {
        // exit() raises SystemExit; run the at_exit blocks and exit with
-@@ -616,13 +642,15 @@
+       // its status (as the former Ruby CLI did).
+       return Opal.run_end_procs_and_exit(error);
+     }
++    if (!(error && error.$$is_exception)) {
++      // A raw JS throw of a non-Error value (an x-string bridge or a JS
++      // library throwing a string or a plain object): the shutdown machinery
++      // sends .nil? to this argument and parks it in $!, so it must be
++      // Ruby-shaped - `uncaught.$nil? is not a function` died inside the
++      // error handler instead of reporting the program's death. Raw JS
++      // Errors need nothing here: Exception is bridged to Error, so
++      // Error.prototype already carries $$is_exception and #backtrace reads
++      // the JS .stack.
++      var message = error && error.message !== undefined && error.message !== null
++        ? String(error.message)
++        : String(error);
++      var klass = Opal.RuntimeError || Opal.Exception;
++      if (klass) {
++        error = klass.$new(message);
++      } else {
++        // Too early for corelib to have loaded: report the JS error (its own
++        // stack is the useful trace) and still end with status 1.
++        Opal.print_uncaught_exception(error);
++        Opal.promise_unhandled_exception = true;
++        Opal.recorded_exit_status = 1;
++        return;
++      }
++    }
      if (Opal.uncaught_exception_listener) {
        return Opal.uncaught_exception_listener(error);
      }
@@ -420,10 +451,10 @@ index 7cff8ce425fdb44b0ead4a8559d6db150e0e70c6..99989bfe33e163a07e4880dba1fe0d90
    fails "The __FILE__ pseudo-variable with load equals the absolute path of a file loaded by a relative path" # LoadError: cannot load such file -- ruby/fixtures/code/file_fixture
    fails "The __FILE__ pseudo-variable with load equals the absolute path of a file loaded by an absolute path" # LoadError: cannot load such file -- ruby/fixtures/code/file_fixture
 diff --git a/spec/filters/bugs/process.rb b/spec/filters/bugs/process.rb
-index 8ae4274991fd8a998206e82a588ef0b6ddaeec2f..c2f20ab881690f6ade9ef3c074a5fc2788e02373 100644
+index 4016db16f721f05bcd5da59b33c6df514708cbf9..0502b6a0736e413492840ee6ea1aba4909e98e7c 100644
 --- a/spec/filters/bugs/process.rb
 +++ b/spec/filters/bugs/process.rb
-@@ -44,9 +44,8 @@ opal_filter "Process" do
+@@ -43,9 +43,8 @@ opal_filter "Process" do
    fails "Process.detach raises TypeError when pid argument does not have #to_int method" # Expected TypeError (no implicit conversion of Object into Integer) but got: NotImplementedError (NotImplementedError)
    fails "Process.detach tolerates not existing child process pid" # NameError: uninitialized constant Errno::ESRCH
    fails "Process.exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
@@ -435,3 +466,70 @@ index 8ae4274991fd8a998206e82a588ef0b6ddaeec2f..c2f20ab881690f6ade9ef3c074a5fc27
    fails "Process.getpgid coerces the argument to an Integer" # NoMethodError: undefined method `arguments' for #<MockIntObject:0xc9800 @value=87797 @calls=0>
    fails "Process.getpgid returns the process group ID for the calling process id when passed 0" # NotImplementedError: NotImplementedError
    fails "Process.getpgid returns the process group ID for the given process id" # NotImplementedError: NotImplementedError
+diff --git a/spec/lib/drill/uncaught_exception.test.mjs b/spec/lib/drill/uncaught_exception.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d2f72cbc364f6296b1729033a65480e77f386542
+--- /dev/null
++++ b/spec/lib/drill/uncaught_exception.test.mjs
+@@ -0,0 +1,61 @@
++// What exe/drill answers when the program dies outside the Ruby exception
++// model: a raw JavaScript throw (an x-string bridge, a JS library) and a
++// require the platform loader cannot answer.
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++// exe/drill is a build output: rebuild it once per spec file, into a private
++// tmp/ OUT (two rebuilds must not truncate one tracked exe).
++const EXE = (() => {
++  const build = spawnSync(process.execPath, [join(OPAL_ROOT, "tasks", "drill.mjs")], { encoding: "utf8", env: { ...process.env, OUT: `tmp/opal-drill-uncaught-${process.pid}` } });
++  assert.equal(build.status, 0, build.stderr);
++  return join(OPAL_ROOT, `tmp/opal-drill-uncaught-${process.pid}`);
++})();
++
++// Writes the files to a temporary directory and runs the first one; the
++// report is the point of these cases, so stderr comes back as it is.
++function run(files, args = []) {
++  const dir = mkdtempSync(join(tmpdir(), "opal-uncaught-"));
++  try {
++    for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source);
++    return spawnSync(process.execPath, [EXE, "--no-source-map", "-I", dir, ...args, join(dir, Object.keys(files)[0])], { encoding: "utf8", env: { ...process.env } });
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++}
++
++test("a raw JavaScript throw reports as a Ruby error", () => {
++  const result = run({
++    "main.rb": '# backtick_javascript: true\nputs "before"\n%x{\n  throw "boom-string"\n}\nputs "after"\n',
++  });
++  assert.equal(result.status, 1);
++  assert.equal(result.stdout, "before\n");
++  assert.match(result.stderr, /boom-string \(RuntimeError\)/);
++  // The handler used to die on its own bookkeeping instead of reporting.
++  assert.doesNotMatch(result.stderr, /Cannot create property|\$nil\? is not a function/);
++});
++
++test("$! carries the wrapped error to the at_exit blocks", () => {
++  const result = run({
++    "main.rb": '# backtick_javascript: true\nat_exit { p $!.class; p $!.message; p $!.is_a?(StandardError) }\n%x{\n  throw "boom-string"\n}\nputs "unreachable"\n',
++  });
++  assert.equal(result.status, 1);
++  assert.equal(result.stdout, "RuntimeError\n\"boom-string\"\ntrue\n");
++});
++
++test("a raw JavaScript Error keeps the Ruby exception shape", () => {
++  // Exception is bridged to Error, so a JS error answers $$is_exception and
++  // its .stack is the backtrace; only the class stays the generic one.
++  const result = run({
++    "main.rb": '# backtick_javascript: true\nputs "before"\n%x{\n  throw new TypeError("raw boom")\n}\nputs "after"\n',
++  });
++  assert.equal(result.status, 1);
++  assert.equal(result.stdout, "before\n");
++  assert.match(result.stderr, /raw boom/);
++  assert.doesNotMatch(result.stderr, /is not a function|Cannot create property/);
++});
