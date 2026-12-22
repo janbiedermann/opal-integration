@@ -37,6 +37,8 @@ consolidated tree:
   new paths until their original removal; later patches use the new paths too.
   Patch 0069 incorporates that commit's headless-browser documentation
   correction alongside the runner documentation update.
+  It also incorporates the Firefox 140 ESR runner correction from original
+  `327aae9565a91b0dcc46e3f1677fc04d02ac6099` (formerly 0091).
   Since runner paths are also introduced early, 0009 preserves the working CDP
   dependency lookup at its new location. Patch 0368 reproduces the change in
   lookup resolution caused by the original runner move, which left the relative
