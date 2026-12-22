@@ -62,9 +62,9 @@ consolidated tree:
   retained-filter explanation updates remain in 0579.
 - Patch 0643 incorporates the visibility filter updates from original commit
   `be4e2e5bffd3670db1f061e717d57a0159bb1bf6` (formerly 0644).
-- Patch 0660 incorporates main visibility filter removals from original commit
-  `1b8b7b5d02256e2abc6de548d6b9764b6bdf91ba` (0661); keyword forwarding
-  filter changes remain in 0661.
+- Patches 0659 and 0660 incorporate keyword forwarding and main visibility
+  filter updates respectively from original commit
+  `1b8b7b5d02256e2abc6de548d6b9764b6bdf91ba` (formerly 0661).
 - Patch 0677 incorporates const_source_location specs and filter updates from
   original commit `15b6767b16e78c14bd56c62080b78209d3195c76` (formerly 0678).
 - Patch 0694 incorporates Float filter changes from original commit
