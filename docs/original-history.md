@@ -59,6 +59,9 @@ consolidated tree:
   commit `d1fb16b623e9aee6e667c8eb595ad262d09e4cef` (formerly 0095).
 - Patch 0573 incorporates the backtrace filter removals from original commit
   `3de530183ca58cc72e687570422d58b2948ffcd9` (formerly 0574).
+- Patch 0585 incorporates the Process.ppid filter removal from original
+  stale-filter sweep `5371c62cb950eeb02127ab0f21d8ac77b2efca4d` (0687),
+  alongside its pre-split process argument handling.
 - Patches 0537 and 0577 incorporate Date and DateTime filter explanations and
   changes respectively from original commit
   `95d63b0e36612e323f9166d49560c87a44fa1786` (formerly 0579).
