@@ -2,6 +2,23 @@ export function root(path) {
   return path.startsWith('patches/FOLLOWUP/') ? 'patches/FOLLOWUP/' : 'patches/'
 }
 
+export function preflight(revision) {
+  if (!/^[0-9a-f]{40}$/.test(revision)) throw Error('Invalid revision.')
+  return `set -euo pipefail
+die() { echo "$*" >&2; exit 1; }
+cd "$(git rev-parse --show-toplevel)"
+[[ $(git rev-parse HEAD) == ${revision} ]] || die 'Wrong checkout or stale revision'
+state=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
+[[ -z $state ]] || die 'Clean the checkout first'
+check_dirs() {
+  local dir=$1
+  while [[ $dir != . ]]; do
+    [[ ! -L $dir && ( ! -e $dir || -d $dir ) && ! -e $dir/.git && ! -L $dir/.git ]] || die "Unsafe directory: $dir"
+    dir=$(dirname "$dir")
+  done
+}`
+}
+
 export function plan(revision, selected, topic) {
   if (!/^[0-9a-f]{40}$/.test(revision) || !selected.length) throw Error('Select at least one patch.')
   const base = root(selected[0])
@@ -29,20 +46,8 @@ export function plan(revision, selected, topic) {
   // Strict grammar above covers every interpolated value. A quoted here-doc
   // lets the command be pasted into another shell without invoking eval.
   const command = `bash <<'OPAL_MOVES'
-set -euo pipefail
-die() { echo "$*" >&2; exit 1; }
-cd "$(git rev-parse --show-toplevel)"
-[[ $(git rev-parse HEAD) == ${revision} ]] || die 'Wrong checkout or stale revision'
-state=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
-[[ -z $state ]] || die 'Clean the checkout first'
+${preflight(revision)}
 target='${target}'
-check_dirs() {
-  local dir=$1
-  while [[ $dir != . ]]; do
-    [[ ! -L $dir && ( ! -e $dir || -d $dir ) && ! -e $dir/.git && ! -L $dir/.git ]] || die "Unsafe directory: $dir"
-    dir=$(dirname "$dir")
-  done
-}
 check_dirs "$target"
 sources=(
 ${sources}

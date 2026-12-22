@@ -3,14 +3,24 @@ import {mkdirSync, writeFileSync, copyFileSync, readFileSync} from 'node:fs'
 import {resolve, basename} from 'node:path'
 import {build} from 'esbuild'
 import {parse} from './parse.js'
+import {validate} from './comments.js'
 
 const git = (...args) => execFileSync('git', args, {maxBuffer: 128 * 1024 ** 2})
 const revision = git('rev-parse', 'HEAD').toString().trim()
-const tree = git('ls-tree', '--full-tree', '-r', '-z', revision, '--', 'patches').toString().split('\0').filter(Boolean)
-const entries = [], ids = new Set()
+const tree = git('ls-tree', '--full-tree', '-r', '-z', revision, '--', 'patches', 'metadata/comments').toString().split('\0').filter(Boolean)
+const entries = [], comments = [], ids = new Set()
 for (const record of tree) {
   const [info, path] = record.split('\t')
   const [mode, , blob] = info.split(' ')
+  if (path.startsWith('metadata/comments/')) {
+    if (mode !== '100644' || !/^metadata\/comments\/[\w-]+\.json$/.test(path)) throw Error(`Invalid comment: ${path}`)
+    try {
+      comments.push({...validate(JSON.parse(git('cat-file', 'blob', blob))), file:path})
+    } catch (error) {
+      throw Error(`${path}: ${error.message}`)
+    }
+    continue
+  }
   const name = basename(path)
   const id = name.match(/^(\d+)/)?.[1]
   if (id && ids.has(id)) throw Error(`Duplicate ID ${id}`)
@@ -45,7 +55,7 @@ for (const entry of entries) {
   })
   writeFileSync(`${out}/patch/${entry.blob}.json`, JSON.stringify(files))
 }
-writeFileSync(`${out}/series.json`, JSON.stringify({revision, entries}))
+writeFileSync(`${out}/series.json`, JSON.stringify({revision, entries, comments}))
 for (const file of ['index.html', 'style.css', 'opal.svg']) copyFileSync(file, `${out}/${file}`)
 for (const [family, weight] of [['@fontsource-variable/inter', 'wght'], ['@fontsource/jetbrains-mono', '400']]) {
   const name = basename(family)

@@ -17,6 +17,51 @@ use positional pairing. Long lines may omit highlighting. Syntax is inferred
 per line. Binary payloads are identified without decoding. Script entries
 show Bash source only; building and viewing the site never executes them.
 
+## Review comments
+
+Choose **Patch** or **Directory** beside Source. The directory selector includes
+parent groups, nested topics and FOLLOWUP. Each count covers that exact target.
+The header speech bubble opens **Current** across both series; **Outdated**
+keeps the original discussions accessible. Its count is included in the header.
+
+Enter a public name and plain text, then preview and inspect the Bash command.
+Drafts stay in this tab until reload. Run the command locally at the displayed
+revision in a clean checkout. It creates and commits one JSON file, without
+pushing. Follow the shared verification and push workflow. **Comments become
+public in Git and on Pages.** Never include secrets or private discussion.
+After publication, refresh the snapshot to see the comment.
+
+A patch comment follows the exact ID **and** Git blob across directory moves.
+Even message-only changes produce a different blob. A missing ID, changed
+content or reused ID sends the comment to Outdated. Matching blobs under other
+IDs are linked as candidates only. A directory is identified by its full path
+and exists while it contains at least one patch, including descendants. A
+renamed or removed directory leaves an outdated thread; recreating the same
+path makes it current again. Check the original revision before starting a
+new thread. No automatic transfer or deletion occurs.
+
+### Direct authoring by agents and humans
+
+Add one UTF-8 JSON object per comment at `metadata/comments/<uuid>.json`
+(regular file, ASCII letters, digits, hyphens or underscores in the stem).
+Use a unique filename, stage and commit just that file. Use a JSON serializer
+for all fields. Required keys:
+
+- `revision`: full 40-character lowercase `git rev-parse HEAD` of the reviewed
+  snapshot; `created`: UTC timestamp from `new Date().toISOString()` with
+  milliseconds; `author`: single-line public name (1–100 characters);
+  `body`: plain text (1–8,000 characters). Names are self-reported. Check
+  Git history for commit attribution.
+- `target` for a patch: `{"kind":"patch","id":…,"path":…,"subject":…,"blob":…}`.
+  Copy the four values from the reviewed build's `series.json` entry. Preserve
+  leading zeros in the string ID. `path` is relative to the repository root;
+  `blob` is `git rev-parse "HEAD:$path"`.
+- `target` for a directory: `{"kind":"directory","path":"patches/corelib"}`.
+  Use the complete path without a trailing slash.
+
+Run the local build after committing. It validates tracked records and reports
+the filename of malformed data. Inspect the target and counts before pushing.
+
 ## Proposing a move
 
 Check one or more entries in the list and choose **Move**. With no boxes
