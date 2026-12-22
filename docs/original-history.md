@@ -184,6 +184,8 @@ consolidated tree:
   commit `6bb924255f085667390914c3b2833d29b0ad089a` (formerly 0122).
 - Patch 0167 incorporates the benchmark measurement correction from original
   commit `237068b8913bd7e6253c7bccfe194ac9d1bc073d` (formerly 0168).
+- Patch 00143 incorporates benchmark YAML loop-count normalization from
+  original commit `ff3495223fe7c4003ccb36f6249b665cdb6b1151` (patch 0389).
 - Patch 0190 incorporates the test semicolon correction and regenerated
   compiler key from original commit `50d7bc75030d3188eb5e9d0545479586f349d01e`
   (formerly 0194).
