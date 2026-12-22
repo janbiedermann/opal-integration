@@ -60,6 +60,9 @@ consolidated tree:
 - Patch 0066 removes the Bun and Deno CI jobs and setup steps alongside their
   drivers, moving those workflow changes from original benchmark repair
   `ff3495223fe7c4003ccb36f6249b665cdb6b1151` (0389).
+- Patch 0333 incorporates the performance driver's deferred minification from
+  original `6655ad318670e9207e4d22733345bf9cb4901559` (formerly 0346), so
+  comparisons work when the older checkout lacks vendored Terser.
 - Patch 0573 incorporates the backtrace filter removals from original commit
   `3de530183ca58cc72e687570422d58b2948ffcd9` (formerly 0574).
 - Patch 0585 incorporates the Process.ppid filter removal from original
