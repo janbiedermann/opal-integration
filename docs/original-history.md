@@ -59,9 +59,9 @@ consolidated tree:
   commit `d1fb16b623e9aee6e667c8eb595ad262d09e4cef` (formerly 0095).
 - Patch 0573 incorporates the backtrace filter removals from original commit
   `3de530183ca58cc72e687570422d58b2948ffcd9` (formerly 0574).
-- Patch 0577 incorporates Date and DateTime filter changes from original
-  commit `95d63b0e36612e323f9166d49560c87a44fa1786` (0579); unrelated
-  retained-filter explanation updates remain in 0579.
+- Patches 0537 and 0577 incorporate Date and DateTime filter explanations and
+  changes respectively from original commit
+  `95d63b0e36612e323f9166d49560c87a44fa1786` (formerly 0579).
 - Patch 0643 incorporates the visibility filter updates from original commit
   `be4e2e5bffd3670db1f061e717d57a0159bb1bf6` (formerly 0644).
 - Patches 0659 and 0660 incorporate keyword forwarding and main visibility
