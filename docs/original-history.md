@@ -83,6 +83,10 @@ consolidated tree:
   `bcccca8acee2631efcd8ff03cf2bafe75e8fab92` (formerly 0758), and the
   regular-form pattern-matching warning filter removal from original
   `177cc1442eb5b204c2b8691b59a6f0d2bf44f0ec` (0707).
+- Patch 0753 incorporates byte-fidelity regression specs and the related
+  Kernel filter removal from original commit
+  `23dd3844114c5d99d350593bd8930abfacb633c4` (formerly 0754). The
+  compile-side regression also exercises the preceding xstring patch 0752.
 - Patch 00570525 incorporates the browser TestOpalError test-class fix from
   original `6c80da93f911b11ee75432e4432085f5be76ed60` (formerly 0117),
   alongside the exclusions that require it.
