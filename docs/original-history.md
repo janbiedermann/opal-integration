@@ -170,6 +170,8 @@ consolidated tree:
   original commit `434c00566654e82589a262f6d6639a400cc7489a` (formerly 0808).
 - Patch 0831 incorporates the corresponding builder comment correction from
   original commit `fecb1298b727ba34d090e0ee9c89bd698b163698` (formerly 0836).
+- Patch 0715 incorporates the Marshal depth-limit filter removal from original
+  commit `0e334f6721cc4d5fe43be59a8e31c92c34cc7425` (patch 0716).
 - Scripts 01825, 0408 and 04355 import pinned upstream dependencies immediately
   before their historical introduction; the following historical patches
   retain the corresponding local adaptations and other changes.
