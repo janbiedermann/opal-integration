@@ -50,6 +50,9 @@ consolidated tree:
   gaps to identify their original positions.
 - Patch 0100 incorporates the Integer#chr filter restoration from original
   commit `11473a1aac2058e2affe4a76068cb1c5d8c65e77` (formerly 0116).
+- Patch 0003 incorporates the interpolated-symbol intern correction from
+  original `4aed9eb6d3fabcc73a2509f5a1eaec91a1a95749` (0100), which retains
+  its unrelated String and Encoding changes.
 - Patch 0106 incorporates removal of debug logging from original commit
   `fcd68bc398f8fea57a6867adfeb27e9218bac0e9` (formerly 0145).
 - Patches 0106 and 0107 incorporate their respective exception-state fixes

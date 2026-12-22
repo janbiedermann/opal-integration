@@ -1,9 +1,11 @@
 import {execFileSync} from 'node:child_process'
+import {isUtf8} from 'node:buffer'
 import {mkdirSync, writeFileSync, copyFileSync, readFileSync} from 'node:fs'
 import {resolve, basename} from 'node:path'
 import {build} from 'esbuild'
 import {parse} from './parse.js'
-import {validate} from './comments.js'
+import {history} from './context.js'
+import {validate, matchesLine} from './comments.js'
 
 const git = (...args) => execFileSync('git', args, {maxBuffer: 128 * 1024 ** 2})
 const revision = git('rev-parse', 'HEAD').toString().trim()
@@ -38,7 +40,9 @@ const bytes = execFileSync('git', ['cat-file', '--batch'], {
 })
 const out = resolve(process.argv[2] || 'dist')
 mkdirSync(`${out}/patch`, {recursive: true})
+const context = history()
 let offset = 0, count = 0
+const patches = []
 for (const entry of entries) {
   const end = bytes.indexOf(10, offset)
   const size = Number(bytes.toString('ascii', offset, end).split(' ')[2])
@@ -46,6 +50,10 @@ for (const entry of entries) {
   offset = end + 2 + size
   const source = data.toString()
   const {files, ...meta} = parse(source, basename(entry.path))
+  if (!meta.script && !Buffer.from(source).equals(data)) {
+    const raw = data.toString('latin1').split(/^diff --git /m).slice(1)
+    files.forEach((f,i) => { f.invalidEncoding = !isUtf8(Buffer.from(raw[i], 'latin1')) })
+  }
   count += files.length
   Object.assign(entry, meta, {
     paths: [...new Set(files.flatMap(f => f.before ? [f.before, f.path] : [f.path]))],
@@ -53,8 +61,18 @@ for (const entry of entries) {
     removed: files.reduce((total, f) => total + (f.removed || 0), 0),
     encodingWarning: !Buffer.from(source).equals(data)
   })
-  writeFileSync(`${out}/patch/${entry.blob}.json`, JSON.stringify(files))
+  patches.push({entry, files, source})
 }
+for (const follow of [false, true]) for (const {entry, files, source} of patches) {
+  if (entry.path.startsWith('patches/FOLLOWUP/') !== follow) continue
+  context.patch(entry, files, source)
+  for (const c of comments) {
+    if (c.target.kind === 'line' && c.target.id === entry.id && !matchesLine(files, c.target, entry.script)) c.unmatched = true
+  }
+  entry.data = `${entry.id}-${revision}.json`
+  writeFileSync(`${out}/patch/${entry.data}`, JSON.stringify(files))
+}
+console.log(context.summary())
 writeFileSync(`${out}/series.json`, JSON.stringify({revision, entries, comments}))
 for (const file of ['index.html', 'style.css', 'opal.svg']) copyFileSync(file, `${out}/${file}`)
 for (const [family, weight] of [['@fontsource-variable/inter', 'wght'], ['@fontsource/jetbrains-mono', '400']]) {
