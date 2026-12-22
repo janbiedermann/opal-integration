@@ -1,0 +1,499 @@
+From 19329782a848c17fd52a5e5c3fa759b52fe099c2 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 22 Oct 2026 11:19:39 +0000
+Subject: [PATCH] bundler: port settings with its validator, mirrors and
+ feature flags
+
+settings.rb, settings/validator.rb, mirror.rb and feature_flag.rb join
+the port, along with rubygems' cooldown_settings.rb. The root carries
+settings, feature_flag, ruby_scope and app_config_path, and the call
+sites that had been answering documented settings defaults go back to
+the faithful calls: frozen_bundle?, local_platform, Definition's
+lockfile_checksums/local_overrides/force_ruby_platform, and the
+resolver's cache hint. Deviations: autoloads became requires (the
+mirror set at its use site, for stdlib socket), vendored_uri resolves
+to the ported rubygems/uri, credential_store_class checks the constant
+instead of the un-vendored require the builder would resolve, the key
+rewrites drop the mutating String methods corelib lacks, and ruby_scope
+reads RUBY_VERSION for want of RbConfig. bundler_settings_spec.rb
+(11 examples) covers it; the gemfile-root example now resets the
+memoized root, which local_platform's settings guard reaches.
+
+
+diff --git a/spec/opal/gems/bundler_settings_spec.rb b/spec/opal/gems/bundler_settings_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..67643550cd99388511971baef1126d08e3261339
+--- /dev/null
++++ b/spec/opal/gems/bundler_settings_spec.rb
+@@ -0,0 +1,133 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++require 'fileutils'
++
++describe 'Bundler::Settings' do
++  def env_keys
++    %w[BUNDLE_FROZEN BUNDLE_JOBS BUNDLE_WITH BUNDLE_CACHE_PATH BUNDLE_APP_CONFIG]
++  end
++
++  def with_env(hash)
++    hash.each {|key, value| ENV[key] = value }
++    begin
++      yield
++    ensure
++      hash.each_key {|key| ENV.delete(key) }
++    end
++  end
++
++  before :each do
++    env_keys.each {|key| ENV.delete(key) }
++    Bundler.reset_settings_and_root!
++  end
++
++  after :each do
++    env_keys.each {|key| ENV.delete(key) }
++    Bundler.reset_settings_and_root!
++  end
++
++  it "answers the defaults of DEFAULT_CONFIG" do
++    settings = Bundler::Settings.new
++    settings[:retry].should == 3
++    settings[:timeout].should == 10
++    settings[:redirect].should == 5
++    settings[:cache_all].should == true
++    settings[:lockfile_checksums].should == true
++    settings[:prefer_patch].should == false
++    settings[:jobs].should == nil
++    settings[:frozen].should == nil
++  end
++
++  it "encodes setting names into config and ENV keys" do
++    Bundler::Settings.key_for("path.system").should == "BUNDLE_PATH__SYSTEM"
++    Bundler::Settings.key_for("system-bindir").should == "BUNDLE_SYSTEM___BINDIR"
++    Bundler::Settings.key_for("local.foo").should == "BUNDLE_LOCAL__FOO"
++    Bundler::Settings.key_for(:frozen).should == "BUNDLE_FROZEN"
++  end
++
++  it "converts configured values by key kind" do
++    with_env("BUNDLE_FROZEN" => "false", "BUNDLE_JOBS" => "3", "BUNDLE_WITH" => "test dev") do
++      settings = Bundler::Settings.new
++      settings[:frozen].should == false
++      settings[:jobs].should == 3
++      settings[:with].should == [:test, :dev]
++    end
++  end
++
++  it "answers env-set keys from #all and #locations" do
++    with_env("BUNDLE_FROZEN" => "true") do
++      settings = Bundler::Settings.new
++      settings.all.should include("frozen")
++      # locations reports the raw configured value, not the converted one.
++      settings.locations("frozen").should == {env: "true"}
++    end
++  end
++
++  it "restores the previous value when a temporary block ends" do
++    settings = Bundler::Settings.new
++    inside = settings.temporary("jobs" => "7") { settings[:jobs] }
++    inside.should == 7
++    settings[:jobs].should == nil
++  end
++
++  it "writes, reloads and lists local settings through .bundle/config" do
++    Dir.chdir(File.expand_path(tmp('bundler_settings')).tap {|dir| FileUtils.mkdir_p(dir) }) do
++      FileUtils.mkdir_p("sub")
++      Dir.chdir("sub") do
++        # A root-less Settings never reads the local file (as upstream);
++        # Bundler.settings builds one with Bundler.root.join(".bundle").
++        root = Pathname.new(Dir.pwd).join(".bundle")
++        settings = Bundler::Settings.new(root)
++        settings.set_local(:jobs, "4")
++        File.read(".bundle/config").should include("BUNDLE_JOBS")
++        reloaded = Bundler::Settings.new(root)
++        reloaded[:jobs].should == 4
++        # raw configured value again:
++        reloaded.locations("jobs").should == {local: "4"}
++      end
++    end
++  end
++
++  it "collects local overrides without the local. prefix" do
++    Dir.chdir(File.expand_path(tmp('bundler_settings_overrides')).tap {|dir| FileUtils.mkdir_p(dir) }) do
++      root = Pathname.new(Dir.pwd).join(".bundle")
++      settings = Bundler::Settings.new(root)
++      settings.set_local("local.hello", "/tmp/hello")
++      Bundler::Settings.new(root).local_overrides.should == {"hello" => "/tmp/hello"}
++    end
++  end
++
++  it "reports unconfigured keys through pretty_values_for" do
++    settings = Bundler::Settings.new
++    settings.pretty_values_for(:retry).should ==
++      ["You have not configured a value for `retry`"]
++  end
++
++  it "obeys the env for Bundler.frozen_bundle? through the root settings" do
++    with_env("BUNDLE_FROZEN" => "true") do
++      Bundler.reset_settings_and_root!
++      Bundler.frozen_bundle?.should == true
++    end
++    with_env("BUNDLE_FROZEN" => "false", "BUNDLE_DEPLOYMENT" => "true") do
++      Bundler.reset_settings_and_root!
++      Bundler.frozen_bundle?.should == false
++    end
++    Bundler.reset_settings_and_root!
++    Bundler.frozen_bundle?.should == nil
++  end
++
++  it "answers the feature flags for the ported Bundler major" do
++    Bundler.feature_flag.bundler_4_mode?.should == true
++    Bundler.feature_flag.bundler_5_mode?.should == false
++    Bundler.feature_flag.removed_major?(3).should == true
++  end
++
++  it "answers the scoped bundle path and the cache path default" do
++    Bundler.ruby_scope.should == "#{RUBY_ENGINE}/#{RUBY_VERSION}"
++    Bundler::Settings.new.app_cache_path.should == "vendor/cache"
++    with_env("BUNDLE_CACHE_PATH" => "vendor/x") do
++      Bundler::Settings.new.app_cache_path.should == "vendor/x"
++    end
++  end
++end
+diff --git a/spec/opal/gems/bundler_spec.rb b/spec/opal/gems/bundler_spec.rb
+index e3530f2bb30ad1f5b1b27387792dd619e9a90e95..067f6b25b2da2958dce9e0ad1fbc609d3f240da3 100644
+--- a/spec/opal/gems/bundler_spec.rb
++++ b/spec/opal/gems/bundler_spec.rb
+@@ -114,6 +114,10 @@ describe 'Bundler' do
+ 
+   describe 'SharedHelpers gemfile finding' do
+     before :each do
++      # Bundler.root is memoized (local_platform's settings guard reaches it
++      # through Bundler.settings), so this example needs a fresh one under its
++      # BUNDLE_GEMFILE; the reset after keeps this tmp root from leaking.
++      Bundler.reset_settings_and_root!
+       @dir = tmp('bundler_gemfiles')
+       FileUtils.mkdir_p(@dir)
+       @gemfile = File.join(@dir, 'Gemfile')
+@@ -135,6 +139,7 @@ describe 'Bundler' do
+       else
+         ENV.delete 'BUNDLE_LOCKFILE'
+       end
++      Bundler.reset_settings_and_root!
+     end
+ 
+     it "takes the gemfile from BUNDLE_GEMFILE" do
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
+index 61157f801447357ca40c14b4af4c4c029d5122f9..5f085b2565571cc786a3d85ac48bd3caeb3b1632 100644
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
+@@ -34,6 +34,8 @@ require_relative "bundler/uri_credentials_filter"
+ require_relative "bundler/plugin"
+ require_relative "bundler/checksum"
+ require_relative "bundler/ruby_version"
++require_relative "bundler/feature_flag"
++require_relative "bundler/settings"
+ require_relative "bundler/rubygems_integration"
+ require_relative "bundler/source"
+ require_relative "bundler/source/metadata"
+@@ -85,11 +87,8 @@ module Bundler
+       @ui = ui
+     end
+ 
+-    # Opal: upstream's `local_platform` first obeys settings'
+-    # :force_ruby_platform; settings arrives with M8.2 and the guard comes
+-    # back with it. Nothing else to ask here: the port's platform is the
+-    # plain "ruby" one (see Gem::Platform.local).
+     def local_platform
++      return Gem::Platform::RUBY if Bundler.settings[:force_ruby_platform]
+       Gem::Platform.local
+     end
+ 
+@@ -97,12 +96,11 @@ module Bundler
+       Gem::Platform.generic(local_platform)
+     end
+ 
+-    # Opal: upstream answers settings[:frozen] and falls back to
+-    # settings[:deployment]; Bundler.settings is not ported yet (it lands
+-    # with the `bundle` command slices), so the settings default - not
+-    # frozen - answers until then.
+     def frozen_bundle?
+-      false
++      frozen = Bundler.settings[:frozen]
++      return frozen unless frozen.nil?
++
++      Bundler.settings[:deployment]
+     end
+ 
+     # Opal: upstream's reset! also resets the plugin system (not ported) and
+@@ -154,6 +152,37 @@ module Bundler
+       SharedHelpers.default_bundle_dir
+     end
+ 
++    def app_config_path
++      if app_config = ENV["BUNDLE_APP_CONFIG"]
++        app_config_pathname = Pathname.new(app_config)
++
++        if app_config_pathname.absolute?
++          app_config_pathname
++        else
++        app_config_pathname.expand_path(root)
++        end
++      else
++        root.join(".bundle")
++      end
++    end
++
++    def settings
++      @settings ||= Settings.new(app_config_path)
++    rescue GemfileNotFound
++      @settings = Settings.new
++    end
++
++    def feature_flag
++      @feature_flag ||= FeatureFlag.new(Bundler.settings[:simulate_version] || VERSION)
++    end
++
++    # Opal: RbConfig is not defined in this runtime, and RUBY_VERSION is what
++    # the running interpreter reports, so the scope uses it for the upstream
++    # RbConfig::CONFIG["ruby_version"] half.
++    def ruby_scope
++      "#{Bundler.rubygems.ruby_engine}/#{RUBY_VERSION}"
++    end
++
+     # Opal: bundle_path, specs_path, user_home, configure, ui and the reset
+     # family wait for M8.2, where settings and the bundle directory become
+     # live code.
+@@ -242,8 +271,6 @@ module Bundler
+       FileUtils.remove_entry_secure(path) if path && File.exist?(path)
+     end
+ 
+-    # Opal: upstream asks settings for the cache directory name; settings
+-    # arrives with M8.2, and until then this answers its default.
+     def locked_gems
+       @locked_gems ||=
+         if defined?(@definition) && @definition
+@@ -256,7 +283,7 @@ module Bundler
+ 
+     def app_cache(custom_path = nil)
+       path = custom_path || root
+-      Pathname.new(path).join("vendor", "cache")
++      Pathname.new(path).join(Bundler.settings.app_cache_path)
+     end
+ 
+     def eval_yaml_gemspec(path, contents)
+diff --git a/stdlib/bundler/definition.rb b/stdlib/bundler/definition.rb
+index e386776c07f7c7a5c5ec35fdf2537f6a1bc25bbf..0baa3755ae96c9bbc28d5cf3986816481d8aad1f 100644
+--- a/stdlib/bundler/definition.rb
++++ b/stdlib/bundler/definition.rb
+@@ -145,10 +145,7 @@ module Bundler
+         @locked_sources = []
+         @originally_locked_specs = @locked_specs
+         @originally_locked_sources = @locked_sources
+-        # Opal: Bundler.settings is not ported yet (it arrives with the
+-        # `bundle` command slices); its default for lockfile_checksums is
+-        # off, so that answer goes here until settings lands.
+-        @locked_checksums = false
++        @locked_checksums = Bundler.settings[:lockfile_checksums]
+       end
+ 
+       @unlocking_ruby ||= if @ruby_version && locked_ruby_version_object
+@@ -680,10 +677,7 @@ module Bundler
+     end
+ 
+     def should_add_extra_platforms?
+-      # Opal: Bundler.settings is not ported yet (it lands with the `bundle`
+-      # command slices); its force_ruby_platform default is off, and that
+-      # answer goes into the guard until settings lands.
+-      !lockfile_exists? && Bundler::MatchPlatform.generic_local_platform_is_ruby?
++      !lockfile_exists? && Bundler::MatchPlatform.generic_local_platform_is_ruby? && !Bundler.settings[:force_ruby_platform]
+     end
+ 
+     def lockfile_exists?
+@@ -991,11 +985,7 @@ module Bundler
+     def converge_locals
+       locals = []
+ 
+-      # Opal: Bundler.settings is not ported yet (it lands with the `bundle`
+-      # command slices); its local_overrides answer is {} until then, so the
+-      # loop body never runs and converge_locals answers false - what upstream
+-      # does with an unconfigured `bundle config local.`.
+-      {}.map do |k, v|
++      Bundler.settings.local_overrides.map do |k, v|
+         spec   = @dependencies.find {|s| s.name == k }
+         source = spec&.source
+         if source&.respond_to?(:local_override!)
+diff --git a/stdlib/bundler/resolver.rb b/stdlib/bundler/resolver.rb
+index 4813a21f5b2acd3ad955d4d6caebadf2f3fde603..ece8a72a89fc81c9168dec4967d0143e5ea0f310 100644
+--- a/stdlib/bundler/resolver.rb
++++ b/stdlib/bundler/resolver.rb
+@@ -391,10 +391,7 @@ module Bundler
+       matching_part = name
+       requirement_label = SharedHelpers.pretty_dependency(package.dependency)
+       cache_message = begin
+-                          # Opal: Bundler.settings is unported (it lands with the
+-                          # command slices); the default app_cache path Bundler.app_cache
+-                          # already answers goes here instead of settings.app_cache_path.
+-                          " or in gems cached in vendor/cache" if Bundler.app_cache.exist?
++                          " or in gems cached in #{Bundler.settings.app_cache_path}" if Bundler.app_cache.exist?
+                         rescue GemfileNotFound
+                           nil
+                         end
+diff --git a/stdlib/bundler/settings.rb b/stdlib/bundler/settings.rb
+index 0502a074a7bdd259764e2067c6186cd4b2ebca05..d126a19ea5c6fd350f8085e3d7de4a3d48e528f5 100644
+--- a/stdlib/bundler/settings.rb
++++ b/stdlib/bundler/settings.rb
+@@ -2,9 +2,10 @@
+ 
+ module Bundler
+   class Settings
+-    autoload :Mirror,  File.expand_path("mirror", __dir__)
+-    autoload :Mirrors, File.expand_path("mirror", __dir__)
+-    autoload :Validator, File.expand_path("settings/validator", __dir__)
++    # Opal: upstream autoloads these with File.expand_path names; the port
++    # requires the validator eagerly (the bundle rule) and loads the mirror
++    # set where it is used, since it pulls in stdlib socket.
++    require_relative "settings/validator"
+ 
+     BOOL_KEYS = %w[
+       auto_install
+@@ -159,13 +160,16 @@ module Bundler
+     def all
+       keys = @temporary.keys.union(@global_config.keys, @local_config.keys, @env_config.keys)
+ 
+-      keys.map! do |key|
++      # Opal: corelib has no mutating String#gsub!/String#downcase! (nor
++      # Array#map!), so the key rewrite is the non-destructive variant; the
++      # ___-before-__ order of the original gsubs is kept.
++      keys = keys.map do |key|
+         key = key.delete_prefix("BUNDLE_")
+-        key.gsub!("___", "-")
+-        key.gsub!("__", ".")
+-        key.downcase!
+-        key
+-      end.sort!
++        key = key.gsub("___", "-")
++        key = key.gsub("__", ".")
++        key.downcase
++      end
++      keys.sort!
+       keys
+     end
+ 
+@@ -178,10 +182,9 @@ module Bundler
+     def all_including_stored_credentials
+       keys = stored_credential_keys.map do |key|
+         key = key.delete_prefix("BUNDLE_")
+-        key.gsub!("___", "-")
+-        key.gsub!("__", ".")
+-        key.downcase!
+-        key
++        key = key.gsub("___", "-")
++        key = key.gsub("__", ".")
++        key.downcase
+       end
+ 
+       # The listing comes from the globally selected store, but a host can name
+@@ -202,7 +205,10 @@ module Bundler
+ 
+     def mirror_for(uri)
+       if uri.is_a?(String)
+-        require_relative "vendored_uri"
++        # Opal: no vendored uri copy; the ported rubygems uri defines
++        # Gem::URI and its constructor (upstream's vendored_uri.rb requires
++        # the same code from the Bundler gem's vendor tree).
++        require "rubygems/uri"
+         uri = Gem::URI(uri)
+       end
+ 
+@@ -217,6 +223,8 @@ module Bundler
+     end
+ 
+     def gem_mirrors
++      # Opal: the autoloads above go to a require at the use site instead.
++      require_relative "mirror"
+       all.inject(Mirrors.new) do |mirrors, k|
+         mirrors.parse(k, self[k]) if k.start_with?("mirror.")
+         mirrors
+@@ -591,12 +599,12 @@ module Bundler
+       return @credential_store_class if defined?(@credential_store_class)
+ 
+       @credential_store_class =
+-        begin
+-          require "rubygems/credential_store"
+-          Gem::CredentialStore if Gem::CredentialStore.respond_to?(:for)
+-        rescue LoadError
+-          nil
+-        end
++        # Opal: the port does not vendor rubygems/credential_store (its
++        # native backends shell out to the OS keyring tools), and the
++        # builder resolves literal requires at build time, so the upstream
++        # require/rescue LoadError dance cannot run here; the constant
++        # check answers the nil the missing file would raise.
++        (Gem::CredentialStore if defined?(Gem::CredentialStore) && Gem::CredentialStore.respond_to?(:for))
+ 
+       if @credential_store_class.nil?
+         Bundler.ui.warn "The `credential_store` setting is set but this RubyGems does not provide a credential store. Falling back to the Bundler config file."
+@@ -668,7 +676,7 @@ module Bundler
+     def credential_host(raw_key)
+       return raw_key unless CREDENTIAL_URL_KEY.match?(raw_key)
+ 
+-      require_relative "vendored_uri"
++      require "rubygems/uri"
+       Gem::URI(raw_key).host || raw_key
+     rescue Gem::URI::Error
+       raw_key
+@@ -804,8 +812,9 @@ module Bundler
+         return {} unless valid_file
+         (serializer_class.load(file.read) || {}).inject({}) do |config, (k, v)|
+           k = k.dup
+-          k << "/" if /https?:/i.match?(k) && !k.end_with?("/", "__#{FALLBACK_TIMEOUT_URI_OPTION.upcase}")
+-          k.gsub!(".", "__")
++          # Opal: no mutating String methods in corelib (see key_for).
++          k += "/" if /https?:/i.match?(k) && !k.end_with?("/", "__#{FALLBACK_TIMEOUT_URI_OPTION.upcase}")
++          k = k.gsub(".", "__")
+ 
+           unless k.start_with?("#")
+             if k.include?("-")
+@@ -858,8 +867,10 @@ module Bundler
+       key = key_to_s(key)
+       key = normalize_uri(key) if key.start_with?("http", "mirror.http")
+       key = key.gsub(".", "__")
+-      key.gsub!("-", "___")
+-      key.upcase!
++      # Opal: corelib has no mutating String methods, so the destructive
++      # tail of upstream's key_for is written as expression rewrites.
++      key = key.gsub("-", "___")
++      key = key.upcase
+ 
+       key.gsub(/\A([ #]*)/, '\1BUNDLE_')
+     end
+@@ -867,7 +878,7 @@ module Bundler
+     def self.remove_userinfo(key)
+       return key unless CREDENTIAL_URL_KEY.match?(key)
+ 
+-      require_relative "vendored_uri"
++      require "rubygems/uri"
+       uri = Gem::URI(key)
+       return key unless uri.userinfo
+ 
+@@ -888,7 +899,7 @@ module Bundler
+         suffix = $3
+       end
+       uri = URINormalizer.normalize_suffix(uri)
+-      require_relative "vendored_uri"
++      require "rubygems/uri"
+       uri = Gem::URI(uri)
+       unless uri.absolute?
+         raise ArgumentError, format("Gem sources must be absolute. You provided '%s'.", uri)
+diff --git a/stdlib/bundler/version.rb b/stdlib/bundler/version.rb
+index 2bcbaa59b93c88bcfda604bd8a7bcd169b53c186..003a6a893d16e93dd3c841a9ec0e0b70f4b9f377 100644
+--- a/stdlib/bundler/version.rb
++++ b/stdlib/bundler/version.rb
+@@ -19,7 +19,6 @@ module Bundler
+   end
+ 
+   def self.simulated_version
+-    # Opal: Bundler.settings lands with M8.2; nothing reaches this before.
+     @simulated_version ||= Bundler.settings[:simulate_version]
+   end
+ end

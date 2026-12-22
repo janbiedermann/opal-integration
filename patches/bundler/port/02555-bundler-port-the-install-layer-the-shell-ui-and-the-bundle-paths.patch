@@ -1,0 +1,986 @@
+From 643688aac1dc68c33a3fba8108ae81b94ec47b6b Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 22 Oct 2026 12:27:22 +0000
+Subject: [PATCH] bundler: port the install layer, the Shell UI and the bundle
+ paths
+
+installer.rb with installer/{parallel_installer,gem_installer,
+standalone}.rb, rubygems_gem_installer.rb, source/path/installer.rb,
+process_lock.rb, the UI trio (ui.rb, UI::Shell, UI::RGProxy) and
+environment_preserver.rb join the port, and SharedHelpers.set_env comes
+forward with them. The root gains configure, bundle_path,
+create_bundle_path, configured_bundle_path, bin_path, system_bindir,
+specs_path, user_bundle_path, use_system_gems?, mkdir_p and the
+gem-home configurers, and Bundler.ui/ui= and the resolver logger go back
+to their faithful bodies; Gem.ui, the lazy DefaultUserInteraction getter
+the port had dropped, returns to lib/rubygems.rb for the verbose
+Gem.time. Deviations: no vendored Thor (Gem.ruby for the binstub stub,
+the Shell rewritten over plain IO without colors or thread-local
+levels), load_plugins empty like the pluginless RubyGems, no extension
+build or plugin fork in the installers, the ParallelInstaller always on
+its serial path behind the sequential Worker, and ProcessLock on M6's
+exclusive-create lock file. bundler_installer_spec.rb (6 examples) and
+a --local Installer#run over the fixture repository cover it; the
+exe/ruby and exe/gem bundles are rebuilt for the Gem.ui getter.
+
+
+diff --git a/spec/lib/gems/bundler_local.test.mjs b/spec/lib/gems/bundler_local.test.mjs
+index 61ac8dca3c341fa04909a525f77f1f31db0e478f..04ed7cd9fe35557c22e82624de6cdd1ddbb428f3 100644
+--- a/spec/lib/gems/bundler_local.test.mjs
++++ b/spec/lib/gems/bundler_local.test.mjs
+@@ -166,6 +166,39 @@ end
+ puts JSON.generate(out)
+ `;
+ 
++// `bundle install`'s run, in --local form so the sources stay off the
++// fetcher that M8.4 has not ported: the definition installs (the gem-source
++// specs are already in the repository, the path source generates its
++// binstub), writes the lockfile - here install.lock, so the fixture lock
++// stays for the other probes - and that lock reads back with no re-resolve.
++const INSTALL_PROBE = String.raw`require "json"
++require "bundler"
++
++out = {}
++Bundler.reset_settings_and_root!
++
++defn = Bundler::Definition.build("Gemfile", "install.lock", true)
++installer = Bundler::Installer.new(Dir.pwd, defn)
++installer.run({ local: true })
++out["post_install_messages"] = installer.post_install_messages
++
++lock = File.read("install.lock")
++parsed = Bundler::LockfileParser.new(lock)
++out["installed_lock_specs"] = parsed.specs.map(&:full_name).sort
++
++bin = File.join(Bundler.rubygems.gem_dir, "bin", "pathgem-bin")
++out["path_bin"] = File.exist?(bin)
++out["path_bin_ruby"] = out["path_bin"] ? File.read(bin).include?("ruby") : false
++# the bundle path was created and its bundler.lock is gone with the lock
++out["bundle_path"] = Dir.exist?(Bundler.bundle_path.to_s)
++out["lock_released"] = !File.exist?(File.join(Bundler.bundle_path.to_s, "bundler.lock"))
++
++defn2 = Bundler::Definition.build("Gemfile", "install.lock", nil)
++out["resolve_needed_after"] = !!defn2.resolve_needed?
++
++puts JSON.generate(out)
++`;
++
+ describe("Bundler over a local repository", () => {
+   let app;
+ 
+@@ -191,8 +224,18 @@ describe("Bundler over a local repository", () => {
+       mkdirSync(join(app, "pathgem", "lib"), { recursive: true });
+       writeFileSync(join(app, "pathgem", f), readFileSync(join(pathgem, f)));
+     }
++    writeFileSync(join(app, "pathgem", "pathgem.gemspec"), readFileSync(join(pathgem, "pathgem.gemspec")).toString()
++      .replace(
++        '  s.files = ["lib/pathgem.rb"]',
++        '  s.files = ["lib/pathgem.rb", "bin/pathgem-bin"]\n  s.executables = ["pathgem-bin"]',
++      ));
++    // An executable for the install slice: Bundler generates a binstub for
++    // the path source, so the path gem declares one.
++    mkdirSync(join(app, "pathgem", "bin"), { recursive: true });
++    writeFileSync(join(app, "pathgem", "bin", "pathgem-bin"), "puts :pathgem\n");
+     writeFileSync(join(DIR, "bundler_probe.rb"), PROBE);
+     writeFileSync(join(DIR, "bundler_resolve_probe.rb"), RESOLVE_PROBE);
++    writeFileSync(join(DIR, "bundler_install_probe.rb"), INSTALL_PROBE);
+   });
+ 
+   after(() => rmSync(DIR, { recursive: true, force: true }));
+@@ -243,4 +286,24 @@ describe("Bundler over a local repository", () => {
+     // hello (~> 2.0) is not in the repository, and the solver reports it
+     assert.deepEqual(answer.bad, ["Bundler::GemNotFound", true]);
+   });
++
++  test("the installer installs, binstubs the path gem and writes a readable lock", () => {
++    // DEBUG raises the Shell UI level so the debug print_using_message lines
++    // are visible, as with upstream's bundle install runs.
++    const r = run(OPAL, app, { DEBUG: "1" }, [join(DIR, "bundler_install_probe.rb")]);
++    assert.equal(r.status, 0, r.err);
++    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
++
++    assert.equal(answer.bundle_path, true, "the installer created the bundle path")
++    assert.equal(answer.lock_released, true, "the ProcessLock lock file goes when the block ends")
++    assert.deepEqual(answer.post_install_messages, {});
++    assert.deepEqual(answer.installed_lock_specs, ["hello-1.0.0", "pathgem-0.1", "world-0.5"]);
++    assert.equal(answer.path_bin, true, "the path gem got its binstub");
++    assert.equal(answer.path_bin_ruby, true, "the binstub runs the port's ruby command");
++    // the install wrote a lock the Gemfile reads back with no re-resolve
++    assert.equal(answer.resolve_needed_after, false);
++    // the Shell UI told what it used
++    assert.match(r.out, /Using hello 1\.0\.0/);
++    assert.match(r.out, /Using pathgem 0\.1 from/);
++  });
+ });
+diff --git a/spec/opal/gems/bundler_installer_spec.rb b/spec/opal/gems/bundler_installer_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..6618ab80b9450b62ff017f143a5b0a7f5b27643d
+--- /dev/null
++++ b/spec/opal/gems/bundler_installer_spec.rb
+@@ -0,0 +1,72 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++require 'fileutils'
++
++describe 'Bundler install layer' do
++  it "answers the default bundle location from the system gems" do
++    settings = Bundler::Settings.new
++    settings.path.use_system_gems?.should == true
++    settings.path.path.should == Bundler.rubygems.gem_dir
++  end
++
++  it "runs the process lock around its block and removes the lock file" do
++    Dir.chdir(File.expand_path(tmp('bundler_process_lock')).tap {|dir| FileUtils.mkdir_p(dir) }) do
++      inside = nil
++      answer = Bundler::ProcessLock.lock(Dir.pwd) do
++        inside = File.exist?("bundler.lock")
++        :done
++      end
++      inside.should == true
++      answer.should == :done
++      File.exist?("bundler.lock").should == false
++    end
++  end
++
++  it "levels the Shell UI and drops colors" do
++    shell = Bundler::UI::Shell.new
++    shell.level("info").should == true
++    shell.level("debug").should == false
++    shell.level = "debug"
++    shell.level("debug").should == true
++    -> { shell.level = "nope" }.should raise_error(ArgumentError)
++    -> { shell.level("nope") }.should raise_error(RuntimeError)
++    shell.add_color("plain", :red).should == "plain"
++  end
++
++  it "dedups warnings by text" do
++    shell = Bundler::UI::Shell.new
++    shell.warn("only once")
++    shell.warn("only once") # the second call must not raise nor repeat
++    shell.instance_variable_get(:@warning_history).should == ["only once"]
++  end
++
++  it "backups the original environment key behind set_env" do
++    old = ENV["GEM_HOME"]
++    begin
++      ENV.delete("GEM_HOME")
++      ENV.delete("BUNDLER_ORIG_GEM_HOME")
++      Bundler::SharedHelpers.set_env("GEM_HOME", "/tmp/bundle-home")
++      ENV["GEM_HOME"].should == "/tmp/bundle-home"
++      ENV["BUNDLER_ORIG_GEM_HOME"].should ==
++        Bundler::EnvironmentPreserver::INTENTIONALLY_NIL
++      -> { Bundler::SharedHelpers.set_env("NOT_A_BUNDLER_KEY", "x") }
++        .should raise_error(ArgumentError)
++    ensure
++      ENV.delete("GEM_HOME")
++      ENV.delete("BUNDLER_ORIG_GEM_HOME")
++      ENV["GEM_HOME"] = old if old
++    end
++  end
++
++  it "wires the RGProxy over the Gem UI when Bundler.ui is set" do
++    shell = Bundler::UI::Shell.new
++    Bundler.ui = shell
++    begin
++      Bundler.ui.should == shell
++      Gem::DefaultUserInteraction.ui.class.should == Bundler::UI::RGProxy
++    ensure
++      Bundler.ui = Bundler::UI::Silent.new
++    end
++  end
++end
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
+index 5f085b2565571cc786a3d85ac48bd3caeb3b1632..b9072c14d218f95c8a508b8edcf2e8daf719e7f4 100644
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
+@@ -20,6 +20,7 @@ require_relative "bundler/match_metadata"
+ require_relative "bundler/match_remote_metadata"
+ require_relative "bundler/override"
+ require_relative "bundler/shared_helpers"
++require_relative "bundler/environment_preserver"
+ require_relative "bundler/dependency"
+ require_relative "bundler/index"
+ require_relative "bundler/lazy_specification"
+@@ -28,7 +29,7 @@ require_relative "bundler/stub_specification"
+ require_relative "bundler/endpoint_specification"
+ require_relative "bundler/materialization"
+ require_relative "bundler/spec_set"
+-require_relative "bundler/ui/silent"
++require_relative "bundler/ui"
+ require_relative "bundler/uri_normalizer"
+ require_relative "bundler/uri_credentials_filter"
+ require_relative "bundler/plugin"
+@@ -51,6 +52,10 @@ require_relative "bundler/definition"
+ require_relative "bundler/resolver"
+ require_relative "bundler/gem_version_promoter"
+ require_relative "bundler/source/rubygems_aggregate"
++require_relative "bundler/installer"
++require_relative "bundler/rubygems_gem_installer"
++require_relative "bundler/source/path/installer"
++require_relative "bundler/process_lock"
+ 
+ # Bundler provides a consistent environment for Ruby projects by
+ # tracking and installing the exact gems and versions that are needed.
+@@ -73,17 +78,12 @@ require_relative "bundler/source/rubygems_aggregate"
+ #
+ module Bundler
+   class << self
+-    # Opal: the interactive Shell UI (and with it the RGProxy that mirrors it
+-    # into Gem's user interaction) arrives with the command layer in M8.2;
+-    # until then callers only log, so this answers upstream's Silent UI - the
+-    # same one upstream's --silent runs use.
+     def ui
+-      @ui ||= UI::Silent.new
++      (defined?(@ui) && @ui) || (self.ui = UI::Shell.new)
+     end
+ 
+     def ui=(ui)
+-      # Opal: upstream also wires UI::RGProxy.new(ui) into Gem's user
+-      # interaction; that comes with the Shell UI in M8.2.
++      Bundler.rubygems.ui = UI::RGProxy.new(ui)
+       @ui = ui
+     end
+ 
+@@ -183,9 +183,89 @@ module Bundler
+       "#{Bundler.rubygems.ruby_engine}/#{RUBY_VERSION}"
+     end
+ 
+-    # Opal: bundle_path, specs_path, user_home, configure, ui and the reset
+-    # family wait for M8.2, where settings and the bundle directory become
+-    # live code.
++    def configure
++      @configure ||= configure_gem_home_and_path
++    end
++
++    # Returns absolute path of where gems are installed on the filesystem.
++    def bundle_path
++      @bundle_path ||= Pathname.new(configured_bundle_path.path).expand_path(root)
++    end
++
++    def create_bundle_path
++      mkdir_p(bundle_path) unless bundle_path.exist?
++
++      @bundle_path = bundle_path.realpath
++    rescue Errno::EEXIST
++      raise PathError, "Could not install to path `#{bundle_path}` " \
++        "because a file already exists at that path. Either remove or rename the file so the directory can be created."
++    end
++
++    def configured_bundle_path
++      @configured_bundle_path ||= Bundler.settings.path.tap(&:validate!)
++    end
++
++    # Returns absolute location of where binstubs are installed to.
++    def bin_path
++      @bin_path ||= begin
++        path = Bundler.settings[:bin] || "bin"
++        Pathname.new(path).expand_path(root).expand_path
++      end
++    end
++
++    def system_bindir
++      # Gem.bindir doesn't always return the location that RubyGems will install
++      # system binaries. If you put '-n foo' in your .gemrc, RubyGems will
++      # install binstubs there instead. Unfortunately, RubyGems doesn't expose
++      # that directory at all, so rather than parse .gemrc ourselves, we allow
++      # the directory to be set as well, via `bundle config set --local bindir foo`.
++      Bundler.settings[:system_bindir] || Bundler.rubygems.gem_bindir
++    end
++
++    def use_system_gems?
++      configured_bundle_path.use_system_gems?
++    end
++
++    def user_bundle_path(dir = "home")
++      env_var, fallback = case dir
++                          when "home"
++                            ["BUNDLE_USER_HOME", proc { Pathname.new(user_home).join(".bundle") }]
++                          when "cache"
++                            ["BUNDLE_USER_CACHE", proc { user_bundle_path.join("cache") }]
++                          when "config"
++                            ["BUNDLE_USER_CONFIG", proc { user_bundle_path.join("config") }]
++                          when "plugin"
++                            ["BUNDLE_USER_PLUGIN", proc { user_bundle_path.join("plugin") }]
++                          else
++                            raise BundlerError, "Unknown user path requested: #{dir}"
++      end
++      # `fallback` will already be a Pathname, but Pathname.new() is
++      # idempotent so it's OK
++      Pathname.new(ENV.fetch(env_var, &fallback))
++    end
++
++    def configure_gem_home_and_path(path = bundle_path)
++      configure_gem_path
++      configure_gem_home(path)
++      Bundler.rubygems.clear_paths
++    end
++
++    def configure_gem_path
++      unless use_system_gems?
++        # this needs to be empty string to cause
++        # PathSupport.split_gem_path to only load up the
++        # Bundler --path setting as the GEM_PATH.
++        Bundler::SharedHelpers.set_env "GEM_PATH", ""
++      end
++    end
++
++    def configure_gem_home(path)
++      Bundler::SharedHelpers.set_env "GEM_HOME", path.to_s
++    end
++
++    def specs_path
++      bundle_path.join("specifications")
++    end
+ 
+     def read_file(file)
+       SharedHelpers.filesystem_access(file, :read) do
+@@ -271,6 +351,12 @@ module Bundler
+       FileUtils.remove_entry_secure(path) if path && File.exist?(path)
+     end
+ 
++    def mkdir_p(path)
++      SharedHelpers.filesystem_access(path, :create) do |p|
++        FileUtils.mkdir_p(p)
++      end
++    end
++
+     def locked_gems
+       @locked_gems ||=
+         if defined?(@definition) && @definition
+diff --git a/stdlib/bundler/installer.rb b/stdlib/bundler/installer.rb
+index 98eca38e3ca51cc0296d14d3c3c5253fe1912240..32fba8e8abe0158c4cd1687a1bfd57c6927c8c7b 100644
+--- a/stdlib/bundler/installer.rb
++++ b/stdlib/bundler/installer.rb
+@@ -122,9 +122,14 @@ module Bundler
+       bin_path = bin_path
+       relative_gemfile_path = Bundler.default_gemfile.relative_path_from(bin_path)
+       relative_gemfile_path = relative_gemfile_path
+-      ruby_command = Thor::Util.ruby_command
++      # Opal: Thor is not vendored; Thor::Util.ruby_command answers the
++      # running interpreter's command, which Gem.ruby names.
++      ruby_command = Gem.ruby
+       ruby_command = ruby_command
+       template_path = File.expand_path("templates/Executable", __dir__)
++      # Opal: the builder bundles no non-Ruby files, so this template (and
++      # the binstub path it feeds) is not reachable in a compiled bundle;
++      # the `binstubs` command of M8.4 embeds it if that slice lands.
+       template = File.read(template_path)
+ 
+       Bundler.mkdir_p(bin_path)
+@@ -172,7 +177,8 @@ module Bundler
+       standalone_path = Bundler.root.join(path).relative_path_from(bin_path)
+       standalone_path = standalone_path
+       template = File.read(File.expand_path("templates/Executable.standalone", __dir__))
+-      ruby_command = Thor::Util.ruby_command
++      # Opal: Thor is not vendored; see the other ruby_command.
++      ruby_command = Gem.ruby
+       ruby_command = ruby_command
+ 
+       Bundler.mkdir_p(bin_path)
+@@ -218,17 +224,10 @@ module Bundler
+     end
+ 
+     def load_plugins
+-      Gem.load_plugins
+-
+-      requested_path_gems = @definition.specs.select {|s| s.source.is_a?(Source::Path) }
+-      path_plugin_files = requested_path_gems.flat_map do |spec|
+-        spec.matches_for_glob("rubygems_plugin#{Bundler.rubygems.suffix_pattern}")
+-      rescue TypeError
+-        error_message = "#{spec.name} #{spec.version} has an invalid gemspec"
+-        raise Gem::InvalidSpecificationException, error_message
+-      end
+-      Gem.load_plugin_files(path_plugin_files)
+-      Gem.load_env_plugins
++      # Opal: the port's RubyGems carries no plugin manager (GEMS.md §1),
++      # so this is empty: Gem.load_plugins, the path-gem plugin scan through
++      # matches_for_glob and Gem.load_env_plugins all ride on it upstream.
++      nil
+     end
+ 
+     def ensure_specs_are_compatible!
+diff --git a/stdlib/bundler/installer/parallel_installer.rb b/stdlib/bundler/installer/parallel_installer.rb
+index 8b10ad855a02897649317b2beb7389da70a50405..dfb0dbdf6f9161000c1df2b6a439dfb8f58e4d7d 100644
+--- a/stdlib/bundler/installer/parallel_installer.rb
++++ b/stdlib/bundler/installer/parallel_installer.rb
+@@ -88,11 +88,13 @@ module Bundler
+         Gem::Specification.reset
+       end
+ 
+-      if @size > 1
+-        install_with_worker
+-      else
+-        install_serially
+-      end
++      # Opal: upstream's two Worker pools exchange results through one
++      # shared response queue and blocking deq, which is what lets downloads
++      # and installs interleave; the sequential Worker has nothing to
++      # interleave, so the port always runs upstream's size==1 serial path.
++      # It reaches the same installs in resolution order, and the pools and
++      # their enqueue machinery stay for a future threading story.
++      install_serially
+ 
+       handle_error if failed_specs.any?
+       @specs
+@@ -117,32 +119,11 @@ module Bundler
+     end
+ 
+     def with_jobserver
+-      # The jobserver hands tokens to child `make` processes through MAKEFLAGS
+-      # using the GNU make `--jobserver-auth` protocol. nmake, the default make
+-      # on mswin, instead reads MAKEFLAGS as bare option letters and aborts
+-      # every native extension build with `fatal error U1065: invalid option
+-      # '-'`. Skip the jobserver when nmake is in use. Other Windows toolchains
+-      # such as mingw use GNU make and keep working through the inherited pipe.
+-      return yield if nmake? || bsd_make?
+-
+-      begin
+-        r, w = IO.pipe
+-        r.close_on_exec = false
+-        w.close_on_exec = false
+-        w.write("*" * @size)
+-
+-        old_makeflags = ENV["MAKEFLAGS"]
+-        ENV["MAKEFLAGS"] = [old_makeflags, "--jobserver-auth=#{r.fileno},#{w.fileno}"].compact.join(" ")
+-
+-        yield
+-      ensure
+-        # Restore MAKEFLAGS before closing the pipe so a close failure can't
+-        # leave the process with descriptors that point at a closed pipe.
+-        old_makeflags ? ENV["MAKEFLAGS"] = old_makeflags : ENV.delete("MAKEFLAGS")
+-
+-        r&.close
+-        w&.close
+-      end
++      # Opal: the ported RubyGems builds no native extensions (its installer
++      # refuses gems that declare them), so no `make` child ever reads job
++      # tokens, and the IO.pipe/fileno handoff behind MAKEFLAGS has no use
++      # here. The block runs directly; nmake?/bsd_make? stay un-called.
++      yield
+     end
+ 
+     # Mirror how RubyGems' extension builder picks the make program so the
+@@ -179,7 +160,9 @@ module Bundler
+     end
+ 
+     def response_queue
+-      @response_queue ||= Thread::Queue.new
++      # Opal: the sequential Worker answers results from deq itself and
++      # ignores this; Thread::Queue would need stdlib thread.rb.
++      nil
+     end
+ 
+     def do_download(spec_install, worker_num)
+@@ -264,11 +247,13 @@ module Bundler
+       end
+       t = String.new("In #{gemfile_name}:\n")
+       tree.each_with_index do |s, depth|
+-        t << "  " * depth.succ << s.name
++        # Opal: corelib has no mutable String#<<, so the tree builds by
++        # concatenation.
++        t += "  " * depth.succ + s.name
+         unless tree.last == s
+-          t << %( was resolved to #{s.version}, which depends on)
++          t += %( was resolved to #{s.version}, which depends on)
+         end
+-        t << %(\n)
++        t += %(\n)
+       end
+       t
+     end
+diff --git a/stdlib/bundler/resolver.rb b/stdlib/bundler/resolver.rb
+index ece8a72a89fc81c9168dec4967d0143e5ea0f310..7b1921d1c1635a6ff817f29477f50f1947e39be9 100644
+--- a/stdlib/bundler/resolver.rb
++++ b/stdlib/bundler/resolver.rb
+@@ -82,10 +82,8 @@ module Bundler
+ 
+       @cached_dependencies[root] = { root_version => root_dependencies }
+ 
+-      # Opal: UI::Shell arrives with the command slices; until then the
+-      # resolver's logger is a Silent UI, which drops the debug and warn
+-      # lines the Shell would print (level= has nothing to turn up).
+-      logger = Bundler::UI::Silent.new
++      logger = Bundler::UI::Shell.new
++      logger.level = debug? ? "debug" : "warn"
+ 
+       [root, logger]
+     end
+diff --git a/stdlib/bundler/rubygems_gem_installer.rb b/stdlib/bundler/rubygems_gem_installer.rb
+index e33f135c59e4c936ea2a4bf01ed60e8b11dde085..41d999cf1a8e2c770ceb40bd7be5a038c1d2f63c 100644
+--- a/stdlib/bundler/rubygems_gem_installer.rb
++++ b/stdlib/bundler/rubygems_gem_installer.rb
+@@ -4,15 +4,19 @@ require "rubygems/installer"
+ 
+ module Bundler
+   class RubyGemsGemInstaller < Gem::Installer
+-    # Can be removed once RubyGems 4.0.0 support is dropped
+-    unless private_method_defined?(:assign_content_address)
+-      private def assign_content_address; end
+-    end
+-
+-    # Cap how many jobserver slots a single gem's `make` may grab so that one
+-    # gem with many recipes doesn't starve the others sharing the pool. Beyond
+-    # a handful of jobs the extra parallelism rarely pays off in practice.
+-    MAX_JOBS_PER_GEM = 3
++    # Opal: what this port leaves out of upstream's file, one deviation for
++    # whole subsystems the port's RubyGems lacks (GEMS.md §1):
++    #
++    # * native extensions: Gem::Installer#verify_buildable refuses gems that
++    #   declare extensions and there is no Gem::Ext, so the build_extensions
++    #   override, its cache copying, the jobserver slotting (build_jobs,
++    #   connect_to_jobserver, prepare_extension_build) and the
++    #   warn_skipped_extensions half all go;
++    # * plugins: the port generates no plugins, so the
++    #   generate_plugins/remove_stale_plugins fork of #install and
++    #   warn_skipped_plugins go with them;
++    # * RubyGems backports: the `Bundler.rubygems.provides?` guards answer
++    #   false against the ported 4.1 and stay in place for the record.
+ 
+     def check_executable_overwrite(filename)
+       # Bundler needs to install gems regardless of binstub overwriting
+@@ -29,7 +33,9 @@ module Bundler
+ 
+       # Completely remove any previous gem files
+       strict_rm_rf gem_dir
+-      strict_rm_rf spec.extension_dir
++      # Opal: with no extensions there is no extension_dir half of this;
++      # the ported Specification answers nil.
++      strict_rm_rf(spec.extension_dir) if spec.extension_dir
+ 
+       SharedHelpers.filesystem_access(gem_dir, :create) do
+         FileUtils.mkdir_p gem_dir
+@@ -39,11 +45,6 @@ module Bundler
+         extract_files
+       end
+ 
+-      if options[:build_extension] == false
+-        warn_skipped_extensions
+-      elsif spec.extensions.any?
+-        build_extensions
+-      end
+       write_build_info_file
+       run_post_build_hooks
+ 
+@@ -51,13 +52,6 @@ module Bundler
+         generate_bin
+       end
+ 
+-      if options[:install_plugin] == false
+-        remove_stale_plugins
+-        warn_skipped_plugins
+-      else
+-        generate_plugins
+-      end
+-
+       write_spec
+ 
+       SharedHelpers.filesystem_access("#{gem_home}/cache", :write) do
+@@ -89,104 +83,6 @@ module Bundler
+       nil
+     end
+ 
+-    def generate_plugins
+-      return unless Gem::Installer.method_defined?(:generate_plugins, false)
+-
+-      ensure_writable_dir @plugins_dir
+-
+-      if spec.plugins.empty?
+-        remove_plugins_for(spec, @plugins_dir)
+-      else
+-        regenerate_plugins_for(spec, @plugins_dir)
+-      end
+-    end
+-
+-    # Reimplemented from RubyGems, since RubyGems older than 4.1 doesn't
+-    # provide it
+-    def remove_stale_plugins
+-      return unless spec.plugins.empty?
+-
+-      ensure_writable_dir @plugins_dir
+-      remove_plugins_for(spec, @plugins_dir)
+-    end
+-
+-    def warn_skipped_extensions
+-      return if spec.extensions.empty?
+-
+-      Bundler.ui.warn "#{spec.full_name} contains native extensions that were not built.\n" \
+-                      "To build extensions, unset no_build_extension and run `bundle pristine #{spec.name}`."
+-    end
+-
+-    def warn_skipped_plugins
+-      return if spec.plugins.empty?
+-
+-      Bundler.ui.warn "#{spec.full_name} contains plugins that were not installed.\n" \
+-                      "To install plugins, unset no_install_plugin and run `bundle pristine #{spec.name}`."
+-    end
+-
+-    if Bundler.rubygems.provides?("< 3.5.19")
+-      def generate_bin_script(filename, bindir)
+-        bin_script_path = File.join bindir, formatted_program_filename(filename)
+-
+-        Gem.open_file_with_lock(bin_script_path) do
+-          require "fileutils"
+-          FileUtils.rm_f bin_script_path # prior install may have been --no-wrappers
+-
+-          File.open(bin_script_path, "wb", 0o755) do |file|
+-            file.write app_script_text(filename)
+-            file.chmod(options[:prog_mode] || 0o755)
+-          end
+-        end
+-
+-        verbose bin_script_path
+-
+-        generate_windows_script filename, bindir
+-      end
+-    end
+-
+-    def build_jobs
+-      @jobserver_read_io&.read_nonblock(MAX_JOBS_PER_GEM, @jobserver_tokens)
+-      acquired_jobs = @jobserver_tokens.empty? ? nil : @jobserver_tokens.size
+-
+-      acquired_jobs || Bundler.settings[:jobs] || super
+-    rescue IO::WaitReadable, EOFError
+-      1
+-    end
+-
+-    def build_extensions
+-      @jobserver_tokens = +""
+-      @jobserver_read_io, @jobserver_write_io = connect_to_jobserver
+-
+-      extension_cache_path = options[:bundler_extension_cache_path]
+-      extension_dir = spec.extension_dir
+-      unless extension_cache_path && extension_dir
+-        prepare_extension_build(extension_dir)
+-        return super
+-      end
+-
+-      build_complete = SharedHelpers.filesystem_access(extension_cache_path.join("gem.build_complete"), :read, &:file?)
+-      if build_complete && !options[:force]
+-        SharedHelpers.filesystem_access(File.dirname(extension_dir)) do |p|
+-          FileUtils.mkpath p
+-        end
+-        SharedHelpers.filesystem_access(extension_cache_path) do
+-          FileUtils.cp_r extension_cache_path, extension_dir
+-        end
+-      else
+-        prepare_extension_build(extension_dir)
+-        super
+-        SharedHelpers.filesystem_access(extension_cache_path.parent, &:mkpath)
+-        SharedHelpers.filesystem_access(extension_cache_path) do
+-          FileUtils.cp_r extension_dir, extension_cache_path
+-        end
+-      end
+-    ensure
+-      unless @jobserver_tokens.empty?
+-        @jobserver_write_io.write(@jobserver_tokens)
+-        @jobserver_write_io.flush
+-      end
+-    end
+-
+     def spec
+       if Bundler.rubygems.provides?("< 3.3.12") # RubyGems implementation rescues and re-raises errors before 3.3.12 and we don't want that
+         @package.spec
+@@ -201,27 +97,6 @@ module Bundler
+ 
+     private
+ 
+-    def connect_to_jobserver
+-      return unless ENV["MAKEFLAGS"]
+-      # We append our own --jobserver-auth, so read the last one. Otherwise a
+-      # parent jobserver's descriptors (e.g. `bundle install` run under
+-      # `make -j`) would be picked up instead of the pool ParallelInstaller created.
+-      read_fd, write_fd = ENV["MAKEFLAGS"].scan(/--jobserver-auth=(\d+),(\d+)/).last
+-
+-      return unless read_fd && write_fd
+-
+-      # Pass explicit modes. On POSIX, IO.new detects the descriptor's access
+-      # mode, but on Windows it can't, so the write end would default to read
+-      # mode and raise "IOError: not opened for writing" when releasing slots.
+-      [IO.new(read_fd.to_i, "r", autoclose: false), IO.new(write_fd.to_i, "w", autoclose: false)]
+-    end
+-
+-    def prepare_extension_build(extension_dir)
+-      SharedHelpers.filesystem_access(extension_dir, :create) do
+-        FileUtils.mkdir_p extension_dir
+-      end
+-    end
+-
+     def strict_rm_rf(dir)
+       return unless File.exist?(dir)
+       return if Dir.empty?(dir)
+diff --git a/stdlib/bundler/shared_helpers.rb b/stdlib/bundler/shared_helpers.rb
+index 00d86ef07e21a525abe5fb4d37209d903eda4efb..20cc12bc50b21b22ff21d4bb5683004c90875803 100644
+--- a/stdlib/bundler/shared_helpers.rb
++++ b/stdlib/bundler/shared_helpers.rb
+@@ -9,10 +9,11 @@ require_relative "current_ruby"
+ # and requires "bundler/constants" from "bundler.rb", where autoloads would
+ # leave it outside a compiled bundle.
+ #
+-# The subprocess-environment block - set_bundle_environment, set_env,
++# The subprocess-environment block - set_bundle_environment,
+ # set_bundle_variables, set_path, set_rubyopt, set_rubylib, bundle_bin_path,
+-# gemspec_path, source_root - waits for M8.3, where `bundle exec` and the
+-# installer start handing environments to child processes.
++# gemspec_path, source_root - waits for M8.3, where `bundle exec` starts
++# handing environments to child processes. set_env comes with the M8.2
++# installer, whose configure_gem_home_and_path writes GEM_HOME/GEM_PATH.
+ module Bundler
+   module SharedHelpers
+     def root
+@@ -264,6 +265,17 @@ module Bundler
+       find_file(*gemfile_names)
+     end
+ 
++    def set_env(key, value)
++      raise ArgumentError, "new key #{key}" unless EnvironmentPreserver::BUNDLER_KEYS.include?(key)
++      orig_key = "#{EnvironmentPreserver::BUNDLER_PREFIX}#{key}"
++      orig = ENV[key]
++      orig ||= EnvironmentPreserver::INTENTIONALLY_NIL
++      ENV[orig_key] ||= orig
++
++      ENV[key] = value
++    end
++    public :set_env
++
+     def gemfile_names
+       ["gems.rb", "Gemfile"]
+     end
+diff --git a/stdlib/bundler/source/path.rb b/stdlib/bundler/source/path.rb
+index 61715f64bc4063315f33eb5c1df63143616bbe88..6596ee44f8036d330fb75974a095d36358be59fc 100644
+--- a/stdlib/bundler/source/path.rb
++++ b/stdlib/bundler/source/path.rb
+@@ -4,8 +4,8 @@ module Bundler
+   class Source
+     class Path < Source
+       # Opal: upstream autoloads Source::Path::Installer (path/installer.rb,
+-      # which generates bins and would build extensions); it arrives with
+-      # M8.2's install path, and only generate_bin reaches it.
++      # which generates bins and would build extensions); the port loads it
++      # eagerly through bundler.rb.
+ 
+       attr_reader :path, :options, :root_path, :original_path
+       attr_writer :name
+diff --git a/stdlib/bundler/source/path/installer.rb b/stdlib/bundler/source/path/installer.rb
+index 39765e5da22970f28aad1048fcda4be4084f99f5..66a9cbd6dc7600712bd0ddabc8b6b43b8acd3a1b 100644
+--- a/stdlib/bundler/source/path/installer.rb
++++ b/stdlib/bundler/source/path/installer.rb
+@@ -24,10 +24,10 @@ module Bundler
+         def post_install
+           run_hooks(:pre_install)
+ 
+-          unless @disable_extensions || Bundler.settings[:no_build_extension]
+-            build_extensions
+-            run_hooks(:post_build)
+-          end
++          # Opal: the ported Gem::Installer builds no extensions - a gem
++          # declaring them was refused at pre_install_checks - so upstream's
++          # build_extensions/post_build arm goes; path gems come through
++          # Source::Path#generate_bin, which already passes disable_extensions.
+ 
+           generate_bin unless spec.executables.empty?
+ 
+diff --git a/stdlib/bundler/source/rubygems.rb b/stdlib/bundler/source/rubygems.rb
+index c6cbcac5aa9a0457b32393d36f36421d96984d16..89b7ba52098dca4da2047c463b20e5dffd2df12a 100644
+--- a/stdlib/bundler/source/rubygems.rb
++++ b/stdlib/bundler/source/rubygems.rb
+@@ -626,10 +626,8 @@ module Bundler
+           path = fetch_gem_if_possible(spec, options[:previous_spec])
+           raise GemNotFound, "Could not find #{spec.file_name} for installation" unless path
+ 
+-          # Opal: upstream requires its own installer subclass (a Gem::Installer
+-          # that rewrites paths for git/path gems) here. That file arrives with
+-          # M8.2's install path; a static require of the absent file would
+-          # break every bundle that loads this source.
++          REQUIRE_MUTEX.synchronize { require_relative "../rubygems_gem_installer" }
++
+           installer = Bundler::RubyGemsGemInstaller.at(
+             path,
+             content_address: (spec.content_address if Gem::ContentAddress.content_addressed?(spec, validate_ruby_abi: false)),
+diff --git a/stdlib/bundler/ui.rb b/stdlib/bundler/ui.rb
+index 7a4fa03669811c717f41f1b5673bdfe1643371c7..9a5f821d838ee1ba56782684f13e525a116f9c82 100644
+--- a/stdlib/bundler/ui.rb
++++ b/stdlib/bundler/ui.rb
+@@ -2,8 +2,10 @@
+ 
+ module Bundler
+   module UI
+-    autoload :RGProxy, File.expand_path("ui/rg_proxy", __dir__)
+-    autoload :Shell,   File.expand_path("ui/shell", __dir__)
+-    autoload :Silent,  File.expand_path("ui/silent", __dir__)
++    # Opal: upstream autoloads the three; the port requires them (the bundle
++    # rule of eager requires).
++    require_relative "ui/silent"
++    require_relative "ui/shell"
++    require_relative "ui/rg_proxy"
+   end
+ end
+diff --git a/stdlib/bundler/ui/shell.rb b/stdlib/bundler/ui/shell.rb
+index ac37eb5e9fa47ab7419862c195dac9c78eecd57d..92326bc62bddd51b6466aff24064ca08b3d3c50f 100644
+--- a/stdlib/bundler/ui/shell.rb
++++ b/stdlib/bundler/ui/shell.rb
+@@ -1,7 +1,5 @@
+ # frozen_string_literal: true
+ 
+-require_relative "../vendored_thor"
+-
+ module Bundler
+   module UI
+     class Shell
+@@ -11,17 +9,22 @@ module Bundler
+       attr_writer :shell
+       attr_reader :output_stream
+ 
++      # Opal: upstream paints this Shell through the vendored Thor
++      # (bundler/vendor/thor), which the port does not vendor. It answers the
++      # same surface over plain $stdout/$stderr: add_color never colors (the
++      # corelib has no tty? probe, and coloring test output would be worse
++      # than losing color), word_wrap runs at 80 columns, ask/yes?/no? read a
++      # line from $stdin, and the per-thread log level collapses onto the
++      # instance variable - the port runs cooperatively single-threaded.
+       def initialize(options = {})
+-        Thor::Base.shell = options["no-color"] ? Thor::Shell::Basic : nil
+-        @shell = Thor::Base.shell.new
++        @shell = nil
+         @level = ENV["DEBUG"] ? "debug" : "info"
+         @warning_history = []
+         @output_stream = :stdout
+-        @thread_safe_logger_key = "logger_level_#{object_id}"
+       end
+ 
+       def add_color(string, *color)
+-        @shell.set_color(string, *color)
++        string
+       end
+ 
+       def info(msg = nil, newline = nil)
+@@ -76,16 +79,21 @@ module Bundler
+         level("debug")
+       end
+ 
+-      def ask(msg)
+-        @shell.ask(msg, :green)
++      def ask(msg, color = nil)
++        msg += " " unless msg.end_with?(" ")
++        $stdout.print(msg)
++        $stdout.flush
++        answer = $stdin.gets
++        raise "#{msg}No input received" if answer.nil?
++        answer.chomp
+       end
+ 
+-      def yes?(msg)
+-        @shell.yes?(msg, :green)
++      def yes?(msg, color = nil)
++        ask("#{msg} (Y/N)").match?(/\A(y|yes|y)\z/i)
+       end
+ 
+-      def no?(msg)
+-        @shell.no?(msg)
++      def no?(msg, color = nil)
++        ask("#{msg} (Y/N)").match?(/\A(n|no|n)\z/i)
+       end
+ 
+       def level=(level)
+@@ -94,13 +102,12 @@ module Bundler
+       end
+ 
+       def level(name = nil)
+-        current_level = Thread.current.thread_variable_get(@thread_safe_logger_key) || @level
+-        return current_level unless name
++        return @level unless name
+ 
+         unless index = LEVELS.index(name)
+           raise "#{name.inspect} is not a valid level"
+         end
+-        index <= LEVELS.index(current_level)
++        index <= LEVELS.index(@level)
+       end
+ 
+       def output_stream=(symbol)
+@@ -134,25 +141,32 @@ module Bundler
+ 
+         msg = word_wrap(msg) if newline.is_a?(Hash) && newline[:wrap]
+         if newline.nil?
+-          @shell.say(msg, color)
++          say(msg)
+         else
+-          @shell.say(msg, color, newline)
++          say(msg, color, newline)
+         end
+       end
+ 
++      # The stand-in for Thor's shell.say: print the message, adding the
++      # newline unless it trails whitespace (Thor's own rule).
++      def say(msg, color = nil, new_line = nil)
++        msg = msg.to_s
++        new_line = !msg.match?(/( |\t)\Z/) if new_line.nil?
++        $stdout.print(msg)
++        $stdout.print("\n") if new_line
++      end
++
+       def tell_err(message, color = nil, newline = nil)
+-        return if @shell.send(:stderr).closed?
++        return if $stderr.closed?
+ 
+-        newline = !message.to_s.match?(/( |\t)\Z/) if newline.nil?
++        message = message.to_s
++        newline = !message.match?(/( |\t)\Z/) if newline.nil?
+         message = word_wrap(message) if newline.is_a?(Hash) && newline[:wrap]
+ 
+-        color = nil if color && !$stderr.tty?
+-
+-        buffer = @shell.send(:prepare_message, message, *color)
+-        buffer << "\n" if newline && !message.to_s.end_with?("\n")
++        message += "\n" if newline && !message.end_with?("\n")
+ 
+-        @shell.send(:stderr).print(buffer)
+-        @shell.send(:stderr).flush
++        $stderr.print(message)
++        $stderr.flush
+       end
+ 
+       def strip_leading_spaces(text)
+@@ -160,19 +174,19 @@ module Bundler
+         spaces ? text.gsub(/#{spaces}/, "") : text
+       end
+ 
+-      def word_wrap(text, line_width = Thor::Terminal.terminal_width)
++      def word_wrap(text, line_width = 80)
+         strip_leading_spaces(text).split("\n").collect do |line|
+           line.length > line_width ? line.gsub(/(.{1,#{line_width}})(\s+|$)/, "\\1\n").strip : line
+         end * "\n"
+       end
+ 
+       def with_level(desired_level)
+-        old_level = level
+-        Thread.current.thread_variable_set(@thread_safe_logger_key, desired_level)
++        old_level = @level
++        @level = desired_level
+ 
+         yield
+       ensure
+-        Thread.current.thread_variable_set(@thread_safe_logger_key, old_level)
++        @level = old_level
+       end
+ 
+       def with_output_stream(symbol)
+diff --git a/stdlib/rubygems.rb b/stdlib/rubygems.rb
+index 4ef8a2a20d2631e708b03b0b8c49a00184c4e06f..f41eb7c08d4c7df54e96b0b17372621f239555d9 100644
+--- a/stdlib/rubygems.rb
++++ b/stdlib/rubygems.rb
+@@ -208,6 +208,14 @@ module Gem
+     Gem::Specification.dirs = @paths.path
+   end
+ 
++  # Lazily loads DefaultUserInteraction and returns the default UI.
++
++  def self.ui
++    require_relative "rubygems/user_interaction"
++
++    Gem::DefaultUserInteraction.ui
++  end
++
+   ##
+   # Point the paths at the +home+ and +paths+ a command line asked for, in the
+   # shape PathSupport reads the environment from. A nil home leaves GEM_HOME

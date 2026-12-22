@@ -1,0 +1,2050 @@
+From ac054ad5e6af65aea019b3e68cab195791dbfb7d Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 21 Oct 2026 09:20:23 +0000
+Subject: [PATCH] rubygems: the compact index client and the API set read a
+ remote source
+
+The remote half of M5. A source now answers what it is asked for instead of
+refusing:
+
+- Gem::CompactIndexClient, the four files of the compact index (names, versions,
+  per-gem info, the info checksum the versions line carries), with its cache
+  files, ETag handling and the Range append that grows a partial info file; the
+  HTTPFetcher seam keeps the client independent of the transport.
+- Gem::Resolver::APISet, APISpecification and the little gem parser of the info
+  lines: a compact index answers a dependency without a second fetch, the
+  information line carrying the dependencies and the requirements.
+- Gem::Source decides between the two index formats by asking for the versions
+  file (#new_dependency_resolver_set), builds the URIs through
+  #enforce_trailing_slash, and downloads a gem into the cache of its gem home.
+- Gem::SafeMarshal reads the created_at Time of a specification dump written by
+  CRuby, decoding the two packed little-endian words of rb_time_mdump instead of
+  upstream's rebuild-and-Marshal.load path (this Marshal has no Time), and refuses
+  the extended-year form and the ivars of a Time rather than misreading them.
+- Gem::Net::HTTPResponse stored its header names as given while #[] downcased the
+  query, so an ETag lookup missed: the stored names are lower case now, as net/http
+  keeps them.
+- Gem::URI is the stdlib URI, with the Gem::URI(uri) constructor the vendored copy
+  gives, and lib/rubygems/openssl.rb asks whether OpenSSL::SSL is defined.
+
+Specs run against the Worker-hosted fixture server in
+spec/opal/gems/support/http_fixture.rb, whose bodies the specs supply: the client
+against a synthetic index, the resolver sets and the fetch of a marshal spec dump
+written by CRuby, and one install laid out end to end from a compact index.
+exe/ruby is rebuilt with all of this in it.
+
+
+diff --git a/spec/opal/gems/compact_index_client_spec.rb b/spec/opal/gems/compact_index_client_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..57c3e5692567fd27a035d2b81a537a5213c102e2
+--- /dev/null
++++ b/spec/opal/gems/compact_index_client_spec.rb
+@@ -0,0 +1,294 @@
++require 'spec_helper'
++require 'rubygems'
++require 'rubygems/compact_index_client'
++require 'digest'
++require 'fileutils'
++
++# The compact index client: the files it keeps, the conditional requests that
++# keep them small, and the parsing of the three index files. The fetcher here is
++# a stand-in, so the examples say what the client does rather than what a server
++# answers; the reads over the transport are in remote_source_spec.rb.
++
++class FakeFetcher
++  attr_reader :calls
++
++  # the routes are the paths the client asks for, named the way the compact
++  # index names them; a route that carries an ETag answers 304 to the request
++  # that comes back with it, as the fixture server of the remote specs does
++  def initialize(routes)
++    @routes = routes
++    @calls = []
++  end
++
++  def call(path, headers = {})
++    @calls << [path, headers]
++    route = @routes.fetch(path) { raise "no fixture for #{path}" }
++    if route[:etag] && headers['If-None-Match'] == route[:etag]
++      return Gem::Net::HTTP.response_for(304, '', {}, '')
++    end
++    response_headers = (route[:headers] || {}).dup
++    response_headers['ETag'] = route[:etag] if route[:etag]
++    Gem::Net::HTTP.response_for route[:status] || 200, '', response_headers, route[:body].to_s
++  end
++
++  def paths
++    @calls.map {|(path, _headers)| path }
++  end
++end
++
++describe 'Gem::CompactIndexClient' do
++  before :each do
++    @dir = tmp 'compact_index'
++    @fetcher = nil
++  end
++
++  after :each do
++    rm_r @dir
++  end
++
++  def info_body
++    "1.0.0 \n1.1.0 helper_dep:~> 1.0\n"
++  end
++
++  def versions_body
++    helper_checksum = Digest::MD5.hexdigest(info_body)
++    other_checksum = Digest::MD5.hexdigest("0.1-java\n")
++    "helper 1.0.0,1.1.0 #{helper_checksum}\nother 0.1-java #{other_checksum}\n"
++  end
++
++  def index_routes
++    {
++      'names' => { body: "helper\nother\n", etag: '"names-1"' },
++      'versions' => { body: versions_body, etag: '"versions-1"' },
++      'info/helper' => { body: info_body, etag: '"info-1"' },
++      'info/other' => { body: "0.1-java\n" },
++    }
++  end
++
++  def client(routes, directory = @dir)
++    @fetcher = FakeFetcher.new routes
++    Gem::CompactIndexClient.new directory, @fetcher
++  end
++
++  # the path the cache keeps the ETag of one gem's info file under
++  def info_etag_path(name)
++    File.join @dir, 'info-etags', "#{name}-#{Digest::MD5.hexdigest(name).downcase}"
++  end
++
++  def read_info(name)
++    File.read File.join(@dir, 'info', name)
++  end
++
++  it 'reads the names and the versions of the index' do
++    gem_client = client index_routes
++
++    names = gem_client.names
++    versions = gem_client.versions
++
++    names.should == %w[helper other]
++    versions['helper'].should == [['helper', '1.0.0'], ['helper', '1.1.0']]
++    # a platform version is listed with its suffix, and the parser splits it
++    versions['other'].should == [['other', '0.1', 'java']]
++    @fetcher.paths.should == %w[names versions]
++  end
++
++  it 'writes the files it read under the cache directory' do
++    client(index_routes).versions
++
++    File.read(File.join(@dir, 'versions')).should == versions_body
++    File.read(File.join(@dir, 'versions.etag')).should == 'versions-1'
++  end
++
++  it 'parses the info line into a version, a platform, dependencies and requirements' do
++    gem_client = client index_routes
++
++    gem_client.info('helper').should == [
++      ['helper', '1.0.0', nil, [], []],
++      ['helper', '1.1.0', nil, [['helper_dep', ['~> 1.0']]], []],
++    ]
++    gem_client.info('other').should == [['other', '0.1', 'java', [], []]]
++  end
++
++  it 'asks with the ETag it stored and keeps the cached file on a 304' do
++    client(index_routes).versions
++
++    second = client index_routes
++    second.versions['helper'].should == [['helper', '1.0.0'], ['helper', '1.1.0']]
++    @fetcher.calls.first[0].should == 'versions'
++    @fetcher.calls.first[1]['If-None-Match'].should == '"versions-1"'
++    File.read(File.join(@dir, 'versions')).should == versions_body
++  end
++
++  it 'reads a cached info file again only when the versions index disagrees with it' do
++    client(index_routes).info('helper')
++    @fetcher.paths.should == %w[versions info/helper]
++
++    # the cached file hashes to what the versions index says about it, so the
++    # second client reads the disk
++    second = client index_routes
++    second.info('helper').map {|row| row[1] }.should == %w[1.0.0 1.1.0]
++    @fetcher.paths.should == ['versions']
++
++    # an index that disagrees about the checksum sends it back to the server
++    routes = index_routes.merge('versions' => { body: "helper 1.0.0,1.1.0 deadbeef\n" })
++    third = client routes
++    third.info('helper').map {|row| row[1] }.should == %w[1.0.0 1.1.0]
++    @fetcher.paths.should == %w[versions info/helper]
++  end
++
++  it 'fetches one info file without reading the versions index' do
++    gem_client = client index_routes
++
++    gem_client.fetch_info('helper').first.should == ['helper', '1.0.0', nil, [], []]
++    @fetcher.paths.should == ['info/helper']
++  end
++
++  it 'appends the range the server sends instead of refetching the whole file' do
++    original = "1.0.0 \n"
++    tail = "1.1.0\n"
++    # the range starts one byte before the end of the cache, so the answer
++    # repeats that byte and the updater shaves it off again
++    ranged = original[-1] + tail
++
++    FileUtils.mkdir_p File.join(@dir, 'info')
++    File.write File.join(@dir, 'info', 'helper'), original
++    FileUtils.mkdir_p File.join(@dir, 'info-etags')
++    File.write info_etag_path('helper'), 'info-1'
++
++    routes = index_routes
++    routes['info/helper'] = {
++      body: ranged, status: 206, etag: '"info-2"',
++      headers: { 'digest' => "sha-256=:#{Digest(:SHA256).base64digest(original + tail)}:" },
++    }
++
++    gem_client = client routes
++    gem_client.info('helper').map {|row| row[1] }.should == %w[1.0.0 1.1.0]
++    read_info('helper').should == original + tail
++    @fetcher.calls.find {|(path, _headers)| path == 'info/helper' }[1]['Range']
++      .should == "bytes=#{original.bytesize - 1}-"
++    File.read(info_etag_path('helper')).should == 'info-2'
++  end
++
++  it 'refuses an answer whose digest does not match the body it carried' do
++    FileUtils.mkdir_p File.join(@dir, 'info')
++    File.write File.join(@dir, 'info', 'helper'), "1.0.0 \n"
++    FileUtils.mkdir_p File.join(@dir, 'info-etags')
++    File.write info_etag_path('helper'), 'info-1'
++
++    routes = index_routes
++    routes['info/helper'] = { body: "1.1.0\n", status: 206, headers: { 'digest' => 'sha-256=:not the digest:' } }
++
++    gem_client = client routes
++    -> { gem_client.info('helper') }
++      .should raise_error(Gem::CompactIndexClient::Updater::MismatchedChecksumError, /does not match the checksum/)
++  end
++
++  it 'writes the whole file back when the server answers a range with the file' do
++    routes = index_routes.merge('info/helper' => { body: "1.0.0 \n1.1.0\n", status: 200 })
++
++    FileUtils.mkdir_p File.join(@dir, 'info')
++    File.write File.join(@dir, 'info', 'helper'), 'stale'
++
++    gem_client = client routes
++    gem_client.info('helper').map {|row| row[1] }.should == %w[1.0.0 1.1.0]
++    read_info('helper').should == "1.0.0 \n1.1.0\n"
++  end
++
++  it 'says it is available only when the versions index lists something' do
++    client(index_routes.merge('versions' => { body: '' })).available?.should == false
++    client(index_routes).available?.should == true
++  end
++
++  it 'forgets what it fetched on reset, and fetches it again' do
++    gem_client = client index_routes
++    gem_client.names
++    gem_client.names
++    @fetcher.paths.should == ['names']
++
++    gem_client.reset!
++    gem_client.names
++    @fetcher.paths.should == %w[names names]
++  end
++end
++
++describe 'Gem::CompactIndexClient::HTTPFetcher' do
++  # the fetcher in front of the client, and a stand-in RemoteFetcher in front of
++  # that: the stand-in answers in the classes the compact index code reads a
++  # response through, so the redirects and refusals below are the ported ones
++  class FakeRemoteFetcher
++    attr_reader :requests
++
++    def initialize(responses)
++      @responses = responses
++      @requests = []
++    end
++
++    def request(uri, request_class)
++      request = request_class.new uri
++      yield request if block_given?
++      @requests << [uri.to_s, request.headers]
++      @responses.shift or raise "no response left for #{uri}"
++    end
++  end
++
++  def fetcher(responses, base = 'https://example.test/')
++    @remote = FakeRemoteFetcher.new responses
++    Gem::CompactIndexClient::HTTPFetcher.new base, @remote
++  end
++
++  def response(status, body = '', headers = {})
++    Gem::Net::HTTP.response_for status, '', headers, body
++  end
++
++  it 'keeps the base URI of the index and makes the path relative to it' do
++    fetcher([response(200, 'index')]).call 'versions'
++
++    @remote.requests.first[0].should == 'https://example.test/versions'
++  end
++
++  it 'hands the headers it was given to the request' do
++    fetcher([response(200, 'index')]).call 'versions', 'Range' => 'bytes=4-'
++
++    @remote.requests.first[1]['range'].should == 'bytes=4-'
++  end
++
++  it 'follows a redirect, and carries the credentials of the URI across it' do
++    fetcher([response(301, '', 'location' => 'https://example.test/moved/versions'),
++             response(200, 'index')], 'https://usr:pass@example.test/').call 'versions'
++
++    @remote.requests.map(&:first).should == [
++      'https://usr:pass@example.test/versions',
++      'https://usr:pass@example.test/moved/versions',
++    ]
++  end
++
++  it 'refuses a redirect that leaves https' do
++    -> { fetcher([response(302, '', 'location' => 'http://example.test/versions')]).call('versions') }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /non-https resource/)
++  end
++
++  it 'stops after ten redirects' do
++    responses = Array.new(11) { response(302, '', 'location' => '/again') }
++    -> { fetcher(responses).call('versions') }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /too many redirects/)
++  end
++
++  it 'names what the server said when it answers an error' do
++    -> { fetcher([response(404, 'gone', 'x-error-message' => 'no such gem')]).call('versions') }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /bad response no such gem 404/)
++  end
++
++  it 'refuses an answer with no body where the cache is written from one' do
++    -> { fetcher([response(204)]).call('versions') }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /bad response/)
++  end
++
++  it 'asks again without the range when the local cache is longer than the file' do
++    fetcher([response(416), response(200, 'whole file')])
++      .call('versions', 'Range' => 'bytes=100-', 'If-None-Match' => '"x"')
++
++    @remote.requests.size.should == 2
++    @remote.requests.last[1]['range'].should be_nil
++    @remote.requests.last[1]['if-none-match'].should be_nil
++  end
++end
+diff --git a/spec/opal/gems/dependency_installer_spec.rb b/spec/opal/gems/dependency_installer_spec.rb
+index 3d6e3ec4d0cef7e158c74148a4d4541be443aeea..dfb7755c1b32c3e1a287ec2d63dfdff0e4f5c56a 100644
+--- a/spec/opal/gems/dependency_installer_spec.rb
++++ b/spec/opal/gems/dependency_installer_spec.rb
+@@ -124,18 +124,24 @@ describe 'Gem::DependencyInstaller' do
+     error.message.should.include? "user requested 'nope"
+   end
+ 
+-  it 'stops at the seam where a remote index would be read' do
++  it 'refuses a gem no source of the remote domain offers' do
++    # The M5 transport is in, so a :remote install asks its sources; with none
++    # configured the request fails on the dependency, not on the seam.
++    saved = Gem.sources.to_a
+     error = nil
+     begin
++      Gem.sources = []
+       Dir.chdir(@repo) do
+         Gem::DependencyInstaller.new(domain: :remote, install_dir: @home).install('helper')
+       end
+     rescue Gem::Exception => e
+       error = e
++    ensure
++      Gem.sources = saved
+     end
+ 
+     error.should_not == nil
+-    error.message.should.include? 'remote sources are not available yet'
++    error.message.should.include? "user requested 'helper"
+   end
+ end
+ 
+diff --git a/spec/opal/gems/fixtures/helper-1.0.0.gemspec.rz b/spec/opal/gems/fixtures/helper-1.0.0.gemspec.rz
+new file mode 100644
+index 0000000000000000000000000000000000000000..88b5de0adedca207c1353b8310357b5a65488331
+GIT binary patch
+literal 211
+zcmV;^04)D_oF$FTYQjJig|8sjjN(G1)LmsBAWS1}CbSep<*o`kaWk7nx$1!VX__o-
+z->1*vTl96x#O2{T=R4h?(T{7+wBD9{a7TAYYggo*ziwbBBnPu_9!3#rTpA}x4$gcj
+zxxyGsqDSp+$JLiBa*HJU&!GyHhtz0cT*kwX-=`Y@0BZ4F<V-S1%mQOrksQ}&p5A@a
+z6K8klL+jk|XX7f)IIk^Qv^|o&*O#^tqklsGvPxp%@!LpQAPJr;PsMwgUfQG#Nl`WX
+Nt4|hw;2)IfJJ4xuX<PsR
+
+literal 0
+HcmV?d00001
+
+diff --git a/spec/opal/gems/fixtures/safe_marshal/time_local.marshal b/spec/opal/gems/fixtures/safe_marshal/time_local.marshal
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7a7738059721e7ae4e69531f643bcde2165f003
+GIT binary patch
+literal 47
+zcmZSK@GQ0B49Uz*<#lF|YhYjq5Ma0B&QD7#PA$n~u;Q%B&r9`G;s_0KX0u{*bprqh
+CxeHbR
+
+literal 0
+HcmV?d00001
+
+diff --git a/spec/opal/gems/fixtures/safe_marshal/time_rational.marshal b/spec/opal/gems/fixtures/safe_marshal/time_rational.marshal
+new file mode 100644
+index 0000000000000000000000000000000000000000..30db515169cfad620593b928bd29fe1029ab8c18
+GIT binary patch
+literal 47
+zcmZSK@GQ0B49Uz*<#lF|YnX5$Sb*J%J3lS0IJG2`!HTmgKQGl&i6b<`nazsL)eQhN
+CLkzh9
+
+literal 0
+HcmV?d00001
+
+diff --git a/spec/opal/gems/fixtures/safe_marshal/time_subsec.marshal b/spec/opal/gems/fixtures/safe_marshal/time_subsec.marshal
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc0af165b18c16821dbc3e37c5a0aaa31af5bb6b
+GIT binary patch
+literal 37
+scmZSK@GQ0B49Uz*<#lF|JFuZJT7b=pvnoF?)l-QhG{l+Bip|vx0Ju^Ki~s-t
+
+literal 0
+HcmV?d00001
+
+diff --git a/spec/opal/gems/remote_fetcher_spec.rb b/spec/opal/gems/remote_fetcher_spec.rb
+index 93b588a0438167e81da320f8728e4d66591c7cb3..a68f0aa8c2b44adfc06383776498df12064f07f9 100644
+--- a/spec/opal/gems/remote_fetcher_spec.rb
++++ b/spec/opal/gems/remote_fetcher_spec.rb
+@@ -3,122 +3,15 @@ require 'spec_helper'
+ require 'rubygems'
+ require 'rubygems/remote_fetcher'
+ require 'fileutils'
++require_relative 'support/http_fixture'
+ 
+ # The half of M5 that reads over the network, and the net/http names the ported
+ # code reads an answer through.
+ #
+-# The fixture server runs on a Node Worker (see GemsHTTPFixture below), so the
++# The fixture server runs on a Node Worker (see support/http_fixture.rb), so the
+ # suite needs the Node runner: an example skips when the platform has no
+ # transport to load (Gem::HTTPTransport.available?).
+ 
+-# An HTTP server on a Worker of its own. It cannot run in the process the spec
+-# runs in: Gem::HTTPTransport parks the main thread in Atomics.wait while a
+-# request is in flight, so a server on that thread could not answer it.
+-module GemsHTTPFixture
+-  SERVER_SOURCE = <<~JS
+-    const { parentPort, workerData } = require("node:worker_threads");
+-    const http = require("node:http");
+-    const zlib = require("node:zlib");
+-
+-    const server = http.createServer((req, res) => {
+-      if (req.url === "/info/rake") {
+-        res.writeHead(200, { "content-type": "text/plain" });
+-        res.end("rake,13.2.1\\nrake,13.1.0\\n");
+-      } else if (req.url === "/bytes") {
+-        res.writeHead(200, { "content-type": "application/octet-stream" });
+-        res.end(Buffer.from([0x00, 0xff, 0xc3, 0xa9, 0x41]));
+-      } else if (req.url === "/versions.4.gz") {
+-        // a gzip file served as its bytes: fetch_path gunzips it by the URL
+-        res.writeHead(200, { "content-type": "application/octet-stream" });
+-        res.end(zlib.gzipSync("the index"));
+-      } else if (req.url === "/redirect-once") {
+-        res.writeHead(302, { location: "/info/rake" });
+-        res.end();
+-      } else if (req.url === "/redirect-loop") {
+-        res.writeHead(302, { location: "/redirect-loop" });
+-        res.end();
+-      } else if (req.url === "/redirect-no-location") {
+-        res.writeHead(302);
+-        res.end();
+-      } else if (req.url === "/missing") {
+-        res.writeHead(404, { "x-error-message": "no such gem" });
+-        res.end("not here");
+-      } else if (req.url === "/cond") {
+-        if (req.headers["if-modified-since"]) {
+-          res.writeHead(304);
+-          res.end();
+-        } else {
+-          res.writeHead(200, { "last-modified": "Wed, 01 Jan 2025 00:00:00 GMT" });
+-          res.end("fresh");
+-        }
+-      } else if (req.url === "/auth") {
+-        const wanted = "Basic " + Buffer.from("usr:p/ss").toString("base64");
+-        if (req.headers.authorization === wanted) {
+-          res.writeHead(200);
+-          res.end("authorized");
+-        } else {
+-          res.writeHead(401, { "www-authenticate": "Basic" });
+-          res.end("denied");
+-        }
+-      } else if (req.url === "/echo") {
+-        const lines = [req.method];
+-        for (const [name, value] of Object.entries(req.headers)) lines.push(name + "=" + value);
+-        res.writeHead(200, { "content-type": "text/plain" });
+-        res.end(lines.join("\\n"));
+-      } else {
+-        res.writeHead(500);
+-        res.end("boom");
+-      }
+-    });
+-
+-    server.listen(0, "127.0.0.1", () => {
+-      workerData.port.postMessage(server.address().port);
+-      Atomics.add(workerData.ready, 0, 1);
+-      Atomics.notify(workerData.ready, 0);
+-    });
+-  JS
+-
+-  class << self
+-    def start
+-      %x{
+-        if (Opal.__gems_fixture_port !== undefined) return Opal.__gems_fixture_port;
+-
+-        const { MessageChannel, Worker, receiveMessageOnPort } = require("node:worker_threads");
+-        const ready = new Int32Array(new SharedArrayBuffer(4));
+-        const { port1, port2 } = new MessageChannel();
+-        const worker = new Worker(String(#{SERVER_SOURCE}), {
+-          eval: true,
+-          workerData: { ready, port: port2 },
+-          transferList: [port2],
+-        });
+-        worker.unref();
+-        port1.unref();
+-        // The Worker has to be waited for the way the transport is: this thread
+-        // is the event loop, and it only reaches the answer by polling the port.
+-        Atomics.wait(ready, 0, 0, 10000);
+-        const message = receiveMessageOnPort(port1);
+-        if (!message) {
+-          worker.terminate();
+-          throw new Error("the fixture server did not answer");
+-        }
+-        Opal.__gems_fixture_worker = worker;
+-        Opal.__gems_fixture_port = message.message;
+-        return message.message;
+-      }
+-    end
+-
+-    def stop
+-      %x{
+-        if (Opal.__gems_fixture_worker !== undefined) {
+-          Opal.__gems_fixture_worker.terminate();
+-          Opal.__gems_fixture_worker = undefined;
+-        }
+-        Opal.__gems_fixture_port = undefined;
+-      }
+-    end
+-  end
+-end
+-
+ describe 'Gem::RemoteFetcher over the Node transport' do
+   before :all do
+     skip 'this runner has no HTTP transport' unless Gem::HTTPTransport.available?
+diff --git a/spec/opal/gems/remote_source_spec.rb b/spec/opal/gems/remote_source_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c0df8d416cbbb91984ecab4b2c6dcf4cb6f645c
+--- /dev/null
++++ b/spec/opal/gems/remote_source_spec.rb
+@@ -0,0 +1,237 @@
++# backtick_javascript: true
++require 'spec_helper'
++require 'rubygems'
++require 'rubygems/remote_fetcher'
++require 'rubygems/resolver'
++require 'rubygems/source'
++require 'digest'
++require 'fileutils'
++require_relative 'support/http_fixture'
++
++# The remote half of Gem::Source: the resolver set it picks for a server, the two
++# index formats it reads, the marshalled spec dump it fetches for one gem, and the
++# .gem it downloads. The fixture server is the one in support/http_fixture.rb; the
++# bodies of the index files are built here, so the example says what a real server
++# would put on the wire.
++
++describe 'Gem::Source over the Node transport' do
++  before :all do
++    skip 'this runner has no HTTP transport' unless Gem::HTTPTransport.available?
++
++    @info_helper = "1.0.0 \n1.1.0 helper_dep:~> 1.0\n1.2.0.pre.1 \n"
++    @info_other = "0.1-java\n"
++    @versions = format(
++      "helper 1.0.0,1.1.0,1.2.0.pre.1 %s\nother 0.1-java %s\n",
++      Digest::MD5.hexdigest(@info_helper), Digest::MD5.hexdigest(@info_other)
++    )
++
++    # a marshal index carries the version and the platform as objects, the way
++    # `gem generate_index` dumps them, not as their strings
++    @specs_gz = Gem::Util.gzip Marshal.dump([
++      ['helper', Gem::Version.new('1.0.0'), Gem::Platform::RUBY],
++      ['helper', Gem::Version.new('1.1.0'), Gem::Platform::RUBY],
++      ['other', Gem::Version.new('0.1'), Gem::Platform.new('java')],
++    ])
++    @latest_gz = Gem::Util.gzip Marshal.dump([
++      ['helper', Gem::Version.new('1.1.0'), Gem::Platform::RUBY],
++      ['other', Gem::Version.new('0.1'), Gem::Platform.new('java')],
++    ])
++    @prerelease_gz = Gem::Util.gzip Marshal.dump([['helper', Gem::Version.new('1.2.0.pre.1'), Gem::Platform::RUBY]])
++    # a .gem built here, for the source the install example reads: the installer
++    # has to unpack a package it downloaded, so the bytes have to be a real gem
++    @info_tiny = "0.1.0 \n"
++    build_dir = tmp 'remote_build_dir'
++    FileUtils.mkdir_p File.join(build_dir, 'lib')
++    File.write File.join(build_dir, 'lib', 'tiny.rb'), "module Tiny\nend\n"
++    tiny = Gem::Specification.new 'tiny', '0.1.0'
++    tiny.summary = 'the tiny gem'
++    tiny.authors = ['Opal']
++    tiny.files = ['lib/tiny.rb']
++    tiny.require_paths = ['lib']
++    Dir.chdir build_dir do
++      @tiny_built = Gem::Package.build(tiny)
++    end
++    @tiny_bytes = File.binread File.join(build_dir, @tiny_built)
++
++    # written by CRuby: Opal dumps an object with its ivars where CRuby writes a
++    # user-defined body, and the quick index only ever carries the latter
++    @spec_rz = File.binread File.expand_path('fixtures/helper-1.0.0.gemspec.rz', __dir__)
++    @gem_bytes = File.binread File.expand_path('fixtures/cruby-tiny-0.1.0.gem', __dir__)
++
++    @port = GemsHTTPFixture.start(
++      '/ci/names' => { body: "helper\nother\n", etag: '"names-1"' },
++      '/ci/versions' => { body: @versions, etag: '"versions-1"' },
++      '/ci/info/helper' => { body: @info_helper, etag: '"info-1"' },
++      '/ci/info/other' => { body: @info_other },
++      # the marshal index source has no versions file, which is what sends the
++      # resolver set back to the marshal format
++      '/marshal/versions' => { body: 'no compact index here', status: 404 },
++      '/marshal/specs.4.8.gz' => { body: @specs_gz, type: 'application/octet-stream' },
++      '/marshal/latest_specs.4.8.gz' => { body: @latest_gz, type: 'application/octet-stream' },
++      '/marshal/prerelease_specs.4.8.gz' => { body: @prerelease_gz, type: 'application/octet-stream' },
++      '/marshal/quick/Marshal.4.8/helper-1.0.0.gemspec.rz' => {
++        body: @spec_rz, type: 'application/octet-stream',
++      },
++      '/gems/cruby-tiny-0.1.0.gem' => { body: @gem_bytes, type: 'application/octet-stream' },
++      # the compact index the install example reads: one gem, with the .gem to
++      # download under the path the source builds from its name tuple
++      '/ciinstall/names' => { body: "tiny\n" },
++      '/ciinstall/versions' => { body: "tiny 0.1.0 #{Digest::MD5.hexdigest(@info_tiny)}\n" },
++      '/ciinstall/info/tiny' => { body: @info_tiny },
++      '/ciinstall/gems/tiny-0.1.0.gem' => { body: @tiny_bytes, type: 'application/octet-stream' }
++    )
++    @base = "http://127.0.0.1:#{@port}"
++
++    # the cache of a remote source lives under Gem.spec_cache_dir, which is the
++    # developer's own until a spec says otherwise
++    @saved_cache = ENV['GEM_SPEC_CACHE']
++    ENV['GEM_SPEC_CACHE'] = tmp 'gems_source_spec_cache'
++    Gem.clear_paths
++  end
++
++  after :all do
++    GemsHTTPFixture.stop
++    ENV['GEM_SPEC_CACHE'] = @saved_cache
++    Gem.clear_paths
++  end
++
++  def tuples(source, type)
++    source.load_specs(type).map {|tuple| [tuple.name, tuple.version.to_s, tuple.platform.to_s] }
++  end
++
++  it 'reads a server that publishes a compact index through the API set' do
++    set = Gem::Source.new("#{@base}/ci/").dependency_resolver_set
++
++    set.class.should == Gem::Resolver::APISet
++    set.dep_uri.to_s.should == "#{@base}/ci/info/"
++    set.uri.to_s.should == "#{@base}/ci/"
++  end
++
++  it 'reads a server that does not through the marshal index set' do
++    Gem::Source.new("#{@base}/marshal/").dependency_resolver_set.class
++      .should == Gem::Resolver::IndexSet
++  end
++
++  it 'puts the trailing slash back on a source URI that has none' do
++    # Gem::Source#enforce_trailing_slash merges "/" onto the path, and a source
++    # given as host plus one path segment arrives with no trailing slash. The
++    # merge is what the ported RFC 3986 pattern used to refuse, see
++    # spec/opal/stdlib/uri/parse_relative_ref_spec.rb.
++    source = Gem::Source.new "#{@base}/ci"
++
++    source.dependency_resolver_set.class.should == Gem::Resolver::APISet
++    tuples(source, :released).should == [
++      ['helper', '1.0.0', 'ruby'], ['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java'],
++    ]
++  end
++
++  it 'lists the gems of the compact index by kind' do
++    source = Gem::Source.new "#{@base}/ci/"
++
++    tuples(source, :released).should == [
++      ['helper', '1.0.0', 'ruby'], ['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java'],
++    ]
++    tuples(source, :prerelease).should == [['helper', '1.2.0.pre.1', 'ruby']]
++    tuples(source, :latest).should == [['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java']]
++  end
++
++  it 'lists the gems of the marshal index by kind' do
++    source = Gem::Source.new "#{@base}/marshal/"
++
++    tuples(source, :released).should == [
++      ['helper', '1.0.0', 'ruby'], ['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java'],
++    ]
++    tuples(source, :prerelease).should == [['helper', '1.2.0.pre.1', 'ruby']]
++    tuples(source, :latest).should == [['helper', '1.1.0', 'ruby'], ['other', '0.1', 'java']]
++  end
++
++  it 'fetches the specification of one gem from the marshal quick index' do
++    spec = Gem::Source.new("#{@base}/marshal/")
++      .fetch_spec Gem::NameTuple.new('helper', '1.0.0')
++
++    spec.class.should == Gem::Specification
++    spec.name.should == 'helper'
++    spec.version.to_s.should == '1.0.0'
++    spec.summary.should == 'the helper gem'
++    # the CRuby payload carries a created_at Time, which the marshal reader here
++    # decodes from the two packed words CRuby writes
++    spec.date.should be_kind_of(Time)
++  end
++
++  it 'answers a specification from the compact index without fetching its gemspec' do
++    set = Gem::Source.new("#{@base}/ci/").dependency_resolver_set
++    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new('helper', '~> 1.0'), nil
++    found = set.find_all request
++
++    found.map {|api| [api.class.name, api.version.to_s] }.should == [
++      ['Gem::Resolver::APISpecification', '1.0.0'],
++      ['Gem::Resolver::APISpecification', '1.1.0'],
++    ]
++
++    spec = found.last.spec
++    spec.name.should == 'helper'
++    spec.version.to_s.should == '1.1.0'
++    spec.dependencies.map {|d| [d.name, d.requirement.to_s] }.should == [['helper_dep', '~> 1.0']]
++    found.last.installable_platform?.should == true
++  end
++
++  it 'fetches a name tuple the compact index lists, and its content address' do
++    set = Gem::Source.new("#{@base}/ci/").dependency_resolver_set
++    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new('other', '>= 0'), nil
++    api = set.find_all(request).first
++
++    api.version.to_s.should == '0.1'
++    api.platform.to_s.should == 'java'
++    api.spec.platform.to_s.should == 'java'
++  end
++
++  it 'downloads the gem a source lists into a directory' do
++    dir = tmp 'gems_source_download'
++    FileUtils.mkdir_p dir
++    spec = Gem::Specification.new 'cruby-tiny', '0.1.0'
++    spec.summary = 'A tiny gem.'
++    spec.authors = ['Opal']
++
++    Gem::Source.new("#{@base}/").download spec, dir
++
++    path = File.join dir, 'cache', 'cruby-tiny-0.1.0.gem'
++    File.exist?(path).should == true
++    File.size(path).should == @gem_bytes.bytesize
++    rm_r dir
++  end
++
++  it 'refuses to list a source that answers nothing' do
++    -> { Gem::Source.new("#{@base}/nowhere/").load_specs(:released) }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /Bad response/)
++  end
++
++  it 'installs the gem its index offers, down to the files on disk' do
++    # the whole M5 path in one go: the compact index answers for the gem, the
++    # .gem is downloaded into the cache of the gem home, and the install unpacks
++    # the package there. The compact index is the set that needs no second
++    # fetch: its information line carries the dependencies and the requirements,
++    # so no quick index is asked for. Everything stays on the fixture's port.
++    home = tmp 'remote_install_home'
++    saved_home, saved_path = ENV['GEM_HOME'], ENV['GEM_PATH']
++    saved_sources = Gem.sources.to_a
++    ENV['GEM_HOME'] = home
++    ENV['GEM_PATH'] = home
++    Gem.sources = ["#{@base}/ciinstall/"]
++
++    begin
++      installed = Gem::DependencyInstaller.new(domain: :remote, install_dir: home).install 'tiny'
++      installed.map(&:full_name).should == ['tiny-0.1.0']
++
++      File.exist?(File.join(home, 'specifications', 'tiny-0.1.0.gemspec')).should == true
++      File.exist?(File.join(home, 'gems', 'tiny-0.1.0', 'lib', 'tiny.rb')).should == true
++      # the downloaded .gem stays in the cache of the home it was installed into
++      File.exist?(File.join(home, 'cache', 'tiny-0.1.0.gem')).should == true
++    ensure
++      Gem.sources = saved_sources
++      ENV['GEM_HOME'], ENV['GEM_PATH'] = saved_home, saved_path
++      Gem.clear_paths
++      Gem::Specification.reset
++      rm_r home
++    end
++  end
++end
+diff --git a/spec/opal/gems/resolver_spec.rb b/spec/opal/gems/resolver_spec.rb
+index c152ea4ca79454eb78c8d946688228362c03314a..474f680975d04046d6f63e526dea8d10323d2a48 100644
+--- a/spec/opal/gems/resolver_spec.rb
++++ b/spec/opal/gems/resolver_spec.rb
+@@ -5,11 +5,12 @@ require 'fileutils'
+ 
+ # Gem::Resolver, the layer that turns a dependency tree into the list of gems to
+ # activate or install, on top of the PubGrub solver RubyGems vendors. The sets
+-# here are the ones this port can reach without a network: the .gem files of a
++# here are the ones these specs reach without a server: the .gem files of a
+ # directory (Gem::Source::Local) and the gems already installed
+-# (Gem::Source::Installed). What stays out of reach until the transport of
+-# M5's second half is the remote index, and the last example pins the seam down
+-# so that a resolution which silently wanted the network fails where it should.
++# (Gem::Source::Installed). The sets that read an index over HTTP live in
++# remote_source_spec.rb and remote_installer_spec.rb, against the fixture
++# server; what stays out of both is a source that answers nothing, which the
++# last example pins down.
+ describe 'Gem::Resolver' do
+   def build_gem(name, version, deps: {})
+     src = File.join @repo, "src-#{name}-#{version}"
+@@ -153,18 +154,26 @@ describe 'Gem::Resolver' do
+     requests.map {|r| r.installed? }.should == [true]
+   end
+ 
+-  it 'asks the remote index for what the local repository does not hold' do
++  it 'says a root dependency is unsatisfiable when no source offers it' do
++    # The seam of M4 is gone: a remote domain now really does ask its sources,
++    # and with none configured the solve fails on the dependency itself rather
++    # than on a missing transport.
++    saved = Gem.sources.to_a
+     error = nil
+     begin
++      Gem.sources = []
+       Dir.chdir(@repo) do
+         set = Gem::Resolver::InstallerSet.new :remote
+         set.add_always_install Gem::Dependency.new('helper', '>= 0')
+       end
+     rescue Gem::Exception => e
+       error = e
++    ensure
++      Gem.sources = saved
+     end
+ 
+     error.should_not == nil
+-    error.message.should.include? 'remote sources are not available yet'
++    error.class.should == Gem::UnsatisfiableDependencyError
++    error.message.should.include? "user requested 'helper (>= 0)'"
+   end
+ end
+diff --git a/spec/opal/gems/safe_marshal_spec.rb b/spec/opal/gems/safe_marshal_spec.rb
+index 3e02e2f05bb7487fd9b4bb6c8d43edb6ed76eb41..edeb150fd9423970c0adcea483e7a4d1cc315c79 100644
+--- a/spec/opal/gems/safe_marshal_spec.rb
++++ b/spec/opal/gems/safe_marshal_spec.rb
+@@ -9,7 +9,9 @@ require 'rubygems'
+ # the CRuby script that wrote them: dump the index triples ["tiny",
+ # Gem::Version.new("0.1.0"), Gem::Platform.new("ruby")] etc, a Hash of permitted
+ # symbols, ["café", "日本語", "plain"], a Gem::Specification with a Time as its
+-# date, {shady: 1}, Object.new, and a String carrying an @shady ivar.
++# date, {shady: 1}, Object.new, and a String carrying an @shady ivar; and the
++# three time_* files, which are Time.at(1577934245).localtime,
++# Time.utc(2020,1,2,3,4,5.75) and Time.at(1577934245 + Rational(1,4)).
+ 
+ def safe_marshal_fixture(name)
+   File.binread File.expand_path("fixtures/safe_marshal/#{name}.marshal", __dir__)
+@@ -71,20 +73,59 @@ describe 'Gem::SafeMarshal' do
+       .should raise_error(Gem::SafeMarshal::Visitors::ToRuby::UnpermittedIvarError)
+   end
+ 
+-  it 'refuses a Time, which is what a marshalled spec carries as its date' do
+-    error = nil
+-    begin
+-      Gem::SafeMarshal.safe_load(safe_marshal_fixture('spec'))
+-    rescue Gem::SafeMarshal::Visitors::ToRuby::UnsupportedError => e
+-      error = e
+-    end
++  it 'reads the date of a marshalled full specification' do
++    spec = Gem::SafeMarshal.safe_load(safe_marshal_fixture('spec'))
+ 
+-    error.should_not == nil
++    spec.class.should == Gem::Specification
++    spec.name.should == 'tiny'
+     # RubyGems normalizes Specification#date to a Time, so this is the shape
+-    # every marshalled full spec has: the port names the missing Marshal
+-    # support rather than answering the wrong date Opal's Marshal reads
+-    error.message.should.include? 'no Time support'
+-    error.message.should.include? 'Time in a marshal stream'
++    # every marshalled full spec has, and the instant is the one the dumping
++    # process wrote
++    spec.date.class.should == Time
++    spec.date.to_i.should == 1_792_368_000
++    spec.date.utc?.should == true
++  end
++
++  it 'reads a Time the writing process kept in its own zone' do
++    time = Gem::SafeMarshal.safe_load(safe_marshal_fixture('time_local'))
++
++    # the body names the instant in UTC whatever the zone it was displayed in,
++    # and this Time has no zone of its own to display it in
++    time.class.should == Time
++    time.to_i.should == 1_577_934_245
++  end
++
++  it 'reads the microseconds a Time carries' do
++    time = Gem::SafeMarshal.safe_load(safe_marshal_fixture('time_subsec'))
++
++    time.to_f.should == 1_577_934_245.75
++    time.usec.should == 750_000
++  end
++
++  it 'reads the exact fraction of a Rational Time, as far as a JavaScript Date keeps it' do
++    time = Gem::SafeMarshal.safe_load(safe_marshal_fixture('time_rational'))
++
++    # the writing process kept a third of a second as a Rational; the payload
++    # holds it as microseconds
++    time.to_f.should == 1_577_934_245.25
++    time.usec.should == 250_000
++  end
++
++  it 'reads the time_t and microseconds Ruby 1.9 and older wrote' do
++    # written by hand rather than dumped: no Ruby still writes this shape, whose
++    # two words carry no marker bit and hold the seconds and microseconds plainly
++    stream = "\x04\x08u:\x09Time\x0D\xE8\x03\x00\x00\x20\xA1\x07\x00".b
++
++    time = Gem::SafeMarshal.safe_load(stream)
++    time.to_f.should == 1_000.5
++  end
++
++  it 'refuses the extended-year form no gem timestamp needs' do
++    # eight words' worth of fields plus the tail a year outside 1900..2099 needs
++    stream = "\x04\x08u:\x09Time\x11\x43\x00\x1E\xC0\x00\x00\x50\x10\x02\x00\x00\x00".b
++
++    -> { Gem::SafeMarshal.safe_load(stream) }
++      .should raise_error(Gem::SafeMarshal::Visitors::ToRuby::TimeTooLargeError, /extended year/)
+   end
+ end
+ 
+@@ -94,15 +135,15 @@ describe 'Gem::SafeMarshal wiring' do
+     Gem.load_safe_marshal.should == true
+   end
+ 
+-  it 'is what Specification._load reads through' do
+-    error = nil
+-    begin
+-      Gem::Specification._load(safe_marshal_fixture('spec'))
+-    rescue Gem::SafeMarshal::Visitors::ToRuby::UnsupportedError => e
+-      error = e
+-    end
++  it 'is what a quick-index spec dump reads through' do
++    # the body of the .gemspec.rz a marshal index answers for one gem: written
++    # by CRuby, whose user-defined spec dump carries a created_at Time
++    packed = File.binread File.expand_path('fixtures/helper-1.0.0.gemspec.rz', __dir__)
++    spec = Gem::SafeMarshal.safe_load Gem::Util.inflate packed
+ 
+-    error.should_not == nil
+-    error.message.should.include? 'Time in a marshal stream'
++    spec.class.should == Gem::Specification
++    spec.name.should == 'helper'
++    spec.version.to_s.should == '1.0.0'
++    spec.date.to_i.should == 1_792_368_000
+   end
+ end
+diff --git a/spec/opal/gems/source_spec.rb b/spec/opal/gems/source_spec.rb
+index 027e016d508c337935a5cdaa044787f126abe9df..22aafd5192a55e3e0bf2b43a26bbfc34b5f09c1f 100644
+--- a/spec/opal/gems/source_spec.rb
++++ b/spec/opal/gems/source_spec.rb
+@@ -32,11 +32,6 @@ describe 'Gem::Source' do
+     (Gem::Source.new('https://a.example/') <=> Gem::Source.new('https://b.example/')).should == 1
+   end
+ 
+-  it 'says what it cannot do before the fetcher arrives' do
+-    -> { Gem::Source.new('https://rubygems.org/').load_specs(:released) }
+-      .should raise_error(Gem::Exception)
+-  end
+-
+   it 'finds the gem of a specific file, and its spec' do
+     dir = tmp 'gem_source_specific_file'
+     FileUtils.mkdir_p File.join(dir, 'lib')
+diff --git a/spec/opal/gems/support/http_fixture.rb b/spec/opal/gems/support/http_fixture.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d260661c5b881e21365404b45fb4be1a07748e3
+--- /dev/null
++++ b/spec/opal/gems/support/http_fixture.rb
+@@ -0,0 +1,171 @@
++# backtick_javascript: true
++
++# The HTTP server the specs of the code that reads a remote source run against.
++#
++# It lives on a Node Worker of its own: Gem::HTTPTransport parks the thread that
++# asked for a fetch in Atomics.wait, and that thread is the event loop the specs
++# run on, so a server on it could not answer the very request it is waiting for.
++#
++# The routes below are the ones the fetcher specs need. A spec that needs a body
++# it builds itself - a compact index, a marshalled index, the bytes of a .gem -
++# hands them to #start as a Hash of route => options and the server answers those
++# too:
++#
++#   body:   the response body, as its bytes (one character per byte)
++#   type:   the content type, text/plain by default
++#   etag:   an ETag; a request whose If-None-Match matches it is answered 304
++#   status: the status to answer, 200 by default
++#
++# The server runs once for the whole suite: a second #start answers the port of
++# the one that is already running, and #stop closes it.
++
++module GemsHTTPFixture
++  SERVER_SOURCE = <<~'JS'
++    const { workerData } = require("node:worker_threads");
++    const http = require("node:http");
++    const zlib = require("node:zlib");
++
++    const server = http.createServer((req, res) => {
++      const supplied = workerData.bodies[req.url];
++      if (supplied !== undefined) {
++        if (supplied.etag !== undefined && req.headers["if-none-match"] === supplied.etag) {
++          res.writeHead(304);
++          res.end();
++          return;
++        }
++        const headers = { "content-type": supplied.type };
++        if (supplied.etag !== undefined) headers.etag = supplied.etag;
++        res.writeHead(supplied.status, headers);
++        res.end(req.method === "HEAD" ? undefined : Buffer.from(supplied.body, "latin1"));
++        return;
++      }
++
++      if (req.url === "/info/rake") {
++        res.writeHead(200, { "content-type": "text/plain" });
++        res.end("rake,13.2.1\nrake,13.1.0\n");
++      } else if (req.url === "/bytes") {
++        res.writeHead(200, { "content-type": "application/octet-stream" });
++        res.end(Buffer.from([0x00, 0xff, 0xc3, 0xa9, 0x41]));
++      } else if (req.url === "/versions.4.gz") {
++        // a gzip file served as its bytes: fetch_path gunzips it by the URL
++        res.writeHead(200, { "content-type": "application/octet-stream" });
++        res.end(zlib.gzipSync("the index"));
++      } else if (req.url === "/redirect-once") {
++        res.writeHead(302, { location: "/info/rake" });
++        res.end();
++      } else if (req.url === "/redirect-loop") {
++        res.writeHead(302, { location: "/redirect-loop" });
++        res.end();
++      } else if (req.url === "/redirect-no-location") {
++        res.writeHead(302);
++        res.end();
++      } else if (req.url === "/missing") {
++        res.writeHead(404, { "x-error-message": "no such gem" });
++        res.end("not here");
++      } else if (req.url === "/cond") {
++        if (req.headers["if-modified-since"]) {
++          res.writeHead(304);
++          res.end();
++        } else {
++          res.writeHead(200, { "last-modified": "Wed, 01 Jan 2025 00:00:00 GMT" });
++          res.end("fresh");
++        }
++      } else if (req.url === "/auth") {
++        const wanted = "Basic " + Buffer.from("usr:p/ss").toString("base64");
++        if (req.headers.authorization === wanted) {
++          res.writeHead(200);
++          res.end("authorized");
++        } else {
++          res.writeHead(401, { "www-authenticate": "Basic" });
++          res.end("denied");
++        }
++      } else if (req.url === "/echo") {
++        const lines = [req.method];
++        for (const [name, value] of Object.entries(req.headers)) lines.push(name + "=" + value);
++        res.writeHead(200, { "content-type": "text/plain" });
++        res.end(lines.join("\n"));
++      } else {
++        res.writeHead(404, { "x-error-message": "no such route" });
++        res.end("not here");
++      }
++    });
++
++    server.listen(0, "127.0.0.1", () => {
++      workerData.port.postMessage(server.address().port);
++      Atomics.add(workerData.ready, 0, 1);
++      Atomics.notify(workerData.ready, 0);
++    });
++  JS
++
++  class << self
++    # One server serves the specs of this directory: a #start that only asks for
++    # routes it already answers returns the port of the server that is running,
++    # and a #start that brings a new route restarts it with everything gathered
++    # so far - the files run one after another, so nothing is left holding a
++    # port across a restart.
++    def start(bodies = {})
++      fresh = bodies.reject {|route, options| @bodies[route] == options }
++      @bodies.update bodies
++      return @port if @port && fresh.empty?
++      restart
++    end
++
++    def stop
++      @port = nil
++      %x{
++        if (Opal.__gems_fixture_worker !== undefined) {
++          Opal.__gems_fixture_worker.terminate();
++          Opal.__gems_fixture_worker = undefined;
++        }
++      }
++      nil
++    end
++
++    private
++
++    def restart
++      stop
++      %x{ var supplied = {}; }
++      @bodies.each do |route, options|
++        body = options[:body].to_s
++        type = options.fetch(:type, "text/plain")
++        status = options.fetch(:status, 200)
++        if (etag = options[:etag])
++          %x{ supplied[route] = { body: String(body), type: String(type), status: status, etag: String(etag) } }
++        else
++          %x{ supplied[route] = { body: String(body), type: String(type), status: status } }
++        end
++      end
++
++      # The Worker has to be waited for the way the transport is: this thread is
++      # the event loop, and it only reaches the answer by polling the port. The
++      # port is read back with a single-expression x-string, because the boot
++      # body below is a sequence of statements and cannot stand in an
++      # assignment.
++      %x{
++        const { MessageChannel, Worker, receiveMessageOnPort } = require("node:worker_threads");
++        const ready = new Int32Array(new SharedArrayBuffer(4));
++        const { port1, port2 } = new MessageChannel();
++        const worker = new Worker(String(#{SERVER_SOURCE}), {
++          eval: true,
++          workerData: { ready, port: port2, bodies: supplied },
++          transferList: [port2],
++        });
++        worker.unref();
++        port1.unref();
++        Atomics.wait(ready, 0, 0, 10000);
++        const message = receiveMessageOnPort(port1);
++        if (!message) {
++          worker.terminate();
++          throw new Error("the fixture server did not answer");
++        }
++        Opal.__gems_fixture_worker = worker;
++        Opal.__gems_fixture_port = message.message;
++      }
++      @port = `Opal.__gems_fixture_port`
++    end
++  end
++
++  @bodies = {}
++  @port = nil
++end
+diff --git a/spec/opal/gems/util_spec.rb b/spec/opal/gems/util_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..43851fef382290887978c1329bf6d76b5e9e62f9
+--- /dev/null
++++ b/spec/opal/gems/util_spec.rb
+@@ -0,0 +1,26 @@
++require 'spec_helper'
++require 'rubygems'
++require 'rubygems/util'
++require 'zlib'
++
++# The two gzip helpers RubyGems reads the marshalled indexes through, and the
++# inflate it reads the members of a .gem with.
++
++describe 'Gem::Util' do
++  it 'round trips bytes through gzip' do
++    index = "the index\n" * 20
++
++    packed = Gem::Util.gzip index
++    # the gzip magic: what a server answers for a specs.4.8.gz is a gzip file,
++    # and the writer has to write one rather than fail over its compression level
++    packed.bytes.first(2).should == [0x1f, 0x8b]
++
++    read_back = Gem::Util.gunzip packed
++    read_back.should == index
++    read_back.encoding.name.should == 'ASCII-8BIT'
++  end
++
++  it 'inflates the compressed form a gem file holds' do
++    Gem::Util.inflate(Zlib::Deflate.deflate('a body')).should == 'a body'
++  end
++end
+diff --git a/stdlib/rubygems.rb b/stdlib/rubygems.rb
+index 7a3be38250dc9bda4431ce8523bb7138fd015531..20a3f19bb2b0bc4d7b474d57b908d32e9072dfe3 100644
+--- a/stdlib/rubygems.rb
++++ b/stdlib/rubygems.rb
+@@ -399,6 +399,25 @@ module Gem
+     true
+   end
+ 
++  ##
++  # The version of the Marshal format for your Ruby.
++  #
++  # Opal: this is what the index and spec-dump file names carry
++  # (specs.4.8.gz, quick/Marshal.4.8/name.gemspec.4.8.rz), so it says what the
++  # port's own reader, Gem::SafeMarshal, reads and writes rather than what the
++  # host Ruby's Marshal would: Opal's Marshal is the reader-only port, and it
++  # answers the same 4.8 as CRuby does.
++
++  def self.marshal_version
++    "#{Marshal::MAJOR_VERSION}.#{Marshal::MINOR_VERSION}"
++  end
++
++  ##
++  # The directory of a remote index's marshalled specs, where a fetched
++  # specification is cached.
++
++  MARSHAL_SPEC_DIR = "quick/Marshal.#{Gem.marshal_version}/".freeze
++
+   ##
+   # The paths of an activated gem go after -I and the load path of the run,
+   # which is where upstream puts them.
+diff --git a/stdlib/rubygems/compact_index_client.rb b/stdlib/rubygems/compact_index_client.rb
+index 436aa3758dc8501a8cb35d0c3565409f2e66381d..fe2892e31f9469bb82cbb471945188aa3b99a915 100644
+--- a/stdlib/rubygems/compact_index_client.rb
++++ b/stdlib/rubygems/compact_index_client.rb
+@@ -12,10 +12,14 @@ return if defined?(Gem::CompactIndexClient::INFO_REQS)
+ # This is the single shared client: Bundler ships a copy of it and uses
+ # it underneath its own fetcher orchestration, injecting its fetcher and
+ # filesystem access hook.
++#
++# Opal: upstream guards its debug output with a Thread::Mutex; this port has no
++# Mutex (and runs one thread), so the debug call just warns. That is the only
++# place upstream's threading shows in these six files besides the cache's own
++# lock - see cache.rb.
+ 
+ class Gem::CompactIndexClient
+   SUPPORTED_DIGESTS = { "sha-256" => :SHA256 }.freeze
+-  DEBUG_MUTEX = Thread::Mutex.new
+ 
+   # info returns an Array of INFO Arrays. Each INFO Array has the following indices:
+   INFO_NAME = 0
+@@ -29,7 +33,7 @@ class Gem::CompactIndexClient
+ 
+   def self.debug
+     return unless ENV["DEBUG_COMPACT_INDEX"]
+-    DEBUG_MUTEX.synchronize { warn("[#{self}] #{yield}") }
++    warn("[#{self}] #{yield}")
+   end
+ 
+   class Error < StandardError; end
+diff --git a/stdlib/rubygems/compact_index_client/cache.rb b/stdlib/rubygems/compact_index_client/cache.rb
+index 61cfd62aa228069c137d701a77b9145f0a32524d..44b01b7182441f1efd0b351b0e2767232d371b2f 100644
+--- a/stdlib/rubygems/compact_index_client/cache.rb
++++ b/stdlib/rubygems/compact_index_client/cache.rb
+@@ -11,10 +11,14 @@ class Gem::CompactIndexClient
+   class Cache
+     attr_reader :directory
+ 
++    # Opal: upstream keeps a Thread::Mutex around @endpoints, the set of paths
++    # this process has already fetched, because Bundler reads the index from
++    # several threads. There is no Mutex here and the port runs one thread, so
++    # the set is read and written in place; @endpoints still keeps its meaning,
++    # which is what #reset! and #already_fetched? are about.
+     def initialize(directory, fetcher = nil)
+       @directory = Pathname.new(directory).expand_path
+       @updater = Updater.new(fetcher) if fetcher
+-      @mutex = Thread::Mutex.new
+       @endpoints = Set.new
+ 
+       @info_root = mkdir("info")
+@@ -48,7 +52,7 @@ class Gem::CompactIndexClient
+     end
+ 
+     def reset!
+-      @mutex.synchronize { @endpoints.clear }
++      @endpoints.clear
+     end
+ 
+     private
+@@ -87,7 +91,9 @@ class Gem::CompactIndexClient
+     def checksum_for_file(path)
+       return unless path.file?
+       Gem::CompactIndexClient.filesystem_access(path, :read) do
+-        Digest::MD5.file(path).hexdigest
++        # Opal: this port's Digest reads take a path name, not anything with a
++        # #to_path, so the Pathname is asked for its string.
++        Digest::MD5.file(path.to_s).hexdigest
+       end
+     end
+ 
+@@ -111,7 +117,7 @@ class Gem::CompactIndexClient
+     end
+ 
+     def already_fetched?(remote_path)
+-      @mutex.synchronize { !@endpoints.add?(remote_path) }
++      !@endpoints.add?(remote_path)
+     end
+ 
+     def read(path)
+diff --git a/stdlib/rubygems/compact_index_client/http_fetcher.rb b/stdlib/rubygems/compact_index_client/http_fetcher.rb
+index 6c09455ed25db9176dcaf7ea5b4ca6e872ec2af2..ccd0b18da2ec2fdf89c30b7a444920535149daf0 100644
+--- a/stdlib/rubygems/compact_index_client/http_fetcher.rb
++++ b/stdlib/rubygems/compact_index_client/http_fetcher.rb
+@@ -2,6 +2,15 @@
+ 
+ require "rubygems/remote_fetcher"
+ 
++# Opal: upstream reads Gem::HAVE_OPENSSL without requiring the file that
++# defines it, because its Gem::Security pulls that in from lib/rubygems.rb;
++# this port's Gem::Security carries no OpenSSL at all, so the constant is asked
++# for here. The one name that cannot stay in the rescue list below is
++# SocketError: there is no Socket here, and a rescue list that names a missing
++# constant dies when it is evaluated. What cannot be reached through the
++# transport either - a TLS failure - arrives as a FetchError already.
++require_relative "../openssl"
++
+ class Gem::CompactIndexClient
+   # Fetches compact index files relative to +base_uri+ using
+   # Gem::RemoteFetcher's connection infrastructure (proxy, TLS,
+@@ -73,7 +82,8 @@ class Gem::CompactIndexClient
+       @remote_fetcher.request(uri, Gem::Net::HTTP::Get) do |req|
+         headers.each {|name, value| req[name] = value }
+       end
+-    rescue Gem::Timeout::Error, IOError, SocketError, SystemCallError,
++    # Opal: SocketError is gone from the list, see the head of this file.
++    rescue Gem::Timeout::Error, IOError, SystemCallError,
+            *(OpenSSL::SSL::SSLError if Gem::HAVE_OPENSSL) => e
+       raise Gem::RemoteFetcher::FetchError.new("#{e.class}: #{e}", uri)
+     end
+diff --git a/stdlib/rubygems/compact_index_client/parser.rb b/stdlib/rubygems/compact_index_client/parser.rb
+index 405754ada169454299bc8243c2e4ba0276d547c1..5080b74d305223a4063b9a4df41be44f7ed62a6d 100644
+--- a/stdlib/rubygems/compact_index_client/parser.rb
++++ b/stdlib/rubygems/compact_index_client/parser.rb
+@@ -22,11 +22,17 @@ class Gem::CompactIndexClient
+       @versions_by_name ||= Hash.new {|hash, key| hash[key] = [] }
+       @info_checksums = {}
+ 
++      # Opal: String#split does not take a block here, so each walks the pieces;
++      # and delete_prefix!, which would shave the "-" off the very string being
++      # tested, has no counterpart - String is immutable - so the test and the
++      # cut are two steps.
+       lines(@compact_index.versions).each do |line|
+         name, versions_string, checksum = line.split(" ", 3)
++        next unless versions_string # see #parse_version_checksum
+         @info_checksums[name] = checksum || ""
+-        versions_string.split(",") do |version|
+-          delete = version.delete_prefix!("-")
++        versions_string.split(",").each do |version|
++          delete = version.start_with?("-")
++          version = version.delete_prefix("-")
+           version = version.split("-", 2).unshift(name)
+           if delete
+             @versions_by_name[name].delete(version)
+diff --git a/stdlib/rubygems/compact_index_client/updater.rb b/stdlib/rubygems/compact_index_client/updater.rb
+index 4d976b020df92832b65e1fb3faf45795b06eb96f..ee634ee6d946aaa4b7bbdbe17044fe11bfebd952 100644
+--- a/stdlib/rubygems/compact_index_client/updater.rb
++++ b/stdlib/rubygems/compact_index_client/updater.rb
+@@ -5,11 +5,12 @@ require "zlib"
+ # On RubyGems versions too old to vendor Gem::Net (when this file is loaded
+ # from the copy shipped inside the Bundler gem), Bundler's own
+ # vendored_net_http shim has already defined it before this file is loaded.
+-begin
+-  require "rubygems/vendored_net_http" unless defined?(Gem::Net::HTTP)
+-rescue LoadError
+-  require "net/http"
+-end
++#
++# Opal: upstream rescues LoadError and falls back to the standard library's
++# net/http; there is no net/http here (the port's stand-in is the file above,
++# see its header), and a require the builder cannot resolve is a build error
++# rather than a LoadError a rescue could reach, so that fallback is out.
++require "rubygems/vendored_net_http" unless defined?(Gem::Net::HTTP)
+ 
+ class Gem::CompactIndexClient
+   # Updates the cached files on disk, keeping them in sync with the server
+@@ -39,7 +40,9 @@ class Gem::CompactIndexClient
+       return false unless local_path.file? && local_path.size.nonzero?
+ 
+       CacheFile.copy(local_path) do |file|
+-        etag = etag_path.read.tap(&:chomp!) if etag_path.file?
++        # Opal: upstream reads the ETag and chomps it in place (tap(&:chomp!));
++        # the copy is taken instead, which is what the value needs to be anyway.
++        etag = etag_path.read.chomp if etag_path.file?
+ 
+         # Subtract a byte to ensure the range won't be empty.
+         # Avoids 416 (Range Not Satisfiable) responses.
+@@ -61,7 +64,7 @@ class Gem::CompactIndexClient
+ 
+     # request without range header to get the full file or a 304 Not Modified
+     def replace(remote_path, local_path, etag_path)
+-      etag = etag_path.read.tap(&:chomp!) if etag_path.file?
++      etag = etag_path.read.chomp if etag_path.file?
+       response = @fetcher.call(remote_path, request_headers(etag))
+       return true if response.is_a?(Gem::Net::HTTPNotModified)
+       CacheFile.write(local_path, response.body, parse_digests(response))
+@@ -78,8 +81,11 @@ class Gem::CompactIndexClient
+     def etag_from_response(response)
+       return unless response["ETag"]
+       etag = response["ETag"].delete_prefix("W/")
+-      return if etag.delete_prefix!('"') && !etag.delete_suffix!('"')
+-      etag
++      # Opal: the bang pair upstream uses here (delete_prefix! / delete_suffix!)
++      # both shaves a wrapping character and says whether it was there, which is
++      # how it refuses an ETag whose quotes are unbalanced. String is immutable
++      # here, so #unwrap does the test and the cut together.
++      unwrap(etag, '"')
+     end
+ 
+     # Unwraps and returns a Hash of digest algorithms and base64 values
+@@ -89,10 +95,11 @@ class Gem::CompactIndexClient
+     def parse_digests(response)
+       return unless header = response["Repr-Digest"] || response["Digest"]
+       digests = {}
+-      header.split(",") do |param|
++      # Opal: split takes no block here, and the bangs on algorithm have no
++      # counterpart, so the name is normalised in one expression.
++      header.split(",").each do |param|
+         algorithm, value = param.split("=", 2)
+-        algorithm.strip!
+-        algorithm.downcase!
++        algorithm = algorithm.strip.downcase
+         next unless SUPPORTED_DIGESTS.key?(algorithm)
+         next unless value
+         next unless value = byte_sequence(value)
+@@ -105,9 +112,18 @@ class Gem::CompactIndexClient
+     # The wrapping characters must be matched or we return nil.
+     # Also handles quotes because right now rubygems.org sends them.
+     def byte_sequence(value)
+-      return if value.delete_prefix!(":") && !value.delete_suffix!(":")
+-      return if value.delete_prefix!('"') && !value.delete_suffix!('"')
+-      value
++      value = unwrap(value, ":")
++      return if value.nil?
++      unwrap(value, '"')
++    end
++
++    # Opal-only helper: the pair of bangs upstream leans on, cut into one. It
++    # answers the string untouched when +wrapper+ does not open it, nil when it
++    # opens it without closing it, and what is between them otherwise.
++    def unwrap(value, wrapper)
++      return value unless value.start_with?(wrapper)
++      return nil unless value.length >= 2 && value.end_with?(wrapper)
++      value[1..-2]
+     end
+   end
+ end
+diff --git a/stdlib/rubygems/openssl.rb b/stdlib/rubygems/openssl.rb
+index c44f619c4c301f084b985c34beb1a7a0d63483b7..accbfe494c74ca03c9827c4c63d17eeebc07dc1f 100644
+--- a/stdlib/rubygems/openssl.rb
++++ b/stdlib/rubygems/openssl.rb
+@@ -1,6 +1,15 @@
+ # frozen_string_literal: true
+ 
+-autoload :OpenSSL, "openssl"
++# Opal: upstream asks whether the openssl library is loaded so that the rescue
++# lists of the code that reads over HTTP can name OpenSSL::SSL::SSLError when it
++# is. There is no OpenSSL here - Node does the TLS and the transport answers a
++# fetch that never completed as a Gem::RemoteFetcher::FetchError - so the
++# constant is nil and those splats stay empty, which is what they do on a Ruby
++# built without OpenSSL.
++#
++# Upstream's `autoload :OpenSSL, "openssl"` is out: it makes the lookup below
++# load the library, and there is nothing to load - Opal's autoload reaches
++# require even inside defined?, which CRuby's does not.
+ 
+ module Gem
+   HAVE_OPENSSL = defined? OpenSSL::SSL # :nodoc:
+diff --git a/stdlib/rubygems/remote_fetcher.rb b/stdlib/rubygems/remote_fetcher.rb
+index c35f41ea4c318f2739955d7d5a1c46a00f2510f4..3ff80d6eb975c5664fa30751e59b5dbf996f872b 100644
+--- a/stdlib/rubygems/remote_fetcher.rb
++++ b/stdlib/rubygems/remote_fetcher.rb
+@@ -22,12 +22,15 @@
+ #   install directory alone;
+ # * #atomic_copy sets the mode on the destination after the writer has moved
+ #   the file, because Opal's IO has no #chmod;
+-# * the rescue lists drop SocketError (Opal has no Socket) and the
+-#   OpenSSL::SSL::SSLError splat (the transport answers a fetch failure as a
+-#   FetchError already); Errno::EACCES and Errno::EPERM do exist here.
++# * the rescue lists drop SocketError (Opal has no Socket, and naming a missing
++#   constant in a rescue list stops the rescue itself); the
++#   OpenSSL::SSL::SSLError splat stays and stays empty, because
++#   Gem::HAVE_OPENSSL is nil here - Node does the TLS and the transport answers
++#   a fetch that never completed as a FetchError already.
+ 
+ require_relative "../rubygems"
+ require_relative "vendored_net_http"
++require_relative "openssl"
+ require_relative "uri_formatter"
+ require_relative "uri"
+ require_relative "user_interaction"
+@@ -294,8 +297,10 @@ class Gem::RemoteFetcher
+     end
+ 
+     data
+-  # Opal: SocketError and the OpenSSL splat are gone - see this file's header.
+-  rescue Gem::Timeout::Error, IOError, SystemCallError => e
++  # Opal: SocketError is out of the list, see this file's header; the OpenSSL
++  # splat is upstream's and stays, empty while Gem::HAVE_OPENSSL is nil.
++  rescue Gem::Timeout::Error, IOError, SystemCallError,
++         *(OpenSSL::SSL::SSLError if Gem::HAVE_OPENSSL) => e
+     raise FetchError.new("#{e.class}: #{e}", uri)
+   end
+ 
+diff --git a/stdlib/rubygems/resolver.rb b/stdlib/rubygems/resolver.rb
+index 8b403ef493ad7c3e92700f1ffff7d2ce0e8ef569..90216b19457588b5585a4c06bc29490d5b3479bb 100644
+--- a/stdlib/rubygems/resolver.rb
++++ b/stdlib/rubygems/resolver.rb
+@@ -644,27 +644,27 @@ class Gem::Resolver
+   end
+ end
+ 
+-# Opal: upstream requires every set and specification here. The compact-index
+-# and marshal-index sets (api_set, api_specification, source_set) come with the
+-# HTTP transport of GEMS.md M5's second half, and the git, lock and vendor sets
+-# with the features this port leaves out (no git or vendored gem sources, no
+-# `gem dependencies` lockfiles, §1); Gem::Source#dependency_resolver_set answers
+-# the same "remote sources are not available yet" the remote Gem::Source methods
+-# do, so nothing reaches the missing classes by accident.
++# Opal: upstream requires every set and specification here. The git, lock and
++# vendor sets come with the features this port leaves out (no git or vendored
++# gem sources, no `gem dependencies` lockfiles, §1); the rest, including the
++# compact-index set of GEMS.md M5's second half, are required as upstream does.
+ require_relative "resolver/activation_request"
+ require_relative "resolver/dependency_request"
+ require_relative "resolver/incompatibility"
+ require_relative "resolver/strategy"
+ require_relative "resolver/requirement_list"
+ require_relative "resolver/set"
++require_relative "resolver/api_set"
+ require_relative "resolver/composed_set"
+ require_relative "resolver/best_set"
+ require_relative "resolver/current_set"
+ require_relative "resolver/index_set"
+ require_relative "resolver/installer_set"
++require_relative "resolver/source_set"
+ 
+ require_relative "resolver/specification"
+ require_relative "resolver/spec_specification"
++require_relative "resolver/api_specification"
+ require_relative "resolver/index_specification"
+ require_relative "resolver/installed_specification"
+ require_relative "resolver/local_specification"
+diff --git a/stdlib/rubygems/resolver/api_set/gem_parser.rb b/stdlib/rubygems/resolver/api_set/gem_parser.rb
+index 4d827f498088413c07e51874b3843639a37d8853..f6aa2f65fd7d4877a0d417a21c9d2a3192b9f088 100644
+--- a/stdlib/rubygems/resolver/api_set/gem_parser.rb
++++ b/stdlib/rubygems/resolver/api_set/gem_parser.rb
+@@ -1,5 +1,10 @@
+ # frozen_string_literal: true
+ 
++# Opal: upstream writes `-dependency[0]`, Ruby 3.x's unary minus on a String,
++# which hands back the same string deduplicated against the internal one. There
++# is no counterpart here, and the element keeps the value it was given without
++# it, so that one line is out.
++
+ class Gem::Resolver::APISet::GemParser
+   def parse(line)
+     version_and_platform, rest = line.split(" ", 2)
+@@ -15,7 +20,6 @@ class Gem::Resolver::APISet::GemParser
+   def parse_dependency(string)
+     dependency = string.split(":", 2)
+     dependency[-1] = dependency[-1].split("&") if dependency.size > 1
+-    dependency[0] = -dependency[0]
+     dependency
+   end
+ end
+diff --git a/stdlib/rubygems/resolver/api_specification.rb b/stdlib/rubygems/resolver/api_specification.rb
+index a6a0326642678b31e0c36b0a5fbb4c2226ac52ad..4050df9866a5cc9d9be2c48b16465718f860138d 100644
+--- a/stdlib/rubygems/resolver/api_specification.rb
++++ b/stdlib/rubygems/resolver/api_specification.rb
+@@ -1,6 +1,11 @@
+ # frozen_string_literal: true
+ 
+-require_relative "../cooldown"
++# Opal: the created_at value is read here rather than through Gem::Cooldown,
++# which this port does not carry (§1 leaves the cooldown cache out, and
++# Gem::Source's created_at reads with it). The private helper below is the
++# parsing half of Gem::Cooldown.parse_created_at, copied rather than required;
++# the rest of that class - deciding which sources to sit out for a while - has
++# no counterpart, so nothing downstream asks for the value this produces.
+ 
+ ##
+ # Represents a specification retrieved via the Compact Index API.
+@@ -141,6 +146,17 @@ class Gem::Resolver::APISpecification < Gem::Resolver::Specification
+   def parse_created_at(value)
+     value = value.first if value.is_a?(Array)
+ 
+-    Gem::Cooldown.parse_created_at(value)
++    # Gem::Cooldown's own constants, since that class is not part of this port.
++    four_digit_year = /\A\d{4}-/
++    time_zone_suffix = /(?:Z|z|[+-]\d{2}(?::?\d{2})?)\z/
++
++    return unless value.is_a?(String) && value.match?(four_digit_year)
++
++    require "time"
++    begin
++      Time.iso8601(value.match?(time_zone_suffix) ? value : "#{value}Z")
++    rescue ArgumentError
++      nil
++    end
+   end
+ end
+diff --git a/stdlib/rubygems/safe_marshal/visitors/to_ruby.rb b/stdlib/rubygems/safe_marshal/visitors/to_ruby.rb
+index 35d3fa01f5a0204b58b420efd376e666c369bb86..902de9e0f40fbdc57e5311e44fc1cd82ca9fb44f 100644
+--- a/stdlib/rubygems/safe_marshal/visitors/to_ruby.rb
++++ b/stdlib/rubygems/safe_marshal/visitors/to_ruby.rb
+@@ -92,13 +92,22 @@ module Gem::SafeMarshal
+             # Opal: upstream rebuilds the marshal stream for the Time and hands
+             # it back to Marshal.load, because a Time's ivars - @offset, @zone,
+             # the nanoseconds - are its internal representation and can only be
+-            # applied while it is read. Marshal here has no Time support at all:
+-            # it takes the user-defined body CRuby writes for a time_t and
+-            # answers a 1970 date, which is why every "Marshal.load for a Time"
+-            # example is filtered in spec/filters/bugs/marshal.rb. A spec read
+-            # this way would carry a wrong #date and nothing would notice, so
+-            # the port stops and says what is missing instead.
+-            raise UnsupportedError.new("Time in a marshal stream: Opal's Marshal has no Time support", stack: formatted_stack)
++            # applied while it is read. Marshal here has no Time support at all,
++            # so the port reads the body itself, see #time_from_dump. The ivars
++            # that body came with are part of that representation: the
++            # microseconds are already in the two packed words, and the ones
++            # beyond them - @nano_num, @nano_den, @submicro - are out of reach
++            # for a Time backed by a JavaScript Date, which stops at
++            # milliseconds; @offset and @zone say how the writing process
++            # displayed the instant, and this Time has no zone to display it in.
++            ivars.reject! do |k, _|
++              case k
++              when :offset, :zone, :nano_num, :nano_den, :submicro
++                true
++              else
++                false
++              end
++            end
+           end
+         when Elements::String
+           enc = nil
+@@ -178,19 +187,27 @@ module Gem::SafeMarshal
+       SAFE_USER_DEFINED_CLASSES = [::Time, ::Gem::Specification].freeze
+       private_constant :SAFE_USER_DEFINED_CLASSES
+ 
++      # The two packed words every CRuby Time dump is made of, see
++      # #time_from_dump; a year outside 1900..2099 appends a tail this port does
++      # not need and refuses.
++      TIME_DUMP_SIZE = 8
++      private_constant :TIME_DUMP_SIZE
++
+       def visit_Gem_SafeMarshal_Elements_UserDefined(o)
+         klass = resolve_class(o.name)
+         unless SAFE_USER_DEFINED_CLASSES.include?(klass)
+           raise UnsupportedError.new("Unsupported user-defined class #{klass} in marshal stream", stack: formatted_stack)
+         end
+-        # Opal: the Time branch of #visit_Gem_SafeMarshal_Elements_WithIvars
+-        # explains why Time cannot be read here - _load is the method Marshal's
+-        # reader would call with the user-defined body, and Opal has neither it
+-        # nor a Time-aware reader.
++        # Opal: a Time's user-defined body is not something a Time here could
++        # be handed - there is no Time._load, and the method Marshal's reader
++        # would call does not exist - so the packed body is decoded below
++        # instead (#time_from_dump); every other permitted user-defined class
++        # answers its own _load, as upstream does.
+         if klass == ::Time
+-          raise UnsupportedError.new("Time in a marshal stream: Opal's Marshal has no Time support", stack: formatted_stack)
++          register_object(time_from_dump(o.binary_string))
++        else
++          register_object(call_method(klass, :_load, o.binary_string))
+         end
+-        register_object(call_method(klass, :_load, o.binary_string))
+       end
+ 
+       def visit_Gem_SafeMarshal_Elements_UserMarshal(o)
+@@ -324,6 +341,62 @@ module Gem::SafeMarshal
+         }
+       end
+ 
++      # Opal: CRuby dumps a Time as a user-defined object whose body is two
++      # little-endian words of packed calendar fields, the format time.c's
++      # rb_time_mdump writes:
++      #
++      #   first word  - a marker bit, whether the instant was kept in UTC,
++      #                 the year minus 1900, the month, the day and the hour
++      #   second word - the minute, the second and the microsecond
++      #
++      # Upstream rebuilds a marshal stream around that body and asks Marshal to
++      # read it; Marshal here has no Time at all, which is why every
++      # "Marshal.load for a Time" example sits in spec/filters/bugs/marshal.rb.
++      # So the words are unpacked here and the instant is answered with the Time
++      # this Opal has: milliseconds at best, and the process's own zone, because
++      # an Opal Time carries no zone to display the instant in - which is also
++      # why the offset, zone and nanosecond ivars are dropped above.
++      #
++      # The fields are read with division and remainder rather than shifts and
++      # masks: a JavaScript shift first squeezes its operand into a *signed*
++      # 32-bit integer, so shifting a word with its top bit set answers a
++      # negative number.
++      def time_from_dump(payload)
++        bytes = payload.bytes
++        raise FormatError, "Invalid Time dump: #{payload.bytesize} bytes" if bytes.size < TIME_DUMP_SIZE
++
++        # A year outside 1900..2099 appends an extended-year tail to the words,
++        # which upstream lets Marshal read. No gem timestamp has ever needed it,
++        # so the port names it instead of decoding a form it cannot test.
++        if bytes.size > TIME_DUMP_SIZE
++          raise TimeTooLargeError.new("Time dump of #{bytes.size} bytes: an extended year", stack: formatted_stack)
++        end
++
++        first = bytes[0] + bytes[1] * 256 + bytes[2] * 65_536 + bytes[3] * 16_777_216
++        second = bytes[4] + bytes[5] * 256 + bytes[6] * 65_536 + bytes[7] * 16_777_216
++
++        # Ruby 1.9 and older wrote the time_t and the microseconds straight out.
++        return Time.at(first + second / 1_000_000.0) if first < 0x8000_0000
++
++        first -= 0x8000_0000
++        utc = first >= 0x4000_0000
++        first -= 0x4000_0000 if utc
++
++        year = first / 0x4000 + 1900
++        month = first % 0x4000 / 0x400
++        # The month has four bits, so a December of the older encoding spills
++        # into the next year - the same fix Ruby's own reader applies.
++        if month >= 12
++          month -= 12
++          year += 1
++        end
++
++        rest = first % 0x400
++        seconds = Time.utc(year, month + 1, rest / 32, rest % 32, second / 0x4000_000, second % 0x4000_000 / 0x10_0000).to_i
++        time = Time.at(seconds + second % 0x10_0000 / 1_000_000.0)
++        utc ? time.utc : time
++      end
++
+       def resolve_ivar(klass, name)
+         to_s = resolve_symbol_name(name)
+ 
+diff --git a/stdlib/rubygems/source.rb b/stdlib/rubygems/source.rb
+index 5a3a7ee4abdda3c0d1c153b2e3d3af792b099c7c..2b72597d3999e703d3e14f4dfa816d135737e939 100644
+--- a/stdlib/rubygems/source.rb
++++ b/stdlib/rubygems/source.rb
+@@ -9,11 +9,21 @@ require_relative "uri"
+ # There are other Source subclasses for installed gems, local gems, the
+ # Compact Index API and so-forth.
+ #
+-# Opal: what a remote source does - reading the compact index or the marshal
+-# spec indexes, downloading a .gem - needs the fetcher and the resolver, which
+-# are milestone M5; here those answers say so. The identity, the ordering and
+-# the cache layout of a source are upstream's, so a source can be named,
+-# compared and cached the same way before M5 lands.
++# Opal: the remote reads are upstream's - the compact index through
++# Gem::CompactIndexClient, the marshal spec indexes through Gem::SafeMarshal, a
++# .gem through Gem::RemoteFetcher - and each one is only reached through the
++# fetcher, which source.rb does not require, exactly as upstream leaves it.
++#
++# What this file does not carry is the content-addressable half of 4.1's index
++# handling: ContentAddressableInfo, #decode_content_addressable_tuples,
++# #content_addressable_tuples and -metadata, #compact_index_info_rows,
++# #compact_index_requirements, #created_at and #created_at_for_tuple (they read
++# Gem::Cooldown, which is not ported, §1), #typo_squatting? and the cooldown
++# require. A tuple read from the compact index still carries a content address
++# when the versions line has one - Gem::NameTuple and Gem::ContentAddress are
++# ported - but nothing goes back to the index to turn that address into a
++# platform and a Ruby ABI, so such a gem is fetched by the address as its
++# platform, the way RubyGems 3.6 did before the /info metadata existed.
+ 
+ class Gem::Source
+   include Comparable
+@@ -113,45 +123,229 @@ class Gem::Source
+   # Gem::RemoteFetcher#download.
+ 
+   def download(spec, dir = Dir.pwd)
+-    remote_not_available
++    fetcher = Gem::RemoteFetcher.fetcher
++    fetcher.download spec, uri.to_s, dir
+   end
+ 
+   ##
+-  # The name tuples +type+ of this remote index, see upstream. M5.
++  # Loads +type+ kind of specs fetching from +@uri+ if the on-disk cache is
++  # out of date.
++  #
++  # +type+ is one of the following:
++  #
++  # :released   => Return the list of all released specs
++  # :latest     => Return the list of only the highest version of each gem
++  # :prerelease => Return the list of all prerelease only specs
++  #
++  # The compact index is used when the source provides it, falling back
++  # to the Marshal spec indexes.
+ 
+   def load_specs(type)
+-    remote_not_available
++    load_compact_index_specs(type) || load_marshal_specs(type)
++  end
++
++  ##
++  # The compact index client for this source, caching under
++  # Gem.spec_cache_dir. Also used by Gem::Resolver::APISet.
++
++  def compact_index_client # :nodoc:
++    @compact_index_client ||= begin
++      require_relative "compact_index_client"
++
++      index_uri = compact_index_uri
++
++      Gem::CompactIndexClient.new(compact_index_cache_dir(index_uri),
++        Gem::CompactIndexClient::HTTPFetcher.new(index_uri))
++    end
+   end
+ 
+   ##
+-  # Fetches the specification +name_tuple+ from this remote index. M5.
++  # Fetches a specification for the given Gem::NameTuple.
+ 
+   def fetch_spec(name_tuple)
+-    remote_not_available
++    fetcher = Gem::RemoteFetcher.fetcher
++
++    spec_file_name = name_tuple.spec_name
++
++    # The name tuple comes from a remote index and is not otherwise
++    # validated, so refuse anything that would escape the spec cache
++    # directory when used as a path component.
++    if File.basename(spec_file_name) != spec_file_name
++      raise Gem::Exception, "malformed spec name: #{spec_file_name.inspect}"
++    end
++
++    source_uri = enforce_trailing_slash(uri) + "#{Gem::MARSHAL_SPEC_DIR}#{spec_file_name}"
++
++    cache_dir = cache_dir source_uri
++
++    local_spec = File.join cache_dir, spec_file_name
++
++    if File.exist? local_spec
++      spec = Gem::read_binary local_spec
++      Gem.load_safe_marshal
++      spec = begin
++               Gem::SafeMarshal.safe_load(spec)
++             rescue StandardError
++               nil
++             end
++      return spec if spec
++    end
++
++    # Opal: upstream shoves ".rz" onto the path with String#<<, which mutates
++    # the URI object along with the string; a String is immutable here, so the
++    # fetcher gets a copy of the URI whose path is longer.
++    source_uri = source_uri.dup
++    source_uri.path = "#{source_uri.path}.rz"
++
++    spec = fetcher.fetch_path source_uri
++    spec = Gem::Util.inflate spec
++
++    if update_cache?
++      require "fileutils"
++      FileUtils.mkdir_p cache_dir
++
++      File.open local_spec, "wb" do |io|
++        io.write spec
++      end
++    end
++
++    Gem.load_safe_marshal
++    # TODO: Investigate setting Gem::Specification#loaded_from to a URI
++    Gem::SafeMarshal.safe_load spec
+   end
+ 
+   ##
+   # Which resolver set reads this source: a directory of the old marshal
+   # indexes for a file:// source, otherwise the compact index when the server
+   # publishes one and the marshal index when it does not.
+-  #
+-  # Opal: that choice is one HTTP request - a fetch of <compact index>/versions,
+-  # falling back on a fetch error - so it belongs to the transport of M5's
+-  # second half, and a remote source answers the same raise as its other remote
+-  # methods. A file:// source already has its index on disk, so it gets the
+-  # marshal-index set, whose reader (Gem::SafeMarshal) is the other thing that
+-  # half brings.
+ 
+   def new_dependency_resolver_set
+     return Gem::Resolver::IndexSet.new self if uri.scheme == "file"
+ 
+-    remote_not_available # M5
++    bundler_api_uri = enforce_trailing_slash(compact_index_uri) + "versions"
++
++    begin
++      fetcher = Gem::RemoteFetcher.fetcher
++      response = fetcher.fetch_path bundler_api_uri, nil, true
++    rescue Gem::RemoteFetcher::FetchError
++      Gem::Resolver::IndexSet.new self
++    else
++      Gem::Resolver::APISet.new response.uri + "./info/"
++    end
+   end
+ 
+   private
+ 
+-  def remote_not_available
+-    raise Gem::Exception, "remote sources are not available yet: #{@uri}" # M5
++  def load_marshal_specs(type)
++    file       = FILES[type]
++    fetcher    = Gem::RemoteFetcher.fetcher
++    file_name  = "#{file}.#{Gem.marshal_version}"
++    spec_path  = enforce_trailing_slash(uri) + "#{file_name}.gz"
++    cache_dir  = cache_dir spec_path
++    local_file = File.join(cache_dir, file_name)
++    retried    = false
++
++    if update_cache?
++      require "fileutils"
++      FileUtils.mkdir_p cache_dir
++    end
++
++    spec_dump = fetcher.cache_update_path spec_path, local_file, update_cache?
++
++    Gem.load_safe_marshal
++    begin
++      Gem::NameTuple.from_list Gem::SafeMarshal.safe_load(spec_dump)
++    rescue ArgumentError
++      if update_cache? && !retried
++        FileUtils.rm local_file
++        retried = true
++        retry
++      else
++        raise Gem::Exception.new("Invalid spec cache file in #{local_file}")
++      end
++    end
++  end
++
++  ##
++  # Builds the name tuple list for +type+ from the compact index versions
++  # file. Returns nil when the source does not provide a usable compact
++  # index, so the caller can fall back to the Marshal spec indexes.
++
++  def load_compact_index_specs(type)
++    return unless %w[http https].include?(uri.scheme)
++
++    versions = compact_index_versions
++    return if versions.nil? || versions.empty?
++
++    tuples = []
++
++    versions.each_value do |rows|
++      gem_tuples = rows.filter_map do |row_name, version_string, suffix|
++        next unless Gem::Version.correct?(version_string)
++
++        version = Gem::Version.new(version_string)
++        next if version.prerelease? != (type == :prerelease)
++
++        suffix ||= "ruby"
++        content_address = suffix if Gem::ContentAddress.match?(suffix)
++
++        Gem::NameTuple.new(row_name, version, suffix, content_address: content_address)
++      end
++
++      gem_tuples = max_versions_by_platform(gem_tuples) if type == :latest
++
++      tuples.concat(gem_tuples)
++    end
++
++    tuples
++  end
++
++  def compact_index_versions
++    @compact_index_versions ||= compact_index_client.versions
++  rescue Gem::RemoteFetcher::FetchError, Gem::CompactIndexClient::Error
++    @compact_index_versions = {}
++    nil
++  end
++
++  def max_versions_by_platform(tuples)
++    grouped_tuples = tuples.group_by {|tuple| latest_platform_key(tuple) }
++    grouped_tuples.map do |_, platform_tuples|
++      platform_tuples.max_by(&:version)
++    end
++  end
++
++  def latest_platform_key(tuple)
++    if tuple.content_address
++      [tuple.platform, tuple.ruby_abi || tuple.content_address]
++    else
++      tuple.platform
++    end
++  end
++
++  def compact_index_uri
++    if uri.host == "rubygems.org"
++      index_uri = uri.dup
++      index_uri.host = "index.rubygems.org"
++      index_uri
++    else
++      uri
++    end
++  end
++
++  def compact_index_cache_dir(index_uri)
++    if update_cache?
++      # Correct for windows paths
++      escaped_path = index_uri.path.sub(%r{^/([a-z]):/}i, '/\\1-/')
++
++      File.join Gem.spec_cache_dir, "compact_index",
++        "#{index_uri.host}%#{index_uri.port}", *escaped_path.split("/").reject(&:empty?)
++    else
++      require "tmpdir"
++      require "fileutils"
++      dir = Dir.mktmpdir "gem_compact_index"
++      at_exit { FileUtils.rm_rf dir }
++      dir
++    end
+   end
+ 
+   def enforce_trailing_slash(uri)
+diff --git a/stdlib/rubygems/uri.rb b/stdlib/rubygems/uri.rb
+index 52408dadea8475f42ae187899d9d3bfd65b286e6..0973fc45958281a68eb278e81e39a54ad53d78bd 100644
+--- a/stdlib/rubygems/uri.rb
++++ b/stdlib/rubygems/uri.rb
+@@ -12,6 +12,37 @@
+ 
+ require "uri"
+ 
++# Opal: upstream vendors the uri library under the name Gem::URI, and that
++# vendored copy brings the constructor Gem::URI(uri) the compact index client
++# and Gem::Resolver::APISet call. Here the library is stdlib/uri.rb and keeps
++# its upstream name (see the note above), so the name and the constructor get
++# defined to point at it, the way the vendored copy does.
++module Gem
++  URI = ::URI
++
++  ##
++  # Returns a URI object derived from the given +uri+, which may be a URI
++  # string or an existing URI object:
++  #
++  #   uri = Gem::URI('http://github.com/ruby/ruby')
++  #   #=> #<URI::HTTP http://github.com/ruby/ruby>
++  #   # Returns the given URI.
++  #   Gem::URI(uri)
++  #   #=> #<URI::HTTP http://github.com/ruby/ruby>
++
++  def URI(uri)
++    if uri.is_a?(::URI::Generic)
++      uri
++    elsif uri = String.try_convert(uri)
++      ::URI.parse(uri)
++    else
++      raise ArgumentError,
++        "bad argument (expected URI object or URI string)"
++    end
++  end
++  module_function :URI
++end
++
+ class Gem::Uri
+   ##
+   # Parses and redacts uri
+diff --git a/stdlib/rubygems/vendored_net_http.rb b/stdlib/rubygems/vendored_net_http.rb
+index aa2c97b1fd8e8f68091078d2070f729d631eecd1..91d05f3a6854516c4d1580a52c4d432e3a5f41b4 100644
+--- a/stdlib/rubygems/vendored_net_http.rb
++++ b/stdlib/rubygems/vendored_net_http.rb
+@@ -107,7 +107,13 @@ module Gem
+       def initialize(code, message, headers, body)
+         @code = code.to_s
+         @message = message.to_s
+-        @headers = headers
++        # Net::HTTP keeps its response header names lower case and reads them
++        # that way whatever case they were given in; the transport hands this
++        # class the names Node had already lower-cased, but a response built by
++        # hand - a spec's fixture, mostly - arrives with the spelling HTTP
++        # writes on the wire, and has to read the same way.
++        @headers = {}
++        headers&.each {|name, value| @headers[name.to_s.downcase] = value }
+         @body = body
+       end
+ 

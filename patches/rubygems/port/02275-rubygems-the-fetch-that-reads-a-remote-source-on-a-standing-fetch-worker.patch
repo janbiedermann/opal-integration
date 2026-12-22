@@ -1,0 +1,1540 @@
+From fec5398bfed1bb1cb2c71317b0de6cd435b7d606 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 19 Oct 2026 12:27:13 +0000
+Subject: [PATCH] rubygems: the fetch that reads a remote source, on a standing
+ fetch Worker
+
+This is the transport GEMS.md 6.3 plans for M5's remote half. http.mjs runs the
+request on a Node Worker while the Ruby thread parks on a SharedArrayBuffer with
+Atomics.wait and reads the answer back with receiveMessageOnPort: one Worker, so
+one connection pool for the process, rather than open-uri's Node process per
+request (measured there: 2983 ms for ten requests). Several URLs can travel in
+one round trip, which is what a compact index update asks for.
+
+lib/rubygems/vendored_net_http.rb keeps upstream's name for the net-http it
+vendors and holds the stand-in: the Gem::Net::HTTP request and response classes
+the ported code inspects (the status classes where Net::HTTP puts them, the
+per-class body_permitted?, the nil body a 304 answers so cache_update_path keeps
+its cached copy) and Gem::HTTPTransport, the seam every remote read goes
+through. Gem::RemoteFetcher is ported with the pooling, the certificate files,
+the proxy arguments, the global gem cache and the S3 signing left out and each
+deviation marked in the file; Gem::UriFormatter joins the port.
+
+The node runner now publishes OPAL_HOME the way tasks/ruby/bundle.mjs bakes it
+into exe/ruby: a program compiled from source has no directory for its
+libraries - __dir__ inside a required file names the load path's entry, not a
+path - and the transport reaches lib/opal/gems/http.mjs by path, since a Ruby
+file under lib/opal is not a name a program can require (opal/ is the runtime's
+namespace).
+
+stdlib/cgi: CGI.escape and CGI.unescape become Ruby's form-urlencoded pair.
+decodeURI leaves the escapes that are legal in a URI (%2F, %3A) alone and handed
+the input back, and encodeURI kept `#$&?` and the non-ASCII characters; the two
+ruby/spec examples for them come out of the filter list with the fix.
+
+Tests: spec/lib/gems/http.test.mjs is the first of a new `gems` node suite, with
+the fixture server on a Worker of its own - the transport parks the thread a
+main-thread server would need; spec/opal/gems/remote_fetcher_spec.rb reads
+through it with 24 examples. exe/ruby is rebuilt, where only the
+OPAL_COMPILER_KEY digest moves: 2085434 bytes, as before.
+
+diff --git a/eslint.config.mjs b/eslint.config.mjs
+index 4a26849f000b5997f01889795111c149b6b366db..51efdf6499a20be8465c9b06c63b115471ffcf66 100644
+--- a/eslint.config.mjs
++++ b/eslint.config.mjs
+@@ -12,11 +12,15 @@ const parserFiles = [
+   "exe/potch",
+ ];
+ 
+-// The JS compiler (lib/opal/compiler) is linted with the recommended rules.
++// The JS of the toolchain - the compiler, and the pieces beside it that a
++// compiled program loads at run time (lib/opal/gems) - is linted with the
++// recommended rules.
+ const compilerFiles = [
+   "lib/opal/compiler/**/*.mjs",
+   "lib/opal/drill/runners/**/*.mjs",
+   "{spec/lib/{compiler,ruby,irb,lsp}/**/*.mjs,spec/lib/drill/bidi.test.mjs,spec/lib/drill/chrome_runner.test.mjs,spec/lib/drill/top_level.test.mjs}",
++  "lib/opal/gems/**/*.mjs",
++  "spec/lib/gems/**/*.mjs",
+   "tasks/compiler/**/*.mjs",
+   "tasks/*.mjs",
+   "tasks/testing/**/*.mjs",
+diff --git a/lib/opal/drill/runners/nodejs.mjs b/lib/opal/drill/runners/nodejs.mjs
+index fcd4457378510214023ba919840abc48def24cf7..698e3ce7cdbe2c0966bf5d1b0f44ce3779fcf02c 100644
+--- a/lib/opal/drill/runners/nodejs.mjs
++++ b/lib/opal/drill/runners/nodejs.mjs
+@@ -14,7 +14,11 @@ export function nodeModules() {
+ }
+ 
+ export function nodejs(data) {
+-  data.options = { ...(data.options || {}), env: { NODE_PATH: nodeModules() } };
++  // OPAL_HOME names this checkout to the program that runs, the same constant
++  // tasks/ruby/bundle.mjs bakes into exe/ruby: the gem port reaches its HTTP
++  // transport (lib/opal/gems/http.mjs) through it, because a file that was
++  // compiled into the program has no directory of its own any more.
++  data.options = { ...(data.options || {}), env: { NODE_PATH: nodeModules(), OPAL_HOME: OPAL_ROOT } };
+   const argv = [...(data.argv || [])];
+   if (argv.length) argv.unshift("--");
+   const opts = shellwords(process.env.NODE_OPTS);
+diff --git a/lib/opal/gems/http.mjs b/lib/opal/gems/http.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8aef81a99cb85546869b4d35a1e3cbb63742f3c9
+--- /dev/null
++++ b/lib/opal/gems/http.mjs
+@@ -0,0 +1,130 @@
++// The HTTP transport the gem port fetches with (GEMS.md §6.3).
++//
++// Opal's Ruby side is synchronous and Node's HTTP clients are not, so the
++// request runs on a Worker while the main thread parks on a SharedArrayBuffer
++// with Atomics.wait and reads the answer back with receiveMessageOnPort (the
++// pattern Node's own worker_threads documentation shows). One Worker stays
++// alive for the process, so it keeps one connection pool warm across a
++// resolve; stdlib/open-uri.rb pays for a Node process per request instead.
++//
++// Nothing in this file knows about Opal: lib/opal/gems/http.rb is what puts it
++// in front of the Ruby side. The body comes back as a JavaScript string of one
++// character per byte, which is how Opal holds a binary String (what
++// File.binread answers), so no decoding happens this side of the boundary.
++
++import { MessageChannel, Worker, receiveMessageOnPort } from "node:worker_threads";
++
++const DEFAULT_TIMEOUT = 30_000;
++
++// The Worker is created from a string: a SEA (exe/ruby, and later exe/gem)
++// cannot load a file from disk, and the MessagePort has to travel in
++// transferList for the same reason.
++const WORKER_SOURCE = `
++const { parentPort } = require("node:worker_threads");
++
++parentPort.on("message", async ({ port, done, requests }) => {
++  const responses = [];
++  for (const request of requests) responses.push(await answer(request));
++  port.postMessage(responses);
++  // wake the main thread, parked in Atomics.wait on this array
++  Atomics.add(done, 0, 1);
++  Atomics.notify(done, 0);
++  port.close();
++});
++
++async function answer(request) {
++  const { url, method = "GET", headers, body, timeout = ${DEFAULT_TIMEOUT} } = request;
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(new Error("timed out")), timeout);
++  timer.unref();
++  try {
++    const response = await fetch(url, {
++      method,
++      headers,
++      body,
++      // RubyGems follows redirects itself: it checks the Location header,
++      // refuses a step down from https, and keeps the origin's credentials.
++      redirect: "manual",
++      signal: controller.signal,
++    });
++    const bytes = Buffer.from(await response.arrayBuffer());
++    return {
++      url,
++      status: response.status,
++      statusText: response.statusText,
++      headers: [...response.headers.entries()],
++      body: bytes.toString("latin1"),
++    };
++  } catch (error) {
++    const cause = error && error.cause;
++    return {
++      url,
++      error: {
++        name: (error && error.name) || "Error",
++        message: (error && error.message) || String(error),
++        // undici wraps the socket failure: a refused port and a name that did
++        // not resolve both say only "fetch failed" until the cause is read.
++        cause: cause && {
++          name: cause.name,
++          message: cause.message,
++          code: cause.code || (cause.cause && cause.cause.code),
++        },
++      },
++    };
++  } finally {
++    clearTimeout(timer);
++  }
++}
++`;
++
++let worker;
++
++function start() {
++  if (!worker) {
++    worker = new Worker(WORKER_SOURCE, { eval: true });
++    // the process may exit while the Worker waits idle for the next request
++    worker.unref();
++    worker.on("error", () => {
++      worker?.terminate();
++      worker = undefined;
++    });
++  }
++  return worker;
++}
++
++// Waits for every response, so several URLs travel with one Worker round trip
++// - a compact index update asks for names, info and versions in a row.
++export function fetchAll(requests) {
++  const active = start();
++  const { port1, port2 } = new MessageChannel();
++  port1.unref();
++  port2.unref();
++  const done = new Int32Array(new SharedArrayBuffer(4));
++  active.postMessage({ port: port2, done, requests }, [port2]);
++
++  const latest = requests.reduce((max, r) => Math.max(max, r.timeout ?? DEFAULT_TIMEOUT), 0);
++  const deadline = Date.now() + latest + 5_000;
++
++  try {
++    for (;;) {
++      const message = receiveMessageOnPort(port1);
++      if (message) return message.message;
++      const waiting = deadline - Date.now();
++      if (waiting <= 0) throw new Error(`HTTP request timed out after ${latest} ms`);
++      Atomics.wait(done, 0, 0, waiting);
++    }
++  } finally {
++    port1.close();
++  }
++}
++
++export function fetch(request) {
++  return fetchAll([request])[0];
++}
++
++// Gem::RemoteFetcher#close_all: there is no connection pool to tear down on
++// this side of the boundary beyond the Worker itself.
++export function close() {
++  worker?.terminate();
++  worker = undefined;
++}
+diff --git a/spec/filters/bugs/cgi.rb b/spec/filters/bugs/cgi.rb
+index ba0ba5675de9bb41d6f998acf6a750f965da60b8..d5040017622fe2bef11abf2a0351ab87e0611228 100644
+--- a/spec/filters/bugs/cgi.rb
++++ b/spec/filters/bugs/cgi.rb
+@@ -24,7 +24,6 @@ opal_filter "CGI" do
+   fails "CGI#out includes Cookies in the @output_cookies field" # NoMethodError: undefined method `out' for #<CGI:0x86a74 @output_cookies=["multiple", "cookies"]>
+   fails "CGI#out it writes a HTMl header based on the passed argument to $stdout" # NoMethodError: undefined method `out' for #<CGI:0x86a86>
+   fails "CGI#out when passed no block raises a LocalJumpError" # Expected LocalJumpError but got: NoMethodError (undefined method `out' for #<CGI:0x86a96>)
+-  fails "CGI.escape url-encodes the passed argument" # Expected "%20!%22\#$%25&'()*+,-./0123456789:;%3C=%3E?@ABCDEFGHIJKLMNOPQRSTUVWXYZ%5B%5C%5D%5E_%60abcdefghijklmnopqrstuvwxyz%7B%7C%7D" == "+%21%22%23%24%25%26%27%28%29%2A%2B%2C-.%2F0123456789%3A%3B%3C%3D%3E%3F%40ABCDEFGHIJKLMNOPQRSTUVWXYZ%5B%5C%5D%5E_%60abcdefghijklmnopqrstuvwxyz%7B%7C%7D" to be truthy but was false
+   fails "CGI.escapeElement when passed String, elements, ... escapes only the tags of the passed elements in the passed String" # NoMethodError: undefined method `escapeElement' for CGI
+   fails "CGI.escapeElement when passed String, elements, ... is case-insensitive" # NoMethodError: undefined method `escapeElement' for CGI
+   fails "CGI.parse when passed String allows passing multiple values for one key" # NoMethodError: undefined method `parse' for CGI
+@@ -34,7 +33,6 @@ opal_filter "CGI" do
+   fails "CGI.pretty when passed html indents the passed html String with two spaces" # NoMethodError: undefined method `pretty' for CGI
+   fails "CGI.pretty when passed html, indentation_unit indents the passed html String with the passed indentation_unit" # NoMethodError: undefined method `pretty' for CGI
+   fails "CGI.rfc1123_date when passed Time returns the passed Time formatted in RFC1123 ('Sat, 01 Dec 2007 15:56:42 GMT')" # NoMethodError: undefined method `rfc1123_date' for CGI
+-  fails "CGI.unescape url-decodes the passed argument" # Expected "+!\"%23%24%%26'()*%2B%2C-.%2F0123456789%3A%3B<%3D>%3F%40ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~" == " !\"\#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~" to be truthy but was false
+   fails "CGI.unescapeElement when passed String, elements, ... is case-insensitive" # NoMethodError: undefined method `unescapeElement' for CGI
+   fails "CGI.unescapeElement when passed String, elements, ... unescapes only the tags of the passed elements in the passed String" # NoMethodError: undefined method `unescapeElement' for CGI
+ end
+diff --git a/spec/lib/gems/http.test.mjs b/spec/lib/gems/http.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8055e2aa406a5c7c8f32642b49c48feaaf431a1
+--- /dev/null
++++ b/spec/lib/gems/http.test.mjs
+@@ -0,0 +1,200 @@
++// The HTTP transport the gem port fetches through (lib/opal/gems/http.mjs).
++//
++// The fixture server runs on a Worker of its own: the transport parks the main
++// thread in Atomics.wait while it waits for an answer, so a server in the main
++// thread could not answer.
++
++import assert from "node:assert/strict";
++import net from "node:net";
++import test from "node:test";
++import { Worker } from "node:worker_threads";
++import { close, fetch, fetchAll } from "../../../lib/opal/gems/http.mjs";
++
++const SERVER_SOURCE = `
++const { parentPort } = require("node:worker_threads");
++const http = require("node:http");
++const zlib = require("node:zlib");
++
++const server = http.createServer((req, res) => {
++  if (req.url === "/text") {
++    res.writeHead(200, { "content-type": "text/plain", "x-custom": "yes", "set-cookie": ["a=1", "b=2"] });
++    res.end("hello caf\\u00e9");
++  } else if (req.url === "/bytes") {
++    res.writeHead(200, { "content-type": "application/octet-stream" });
++    res.end(Buffer.from([0x00, 0xff, 0x80, 0x41]));
++  } else if (req.url === "/gz-file") {
++    // what a server sends for versions.4.gz: the bytes of a gzip file, with no
++    // Content-Encoding to mark them
++    res.writeHead(200, { "content-type": "application/octet-stream" });
++    res.end(zlib.gzipSync("gzipped body"));
++  } else if (req.url === "/gzip-encoded") {
++    res.writeHead(200, { "content-type": "text/plain", "content-encoding": "gzip" });
++    res.end(zlib.gzipSync("gzipped body"));
++  } else if (req.url === "/cond") {
++    if (req.headers["if-modified-since"]) {
++      res.writeHead(304);
++      res.end();
++    } else {
++      res.writeHead(200, { "last-modified": "Wed, 01 Jan 2025 00:00:00 GMT" });
++      res.end("fresh");
++    }
++  } else if (req.url === "/redirect") {
++    res.writeHead(302, { location: "/text" });
++    res.end();
++  } else if (req.url === "/missing") {
++    res.writeHead(404, { "x-error-message": "no such gem" });
++    res.end("not here");
++  } else if (req.url === "/slow") {
++    setTimeout(() => { res.writeHead(200); res.end("late"); }, 3000);
++  } else if (req.url === "/echo") {
++    res.writeHead(200, { "content-type": "application/json" });
++    res.end(JSON.stringify({ method: req.method, headers: req.headers }));
++  } else {
++    res.writeHead(500);
++    res.end("boom");
++  }
++});
++
++server.listen(0, "127.0.0.1", () => parentPort.postMessage(server.address().port));
++`;
++
++async function withServer(body) {
++  const server = new Worker(SERVER_SOURCE, { eval: true });
++  const port = await new Promise((resolve, reject) => {
++    server.once("message", resolve);
++    server.once("error", reject);
++  });
++  try {
++    await body(`http://127.0.0.1:${port}`);
++  } finally {
++    await server.terminate();
++    close();
++  }
++}
++
++test("fetch answers the status, the headers and the body", async () => {
++  await withServer((base) => {
++    const response = fetch({ url: `${base}/text` });
++    assert.equal(response.status, 200);
++    assert.equal(response.statusText, "OK");
++    // the body is bytes, not characters: 0xc3 0xa9 is é, and the Ruby side
++    // labels the string ASCII-8BIT rather than decoding it
++    assert.equal(response.body, "hello caf\u00c3\u00a9");
++    const headers = Object.fromEntries(response.headers);
++    assert.equal(headers["content-type"], "text/plain");
++    assert.equal(headers["x-custom"], "yes");
++  });
++});
++
++test("a body of bytes comes back as one character per byte", async () => {
++  await withServer((base) => {
++    const response = fetch({ url: `${base}/bytes` });
++    assert.deepEqual([...response.body].map((c) => c.charCodeAt(0)), [0x00, 0xff, 0x80, 0x41]);
++  });
++});
++
++test("the headers of a repeated header are all there", async () => {
++  await withServer((base) => {
++    const cookies = fetch({ url: `${base}/text` }).headers.filter(([name]) => name === "set-cookie");
++    assert.deepEqual(cookies, [["set-cookie", "a=1"], ["set-cookie", "b=2"]]);
++  });
++});
++
++test("the method and the headers travel as they are given", async () => {
++  await withServer((base) => {
++    const response = fetch({ url: `${base}/echo`, method: "HEAD", headers: { "user-agent": "Opal gems" } });
++    assert.equal(response.status, 200);
++    assert.equal(response.body, "");
++
++    const echoed = JSON.parse(fetch({ url: `${base}/echo`, headers: { "user-agent": "Opal gems" } }).body);
++    assert.equal(echoed.method, "GET");
++    assert.equal(echoed.headers["user-agent"], "Opal gems");
++  });
++});
++
++test("a compressed file stays raw, a compressed transfer is decoded", async () => {
++  await withServer((base) => {
++    // A .gz file is served as its bytes with no content-encoding, and RubyGems
++    // gunzips it itself (Gem::RemoteFetcher#fetch_path, the compact index's
++    // versions.4.gz); a transfer marked Content-Encoding: gzip is decoded by
++    // the client, as Net::HTTP does it.
++    const file = fetch({ url: `${base}/gz-file`, headers: { "accept-encoding": "gzip" } });
++    assert.deepEqual([...file.body.slice(0, 2)].map((c) => c.charCodeAt(0)), [0x1f, 0x8b]);
++
++    const transfer = fetch({ url: `${base}/gzip-encoded`, headers: { "accept-encoding": "gzip" } });
++    assert.equal(transfer.body, "gzipped body");
++  });
++});
++
++test("a redirect is answered, not followed", async () => {
++  await withServer((base) => {
++    const response = fetch({ url: `${base}/redirect` });
++    assert.equal(response.status, 302);
++    assert.deepEqual(response.headers.find(([name]) => name === "location"), ["location", "/text"]);
++  });
++});
++
++test("If-Modified-Since answers 304 with no body", async () => {
++  await withServer((base) => {
++    const fresh = fetch({ url: `${base}/cond` });
++    assert.equal(fresh.status, 200);
++
++    const cached = fetch({ url: `${base}/cond`, headers: { "if-modified-since": "Wed, 01 Jan 2025 00:00:00 GMT" } });
++    assert.equal(cached.status, 304);
++    assert.equal(cached.body, "");
++  });
++});
++
++test("a failing status still carries its body and its headers", async () => {
++  await withServer((base) => {
++    const response = fetch({ url: `${base}/missing` });
++    assert.equal(response.status, 404);
++    assert.equal(response.body, "not here");
++    assert.deepEqual(response.headers.find(([name]) => name === "x-error-message"), [
++      "x-error-message", "no such gem",
++    ]);
++  });
++});
++
++test("several URLs answer in one round trip", async () => {
++  await withServer((base) => {
++    const responses = fetchAll([
++      { url: `${base}/text` },
++      { url: `${base}/missing` },
++      { url: `${base}/bytes`, method: "HEAD" },
++    ]);
++    assert.deepEqual(responses.map((r) => r.status), [200, 404, 200]);
++    assert.deepEqual(responses.map((r) => r.url), [`${base}/text`, `${base}/missing`, `${base}/bytes`]);
++  });
++});
++
++test("a fetch that outlives its timeout answers an error", async () => {
++  await withServer((base) => {
++    const { error } = fetch({ url: `${base}/slow`, timeout: 200 });
++    assert.match(error.message, /timed out/);
++  });
++});
++
++test("a connection that cannot be made answers its cause", async () => {
++  // A port nobody listens on: low ports are on undici's blocked list, where the
++  // failure is "bad port" rather than the socket error a caller wants to see.
++  const listener = net.createServer();
++  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
++  const port = listener.address().port;
++  await new Promise((resolve) => listener.close(resolve));
++
++  const { error } = fetch({ url: `http://127.0.0.1:${port}/nope`, timeout: 2000 });
++  assert.equal(error.name, "TypeError");
++  assert.equal(error.cause.code, "ECONNREFUSED");
++
++  const unknown = fetch({ url: "http://no-such-host.invalid/x", timeout: 5000 });
++  assert.equal(unknown.error.cause.code, "ENOTFOUND");
++});
++
++test("close stops the Worker and the next fetch starts a new one", async () => {
++  await withServer((base) => {
++    assert.equal(fetch({ url: `${base}/text` }).status, 200);
++    close();
++    assert.equal(fetch({ url: `${base}/text` }).status, 200);
++  });
++});
+diff --git a/spec/opal/gems/remote_fetcher_spec.rb b/spec/opal/gems/remote_fetcher_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..93b588a0438167e81da320f8728e4d66591c7cb3
+--- /dev/null
++++ b/spec/opal/gems/remote_fetcher_spec.rb
+@@ -0,0 +1,299 @@
++# backtick_javascript: true
++require 'spec_helper'
++require 'rubygems'
++require 'rubygems/remote_fetcher'
++require 'fileutils'
++
++# The half of M5 that reads over the network, and the net/http names the ported
++# code reads an answer through.
++#
++# The fixture server runs on a Node Worker (see GemsHTTPFixture below), so the
++# suite needs the Node runner: an example skips when the platform has no
++# transport to load (Gem::HTTPTransport.available?).
++
++# An HTTP server on a Worker of its own. It cannot run in the process the spec
++# runs in: Gem::HTTPTransport parks the main thread in Atomics.wait while a
++# request is in flight, so a server on that thread could not answer it.
++module GemsHTTPFixture
++  SERVER_SOURCE = <<~JS
++    const { parentPort, workerData } = require("node:worker_threads");
++    const http = require("node:http");
++    const zlib = require("node:zlib");
++
++    const server = http.createServer((req, res) => {
++      if (req.url === "/info/rake") {
++        res.writeHead(200, { "content-type": "text/plain" });
++        res.end("rake,13.2.1\\nrake,13.1.0\\n");
++      } else if (req.url === "/bytes") {
++        res.writeHead(200, { "content-type": "application/octet-stream" });
++        res.end(Buffer.from([0x00, 0xff, 0xc3, 0xa9, 0x41]));
++      } else if (req.url === "/versions.4.gz") {
++        // a gzip file served as its bytes: fetch_path gunzips it by the URL
++        res.writeHead(200, { "content-type": "application/octet-stream" });
++        res.end(zlib.gzipSync("the index"));
++      } else if (req.url === "/redirect-once") {
++        res.writeHead(302, { location: "/info/rake" });
++        res.end();
++      } else if (req.url === "/redirect-loop") {
++        res.writeHead(302, { location: "/redirect-loop" });
++        res.end();
++      } else if (req.url === "/redirect-no-location") {
++        res.writeHead(302);
++        res.end();
++      } else if (req.url === "/missing") {
++        res.writeHead(404, { "x-error-message": "no such gem" });
++        res.end("not here");
++      } else if (req.url === "/cond") {
++        if (req.headers["if-modified-since"]) {
++          res.writeHead(304);
++          res.end();
++        } else {
++          res.writeHead(200, { "last-modified": "Wed, 01 Jan 2025 00:00:00 GMT" });
++          res.end("fresh");
++        }
++      } else if (req.url === "/auth") {
++        const wanted = "Basic " + Buffer.from("usr:p/ss").toString("base64");
++        if (req.headers.authorization === wanted) {
++          res.writeHead(200);
++          res.end("authorized");
++        } else {
++          res.writeHead(401, { "www-authenticate": "Basic" });
++          res.end("denied");
++        }
++      } else if (req.url === "/echo") {
++        const lines = [req.method];
++        for (const [name, value] of Object.entries(req.headers)) lines.push(name + "=" + value);
++        res.writeHead(200, { "content-type": "text/plain" });
++        res.end(lines.join("\\n"));
++      } else {
++        res.writeHead(500);
++        res.end("boom");
++      }
++    });
++
++    server.listen(0, "127.0.0.1", () => {
++      workerData.port.postMessage(server.address().port);
++      Atomics.add(workerData.ready, 0, 1);
++      Atomics.notify(workerData.ready, 0);
++    });
++  JS
++
++  class << self
++    def start
++      %x{
++        if (Opal.__gems_fixture_port !== undefined) return Opal.__gems_fixture_port;
++
++        const { MessageChannel, Worker, receiveMessageOnPort } = require("node:worker_threads");
++        const ready = new Int32Array(new SharedArrayBuffer(4));
++        const { port1, port2 } = new MessageChannel();
++        const worker = new Worker(String(#{SERVER_SOURCE}), {
++          eval: true,
++          workerData: { ready, port: port2 },
++          transferList: [port2],
++        });
++        worker.unref();
++        port1.unref();
++        // The Worker has to be waited for the way the transport is: this thread
++        // is the event loop, and it only reaches the answer by polling the port.
++        Atomics.wait(ready, 0, 0, 10000);
++        const message = receiveMessageOnPort(port1);
++        if (!message) {
++          worker.terminate();
++          throw new Error("the fixture server did not answer");
++        }
++        Opal.__gems_fixture_worker = worker;
++        Opal.__gems_fixture_port = message.message;
++        return message.message;
++      }
++    end
++
++    def stop
++      %x{
++        if (Opal.__gems_fixture_worker !== undefined) {
++          Opal.__gems_fixture_worker.terminate();
++          Opal.__gems_fixture_worker = undefined;
++        }
++        Opal.__gems_fixture_port = undefined;
++      }
++    end
++  end
++end
++
++describe 'Gem::RemoteFetcher over the Node transport' do
++  before :all do
++    skip 'this runner has no HTTP transport' unless Gem::HTTPTransport.available?
++    @port = GemsHTTPFixture.start
++    @base = "http://127.0.0.1:#{@port}"
++  end
++
++  after :all do
++    GemsHTTPFixture.stop
++  end
++
++  before :each do
++    @fetcher = Gem::RemoteFetcher.new
++  end
++
++  after :each do
++    @fetcher.close_all
++  end
++
++  it 'reads a body' do
++    Gem::HTTPTransport.fetch("http://127.0.0.1:#{@port}/info/rake").body.should == "rake,13.2.1\nrake,13.1.0\n"
++  end
++
++  it 'keeps the bytes of a body and labels it ASCII-8BIT' do
++    data = @fetcher.fetch_path("#{@base}/bytes")
++    data.bytes.should == [0x00, 0xff, 0xc3, 0xa9, 0x41]
++    data.size.should == 5
++    data.encoding.should == Encoding::BINARY
++  end
++
++  it 'answers the response, not the body, for a head request' do
++    response = @fetcher.fetch_path("#{@base}/info/rake", nil, true)
++    response.should be_kind_of(Gem::Net::HTTPOK)
++    response.code.should == '200'
++    response.body.should == ''
++  end
++
++  it 'follows a redirect to a relative location' do
++    @fetcher.fetch_path("#{@base}/redirect-once").should == "rake,13.2.1\nrake,13.1.0\n"
++  end
++
++  it 'stops following a redirect after ten hops' do
++    -> { @fetcher.fetch_path("#{@base}/redirect-loop") }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /too many redirects/)
++  end
++
++  it 'refuses a redirect with no location to follow' do
++    -> { @fetcher.fetch_path("#{@base}/redirect-no-location") }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /no redirect location/)
++  end
++
++  it 'raises with the status and the server X-Error-Message header' do
++    -> { @fetcher.fetch_path("#{@base}/missing") }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /Bad response no such gem 404/)
++  end
++
++  it 'gunzips a body whose URL ends in .gz' do
++    @fetcher.fetch_path("#{@base}/versions.4.gz").should == 'the index'
++  end
++
++  it 'keeps a cached copy when the server answers 304' do
++    dir = tmp('gems_remote_fetcher')
++    path = File.join dir, 'cond.txt'
++    FileUtils.mkdir_p dir
++    File.write path, 'kept'
++
++    mtime = File.stat(path).mtime
++    @fetcher.cache_update_path("#{@base}/cond", path).should == 'kept'
++    File.read(path).should == 'kept'
++    mtime.should be_kind_of(Time)
++  end
++
++  it 'sends If-Modified-Since for the mtime it was given' do
++    dir = tmp('gems_remote_fetcher_mtime')
++    FileUtils.mkdir_p dir
++    path = File.join dir, 'echo.txt'
++    File.write path, 'stale'
++
++    data = @fetcher.cache_update_path("#{@base}/echo", path)
++    data.should include('if-modified-since=')
++  end
++
++  it 'sends the RubyGems user agent' do
++    @fetcher.fetch_path("#{@base}/echo").should include("user-agent=RubyGems/#{Gem::VERSION} ")
++  end
++
++  it 'does not send the keep-alive pair the transport keeps for itself' do
++    echo = @fetcher.fetch_path("#{@base}/echo")
++    echo.should_not include('keep-alive=30')
++  end
++
++  it 'sends the credentials of the URI as basic auth' do
++    @fetcher.fetch_path("http://usr:p%2Fss@127.0.0.1:#{@port}/auth").should == 'authorized'
++    -> { @fetcher.fetch_path("#{@base}/auth") }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /Bad response Unauthorized 401/)
++  end
++
++  it 'redacts the credentials of a URI in a FetchError' do
++    error = nil
++    begin
++      @fetcher.fetch_path("http://usr:secret@127.0.0.1:#{@port}/missing")
++    rescue Gem::RemoteFetcher::FetchError => e
++      error = e
++    end
++    error.message.should_not include('secret')
++    error.uri.should include('REDACTED')
++    error.original_uri.should include('secret')
++  end
++
++  it 'names what went wrong when the host cannot be found' do
++    -> { @fetcher.fetch_path('http://no-such-host.invalid/x') }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /ENOTFOUND/)
++  end
++
++  it 'refuses an s3 source' do
++    -> { Gem::RemoteFetcher.new.fetch_path('s3://bucket/gems/x.gem') }
++      .should raise_error(Gem::RemoteFetcher::FetchError, /s3 sources are not supported/)
++  end
++
++  it 'refuses a scheme it does not know' do
++    -> { @fetcher.fetch_path('ftp://example/x') }
++      .should raise_error(ArgumentError, /uri scheme is invalid/)
++  end
++
++  it 'fetches again after close_all stopped the transport' do
++    @fetcher.close_all
++    @fetcher.fetch_path("#{@base}/info/rake").should == "rake,13.2.1\nrake,13.1.0\n"
++  end
++end
++
++describe 'the Gem::Net::HTTP names the ported code reads' do
++  it 'puts the status classes where Net::HTTP puts them' do
++    Gem::Net::HTTPOK.ancestors.should include(Gem::Net::HTTPSuccess)
++    Gem::Net::HTTPFound.ancestors.should include(Gem::Net::HTTPRedirection)
++    Gem::Net::HTTPNotModified.ancestors.should include(Gem::Net::HTTPRedirection)
++    Gem::Net::HTTPNotFound.ancestors.should include(Gem::Net::HTTPClientError)
++  end
++
++  it 'builds the class a status names, and the class of its range otherwise' do
++    Gem::Net::HTTP.response_for(200, 'OK', {}, '').should be_kind_of(Gem::Net::HTTPOK)
++    Gem::Net::HTTP.response_for(304, 'Not Modified', {}, '').should be_kind_of(Gem::Net::HTTPNotModified)
++    Gem::Net::HTTP.response_for(299, 'Odd', {}, '').should be_kind_of(Gem::Net::HTTPSuccess)
++    Gem::Net::HTTP.response_for(418, 'teapot', {}, '').should be_kind_of(Gem::Net::HTTPClientError)
++  end
++
++  it 'answers no body for a status that forbids one' do
++    Gem::Net::HTTP.response_for(304, 'Not Modified', {}, 'x').body.should be_nil
++    Gem::Net::HTTP.response_for(204, 'No Content', {}, 'x').body.should be_nil
++    Gem::Net::HTTPNotModified.body_permitted?.should == false
++    Gem::Net::HTTPOK.body_permitted?.should == true
++  end
++
++  it 'reads a header by any spelling and joins one given twice' do
++    response = Gem::Net::HTTP.response_for(200, 'OK', { 'x-one' => 'a' }, '')
++    response['X-One'].should == 'a'
++    response['x-one'].should == 'a'
++
++    fetched = Gem::Net::HTTP.response_for(200, 'OK', { 'set-cookie' => 'a=1, b=2' }, '')
++    fetched['set-cookie'].should == 'a=1, b=2'
++  end
++
++  it 'keeps the request classes and their spellings' do
++    request = Gem::Net::HTTP::Get.new('/info/rake')
++    request.http_method_name.should == 'GET'
++    request.add_field 'Accept', 'text/plain'
++    request['accept'].should == 'text/plain'
++    request['X-Other'] = 'value'
++    request.headers['x-other'].should == 'value'
++    Gem::Net::HTTP::Head.new('/info/rake').http_method_name.should == 'HEAD'
++  end
++
++  it 'turns credentials into an Authorization header' do
++    request = Gem::Net::HTTP::Get.new('/auth')
++    request.basic_auth 'usr', 'p/ss'
++    request['authorization'].should ==
++      "Basic #{`Buffer.from('usr:p/ss').toString('base64')`}"
++  end
++end
+diff --git a/stdlib/cgi/util.rb b/stdlib/cgi/util.rb
+index c35a68b41e6e619b0da1a364a72a69938ee89b42..a2cc9f3497806294e583ce6569a985696112014b 100644
+--- a/stdlib/cgi/util.rb
++++ b/stdlib/cgi/util.rb
+@@ -10,14 +10,57 @@ class CGI
+     #   url_encoded_string = CGI.escape("'Stop!' said Fred")
+     #      # => "%27Stop%21%27+said+Fred"
+     def escape(c)
+-      `encodeURI(c)`
++      %x{
++        // Only -._~ and the alphanumerics stay; every other byte becomes an
++        // uppercase %XX and a space a +, which is what Ruby does with a gsub
++        // over the ASCII-8BIT bytes. encodeURI keeps the reserved characters
++        // (`/#&?`) and the non-ASCII ones, so it answered something else.
++        let out = "";
++        for (const byte of #{c.bytes}) {
++          if (byte === 0x20) {
++            out += "+";
++          } else if ((byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5a) ||
++                     (byte >= 0x61 && byte <= 0x7a) || byte === 0x2d || byte === 0x2e ||
++                     byte === 0x5f || byte === 0x7e) {
++            out += String.fromCharCode(byte);
++          } else {
++            out += "%" + byte.toString(16).toUpperCase().padStart(2, "0");
++          }
++        }
++        return out;
++      }
+     end
+ 
+     # URL-decode an application/x-www-form-urlencoded string with encoding(optional).
+     #   string = CGI.unescape("%27Stop%21%27+said+Fred")
+     #      # => "'Stop!' said Fred"
+     def unescape(c)
+-      `decodeURI(c)`
++      %x{
++        // Every %XX pair becomes a byte and a + is a space; decodeURI leaves
++        // the escapes that are legal inside a URI (%2F, %3A) alone and hands
++        // the input back. The bytes are read as UTF-8 unless the string is
++        // binary, which is Ruby's ASCII-8BIT then force_encoding pair.
++        const str = String(c);
++        const encoder = new TextEncoder();
++        const bytes = [];
++        for (let i = 0; i < str.length; i++) {
++          const ch = str[i];
++          if (ch === "+") {
++            bytes.push(0x20);
++          } else if (ch === "%" && /^[0-9a-fA-F]{2}/.test(str.substr(i + 1, 2))) {
++            bytes.push(parseInt(str.substr(i + 1, 2), 16));
++            i += 2;
++          } else {
++            const point = str.codePointAt(i);
++            if (point > 0xffff) i++;
++            for (const byte of encoder.encode(String.fromCodePoint(point))) bytes.push(byte);
++          }
++        }
++        const buffer = Buffer.from(bytes);
++        const name = (c && c.encoding && c.encoding.name) || "UTF-8";
++        if (name === "ASCII-8BIT" || name === "BINARY") return Opal.str(buffer.toString("latin1"), "BINARY");
++        return new TextDecoder("utf-8").decode(buffer);
++      }
+     end
+ 
+     # URL-encode a string following RFC 3986
+diff --git a/stdlib/rubygems/remote_fetcher.rb b/stdlib/rubygems/remote_fetcher.rb
+index b60c94e217d84aa909734fdfc4bf58212b33913b..c35f41ea4c318f2739955d7d5a1c46a00f2510f4 100644
+--- a/stdlib/rubygems/remote_fetcher.rb
++++ b/stdlib/rubygems/remote_fetcher.rb
+@@ -1,9 +1,33 @@
+ # frozen_string_literal: true
+ 
++# RemoteFetcher handles the details of fetching gems and gem information from
++# a remote source.
++#
++# Opal: upstream does the HTTP through Gem::Request - a Net::HTTP connection
++# taken from a per-host pool, with certificate files, a proxy and its own
++# timeouts. None of that is here: #request below builds one of the
++# Gem::Net::HTTP request objects and hands it to Gem::HTTPTransport, described
++# in vendored_net_http.rb, which keeps one Node Worker (and with it one set of
++# keep-alive connections) and does the TLS and the timeout. So:
++#
++# * #initialize keeps the same shape, but +proxy+ and +dns+ are not acted on -
++#   a proxy comes from HTTP_PROXY / HTTPS_PROXY / NO_PROXY, which the transport
++#   hands to Node (see Gem::HTTPTransport.enable_env_proxy);
++# * there is no #proxy_for / #pools_for, and #close_all only stops the Worker;
++# * +s3+ stays in REMOTE_SCHEMES so the code paths that name it read as they do
++#   upstream, but #fetch_s3 refuses: signing an S3 request is what
++#   Gem::S3URISigner does, and it is not ported (§1);
++# * no global gem cache: Gem.configuration.global_gem_cache is not part of this
++#   port's configuration file, so #download picks its cache directory from the
++#   install directory alone;
++# * #atomic_copy sets the mode on the destination after the writer has moved
++#   the file, because Opal's IO has no #chmod;
++# * the rescue lists drop SocketError (Opal has no Socket) and the
++#   OpenSSL::SSL::SSLError splat (the transport answers a fetch failure as a
++#   FetchError already); Errno::EACCES and Errno::EPERM do exist here.
++
+ require_relative "../rubygems"
+-require_relative "request"
+-require_relative "request/connection_pools"
+-require_relative "s3_uri_signer"
++require_relative "vendored_net_http"
+ require_relative "uri_formatter"
+ require_relative "uri"
+ require_relative "user_interaction"
+@@ -77,27 +101,17 @@ class Gem::RemoteFetcher
+   #            fetching the gem.
+ 
+   def initialize(proxy = nil, dns = nil, headers = {})
+-    require_relative "core_ext/tcpsocket_init" if Gem.configuration.ipv4_fallback_enabled
+-    require_relative "vendored_net_http"
+-    require_relative "vendor/uri/lib/uri"
+-
+-    Socket.do_not_reverse_lookup = true
+-
++    # Opal: +proxy+ and +dns+ are kept for the shape of the call; the transport
++    # has neither a pool nor a proxy agent to hand them to (see the header of
++    # this file). Socket.do_not_reverse_lookup, the connection pools and
++    # Gem::Request.get_cert_files have no counterpart here either.
+     @proxy = proxy
+-    @pools = {}
+-    @pool_lock = Thread::Mutex.new
+-    @pool_size = 1
+-    @cert_files = Gem::Request.get_cert_files
+-
+     @headers = headers
+   end
+ 
+   ##
+   # Given a name and requirement, downloads this gem into cache and returns the
+   # filename. Returns nil if the gem cannot be located.
+-  #--
+-  # Should probably be integrated with #download below, but that will be a
+-  # larger, more encompassing effort. -erikh
+ 
+   def download_to_cache(dependency)
+     found, _ = Gem::SpecFetcher.fetcher.spec_for_dependency dependency
+@@ -130,8 +144,6 @@ class Gem::RemoteFetcher
+     cache_dir =
+       if File.identical?(".", install_dir) # gem fetch asks for it this way
+         install_dir
+-      elsif Gem.configuration.global_gem_cache && remote_source && ensure_writable_cache_dir(Gem.global_gem_cache_path)
+-        Gem.global_gem_cache_path
+       elsif File.writable?(install_cache_dir) || (File.writable?(install_dir) && !File.exist?(install_cache_dir))
+         install_cache_dir
+       else
+@@ -147,8 +159,6 @@ class Gem::RemoteFetcher
+       nil
+     end unless File.exist? cache_dir
+ 
+-    # REFACTOR: split this up and dispatch on scheme (eg download_http)
+-    # REFACTOR: be sure to clean up fake fetcher when you do this... cleaner
+     case scheme
+     when *REMOTE_SCHEMES then
+       if File.exist? local_gem_path
+@@ -284,23 +294,15 @@ class Gem::RemoteFetcher
+     end
+ 
+     data
+-  rescue Gem::Timeout::Error, IOError, SocketError, SystemCallError,
+-         *(OpenSSL::SSL::SSLError if Gem::HAVE_OPENSSL) => e
++  # Opal: SocketError and the OpenSSL splat are gone - see this file's header.
++  rescue Gem::Timeout::Error, IOError, SystemCallError => e
+     raise FetchError.new("#{e.class}: #{e}", uri)
+   end
+ 
+   def fetch_s3(uri, mtime = nil, head = false)
+-    begin
+-      public_uri = s3_uri_signer(uri, head ? "HEAD" : "GET").sign
+-    rescue Gem::S3URISigner::ConfigurationError, Gem::S3URISigner::InstanceProfileError => e
+-      raise FetchError.new(e.message, "s3://#{uri.host}")
+-    end
+-    fetch_https public_uri, mtime, head
+-  end
+-
+-  # we have our own signing code here to avoid a dependency on the aws-sdk gem
+-  def s3_uri_signer(uri, method)
+-    Gem::S3URISigner.new(uri, method)
++    # Opal: Gem::S3URISigner, which signs the request with the AWS SDK's
++    # credential chain, is not part of this port.
++    raise FetchError.new("s3 sources are not supported", "s3://#{uri.host}")
+   end
+ 
+   ##
+@@ -328,27 +330,45 @@ class Gem::RemoteFetcher
+   end
+ 
+   ##
+-  # Performs a Gem::Net::HTTP request of type +request_class+ on +uri+ returning
+-  # a Gem::Net::HTTP response object.  request maintains a table of persistent
+-  # connections to reduce connect overhead.
++  # Performs a request of type +request_class+ on +uri+ returning a
++  # Gem::Net::HTTP response object.
++  #
++  # Opal: upstream asks a Gem::Request for a connection out of a pool; this
++  # builds the request the way Request#fetch does - the userinfo as basic auth,
++  # the User-Agent, the keep-alive pair and If-Modified-Since - and gives it to
++  # the transport, which keeps its connections on the Worker rather than here.
+ 
+   def request(uri, request_class, last_modified = nil)
+-    proxy = proxy_for @proxy, uri
+-    pool  = pools_for(proxy).pool_for uri
++    request = request_class.new uri.request_uri
+ 
+-    request = Gem::Request.new uri, request_class, last_modified, pool
++    unless uri.user.nil? || uri.user.empty?
++      request.basic_auth Gem::UriFormatter.new(uri.user).unescape,
++                         Gem::UriFormatter.new(uri.password).unescape
++    end
++
++    request.add_field "User-Agent", user_agent
++    request.add_field "Connection", "keep-alive"
++    request.add_field "Keep-Alive", "30"
+ 
+-    request.fetch do |req|
+-      yield req if block_given?
++    if last_modified
++      require "time"
++      request.add_field "If-Modified-Since", last_modified.httpdate
+     end
++
++    yield request if block_given?
++
++    Gem::HTTPTransport.fetch(request_url(uri),
++      method: request.http_method_name, headers: request.headers)
+   end
+ 
+   def https?(uri)
+     uri.scheme.casecmp("https").zero?
+   end
+ 
++  # Opal: upstream closes the pooled connections; the Worker is the only thing
++  # to stop, and the transport remembers it.
+   def close_all
+-    @pools.each_value(&:close_all)
++    Gem::HTTPTransport.close
+   end
+ 
+   private
+@@ -377,9 +397,14 @@ class Gem::RemoteFetcher
+ 
+       Gem::AtomicFileWriter.open(destination_path) do |io|
+         IO.copy_stream(source, io)
++      end
+ 
++      # Opal: upstream reaches the temporary file through the writer's IO,
++      # which has no #chmod here, so the mode goes on the destination after the
++      # writer has moved the file into place.
++      unless replacing
+         begin
+-          io.chmod(mode) unless replacing
++          File.chmod(mode, destination_path)
+         rescue Errno::EPERM, Errno::EACCES
+           # the filesystem does not carry permissions
+         end
+@@ -387,13 +412,34 @@ class Gem::RemoteFetcher
+     end
+   end
+ 
+-  def proxy_for(proxy, uri)
+-    Gem::Request.proxy_uri(proxy || Gem::Request.get_proxy_from_env(uri.scheme))
++  # The header upstream builds in Gem::Request#user_agent.
++  #
++  # Opal: upstream grows the string with String#<<, which Opal's String does
++  # not have (the mutable String methods are not implemented), so the pieces
++  # are joined instead and the string comes out the same.
++  def user_agent
++    ruby_version = RUBY_VERSION
++    ruby_version += "dev" if RUBY_PATCHLEVEL == -1
++
++    detail =
++      if RUBY_PATCHLEVEL >= 0
++        "patchlevel #{RUBY_PATCHLEVEL}"
++      else
++        "revision #{RUBY_REVISION}"
++      end
++
++    parts = ["RubyGems/#{Gem::VERSION}", Gem::Platform.local,
++      "Ruby/#{ruby_version} (#{RUBY_RELEASE_DATE} #{detail})"]
++    parts << RUBY_ENGINE if RUBY_ENGINE != "ruby"
++    parts.join " "
+   end
+ 
+-  def pools_for(proxy)
+-    @pool_lock.synchronize do
+-      @pools[proxy] ||= Gem::Request::ConnectionPools.new proxy, @cert_files, @pool_size
+-    end
++  # The URL as the transport sees it: the userinfo has become an Authorization
++  # header (see #request), so it is taken out of the authority, and the
++  # query part stays where request_uri put it.
++  def request_url(uri)
++    url = uri.to_s
++    url = url.sub(%r{(://)[^/@]*@}, '\1') if url.include?("@")
++    url
+   end
+ end
+diff --git a/stdlib/rubygems/uri_formatter.rb b/stdlib/rubygems/uri_formatter.rb
+index 8856fdadd268573208bdd4a3343c4550e59f10b5..d7fc5deb3371eb7bb8c50e3cea9f575d952a991a 100644
+--- a/stdlib/rubygems/uri_formatter.rb
++++ b/stdlib/rubygems/uri_formatter.rb
+@@ -6,6 +6,13 @@
+ #   uf = Gem::UriFormatter.new 'example.com'
+ #
+ #   p uf.normalize #=> 'http://example.com'
++#
++# Opal: upstream requires cgi/escape and cgi/util, the two pieces the standard
++# library splits CGI over; here that is one require of stdlib/cgi.rb, which
++# pulls cgi/util in. Its CGI.escape and CGI.unescape are Ruby's
++# form-urlencoded pair (the fix that let the two ruby/spec examples for them
++# come out of the filter list), so the basic-auth credentials #unescape hands
++# to Gem::RemoteFetcher#request are the ones the URI carries.
+ 
+ class Gem::UriFormatter
+   ##
+@@ -17,8 +24,8 @@ class Gem::UriFormatter
+   # Creates a new URI formatter for +uri+.
+ 
+   def initialize(uri)
+-    require "cgi/escape"
+-    require "cgi/util" unless defined?(CGI::EscapeExt)
++    require "cgi"
++    require "cgi/util" unless defined?(CGI::Util)
+ 
+     @uri = uri
+   end
+diff --git a/stdlib/rubygems/vendored_net_http.rb b/stdlib/rubygems/vendored_net_http.rb
+index a84c52a9470675cd054378e5187146955d047782..aa2c97b1fd8e8f68091078d2070f729d631eecd1 100644
+--- a/stdlib/rubygems/vendored_net_http.rb
++++ b/stdlib/rubygems/vendored_net_http.rb
+@@ -1,5 +1,420 @@
++# backtick_javascript: true
+ # frozen_string_literal: true
+ 
+-# Ruby 3.3 and RubyGems 3.5 is already load Gem::Timeout from lib/rubygems/net/http.rb
+-# We should avoid to load it again
+-require_relative "vendor/net-http/lib/net/http" unless defined?(Gem::Net::HTTP)
++# The HTTP transport of the gem port (GEMS.md §6.3) plus the Gem::Net::HTTP
++# names the ported RubyGems code reads a response through.
++#
++# Opal: this is where upstream loads the net-http it vendors. The port runs no
++# Net::HTTP at all: #request in remote_fetcher.rb hands the request to
++# http.mjs (see the last bullet below), which runs it on a Node Worker and
++# parks this thread with Atomics.wait until it answers - Opal's Ruby side is
++# synchronous and Node's fetch is not - and wraps the answer in the response
++# classes here, which carry the shape remote_fetcher.rb and
++# compact_index_client/* read it in: `case response when
++# Gem::Net::HTTPNotModified`, response["Location"], response.body,
++# response.class.body_permitted?.
++#
++# What that moves out of Ruby, and where it went:
++#
++# * connection pooling: the Worker keeps one agent, and with it one set of
++#   keep-alive connections, for the life of the process;
++# * TLS: Node verifies against its own trust store, so upstream's
++#   Gem::Request#get_cert_files and Gem.configuration.ssl_verify_mode have
++#   nothing to configure (§1 leaves signature verification out as well);
++# * proxies: HTTP_PROXY / HTTPS_PROXY / NO_PROXY work through Node's own
++#   NODE_USE_ENV_PROXY=1, which is how undici is told to obey them, rather
++#   than through Gem::Request::get_proxy_from_env;
++# * timeouts: the transport aborts the fetch it started, so Gem::Timeout is
++#   only the error name the ported rescue lists mention;
++# * the transport's own file lives under lib/opal/gems/ (GEMS.md D2), and the
++#   require below reaches it by path rather than by name: `opal/...` is the
++#   runtime's require namespace, so a Ruby file under lib/opal/ is not a name
++#   a program can require.
++
++require "timeout"
++require_relative "exceptions"
++
++module Gem
++  # The name upstream's rescue lists use (it comes from the timeout library it
++  # vendors); the timeout itself is raised by the transport.
++  Timeout = ::Timeout
++
++  module Net
++    class HTTP
++      ##
++      # The request the ported code builds: Gem::Net::HTTP::Get and
++      # Gem::Net::HTTP::Head, carrying the headers it adds.
++
++      class Request
++        attr_reader :path, :headers
++
++        def initialize(path, headers = nil)
++          @path = path
++          @headers = {}
++          headers&.each {|name, value| add_field(name, value) }
++        end
++
++        # Net::HTTP's spelling, which upstream's code calls. The names are
++        # stored lower case, as the response stores them, because HTTP reads a
++        # header the same way whatever case it was given.
++        def add_field(name, value)
++          @headers[name.to_s.downcase] = value.to_s
++        end
++
++        alias_method :[]=, :add_field
++
++        def [](name)
++          @headers[name.to_s.downcase]
++        end
++
++        # Upstream fills this from the URI's userinfo; the base64 is done here
++        # because Opal has neither Base64 nor String#pack.
++        def basic_auth(user, password)
++          add_field "Authorization", "Basic #{`Buffer.from(#{user} + ':' + #{password}).toString('base64')`}"
++        end
++      end
++
++      class Get < Request
++        def http_method_name
++          "GET"
++        end
++      end
++
++      class Head < Request
++        def http_method_name
++          "HEAD"
++        end
++      end
++    end
++
++    ##
++    # The response: code, message, headers, body. The hierarchy and the
++    # per-class body_permitted? are Net::HTTP's, and so are the names - the
++    # status classes are siblings of Net::HTTP, not constants of it, because
++    # the ported code branches on them: `when Gem::Net::HTTPNotModified`,
++    # `when Gem::Net::HTTPSuccess`, `response.class.body_permitted?`.
++
++    class HTTPResponse
++      class << self
++        def body_permitted?
++          true
++        end
++      end
++
++      attr_accessor :uri
++      attr_reader :code, :message, :headers
++
++      def initialize(code, message, headers, body)
++        @code = code.to_s
++        @message = message.to_s
++        @headers = headers
++        @body = body
++      end
++
++      def [](name)
++        @headers[name.to_s.downcase]
++      end
++
++      # A response whose class forbids a body answers nil rather than the
++      # empty string: upstream reads that nil as "the server said 304, keep
++      # the cached copy" (Gem::RemoteFetcher#cache_update_path).
++      def body
++        self.class.body_permitted? ? @body : nil
++      end
++
++      def read_body
++        body
++      end
++
++      # Net::HTTP's spelling: the body when the response is a success, the
++      # status line as the error when it is not.
++      def value
++        raise "#{@code} #{@message}" unless @code.start_with?("2")
++        body
++      end
++
++      def http_version
++        "1.1"
++      end
++
++      def inspect
++        "#<#{self.class.name} code=#{@code} message=#{@message.inspect}>"
++      end
++    end
++
++    class HTTPInformation < HTTPResponse
++      def self.body_permitted?
++        false
++      end
++    end
++
++    class HTTPSuccess < HTTPResponse; end
++
++    class HTTPRedirection < HTTPResponse; end
++
++    class HTTPClientError < HTTPResponse; end
++
++    class HTTPServerError < HTTPResponse; end
++
++    class HTTPContinue < HTTPInformation; end                 # 100
++    class HTTPLocalSwitchingProtocol < HTTPInformation; end   # 101 - Net::HTTP's odd name
++
++    class HTTPOK < HTTPSuccess; end                           # 200
++    class HTTPCreated < HTTPSuccess; end                      # 201
++    class HTTPAccepted < HTTPSuccess; end                     # 202
++    class HTTPNonAuthoritativeInformation < HTTPSuccess; end  # 203
++    class HTTPNoContent < HTTPSuccess                         # 204
++      def self.body_permitted?
++        false
++      end
++    end
++    class HTTPResetContent < HTTPSuccess                      # 205
++      def self.body_permitted?
++        false
++      end
++    end
++    class HTTPPartialContent < HTTPSuccess; end               # 206
++    class HTTPMultiStatus < HTTPSuccess; end                  # 207
++
++    class HTTPMovedPermanently < HTTPRedirection; end         # 301
++    class HTTPFound < HTTPRedirection; end                    # 302
++    class HTTPSeeOther < HTTPRedirection; end                 # 303
++    class HTTPNotModified < HTTPRedirection                   # 304
++      def self.body_permitted?
++        false
++      end
++    end
++    class HTTPTemporaryRedirect < HTTPRedirection; end        # 307
++    class HTTPPermanentRedirect < HTTPRedirection; end        # 308
++
++    class HTTPBadRequest < HTTPClientError; end               # 400
++    class HTTPUnauthorized < HTTPClientError; end             # 401
++    class HTTPPaymentRequired < HTTPClientError; end          # 402
++    class HTTPForbidden < HTTPClientError; end                # 403
++    class HTTPNotFound < HTTPClientError; end                 # 404
++    class HTTPMethodNotAllowed < HTTPClientError; end         # 405
++    class HTTPRequestEntityTooLarge < HTTPClientError; end    # 413
++    class HTTPRangeNotSatisfiable < HTTPClientError; end      # 416
++    class HTTPUnprocessableEntity < HTTPClientError; end      # 422
++    class HTTPTooManyRequests < HTTPClientError; end          # 429
++
++    class HTTPInternalServerError < HTTPServerError; end      # 500
++    class HTTPNotImplemented < HTTPServerError; end           # 501
++    class HTTPBadGateway < HTTPServerError; end               # 502
++    class HTTPServiceUnavailable < HTTPServerError; end       # 503
++    class HTTPGatewayTimeout < HTTPServerError; end           # 504
++
++    class HTTP
++      # The transport's answer, turned into one of the response classes above.
++      # Its body arrives as one character per byte - the way Opal holds a binary
++      # String, the way File.binread answers one - so it is labelled, not
++      # decoded.
++      def self.response_from(result)
++        folded = {}
++        # A header that appears more than once is joined, as Net::HTTP does it,
++        # because that is what the ported code reads back with response[name].
++        `result.headers`.each do |name, value|
++          name = name.downcase
++          folded[name] = folded.key?(name) ? "#{folded[name]}, #{value}" : value
++        end
++        status = `result.status`
++        message = `result.statusText || ""`
++        # The transport hands back one character per byte; Opal.str with the
++        # BINARY label is exactly what File.binread answers (force_encoding
++        # would retag the string but keep its binary_encoding at UTF-8, and a
++        # String#bytes would turn each of those characters into two bytes).
++        body = `Opal.str(result.body === undefined || result.body === null ? "" : result.body, "BINARY")`
++        response_for(status, message, folded, body)
++      end
++
++      CODE_TO_CLASS = {
++        100 => HTTPContinue,
++        101 => HTTPLocalSwitchingProtocol,
++        200 => HTTPOK,
++        201 => HTTPCreated,
++        202 => HTTPAccepted,
++        203 => HTTPNonAuthoritativeInformation,
++        204 => HTTPNoContent,
++        205 => HTTPResetContent,
++        206 => HTTPPartialContent,
++        207 => HTTPMultiStatus,
++        301 => HTTPMovedPermanently,
++        302 => HTTPFound,
++        303 => HTTPSeeOther,
++        304 => HTTPNotModified,
++        307 => HTTPTemporaryRedirect,
++        308 => HTTPPermanentRedirect,
++        400 => HTTPBadRequest,
++        401 => HTTPUnauthorized,
++        402 => HTTPPaymentRequired,
++        403 => HTTPForbidden,
++        404 => HTTPNotFound,
++        405 => HTTPMethodNotAllowed,
++        413 => HTTPRequestEntityTooLarge,
++        416 => HTTPRangeNotSatisfiable,
++        422 => HTTPUnprocessableEntity,
++        429 => HTTPTooManyRequests,
++        500 => HTTPInternalServerError,
++        501 => HTTPNotImplemented,
++        502 => HTTPBadGateway,
++        503 => HTTPServiceUnavailable,
++        504 => HTTPGatewayTimeout,
++      }.freeze
++      private_constant :CODE_TO_CLASS
++
++      # Net::HTTP answers the class for a code it knows and the class of its
++      # range for one it does not; this does the same, and calls anything
++      # outside the ranges a server error.
++      def self.response_for(code, message, headers, body)
++        code = code.to_i
++        klass = CODE_TO_CLASS[code] ||
++          case code
++          when 100..199 then HTTPInformation
++          when 200..299 then HTTPSuccess
++          when 300..399 then HTTPRedirection
++          when 400..499 then HTTPClientError
++          when 500..599 then HTTPServerError
++          else HTTPServerError
++          end
++        klass.new(code, message, headers, body)
++      end
++    end
++  end
++
++  ##
++  # The seam every remote read goes through: http.mjs, loaded once, and the
++  # response wrapped as a Gem::Net::HTTPResponse.
++
++  module HTTPTransport
++    DEFAULT_TIMEOUT = 30_000 # ms, what a fetch may take before it is aborted
++
++    class TransportMissing < Gem::Exception; end
++
++    class << self
++      ##
++      # Fetches +url+ and answers a Gem::Net::HTTPResponse. A request that
++      # never completed answers a Gem::RemoteFetcher::FetchError, which is what
++      # upstream's callers rescue around a read.
++
++      def fetch(url, method: "GET", headers: {}, body: nil, timeout: nil)
++        request = build_request(url, method, headers, body, timeout)
++        # The transport is a plain JavaScript module, so its methods are called
++        # in JavaScript: a Ruby send would look for $fetch and find nothing.
++        result = `#{transport}.fetch(request)`
++        response_for_result(result, url)
++      end
++
++      ##
++      # A whole batch in one Worker round trip: the compact index update asks
++      # for names, info and versions one after another. Each request is a Hash
++      # of the same keys #fetch takes.
++
++      def fetch_all(requests)
++        built = requests.map do |request|
++          build_request(request[:url], request.fetch(:method, "GET"),
++            request.fetch(:headers, {}), request[:body], request[:timeout])
++        end
++
++        results = `#{transport}.fetchAll(built)`
++        results.map do |result|
++          response_for_result(result, `result.url || ""`)
++        end
++      end
++
++      def close
++        # The truthiness test is on purpose: #nil? would be a send, and the
++        # transport is a JavaScript module rather than an Opal object.
++        return unless @transport
++        `#{@transport}.close()`
++        @transport = nil
++      end
++
++      # A platform without the module beside it (a browser runner) cannot fetch
++      # at all; the specs use this to say so rather than fail.
++      def available?
++        !transport_path.nil?
++      end
++
++      private
++
++      def response_for_result(result, url)
++        if `result.error !== undefined && result.error !== null`
++          name = `result.error.name || "Error"`
++          problem = `result.error.message || "fetch failed"`
++          # undici's own message for a socket failure is "fetch failed"; the
++          # cause carries what actually went wrong (ECONNREFUSED, ENOTFOUND).
++          detail = `result.error.cause ? (result.error.cause.code || result.error.cause.message || "") : ""`
++          raise Gem::RemoteFetcher::FetchError.new("#{name}: #{problem}#{detail.empty? ? "" : " (#{detail})"}", url)
++        end
++        Gem::Net::HTTP.response_from(result)
++      end
++
++      def transport
++        @transport ||= begin
++          enable_env_proxy
++          path = transport_path
++          unless path
++            raise TransportMissing,
++              "no HTTP transport: http.mjs under lib/opal/gems is not reachable from here"
++          end
++          # Opal: `require` is in the scope compiled code runs in, and Node 22.12
++          # and newer can require() an ES module, so the transport is loaded
++          # here rather than installed by the runner.
++          `require(#{path})`
++        end
++      end
++
++      # Node's fetch obeys the proxy variables only when it is told to, and
++      # upstream RubyGems obeys them by default, so the port turns the switch on
++      # when one of them is set. It has to happen before the Worker is created,
++      # which is what reads the environment.
++      def enable_env_proxy
++        return if ENV["NODE_USE_ENV_PROXY"]
++        return unless ENV.keys.any? {|name| /\A(?:http|https|no)_proxy\z/i.match?(name) }
++        ENV["NODE_USE_ENV_PROXY"] = "1"
++      end
++
++      # The module lives in lib/opal/gems beside the tree this file belongs to,
++      # and a program that was compiled from source no longer knows where its
++      # libraries sat: `__dir__` inside a required file names the load path's
++      # entry ("rubygems"), not a directory. So the checkout comes from
++      # OPAL_HOME - the constant tasks/ruby/bundle.mjs bakes into exe/ruby, and
++      # the environment variable the node runner sets - and failing that, from
++      # the current directory, which is the repository in most development runs.
++      def transport_path
++        home =
++          if defined?(OPAL_HOME) then OPAL_HOME
++          elsif ENV["OPAL_HOME"] then ENV["OPAL_HOME"]
++          end
++        paths = [File.join(".", "lib", "opal", "gems", "http.mjs")]
++        paths.unshift File.join(home, "lib", "opal", "gems", "http.mjs") if home
++        paths.find {|path| File.exist?(path) }
++      end
++
++      # fetch answers UND_ERR_INVALID_ARG for a header it keeps hold of itself,
++      # and the two upstream's Request#fetch adds - Connection and Keep-Alive -
++      # are exactly that here: the Worker's agent is what stays connected, so
++      # the pair is dropped on the way out rather than sent.
++      FORBIDDEN_HEADERS = %w[
++        connection keep-alive content-length transfer-encoding upgrade te trailer
++        via proxy-connection date host referer sec-websocket-key sec-websocket-version
++      ].freeze
++      private_constant :FORBIDDEN_HEADERS
++
++      def build_request(url, method, headers, body, timeout)
++        pairs = headers.to_a.filter_map do |name, value|
++          [name.to_s, value.to_s] unless FORBIDDEN_HEADERS.include?(name.to_s.downcase)
++        end
++        %x{
++          return {
++            url: url,
++            method: method,
++            headers: Object.fromEntries(pairs),
++            body: body === nil ? undefined : body,
++            timeout: timeout === nil ? #{DEFAULT_TIMEOUT} : timeout,
++          };
++        }
++      end
++    end
++  end
++end
+diff --git a/tasks/lint.mjs b/tasks/lint.mjs
+index 82dd35852e8f623fd141c7f7536277cf464eea04..35d5b8d6931b25b350a1fb8be8aed783ea4e5b7b 100644
+--- a/tasks/lint.mjs
++++ b/tasks/lint.mjs
+@@ -17,7 +17,7 @@ async function main() {
+   const steps = [
+     ["parser:assemble --check", () => run(process.execPath, ["tasks/parser/assemble.mjs", "--check"])],
+     ["parser", () => eslint("lib/opal/parser", "spec/lib/parser", "tasks/parser", "benchmark/parser", "exe/potch")],
+-    ["compiler", () => eslint("lib/opal/compiler", "lib/opal/drill/runners", "spec/lib/compiler", "spec/lib/drill/top_level.test.mjs", "tasks/compiler", ...glob("tasks/*.mjs"), "tasks/testing")],
++    ["compiler", () => eslint("lib/opal/compiler", "lib/opal/drill/runners", "spec/lib/compiler", "spec/lib/drill/top_level.test.mjs", "lib/opal/gems", "spec/lib/gems", "tasks/compiler", ...glob("tasks/*.mjs"), "tasks/testing")],
+     ["corelib and stdlib", async () => {
+       rmSync("tmp/lint", { recursive: true, force: true });
+       const built = await run(process.execPath, ["tasks/dist.mjs"], { env: { ...process.env, DIR: "tmp/lint", FORMATS: "js,map" } });
+diff --git a/tasks/test.mjs b/tasks/test.mjs
+index 0a05b39cd6645034626a19c67182d7f5a48f29a3..0a66edfe1bff8b893fd92dd5729555d35d9953f4 100644
+--- a/tasks/test.mjs
++++ b/tasks/test.mjs
+@@ -6,7 +6,7 @@
+ //   node tasks/test.mjs -R chrome mspec  # browser runners for the Opal suites
+ //   node tasks/test.mjs spec/opal/core/kernel spec/ruby/core/array/flatten_spec.rb test/opal/test_base64.rb
+ //
+-// Suites: parser, compiler, mspec_opal, mspec_ruby, minitest_cruby,
++// Suites: parser, compiler, gems, mspec_opal, mspec_ruby, minitest_cruby,
+ // minitest_node; "mspec" and "minitest" name both of theirs. Files and
+ // directories run their specs/tests (like bin/test). The suites read the
+ // environment variables PATTERN, FILES, RANDOM_SEED, ... (see AGENTS.md).
+@@ -22,13 +22,14 @@ const nodeTest = (pattern) => run(process.execPath, ["--test", ...glob(pattern)]
+ const SUITES = {
+   parser: () => nodeTest("spec/lib/parser/*.test.mjs"),
+   compiler: () => nodeTest("{spec/lib/{compiler,ruby,irb,lsp}/**/*.test.mjs,spec/lib/drill/bidi.test.mjs,spec/lib/drill/chrome_runner.test.mjs,spec/lib/drill/top_level.test.mjs}"),
++  gems: () => nodeTest("spec/lib/gems/*.test.mjs"),
+   mspec_opal: (platform) => mspec("opal", platform),
+   mspec_ruby: (platform) => mspec("ruby", platform),
+   minitest_cruby: (platform) => minitestCruby(platform),
+   minitest_node: () => minitestNode(),
+ };
+ const GROUPS = { mspec: ["mspec_opal", "mspec_ruby"], minitest: ["minitest_cruby", "minitest_node"] };
+-const ALL = ["parser", "compiler", "mspec_opal", "mspec_ruby", "minitest_cruby", "minitest_node"];
++const ALL = ["parser", "compiler", "gems", "mspec_opal", "mspec_ruby", "minitest_cruby", "minitest_node"];
+ 
+ function usage(status) {
+   console.log("usage: node tasks/test.mjs [-R platform] [suite | file | directory]...");

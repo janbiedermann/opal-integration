@@ -1,0 +1,465 @@
+From c45009b10a5a325e5e95ba9d9596534d96e1ea79 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Fri, 23 Oct 2026 00:22:49 +0000
+Subject: [PATCH] bundler: add/remove/binstubs/init, Injector joins (M8.4b)
+
+Injector, CLI::Add and CLI::Remove verbatim; binstubs and init with two
+local adaptations each: the templates/Executable(+.standalone) and the
+Gemfile template are embedded (a compiled bundle carries no file tree),
+and the ERB holes are filled directly since this stdlib's ERB has no
+#result (non-greedy - greedy eats both holes on the Gem.bin_path line).
+The scanner: a command option wins the switch clash with a global one,
+Thor's precedence, so add -r is require. remove rejects --install;
+init's --gemspec keeps upstream's call of the absent to_gemfile. The
+root gains preferred_gemfile_name. e2e: add/remove round trip over the
+fixture index, validation answers, binstub content and run, init.
+
+
+diff --git a/spec/lib/gems/bundler_cli.test.mjs b/spec/lib/gems/bundler_cli.test.mjs
+index be558925ffa5b4f4e14ec12870e3c188bcb58b7c..f4715508fffedffa1b7a829e62c6991f62d59b85 100644
+--- a/spec/lib/gems/bundler_cli.test.mjs
++++ b/spec/lib/gems/bundler_cli.test.mjs
+@@ -536,4 +536,123 @@ describe("bundle command over a local repository", () => {
+       await new Promise((resolve) => server.close(resolve));
+     }
+   });
++
++  test("add resolves remotely and injects, and remove takes it back out", async () => {
++    // the Injector half of M8.4b: `bundle add` evaluates the current Gemfile,
++    // resolves the new dependency through the fetcher, appends the gem line
++    // with its conservative requirement and writes the lockfile; `bundle
++    // remove` then edits the Gemfile back and reinstalls. The -r spelling
++    // doubles as the pin that a command option wins the switch clash with
++    // the global retry, and renders as require: false in the Gemfile.
++    const gemBytes = readFileSync(builtGem("tiny", "0.1.0"));
++    const info = "0.1.0 \n";
++    const routes = new Map([
++      ["/ci/names", [Buffer.from("tiny\n"), "text/plain"]],
++      ["/ci/versions", [Buffer.from(`tiny 0.1.0 ${createHash("md5").update(info).digest("hex")}\n`), "text/plain"]],
++      ["/ci/info/tiny", [Buffer.from(info), "text/plain"]],
++      ["/ci/gems/tiny-0.1.0.gem", [gemBytes, "application/octet-stream"]],
++    ]);
++    const server = createServer((req, res) => {
++      const route = routes.get(req.url);
++      if (!route) {
++        res.writeHead(404, { "content-type": "text/plain" });
++        res.end("no such route");
++        return;
++      }
++      const [body, contentType] = route;
++      res.writeHead(200, { "content-type": contentType });
++      res.end(body);
++    });
++    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
++    const { port } = server.address();
++    const dir = join(DIR, `inject${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    writeFileSync(join(dir, "Gemfile"), `source 'http://127.0.0.1:${port}/ci/'\n`);
++    const remoteEnv = { no_proxy: "127.0.0.1,localhost" };
++
++    try {
++      const add = await runAsync(BUNDLE, dir, remoteEnv, ["add", "tiny", "-r", "false"]);
++      assert.equal(add.status, 0, `${add.out}${add.err}`);
++      const gemfile = readFileSync(join(dir, "Gemfile"), "utf8");
++      assert.match(gemfile, /gem "tiny", ">= 0\.1\.0", require: false/);
++      assert.match(readFileSync(join(dir, "Gemfile.lock"), "utf8"), /tiny \(0\.1\.0\)/);
++      assert.ok(existsSync(join(DIR, "repo", "gems", "tiny-0.1.0", "lib", "tiny.rb")));
++
++      const remove = await runAsync(BUNDLE, dir, remoteEnv, ["remove", "tiny"]);
++      assert.equal(remove.status, 0, `${remove.out}${remove.err}`);
++      assert.match(remove.out, /was removed/);
++      assert.ok(!/gem "tiny"/.test(readFileSync(join(dir, "Gemfile"), "utf8")));
++    } finally {
++      await new Promise((resolve) => server.close(resolve));
++    }
++  });
++
++  test("add's option validation answers before the Gemfile is read", () => {
++    const dir = app();
++    const none = bundle(dir, "add");
++    assert.equal(none.status, 15);
++    assert.match(none.err, /Please specify gems to add/);
++
++    const pattern = bundle(dir, "add", "tiny", "--version", "bad pattern");
++    assert.equal(pattern.status, 15);
++    assert.match(pattern.err, /Invalid gem requirement pattern/);
++
++    const branch = bundle(dir, "add", "tiny", "--branch", "x");
++    assert.equal(branch.status, 15);
++    assert.match(branch.err, /cannot specify/);
++  });
++
++  test("remove rejects its remembered --install flag and unknown gems", () => {
++    const dir = app();
++    const flag = bundle(dir, "remove", "--install", "pathgem");
++    assert.equal(flag.status, 15);
++    assert.match(flag.err, /`--install` flag has been removed/);
++
++    const missing = bundle(dir, "remove", "nosuchgem");
++    assert.equal(missing.status, 4);
++    assert.match(missing.err, /not specified in/);
++    assert.match(missing.err, /could not be removed/);
++  });
++
++  test("binstubs writes the wrapper, runs it, and needs a gem", () => {
++    const dir = app();
++    const none = bundle(dir, "binstubs");
++    assert.equal(none.status, 1);
++    assert.match(none.err, /needs at least one gem to run/);
++
++    const remembered = bundle(dir, "binstubs", "--path", "foo", "pathgem");
++    assert.equal(remembered.status, 15);
++    assert.match(remembered.err, /`--path` flag has been removed/);
++
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++    const made = bundle(dir, "binstubs", "pathgem");
++    assert.equal(made.status, 0, made.err);
++    const stub = readFileSync(join(dir, "bin", "pathgem-bin"), "utf8");
++    assert.match(stub, /ENV\["BUNDLE_GEMFILE"\] \|\|= File\.expand_path\("\.\.\/Gemfile", __dir__\)/);
++    assert.match(stub, /load Gem\.bin_path\("pathgem", "pathgem-bin"\)/);
++
++    // the ported rbconfig names this interpreter, so the stub's `#!/usr/bin/env
++    // opal` line matches the template while running it straight would need an
++    // `opal` on PATH; exe/ruby runs the file under the bundle's own setup.
++    const ran = run(RUBY, dir, {}, ["bin/pathgem-bin"]);
++    assert.equal(ran.status, 0, ran.err);
++    assert.match(ran.out, /pathgem/);
++  });
++
++  test("init writes the template once and says so", () => {
++    const dir = join(DIR, `init${appCount++}`);
++    mkdirSync(dir, { recursive: true });
++    const made = bundle(dir, "init");
++    assert.equal(made.status, 0, made.err);
++    assert.match(made.out, /Writing new Gemfile/);
++    const gemfile = readFileSync(join(dir, "Gemfile"), "utf8");
++    assert.match(gemfile, /^# frozen_string_literal: true$/m);
++    assert.match(gemfile, /^source "https:\/\/rubygems\.org"$/m);
++    assert.match(gemfile, /# gem "rails"/);
++
++    const again = bundle(dir, "init");
++    assert.equal(again.status, 1);
++    assert.match(again.err, /Gemfile already exists/);
++  });
+ });
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
+index 858fbc3491910f94dfc16b922625a0f47f67c363..edbf77406ec4adbe25ff6f0cbc328967306185aa 100644
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
+@@ -353,6 +353,10 @@ module Bundler
+       user_bundle_path("cache")
+     end
+ 
++    def preferred_gemfile_name
++      Bundler.settings[:init_gems_rb] ? "gems.rb" : "Gemfile"
++    end
++
+     def configure_gem_home_and_path(path = bundle_path)
+       configure_gem_path
+       configure_gem_home(path)
+diff --git a/stdlib/bundler/cli.rb b/stdlib/bundler/cli.rb
+index 5943cda35cf2684646381c69574dc13eff07c88c..a693d47d2c5a610581768977674e71acaefa49a2 100644
+--- a/stdlib/bundler/cli.rb
++++ b/stdlib/bundler/cli.rb
+@@ -149,15 +149,48 @@ module Bundler
+         "keep-file-descriptors" => {type: :boolean, default: true, desc: "Passes all file descriptors to the new processes. Default is true, and setting it to false is not permitted (removed)."},
+         "gemfile" => {type: :string, desc: "Use the specified gemfile instead of Gemfile"},
+       },
++      "init" => {
++        "gemspec" => {type: :string, desc: "Use the specified .gemspec to create the Gemfile"},
++        "gemfile" => {type: :string, desc: "Use the specified name for the gemfile instead of 'Gemfile'"},
++      },
++      "remove" => {
++        "install" => {type: :boolean, desc: "Runs 'bundle install' after removing the gems from the Gemfile (removed)"},
++      },
++      "binstubs" => {
++        "force" => {type: :boolean, default: false, desc: "Overwrite existing binstubs if they exist"},
++        "path" => {type: :string, lazy_default: "bin", desc: "Binstub destination directory, `bin` by default (removed)"},
++        "shebang" => {type: :string, desc: "Specify a different shebang executable name than the default (usually 'ruby')"},
++        "standalone" => {type: :boolean, desc: "Make binstubs that can work without the Bundler runtime"},
++        "all" => {type: :boolean, desc: "Install binstubs for all gems"},
++        "all-platforms" => {type: :boolean, default: false, desc: "Install binstubs for all platforms"},
++      },
++      "add" => {
++        "version" => {type: :string, switches: ["-v"], desc: "Version of the gem to add"},
++        "group" => {type: :string, switches: ["-g"], desc: "Add to group(s); can be used multiple times and supports comma separated groups"},
++        "source" => {type: :string, switches: ["-s"], desc: "The source address where the gem will be sourced from"},
++        "require" => {type: :string, switches: ["-r"], desc: "Adds require path to gem. Provide false, or a path as a string."},
++        "path" => {type: :string, desc: "The location to use if the gem should come from a folder"},
++        "git" => {type: :string, desc: "The git repository URI to use as the source for the gem"},
++        "github" => {type: :string, desc: "The GitHub repository to use as the source for the gem"},
++        "branch" => {type: :string, desc: "The git branch, if source is git"},
++        "ref" => {type: :string, desc: "The git reference, if source is git"},
++        "glob" => {type: :string, desc: "The location of a dependency's .gemspec, expanded within Ruby (single quotes recommended)"},
++        "quiet" => {type: :boolean, desc: "Only output warnings and errors."},
++        "skip-install" => {type: :boolean, desc: "Adds gem to the Gemfile but does not install it"},
++        "optimistic" => {type: :boolean, desc: "Ignored (now default behavior)"},
++        "pessimistic" => {type: :boolean, desc: "Adds pessimistic declaration of version to gem"},
++        "strict" => {type: :boolean, desc: "Adds strict declaration of version to gem"},
++        "cooldown" => {type: :numeric, desc: "Only consider gem versions published at least N days ago. Use 0 to disable."},
++      },
+       "version" => {},
+       "cli_help" => {},
+       "help" => {},
+     }.freeze
+ 
+     # Commands whose Thor method takes positional arguments (show/info get
+-    # a gem name, update/exec a list, and config its subcommand line;
+-    # binstubs/add and the rest join it when those commands do).
+-    POSITIONAL_COMMANDS = %w[show info update config exec].freeze
++    # a gem name, update/exec a list, config its subcommand line, and
++    # add/remove/binstubs their gem names).
++    POSITIONAL_COMMANDS = %w[show info update config exec add remove binstubs].freeze
+ 
+     def self.start(argv = ARGV, _options = {})
+       new(argv).run
+@@ -375,6 +408,33 @@ module Bundler
+       Exec.new(options, @positional).run
+     end
+ 
++    def init
++      require_relative "cli/init"
++      Init.new(options.dup).run
++    end
++
++    def remove
++      if ARGV.include?("--install")
++        removed_message = "The `--install` flag has been removed. `bundle install` is triggered by default."
++        raise InvalidOption, removed_message
++      end
++
++      require_relative "cli/remove"
++      Remove.new(@positional, options).run
++    end
++
++    def binstubs
++      remembered_flag_deprecation("path", option_name: "bin")
++
++      require_relative "cli/binstubs"
++      Binstubs.new(options, @positional).run
++    end
++
++    def add
++      require_relative "cli/add"
++      Add.new(options.dup, @positional).run
++    end
++
+     def version
+       # Opal: upstream stamps "(timestamp commit sha)" through the bundler
+       # gem's BuildMetadata, stamped at gem-build time; this port runs no
+@@ -451,7 +511,10 @@ module Bundler
+       end
+       CLI::GLOBAL_OPTIONS.each do |name, spec|
+         options[name] = spec[:default] if spec.key?(:default)
+-        (Array(spec[:switches]) + ["--#{name}"]).each {|s| switches[s] = name }
++        # A command's own option wins a switch clash (Thor merges
++        # method_options over class_options): `add -r` is require, not the
++        # global retry.
++        (Array(spec[:switches]) + ["--#{name}"]).each {|s| switches[s] ||= name }
+       end
+ 
+       i = 0
+diff --git a/stdlib/bundler/cli/add.rb b/stdlib/bundler/cli/add.rb
+index 385666efe99e4fa14ad90a3751b65f6e5b5a5162..5291dd5b933b67e56b8f74be2dd9ca0132f54e65 100644
+--- a/stdlib/bundler/cli/add.rb
++++ b/stdlib/bundler/cli/add.rb
+@@ -1,5 +1,9 @@
+ # frozen_string_literal: true
+ 
++# Opal: upstream autoloads Injector from the bundler root; this port resolves
++# requires at compile time, so the file names it here.
++require_relative "../injector"
++
+ module Bundler
+   class CLI::Add
+     attr_reader :gems, :options, :version
+diff --git a/stdlib/bundler/cli/init.rb b/stdlib/bundler/cli/init.rb
+index 10a56866eaf896e78bba58dee110693b755438da..0c635a03fe925673194d67c1544c13b57668920b 100644
+--- a/stdlib/bundler/cli/init.rb
++++ b/stdlib/bundler/cli/init.rb
+@@ -33,13 +33,26 @@ module Bundler
+ 
+         File.open(gemfile, "wb") do |file|
+           file << "# Generated from #{gemspec}\n"
++          # Opal: faithful line, and faithful dead end: this port pairs with a
++          # RubyGems that no longer defines Gem::Specification#to_gemfile
++          # (neither does the reference checkout), so `--gemspec` ends in a
++          # NoMethodError upstream and here alike.
+           file << spec.to_gemfile
+         end
+       else
+-        File.open(File.expand_path("../templates/Gemfile", __dir__), "r") do |template|
+-          File.open(gemfile, "wb") do |destination|
+-            IO.copy_stream(template, destination)
+-          end
++        # Opal: upstream copies lib/bundler/templates/Gemfile off disk; a
++        # compiled bundle carries no file tree next to its code (__dir__
++        # names the module, not a directory), so the template's text is
++        # inlined - upstream's IO.copy_stream of the two files has no
++        # source to copy here.
++        File.open(gemfile, "wb") do |destination|
++          destination.write(<<~GEMFILE)
++            # frozen_string_literal: true
++
++            source "https://rubygems.org"
++
++            # gem "rails"
++          GEMFILE
+         end
+       end
+ 
+diff --git a/stdlib/bundler/cli/remove.rb b/stdlib/bundler/cli/remove.rb
+index 44a4d891ddd2363645c2acc0db0e82a5ad58ce62..b6e8c8b5a18718b37c2e17a797de4d42f8597b65 100644
+--- a/stdlib/bundler/cli/remove.rb
++++ b/stdlib/bundler/cli/remove.rb
+@@ -1,5 +1,9 @@
+ # frozen_string_literal: true
+ 
++# Opal: upstream autoloads Injector from the bundler root; this port resolves
++# requires at compile time, so the file names it here.
++require_relative "../injector"
++
+ module Bundler
+   class CLI::Remove
+     def initialize(gems, options)
+diff --git a/stdlib/bundler/injector.rb b/stdlib/bundler/injector.rb
+index 6aa9179024dca3df7ad3b0a194541fd47848a969..f10c5279e0f9fc9f36618188c64d6e51dc2cae41 100644
+--- a/stdlib/bundler/injector.rb
++++ b/stdlib/bundler/injector.rb
+@@ -245,7 +245,7 @@ module Bundler
+     # @param [Pathname] gemfile_path   The Gemfile from which to remove dependencies.
+     # @param [Array] original_deps     Array of original dependencies.
+     # @param [Array] removed_deps      Array of removed dependencies.
+-    # @param [Array] initial_gemfile   Contents of original Gemfile before any operation.
++    # @param [Array] initial_gemfile   Contents of initial Gemfile before any operation.
+     def cross_check_for_errors(gemfile_path, original_deps, removed_deps, initial_gemfile)
+       # evaluate the new gemfile to look for any failure cases
+       builder = Dsl.new
+diff --git a/stdlib/bundler/installer.rb b/stdlib/bundler/installer.rb
+index 32fba8e8abe0158c4cd1687a1bfd57c6927c8c7b..4a0fc6e05d391df0737321a0886a469f9ffa9e08 100644
+--- a/stdlib/bundler/installer.rb
++++ b/stdlib/bundler/installer.rb
+@@ -95,6 +95,48 @@ module Bundler
+       end
+     end
+ 
++    # Opal: the builder bundles no non-Ruby files, so the two templates
++    # upstream keeps in lib/bundler/templates/ are embedded here verbatim
++    # and the File.read of their paths goes. Note the shebang the first
++    # renders says "opal": the ported rbconfig names this interpreter, so
++    # running a generated binstub straight needs an `opal` command on
++    # PATH; the honest way to run one under this port is through exe/ruby.
++    EXECUTABLE_TEMPLATE = <<~'ERB'
++      #!/usr/bin/env <%= Bundler.settings[:shebang] || RbConfig::CONFIG["ruby_install_name"] %>
++      # frozen_string_literal: true
++
++      #
++      # This file was generated by Bundler.
++      #
++      # The application '<%= executable %>' is installed as part of a gem, and
++      # this file is here to facilitate running it.
++      #
++
++      ENV["BUNDLE_GEMFILE"] ||= File.expand_path("<%= relative_gemfile_path %>", __dir__)
++
++      require "rubygems"
++      require "bundler/setup"
++
++      load Gem.bin_path("<%= spec.name %>", "<%= executable %>")
++    ERB
++
++    EXECUTABLE_STANDALONE_TEMPLATE = <<~'ERB'
++      #!/usr/bin/env <%= Bundler.settings[:shebang] || RbConfig::CONFIG["ruby_install_name"] %>
++      # frozen_string_literal: true
++
++      #
++      # This file was generated by Bundler.
++      #
++      # The application '<%= executable %>' is installed as part of a gem, and
++      # this file is here to facilitate running it.
++      #
++
++      $:.unshift File.expand_path "<%= standalone_path %>", __dir__
++
++      require "bundler/setup"
++      load File.expand_path "<%= executable_path %>", __dir__
++    ERB
++
+     def generate_bundler_executable_stubs(spec, options = {})
+       if spec.name == "bundler"
+         Bundler.ui.warn "Bundler itself does not use binstubs because its version is selected by RubyGems"
+@@ -126,11 +168,8 @@ module Bundler
+       # running interpreter's command, which Gem.ruby names.
+       ruby_command = Gem.ruby
+       ruby_command = ruby_command
+-      template_path = File.expand_path("templates/Executable", __dir__)
+-      # Opal: the builder bundles no non-Ruby files, so this template (and
+-      # the binstub path it feeds) is not reachable in a compiled bundle;
+-      # the `binstubs` command of M8.4 embeds it if that slice lands.
+-      template = File.read(template_path)
++      template = EXECUTABLE_TEMPLATE
++      shebang = Bundler.settings[:shebang] || RbConfig::CONFIG["ruby_install_name"]
+ 
+       Bundler.mkdir_p(bin_path)
+ 
+@@ -143,8 +182,16 @@ module Bundler
+         end
+ 
+         mode = Gem.win_platform? ? "wb:UTF-8" : "w"
+-        require "erb"
+-        content = ERB.new(template, trim_mode: "-").result(binding)
++        # Opal: this stdlib's ERB carries only ERB::Util.h - #result and
++        # trim_mode are not there under this name - so the hole list below
++        # renders the template directly. The templates interpolate only, so
++        # the generated stub matches upstream's byte for byte.
++        content = render_binstub_template(template,
++          "<%= Bundler.settings[:shebang] || RbConfig::CONFIG[\"ruby_install_name\"] %>" => shebang,
++          "<%= executable %>" => executable,
++          "<%= relative_gemfile_path %>" => relative_gemfile_path,
++          "<%= spec.name %>" => spec.name
++        )
+ 
+         File.write(binstub_path, content, mode: mode, perm: 0o777 & ~File.umask)
+         if Gem.win_platform? || options[:all_platforms]
+@@ -176,7 +223,8 @@ module Bundler
+       end
+       standalone_path = Bundler.root.join(path).relative_path_from(bin_path)
+       standalone_path = standalone_path
+-      template = File.read(File.expand_path("templates/Executable.standalone", __dir__))
++      template = EXECUTABLE_STANDALONE_TEMPLATE
++      shebang = Bundler.settings[:shebang] || RbConfig::CONFIG["ruby_install_name"]
+       # Opal: Thor is not vendored; see the other ruby_command.
+       ruby_command = Gem.ruby
+       ruby_command = ruby_command
+@@ -189,8 +237,12 @@ module Bundler
+         executable_path = executable_path
+ 
+         mode = Gem.win_platform? ? "wb:UTF-8" : "w"
+-        require "erb"
+-        content = ERB.new(template, trim_mode: "-").result(binding)
++        content = render_binstub_template(template,
++          "<%= Bundler.settings[:shebang] || RbConfig::CONFIG[\"ruby_install_name\"] %>" => shebang,
++          "<%= executable %>" => executable,
++          "<%= standalone_path %>" => standalone_path,
++          "<%= executable_path %>" => executable_path
++        )
+ 
+         File.write("#{bin_path}/#{executable}", content, mode: mode, perm: 0o755)
+         if Gem.win_platform? || options[:all_platforms]
+@@ -202,6 +254,15 @@ module Bundler
+ 
+     private
+ 
++    # Opal: this stdlib's ERB carries ERB::Util.h only, no #result, so the
++    # templates' `<%= expr %>` holes get replaced with the values upstream's
++    # ERB binding would have answered. Both templates interpolate only - no
++    # conditionals, no trim markers - so the text matches upstream's
++    # ERB.new(template, trim_mode: "-").result(binding) byte for byte.
++    def render_binstub_template(template, values)
++      template.gsub(/<%= .*? %>/) {|hole| values.fetch(hole).to_s }
++    end
++
+     # the order that the resolver provides is significant, since
+     # dependencies might affect the installation of a gem.
+     # that said, it's a rare situation (other than rake), and parallel
