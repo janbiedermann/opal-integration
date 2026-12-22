@@ -1,10 +1,12 @@
 import {plan, root} from './moves.js'
+import {discussions, commentCommand} from './comments.js'
 
 const $ = id => document.getElementById(id)
 const main = document.querySelector('main')
 const mobile = matchMedia('(max-width: 860px)')
 const repo = 'https://github.com/janbiedermann/opal-integration'
 const iconPaths = {
+  chat:'M3 4H21V17H10L5 21V17H3ZM7 9H17M7 12H13',
   panel:'M3 4H21V20H3ZM10 4V20', search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6',
   folder:'M2 6V4H10L12 7H22V20H2ZM2 10H22', branch:'M6 3V15M9 15Q18 15 18 9M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0M21 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
   sun:'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2V4M12 20V22M2 12H4M20 12H22M5 5l1 1M18 18l1 1M19 5l-1 1M6 18l-1 1',
@@ -63,7 +65,7 @@ $('theme').onclick = () => {
 $('browse').onclick = () => $('layout').classList.toggle('toggle')
 mobile.onchange = () => $('layout').classList.remove('toggle')
 
-let revision, entries, current, files, filtered, diff, generation = 0, fileIndex = 0
+let revision, entries, current, files, filtered, diff, threads, generation = 0, fileIndex = 0
 let split = localStorage.split === 'true', wrap = localStorage.wrap !== 'false'
 let base = 'patches/'
 const selected = new Set()
@@ -94,7 +96,10 @@ function chooseBase(value) {
   base = value
   $('series').setAttribute('aria-pressed', base === 'patches/')
   $('follow').setAttribute('aria-pressed', base !== 'patches/')
-  $('topic').replaceChildren(new Option('All PR groups & topics', ''), ...groups().map(t => new Option(t, t)))
+  $('topic').replaceChildren(new Option('All PR groups & topics', ''), ...groups().map(t => {
+    const n = threads.directories.get(base + t).length
+    return new Option(n ? `${t} · ${n} comments` : t, t)
+  }))
   $('query').value = ''
   renderList()
 }
@@ -125,6 +130,8 @@ function renderList() {
     const a = link('', route(p.id))
     a.append(el('div', 'row', el('b', 'id', p.id), el('span', 'group', group(p) || 'FOLLOWUP')),
       el('div', 'subject', p.subject))
+    const n = threads.patches.get(p.id).comments.length
+    if (n) a.firstElementChild.append(el('span', 'bubble', icon('chat'), String(n)))
     a.title = `${p.path}\n${p.subject}`
     a.onclick = () => { if (mobile.matches) $('layout').classList.remove('toggle') }
     const item = el('div', 'item', check, a)
@@ -159,6 +166,8 @@ function renderIntro() {
     meta.append(sha)
   }
   meta.append(source)
+  meta.append(button('chat', 'Patch comments', () => discuss('Patch'), `Patch ${threads.patches.get(p.id).comments.length}`),
+    button('folder', 'Directory comments', () => discuss('Directory'), `Directory ${threads.directories.get(parent(p)).length}`))
   if (!p.script) meta.append(el('span', 'grow'), stats(p))
   $('intro').replaceChildren(crumb, el('h1', '', p.subject), meta)
   if (root(p.path) !== 'patches/') $('intro').append(el('p', 'notice', 'FOLLOWUP · Separate from the applied series'))
@@ -350,6 +359,97 @@ function cell(line, lang, side, col) {
   return cell
 }
 
+const parent = p => p.path.slice(0, p.path.lastIndexOf('/'))
+const discussion = $('discussion')
+let target
+const drafts = new Map()
+function card(c) {
+  const {kind, path, id, subject} = c.target
+  const node = el('article', '')
+  const title = kind === 'patch' ? `${id} · ${subject}` : path
+  if (c.reason) {
+    node.append(el('strong', 'minus', c.reason), el('div', 'context-title', title))
+    for (const p of c.candidates || []) node.append(link(`Same content at ${p.id} ↗`, route(p.id), 'source'))
+  } else if (!target) {
+    if (kind === 'patch') node.append(link(title, route(id), 'source'))
+    else node.append(button('folder', path, () => discuss('Directory', path), path))
+  }
+  const original = link(`Original · ${c.revision.slice(0, 9)}`,
+    `${repo}/${kind === 'patch' ? 'blob' : 'tree'}/${c.revision}/${path}`, 'source')
+  original.title = path
+  node.append(el('div', 'byline', el('strong', '', c.author), new Date(c.created).toLocaleString()),
+    el('div', 'comment-body', c.body),
+    el('div', 'row', original, link('JSON ↗', `${repo}/blob/${revision}/${c.file}`, 'source')))
+  if (kind === 'patch' && (c.reason || threads.patches.get(id).path !== path)) node.append(el('div', 'was', path))
+  for (const a of node.querySelectorAll('a[href^="#"]')) a.onclick = () => {
+    discussion.close()
+    if (mobile.matches) $('layout').classList.remove('toggle')
+  }
+  return node
+}
+function discardPreview() {
+  $('draft').hidden = true
+  $('generate').hidden = false
+  $('feedback').textContent = $('comment-command').value = ''
+}
+function discuss(scope, directory = current ? parent(current) : 'patches') {
+  if (target) drafts.set(target.path, $('body').value)
+  const thread = $('thread')
+  thread.replaceChildren()
+  discardPreview()
+  const patch = current && threads.patches.get(current.id)
+  const lists = {Patch:patch?.comments, Directory:threads.directories.get(directory),
+    Current:threads.active, Outdated:threads.outdated}
+  $('scopes').replaceChildren()
+  for (const [label, list] of Object.entries(lists)) {
+    if (!list) continue
+    const tab = el('button', '', label, el('span', '', String(list.length)))
+    tab.setAttribute('aria-pressed', label === scope)
+    tab.onclick = () => discuss(label, directory)
+    $('scopes').append(tab)
+  }
+  target = null
+  if (scope === 'Directory') {
+    target = {kind:'directory', path:directory}
+    const select = el('select', '')
+    select.setAttribute('aria-label', 'Comment directory')
+    for (const path of [...threads.directories.keys()].sort()) {
+      select.add(new Option(`${path} · ${threads.directories.get(path).length}`, path))
+    }
+    select.value = directory
+    select.onchange = () => discuss(scope, select.value)
+    thread.append(el('label', 'select', icon('folder'), select), el('div', 'was', directory))
+  } else if (scope === 'Patch') {
+    const {id, path, blob, subject} = patch
+    target = {kind:'patch', id, path, blob, subject}
+    thread.append(el('div', 'context-title', el('b', 'id', id), '  ', subject))
+  } else if (scope === 'Outdated') {
+    thread.append(el('p', '', 'Missing directories and patches with changed IDs or content. Review the original before commenting again.'))
+  }
+  $('compose').hidden = !target
+  $('body').value = drafts.get(target?.path) || ''
+  thread.append(...lists[scope].map(card))
+  if (!lists[scope].length) thread.append(el('p', 'empty', scope === 'Outdated' ? 'No outdated comments.' :
+    target ? 'No comments yet.' : 'No current comments. Choose Patch or Directory to start a discussion.'))
+  if (!discussion.open) discussion.showModal()
+  discussion.scrollTop = 0
+}
+$('comments').onclick = () => discuss('Current')
+$('close-discussion').onclick = () => discussion.close()
+$('author').oninput = $('body').oninput = discardPreview
+$('generate').onclick = () => {
+  try {
+    const record = {revision, created:new Date().toISOString(), author:$('author').value, body:$('body').value, target}
+    $('comment-command').value = commentCommand(record, crypto.randomUUID())
+    $('feedback').textContent = ''
+    $('draft').hidden = false
+    $('generate').hidden = true
+    $('copy-comment').scrollIntoView({block:'nearest'})
+  } catch (e) {
+    $('feedback').textContent = e.message
+  }
+}
+
 function preview() {
   $('validation').textContent = ''
   $('copy').disabled = true
@@ -389,17 +489,19 @@ $('clear').onclick = () => {
 }
 $('target').oninput = preview
 $('dismiss').onclick = () => $('moves').close()
-$('copy').onclick = async () => {
+async function copy(command, status) {
   try {
-    await navigator.clipboard.writeText($('command').value)
-    $('validation').textContent = 'Copied. Review before running.'
+    await navigator.clipboard.writeText(command.value)
+    status.textContent = 'Copied. Review before running.'
   } catch {
-    $('command').select()
-    $('validation').textContent = 'Copy the selected command manually.'
+    command.select()
+    status.textContent = 'Copy the selected command manually.'
   }
 }
+$('copy').onclick = () => copy($('command'), $('validation'))
+$('copy-comment').onclick = () => copy($('comment-command'), $('feedback'))
 document.addEventListener('keydown', e => {
-  if (e.key === '/' && !$('moves').open && document.activeElement !== $('query')) {
+  if (e.key === '/' && !$('moves').open && !discussion.open && document.activeElement !== $('query')) {
     e.preventDefault()
     $('layout').classList.toggle('toggle', mobile.matches)
     $('query').focus()
@@ -407,7 +509,10 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && mobile.matches) $('layout').classList.remove('toggle')
 })
 async function start() {
-  ;({revision, entries} = await load('series.json'))
+  const data = await load('series.json')
+  ;({revision, entries} = data)
+  threads = discussions(entries, data.comments || [])
+  $('comments').querySelector('b').textContent = threads.active.length + threads.outdated.length
   for (const p of entries) p.search = [p.path, p.subject, ...p.paths].join('\n').toLowerCase()
   $('revision').href = `${repo}/tree/${revision}`
   $('revision').append('master', el('span', 'grow'), revision.slice(0, 10), icon('external'))
