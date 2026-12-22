@@ -53,7 +53,10 @@ function parseFile(part) {
       next = Number(b)
       hunk = {start: Number(start), end: Number(end), label, range: line.slice(0, line.length - label.length), lines: []}
       file.hunks.push(hunk)
+    } else if (!hunk && /^index [0-9a-f]+\.\.[0-9a-f]+/.test(line)) {
+      ;[file.pre, file.post] = line.split(' ')[1].split('..')
     } else if (/^(GIT binary patch|Binary files )/.test(line)) {
+      file.binary = true
       file.meta.push('Binary content · see original patch')
       break
     } else if (!hunk && /^(new file|deleted file|old mode|new mode|similarity|rename from|copy from)/.test(line)) {
