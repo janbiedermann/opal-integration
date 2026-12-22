@@ -55,6 +55,9 @@ consolidated tree:
   gaps to identify their original positions.
 - Patch 0100 incorporates the Integer#chr filter restoration from original
   commit `11473a1aac2058e2affe4a76068cb1c5d8c65e77` (formerly 0116).
+- Patch 00570525 incorporates the browser TestOpalError test-class fix from
+  original `6c80da93f911b11ee75432e4432085f5be76ed60` (formerly 0117),
+  alongside the exclusions that require it.
 - Patch 0003 incorporates the interpolated-symbol intern correction from
   original `4aed9eb6d3fabcc73a2509f5a1eaec91a1a95749` (0100), which retains
   its unrelated String and Encoding changes.
