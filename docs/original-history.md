@@ -74,6 +74,9 @@ consolidated tree:
   commit `f55a7bfac466c0fcad8bad0ed12d1af7de8fb5cd` (formerly 0698).
   Patch 0499 incorporates the same commit's String#to_r filter removals;
   patch 0530 incorporates its Complex marshal privacy filter.
+- Patches 0718 and 0719 incorporate core BigDecimal and Float#to_d filter
+  changes respectively from original commit
+  `b4d263894bbce4d624eec5ffa3301f76f1e8629f` (formerly 0720).
 - Patch 00570525 incorporates the browser TestOpalError test-class fix from
   original `6c80da93f911b11ee75432e4432085f5be76ed60` (formerly 0117),
   alongside the exclusions that require it.
