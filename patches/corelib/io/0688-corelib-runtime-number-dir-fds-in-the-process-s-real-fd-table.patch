@@ -6,34 +6,12 @@ Subject: [PATCH] corelib, runtime: number Dir fds in the process's real fd
 
 The emulated Dir fds came from a private counter starting at 1, so the
 first Dir in a process took $stdout's number and Dir.fchdir($stdout.fileno)
-found that table entry and answered 0 instead of ENOTDIR - the ruby/spec
-Dir.fchdir examples were clean or failed depending on which spec file had
-opened a Dir first. dir_open now allocates a placeholder real fd (the
-Pipe.get_fd() trick, with the old counter only as an out-of-fds fallback),
-dir_dup answers the same fd CRuby's dir_fd keeps, and dir_path refuses an
-entry whose DIR* a for_fd twin already closed. Dir.for_fd also answers
-path nil like CRuby's.
+found that table entry and answered 0 instead of ENOTDIR. Allocate a
+placeholder real fd (the Pipe.get_fd() trick), with the old counter as an
+out-of-fds fallback. The Dir.for_fd corrections were folded into 0582.
 
-diff --git a/opal/corelib/dir.rb b/opal/corelib/dir.rb
-index a43b5bfc51c9eab9099e051349c7f989a6c7aa45..530ba21e33bdad6410abf2becbf69315052d4723 100644
---- a/opal/corelib/dir.rb
-+++ b/opal/corelib/dir.rb
-@@ -139,11 +139,11 @@ class ::Dir
-         nfd = `$platform.dir_dup(#{fd})`
-         if nfd
-           # (the entry shares its DIR*-like handle with fd: allocate skips
--          # initialize, the slots mirror what initialize would have set)
-+          # initialize, and CRuby's for_fd dirs answer no path - @path stays
-+          # nil while the seam keeps walking the shared handle)
-           dir = allocate
-           dir.instance_variable_set(:@fileno, nfd)
-           dir.instance_variable_set(:@closed, false)
--          dir.instance_variable_set(:@path, `Opal.platform.dir_path(#{fd})`)
-           dir.instance_variable_set(:@pos, 0)
-           dir
-         else
 diff --git a/opal/runtime/platforms/node_compatible.js b/opal/runtime/platforms/node_compatible.js
-index 9f2e2d422fe4a40c3d6a78f0754f08de1b5952af..8b25d190af8a08c9e142bf0b56b80da061a8b164 100644
+index ed9bf7dd33d388b19ec7fdc95da668622004bbe3..8b25d190af8a08c9e142bf0b56b80da061a8b164 100644
 --- a/opal/runtime/platforms/node_compatible.js
 +++ b/opal/runtime/platforms/node_compatible.js
 @@ -1337,28 +1337,51 @@ if (Opal.platform.name == "node") {
@@ -94,41 +72,20 @@ index 9f2e2d422fe4a40c3d6a78f0754f08de1b5952af..8b25d190af8a08c9e142bf0b56b80da0
        return fd;
      };
      platform.dir_next = (fd) => {
-@@ -1377,13 +1400,12 @@ if (Opal.platform.name == "node") {
-       }
-     };
-     platform.dir_dup = (fd) => {
--      // Dir.for_fd: like CRuby's dir_fd, the new Dir shares the DIR* - the
--      // position state and the close are one object.
-+      // Dir.for_fd: like CRuby's dir_fd, the new Dir keeps the very fd and
-+      // shares the DIR* behind it - the walk position and the close are one
-+      // object, and the second close answers EBADF.
+@@ -1392,11 +1415,10 @@ if (Opal.platform.name == "node") {
        let dir = directories[fd];
--      if (!dir) return null;
--      let fd2 = ++directories.last;
--      directories[fd2] = { __proto__: null, handle: dir.handle, dirp: dir.dirp, eof: dir.eof, dot: dir.dot, dotdot: dir.dotdot };
--      return fd2;
-+      if (!dir || dir.dirp.closed) return null;
-+      return fd;
-     };
-     platform.dir_path = (fd) => {
-       // Dir.fchdir/for_fd need the path behind an fd. Node has no fchdir, so
-@@ -1391,9 +1413,12 @@ if (Opal.platform.name == "node") {
-       // resolved through fstat + /proc. The errors carry the bare "fchdir"
-       // subject: SystemCallError prepends strerror itself.
-       let dir = directories[fd];
--      if (dir) return dir.handle.path;
-+      if (dir) {
-+        if (dir.dirp.closed)
+       if (dir) {
+         if (dir.dirp.closed)
+-          Opal.Kernel.$raise(Opal.Object.$const_get("Errno").$const_get("EBADF").$new("fchdir"));
 +          Opal.Kernel.$raise(errno_class("EBADF").$new("fchdir"));
-+        return dir.handle.path;
-+      }
+         return dir.handle.path;
+       }
        // (Errno is autoloaded: reach it the way action() does)
 -      const Errno = Opal.Object.$const_get("Errno");
        let target = null, stat_ok = false, is_dir = false;
        try {
          let st = fs.fstatSync(fd);
-@@ -1403,10 +1428,10 @@ if (Opal.platform.name == "node") {
+@@ -1406,10 +1428,10 @@ if (Opal.platform.name == "node") {
        } catch { /* fstat failed: EBADF below */ }
        if (stat_ok && !is_dir) {
          // fstat answered, but the fd is a regular file, pipe or socket
@@ -142,18 +99,18 @@ index 9f2e2d422fe4a40c3d6a78f0754f08de1b5952af..8b25d190af8a08c9e142bf0b56b80da0
      platform.dir_rewind = (fd) => {
        let dir = directories[fd];
 diff --git a/spec/opal/core/dir_fileno_spec.rb b/spec/opal/core/dir_fileno_spec.rb
-new file mode 100644
-index 0000000000000000000000000000000000000000..b15aba50b5a2bddb7eab9d23cd5c46976affc25f
---- /dev/null
+index d0c4ace1c0b12c88ddd2819809e67938dcd35b8c..b15aba50b5a2bddb7eab9d23cd5c46976affc25f 100644
+--- a/spec/opal/core/dir_fileno_spec.rb
 +++ b/spec/opal/core/dir_fileno_spec.rb
-@@ -0,0 +1,38 @@
-+require 'spec_helper'
-+
+@@ -1,8 +1,24 @@
+ require 'spec_helper'
+ 
+-# Dir.for_fd shares the directory's descriptor and its underlying handle.
 +# (the Dir fd is emulated on node - opendir has no descriptor - but its number
 +# still has to come out of the process's real fd table, so a Dir and a File or
 +# $stdout can never share one)
-+if Opal.JS[:platform].JS[:dir_open]
-+  describe 'Dir file descriptors' do
+ if Opal.JS[:platform].JS[:dir_open]
+   describe 'Dir file descriptors' do
 +    it 'numbers a Dir outside the stdio range' do
 +      Dir.open(Dir.pwd) do |dir|
 +        dir.fileno.should.is_a?(Integer)
@@ -168,20 +125,6 @@ index 0000000000000000000000000000000000000000..b15aba50b5a2bddb7eab9d23cd5c4697
 +      -> { Dir.fchdir($stdout.fileno) { } }.should raise_error(SystemCallError)
 +    end
 +
-+    it 'keeps the file descriptor in Dir.for_fd' do
-+      Dir.open(Dir.pwd) do |dir|
-+        twin = Dir.for_fd(dir.fileno)
-+        twin.fileno.should == dir.fileno
-+        # (CRuby's for_fd dirs carry no path: the fd is the whole identity)
-+        twin.path.should == nil
-+      end
-+    end
-+
-+    it 'closes the shared DIR* only once' do
-+      dir = Dir.open(Dir.pwd)
-+      twin = Dir.for_fd(dir.fileno)
-+      dir.close
-+      -> { twin.close }.should raise_error(Errno::EBADF)
-+    end
-+  end
-+end
+     it 'keeps the file descriptor in Dir.for_fd' do
+       Dir.open(Dir.pwd) do |dir|
+         twin = Dir.for_fd(dir.fileno)
