@@ -10,6 +10,6 @@ because the original import did not include it and the reconstructed tree
 must remain identical.
 
 03545 removes the five upstream files omitted by the original port; 03547
-contains the Opal adaptations and the separately attributed help-line fix;
-03548 retains the original lint integration. Tests for the IRB executable
+contains the Opal adaptations, parser-bundle lint integration and separately
+attributed help-line fix. Tests for the IRB executable
 enter later with its own patch, not with the original import.
