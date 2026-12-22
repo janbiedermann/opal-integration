@@ -57,6 +57,9 @@ consolidated tree:
   commit `11473a1aac2058e2affe4a76068cb1c5d8c65e77` (formerly 0116).
 - Patch 0573 incorporates the backtrace filter removals from original commit
   `3de530183ca58cc72e687570422d58b2948ffcd9` (formerly 0574).
+- Patch 0577 incorporates Date and DateTime filter changes from original
+  commit `95d63b0e36612e323f9166d49560c87a44fa1786` (0579); unrelated
+  retained-filter explanation updates remain in 0579.
 - Patch 0643 incorporates the visibility filter updates from original commit
   `be4e2e5bffd3670db1f061e717d57a0159bb1bf6` (formerly 0644).
 - Patch 00570525 incorporates the browser TestOpalError test-class fix from
