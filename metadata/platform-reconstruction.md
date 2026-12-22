@@ -58,8 +58,10 @@ container-root filters with filesystem changes. Browser language filters
 remain in 005706.
 The filesystem group keeps shared File/IO foundations together and separates
 FileUtils (00570425), Pathname (00570435), StringIO (00570445),
-open-uri (00570455) and YAML loading (00570465); tests and filters follow
+open-uri (00570455) and YAML loading (00570465–005704657); tests and filters follow
 their corresponding library where they can be separated by path.
+YAML's pristine js-yaml 3.6.1 distribution is imported in 00570465, its
+local bundle adaptation in 005704655, and the adapter and test in 005704657.
 Environment variables (00570405), ARGF (005704075) and system account
 lookup (005704085) are separated with their path-specific tests and filters.
 Directory and temporary-directory support is separated in 005704015, and IO
