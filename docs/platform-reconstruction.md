@@ -45,6 +45,8 @@ in 00570515; exception and errno changes and
 their path-specific tests and filters are separated in 00570525.
 Core collection, numeric, regexp and object changes are separated in
 00570215 through 005702195; builder processor adjustments are in 00570225.
+Numeric coercion call-site changes are in 0057021775; unrelated
+filter formatting remains at 005702177.
 Encoding implementation, documentation and path-specific filters are in
 0057035; primitive String freeze and clone behavior and its regression test
 are separated in 005703005; other String changes remain in 005703.
