@@ -7,13 +7,17 @@ Module#name now walks the base-module chain CRuby-style: a permanent
 path (every link named up to Object) wins, the nearest temporary name
 spells the rest, a cleared temporary name answers nil until a constant
 assignment revives it, and a module named under an anonymous head
-answers the '#<Module:0x...>::N' spelling.  boot.js's const_set renames
-a still-anonymous module only when the assignment sits in its current
-base module, matching CRuby's first-found path; frozen modules are not
-given new properties (the cache write and the cleared flag).
+answers the '#<Module:0x...>::N' spelling. boot.js's const_set renames
+a not-yet-permanent module through a permanent path or after its temporary
+name is cleared, retaining the first name otherwise. Frozen modules are
+not given new properties (the cache write and the cleared flag).
 
 Struct#inspect spells the class from the stored name (Opal.Module.$name
 bypasses the specs' #name override) and drops names starting with '#'.
+
+Includes the naming corrections and seven regression cases from
+f07c8c116aa6f179fd90cdb451481200cbdc1946 by Opal Contributor
+<contributor@opal.example> (11 Nov 2026).
 
 diff --git a/opal/corelib/module.rb b/opal/corelib/module.rb
 index 38cfdeae5891a9a24dd325ad9a7a41f8004cd436..420045e7104f0b7f0e88acbddc77c3ccc9b67ef5 100644
@@ -193,23 +197,33 @@ index 825c99a3434b31ced047819c2632e6d1ddd877d2..1212e7b2202f6ab9a04c62c8b200a47e
  
        result += `inspect_pairs(self)`.join ', '
 diff --git a/opal/runtime/boot.js b/opal/runtime/boot.js
-index 2a0f14bb411c83ab1e95ab57768c22ec06806888..4872d8a8f9bb00d8f100d7d759a2b359a87d8c54 100644
+index 2a0f14bb411c83ab1e95ab57768c22ec06806888..44ac19ba15c9d211851f79af7ac13657684873eb 100644
 --- a/opal/runtime/boot.js
 +++ b/opal/runtime/boot.js
-@@ -178,8 +178,21 @@
+@@ -178,8 +178,31 @@
      if (cref == null || cref === '::') cref = _Object;
  
      if (value.$$is_a_module) {
 -      if (value.$$name == null || value.$$name === nil) value.$$name = name;
 -      if (value.$$base_module == null) value.$$base_module = cref;
-+      // Name unnamed modules. Rename a still-anonymous module only when
-+      // the assignment sits in its current base module (m::N = x then
-+      // m::M = x names it M); CRuby keeps the shallower first-found path
-+      // for other reassignments (m::N::F = m::M leaves M named).
++      // Name unnamed modules. Rename a not-yet-permanent module when the
++      // constant path it is assigned to is permanent (A::Y = m2::M names
++      // it "A::Y", CRuby drops the anonymous head by re-rooting there)
++      // or when its discoverable name is currently nil (m::N cleared with
++      // set_temporary_name(nil) then m::M = re-names it M); an already
++      // named module keeps its first path under an anonymous cref
++      // (m::N = x then m::M = x leaves the name N).
 +      if (value.$$name == null || value.$$name === nil ||
-+          (value.$$base_module === cref && Opal.has_permanent_name &&
-+           !Opal.has_permanent_name(value))) {
++          (Opal.has_permanent_name && !Opal.has_permanent_name(value) &&
++           (Opal.has_permanent_name(cref) || value.$$temp_cleared === true))) {
 +        value.$$name = name;
++        // a permanent path wins: re-root the module so the chain walks
++        // to Object (the anonymous base is dropped, as in CRuby)
++        if (Opal.has_permanent_name && Opal.has_permanent_name(cref) &&
++            value.$$base_module !== cref &&
++            value.$$base_module !== nil && value.$$base_module != null) {
++          value.$$base_module = cref;
++        }
 +        // a constant assignment revives the inspect-based name that a
 +        // cleared temporary name had silenced; a frozen module is
 +        // non-extensible, and an absent flag means the same as false
@@ -220,3 +234,81 @@ index 2a0f14bb411c83ab1e95ab57768c22ec06806888..4872d8a8f9bb00d8f100d7d759a2b359
      }
  
      cref.$$const ??= { __proto__: null };
+diff --git a/spec/opal/core/module/naming_spec.rb b/spec/opal/core/module/naming_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..1112498cfc37a4d6216d370735c1583ff9fbc114
+--- /dev/null
++++ b/spec/opal/core/module/naming_spec.rb
+@@ -0,0 +1,72 @@
++require 'spec_helper'
++
++module OpalNamingSpecs
++  module Container; end
++end
++
++# Pins of the constant-assignment naming model (opal/runtime/boot.js
++# $const_set + Module#name walk), each shape verified against CRuby 4.0.
++describe "Module naming on constant assignment" do
++  it "names an unnamed module under an anonymous base with the inspect head" do
++    m = Module.new
++    m::N = Module.new
++    m::N.name.should =~ /\A#<Module:0x\h+>::N\z/
++  end
++
++  it "renames through a permanent path and re-roots the anonymous base" do
++    m = Module.new
++    m::N = Module.new
++    OpalNamingSpecs::NamedOnce = m::N
++    begin
++      m::N.name.should == "OpalNamingSpecs::NamedOnce"
++    ensure
++      OpalNamingSpecs.send(:remove_const, :NamedOnce)
++    end
++  end
++
++  it "re-names a named-but-anonymous-headed module through a permanent path" do
++    m2 = Module.new
++    module m2::Q; end
++    OpalNamingSpecs::Container::Y = m2::Q
++    begin
++      m2::Q.name.should == "OpalNamingSpecs::Container::Y"
++    ensure
++      OpalNamingSpecs::Container.send(:remove_const, :Y)
++    end
++  end
++
++  it "keeps the first path when a named module is assigned again under the same anonymous base" do
++    mm = Module.new
++    module mm::M; end
++    mm::N = mm::M
++    mm::M.name.should =~ /\A#<Module:0x\h+>::M\z/
++  end
++
++  it "keeps the first name when an unnamed module lands on two constants of an anonymous module" do
++    m = Module.new
++    x = Module.new
++    m::N = x
++    m::M = x
++    m::M.name.should =~ /\A#<Module:0x\h+>::N\z/
++  end
++
++  it "re-names a module whose temporary name was cleared" do
++    m = Module.new
++    m::N = Module.new
++    m::N.set_temporary_name(nil)
++    m::M = m::N
++    m::M.name.should =~ /\A#<Module:0x\h+>::M\z/
++  end
++
++  it "leaves a permanently named module alone under an anonymous cref" do
++    ms = Module.new
++    module ms::NN; end
++    OpalNamingSpecs::Container::F = ms::NN
++    begin
++      ms::NN::F = OpalNamingSpecs::Container::F
++      OpalNamingSpecs::Container::F.name.should == "OpalNamingSpecs::Container::F"
++    ensure
++      OpalNamingSpecs::Container.send(:remove_const, :F)
++    end
++  end
++end
