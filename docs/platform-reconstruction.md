@@ -60,8 +60,9 @@ The Opal test and fixture changes for runtime, string and encoding,
 filesystem, and exception behavior are grouped with those implementations.
 The mixed unsupported-test filters are grouped with their corresponding
 runtime, filesystem, FileUtils, Pathname, open-uri, and exception changes.
-Platform filter removals for Bun and Deno are grouped with the spec harness;
-browser date and time filters with Time changes in 0057025; float and
+Platform filter removals for Bun and Deno from the merge are grouped with
+the retirement of their drivers and runners in 0066; browser date and time
+filters with Time changes in 0057025; float and
 regexp filters with runtime changes, and
 container-root filters with filesystem changes. Browser language filters
 remain in 005706.
