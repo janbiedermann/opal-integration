@@ -210,12 +210,24 @@ function renderFile(start = 0) {
   select.title = file.path
   select.onchange = () => location.hash = route(current.id, Number(select.value))
   const controls = el('div', 'row controls')
+  const reveal = block => {
+    if (!block) return
+    // Wrapped rows may grow above the target as lazy chunks enter the viewport.
+    // Keep the requested heading anchored until the reader scrolls away.
+    anchor = block
+    block.scrollIntoView()
+  }
+  let anchor
+  const boundary = () => main.getBoundingClientRect().top + bar.offsetHeight
+  main.onscroll = () => {
+    if (anchor && Math.abs(anchor.getBoundingClientRect().top - boundary()) > 3) anchor = null
+  }
   const jump = delta => {
     const headings = [...$('viewer').querySelectorAll('.block')]
-    const top = main.getBoundingClientRect().top + bar.offsetHeight + 3
+    const top = boundary() + 3
     const i = Math.max(0, headings.findLastIndex(h => h.getBoundingClientRect().top <= top))
     const next = Math.max(0, Math.min(headings.length - 1, i + delta))
-    headings[next]?.scrollIntoView()
+    reveal(headings[next])
     history.replaceState(null, '', route(current.id, fileIndex, next))
   }
   if (file.hunks.length > 1) controls.append(button('up', 'Previous hunk', () => jump(-1)), button('down', 'Next hunk', () => jump(1)))
@@ -249,10 +261,12 @@ function renderFile(start = 0) {
   if (file.before) body.append(el('div', 'info', `From ${file.before}`))
   if (file.meta.length) body.append(el('div', 'info', file.meta.join(' · ')))
   const observer = new IntersectionObserver(items => {
+    if (!bar.isConnected) return
     for (const item of items) if (item.isIntersecting) {
       observer.unobserve(item.target)
       item.target.paint()
     }
+    if (anchor) anchor.scrollIntoView()
   }, {root: main, rootMargin:'700px'})
   renderFile.observer?.disconnect()
   renderFile.observer = observer
@@ -299,7 +313,7 @@ function renderFile(start = 0) {
   }
   $('viewer').replaceChildren(bar, body, footer)
   main.scrollTop = 0
-  if (start > 0) code.querySelectorAll('.block')[start]?.scrollIntoView()
+  if (start > 0) reveal(code.querySelectorAll('.block')[start])
 }
 function refreshView() {
   const top = main.scrollTop
