@@ -1,5 +1,6 @@
 import {execFileSync} from 'node:child_process'
 import {isUtf8} from 'node:buffer'
+import {createHash} from 'node:crypto'
 import {mkdirSync, writeFileSync, copyFileSync, readFileSync} from 'node:fs'
 import {resolve, basename} from 'node:path'
 import {build} from 'esbuild'
@@ -69,12 +70,15 @@ for (const follow of [false, true]) for (const {entry, files, source} of patches
   for (const c of comments) {
     if (c.target.kind === 'line' && c.target.id === entry.id && !matchesLine(files, c.target, entry.script)) c.unmatched = true
   }
-  entry.data = `${entry.id}-${revision}.json`
-  writeFileSync(`${out}/patch/${entry.data}`, JSON.stringify(files))
+  // Keep old tabs usable across unrelated pushes. The patch blob alone is
+  // insufficient: a preceding patch can change the expanded context.
+  const json = JSON.stringify(files)
+  entry.data = `${createHash('sha256').update(json).digest('hex')}.json`
+  writeFileSync(`${out}/patch/${entry.data}`, json)
 }
 console.log(context.summary())
 writeFileSync(`${out}/series.json`, JSON.stringify({revision, entries, comments}))
-for (const file of ['index.html', 'style.css', 'opal.svg']) copyFileSync(file, `${out}/${file}`)
+for (const file of ['style.css', 'opal.svg']) copyFileSync(file, `${out}/${file}`)
 for (const [family, weight] of [['@fontsource-variable/inter', 'wght'], ['@fontsource/jetbrains-mono', '400']]) {
   const name = basename(family)
   copyFileSync(`node_modules/${family}/files/${name}-latin-${weight}-normal.woff2`, `${out}/${name}.woff2`)
@@ -82,6 +86,11 @@ for (const [family, weight] of [['@fontsource-variable/inter', 'wght'], ['@fonts
 }
 await build({entryPoints: ['app.js'], bundle: true, minify: true, legalComments: 'linked',
   format: 'esm', splitting: true, outdir: out})
+const html = readFileSync('index.html', 'utf8').replace(/"(app\.js|style\.css)"/g, (_, name) => {
+  const version = createHash('sha256').update(readFileSync(`${out}/${name}`)).digest('hex')
+  return `"${name}?v=${version}"`
+})
+writeFileSync(`${out}/index.html`, html)
 writeFileSync(`${out}/licenses.txt`, ['diff/LICENSE', 'highlight.js/LICENSE', 'lowlight/license',
   'devlop/license', 'dequal/license'].map(file => file + '\n' + readFileSync(`node_modules/${file}`)).join('\n\n'))
 console.log(`${revision}: ${entries.length} patches (${entries.filter(p => p.script).length} scripts), ${count} files including sources`)
