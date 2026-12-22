@@ -1,5 +1,8 @@
 # opal-integration
 
+[Browse the patches](https://janbiedermann.github.io/opal-integration/) ·
+[Review guide and local setup](docs/review.md)
+
 Historical `handle_rack` patches, adapted to produce the previously
 documented consolidated tree. The first-parent series retains later revisions;
 the platform merge diff is split into topical patches.
