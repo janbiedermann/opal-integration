@@ -66,9 +66,9 @@ consolidated tree:
   `cd3b3e6b0059d1628156bbd6445a043d11de615e` (0695); unrelated Complex
   filter explanation updates remain in 0695.
 - Patch 0697 incorporates Integer and Numeric filter changes from original
-  commit `f55a7bfac466c0fcad8bad0ed12d1af7de8fb5cd` (0698). Patch 0499
-  incorporates the same commit's String#to_r filter removals; the Complex
-  privacy filter remains in 0698.
+  commit `f55a7bfac466c0fcad8bad0ed12d1af7de8fb5cd` (formerly 0698).
+  Patch 0499 incorporates the same commit's String#to_r filter removals;
+  patch 0530 incorporates its Complex marshal privacy filter.
 - Patch 00570525 incorporates the browser TestOpalError test-class fix from
   original `6c80da93f911b11ee75432e4432085f5be76ed60` (formerly 0117),
   alongside the exclusions that require it.
