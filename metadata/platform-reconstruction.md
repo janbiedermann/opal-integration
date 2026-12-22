@@ -39,7 +39,8 @@ driver changes follow in 0057015, and dependency lockfiles in 0057017.
 Process implementation and its filters are separated in 0057055.
 Runtime coercion helper definitions and their runtime call sites are in
 0057019, ahead of the other patches that use them.
-Kernel formatting is separated in 00570515; exception and errno changes and
+Kernel formatting and its associated String#% filter removals are separated
+in 00570515; exception and errno changes and
 their path-specific tests and filters are separated in 00570525.
 Core collection, numeric, regexp and object changes are separated in
 00570215 through 005702195; builder processor adjustments are in 00570225.
