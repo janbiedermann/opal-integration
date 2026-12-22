@@ -79,9 +79,10 @@ consolidated tree:
   `b4d263894bbce4d624eec5ffa3301f76f1e8629f` (formerly 0720).
 - Patch 0715 incorporates encoding filter updates from original commit
   `0e334f6721cc4d5fe43be59a8e31c92c34cc7425` (formerly 0716).
-- Patch 0482 incorporates Warning-specific filter updates from original
-  commit `bcccca8acee2631efcd8ff03cf2bafe75e8fab92` (0758); its removal
-  of the stale pattern-matching warning filter remains in 0758.
+- Patch 0482 incorporates Warning filter updates from original commit
+  `bcccca8acee2631efcd8ff03cf2bafe75e8fab92` (formerly 0758), and the
+  regular-form pattern-matching warning filter removal from original
+  `177cc1442eb5b204c2b8691b59a6f0d2bf44f0ec` (0707).
 - Patch 00570525 incorporates the browser TestOpalError test-class fix from
   original `6c80da93f911b11ee75432e4432085f5be76ed60` (formerly 0117),
   alongside the exclusions that require it.
