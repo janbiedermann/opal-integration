@@ -39,6 +39,8 @@ consolidated tree:
   correction alongside the runner documentation update.
   It also incorporates the Firefox 140 ESR runner correction from original
   `327aae9565a91b0dcc46e3f1677fc04d02ac6099` (formerly 0091).
+  It incorporates the Firefox JavaScript log correction from original
+  `0c3c79b03d5ac84b5ec491ceaffd5094dd8d696b` (formerly 0428).
   Since runner paths are also introduced early, 0009 preserves the working CDP
   dependency lookup at its new location. Patch 0368 reproduces the change in
   lookup resolution caused by the original runner move, which left the relative
