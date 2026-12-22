@@ -7,6 +7,7 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync, existsSync} 
 import {parse} from './parse.js'
 import {rows, tokens, language} from './diff.js'
 import {plan} from './moves.js'
+import {commentCommand, discussions, validate} from './comments.js'
 
 test('a replaced line retains original text and numbers across an insertion', () => {
   const [file] = parse(`Subject: [PATCH] folded
@@ -91,8 +92,79 @@ function fixture(t) {
   const run = (selected = paths) => spawnSync('bash', {
     cwd, input:plan(revision, selected, target).command, encoding:'utf8'
   })
-  return {git, write, cwd, run}
+  return {git, write, cwd, run, revision}
 }
+
+const key = 'ed3db151-13a5-4901-aad8-d362dc608994'
+const file = `metadata/comments/${key}.json`
+const patch = {kind:'patch', path:paths[0], id:'0001', subject:'A patch', blob:tip}
+const directory = {kind:'directory', path:'patches/old'}
+const note = {
+  created:'2026-12-22T00:00:00.000Z', revision:tip, author:"O'Reilly <agent>", target:patch,
+  body:"日本語 ${HOME} ' `touch oops` $(touch oops) \\\nOPAL_RECORD\nOPAL_COMMENT\n<img onerror='bad'>\r\n\u2028\u001b"
+}
+
+test('comments follow exact patch content through moves; stale targets stay separate', () => {
+  const records = [note, {...note, target:directory}]
+  const moved = {...patch, path:'patches/new/nested/0001-a.patch'}
+  const index = discussions([moved], records)
+  assert.deepEqual(index.active, [note])
+  assert.deepEqual(index.patches.get(patch.id).comments, [note])
+  assert.deepEqual([...index.directories.keys()].sort(), ['patches','patches/new','patches/new/nested'])
+  assert.equal(index.outdated[0].reason, 'Directory moved or missing')
+  const renumbered = {...patch, id:'0123', path:'patches/old/0123-a.patch'}
+  const reuse = {...patch, blob:'b'.repeat(40)}
+  const changed = discussions([renumbered, reuse], records)
+  assert.equal(changed.outdated[0].reason, 'ID reused or patch changed')
+  assert.deepEqual(changed.outdated[0].candidates, [renumbered])
+  assert.deepEqual(changed.patches.get('0123').comments, [])
+  assert.deepEqual(changed.patches.get('0001').comments, [])
+  assert.deepEqual(changed.directories.get(directory.path), [records[1]])
+  assert.equal(discussions([renumbered], records).outdated[0].reason, 'Patch renumbered')
+  assert.equal(discussions([], records).outdated[0].reason, 'Patch missing')
+})
+
+test('reject malformed fields, paths and filenames before building commands', () => {
+  for (const changes of [{author:''}, {body:' '}, {body:'x'.repeat(8001)}, {created:'today'},
+    {revision:'$(date)'}, {target:{...patch, id:1}}, {target:{...patch, blob:'bad'}},
+    {target:{...directory, path:'patches/../other'}}, {target:{...directory, path:"patches/x'$(date)"}}]) {
+    assert.throws(() => commentCommand({...note, ...changes}, key))
+  }
+  assert.throws(() => commentCommand(note, '../oops'))
+  assert.deepEqual(validate({...note, extra:'ignored'}), note)
+})
+
+for (const target of [patch, directory]) test(`Bash commits only a ${target.kind} comment and preserves literal text`, t => {
+  const {cwd, git, revision} = fixture(t)
+  const record = {...note, revision, target:target === patch ?
+    {...patch, blob:git('rev-parse', `HEAD:${patch.path}`), subject:note.body} : target}
+  const input = commentCommand(record, key)
+  const result = spawnSync('bash', {cwd, input, encoding:'utf8'})
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(git('diff', '--name-only', 'HEAD^', 'HEAD'), file)
+  assert.deepEqual(validate(JSON.parse(git('show', `HEAD:${file}`))), record)
+  assert.equal(git('status','--porcelain'), '')
+  assert.equal(existsSync(join(cwd, 'oops')), false)
+  assert.notEqual(spawnSync('bash', {cwd, input}).status, 0)
+})
+
+for (const reason of ['dirty','symlink','collision']) test(`Bash refuses ${reason} before writing metadata`, t => {
+  const {cwd, git, write} = fixture(t)
+  write('.gitignore', '/metadata\n')
+  git('commit','-qam','ignore temporary files')
+  const revision = git('rev-parse','HEAD')
+  if (reason === 'dirty') write('README', 'changed')
+  if (reason === 'symlink') symlinkSync('patches', join(cwd,'metadata'))
+  if (reason === 'collision') {
+    mkdirSync(join(cwd,'metadata/comments'), {recursive:true})
+    write(file, 'original')
+  }
+  const result = spawnSync('bash', {cwd, input:commentCommand({...note, revision}, key)})
+  assert.notEqual(result.status, 0)
+  assert.equal(git('rev-parse','HEAD'), revision)
+  assert.equal(existsSync(join(cwd,file)), reason === 'collision')
+  assert.equal(git('diff','--cached','--name-only'), '')
+})
 
 for (const n of [1, 2]) test(`Bash commits exactly ${n} tracked move(s)`, t => {
   const {run, git} = fixture(t)
