@@ -162,7 +162,9 @@ consolidated tree:
   `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
 - Patches 0689, 0697 and 0710 incorporate their respective singleton-class
   display, BigDecimal#remainder and Module#extend_object filter removals from
-  original commit `46d4ac39705655595f787608c66ac38a4c720512` (patch 0713).
+  original commit `46d4ac39705655595f787608c66ac38a4c720512` (formerly 0713).
+  Its remaining line-ending cleanup is folded into the filter changes that
+  introduced the affected lines, with dependent patch context adjusted.
 - Patches 0731 and 0733 incorporate the process lint corrections from original
   commit `c80cfe95dfa133389bcbc3c2d4132f523f1f20e8` (formerly 0739).
 - Patch 0198 incorporates the unused catch-binding cleanup from original
