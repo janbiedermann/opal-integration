@@ -62,6 +62,8 @@ consolidated tree:
 - Patch 0585 incorporates the Process.ppid filter removal from original
   stale-filter sweep `5371c62cb950eeb02127ab0f21d8ac77b2efca4d` (0687),
   alongside its pre-split process argument handling.
+- Patch 0621 incorporates the Proc keyword-autosplat filter removal from the
+  same sweep, alongside the compiler change that makes the example pass.
 - Patches 0537 and 0577 incorporate Date and DateTime filter explanations and
   changes respectively from original commit
   `95d63b0e36612e323f9166d49560c87a44fa1786` (formerly 0579).
