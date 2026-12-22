@@ -56,6 +56,10 @@ consolidated tree:
 - Patch 0003 incorporates the interpolated-symbol intern correction from
   original `4aed9eb6d3fabcc73a2509f5a1eaec91a1a95749` (0100), which retains
   its unrelated String and Encoding changes.
+- Patches 0006 and 0541 incorporate the respective for-loop scope and eval
+  caller-local corrections from original
+  `c4b7c1e8bdd2bee149cfc546b35d2d424e877f13`; its regression tests remain
+  in 0618.
 - Patch 0106 incorporates removal of debug logging from original commit
   `fcd68bc398f8fea57a6867adfeb27e9218bac0e9` (formerly 0145).
 - Patches 0106 and 0107 incorporate their respective exception-state fixes
