@@ -30,8 +30,8 @@ lookbehind correction from the merge are grouped in 00570955.
 The former mixed supporting patch is divided into lint configuration (005709),
 entrypoint loading (00570915), JavaScript directives in tests and benchmarks
 (00570925), ERB fixtures (00570935), parser and thread coercion (00570945),
-the Bun object-ID skip (00570947), and filter and optimization updates
-(00570949). REPL changes are in 00570965; runtime loading and exit changes
+and filter and optimization updates (00570949). REPL changes are in
+00570965; runtime loading and exit changes
 are grouped with their implementation patches. Platform-specific string,
 encoding, filesystem, Pathname, StringIO, kernel, exception and process
 filters are grouped with their corresponding implementation patches.
@@ -62,8 +62,9 @@ The Opal test and fixture changes for runtime, string and encoding,
 filesystem, and exception behavior are grouped with those implementations.
 The mixed unsupported-test filters are grouped with their corresponding
 runtime, filesystem, FileUtils, Pathname, open-uri, and exception changes.
-Platform filter removals for Bun and Deno from the merge are grouped with
-the retirement of their drivers and runners in 0066; browser date and time
+Platform filter removals for Bun and Deno and the Bun object-ID skip from the
+merge are grouped with the retirement of their drivers and runners in 0066;
+browser date and time
 filters with Time changes in 0057025; float and
 regexp filters with runtime changes, and
 container-root filters with filesystem changes. Browser language filters
