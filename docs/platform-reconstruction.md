@@ -25,7 +25,8 @@ the Process::Tms require from original commit
 `3a29a9b29c727f0463d4f00df9b7a06b3c95fb38` are folded into their owning
 platform patches. Its unrelated Node startup snapshot adjustment remains at 0061.
 Kernel JSON convenience methods from the platform merge are separated in 0057095.
-Regexp transpiler Unicode escape handling from the merge is separated in 00570955.
+Regexp transpiler Unicode escape handling and the related character-class
+lookbehind correction from the merge are grouped in 00570955.
 The former mixed supporting patch is divided into lint configuration (005709),
 entrypoint loading (00570915), JavaScript directives in tests and benchmarks
 (00570925), ERB fixtures (00570935), parser and thread coercion (00570945),
