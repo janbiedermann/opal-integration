@@ -1,5 +1,7 @@
 # Reviewing the patch series
 
+[Open patch review](https://janbiedermann.github.io/opal-integration/).
+
 The browser reads a snapshot of the tracked `.patch` and `.patch.sh` entries
 at the `master` revision linked below the patch list. Type `/` for search.
 Combine words from IDs, subjects, patch paths and changed paths, or select a PR
@@ -48,3 +50,12 @@ Open `http://127.0.0.1:8000/`. The build reads Git objects at `HEAD`, so
 uncommitted patch edits are excluded. Only the frontend, local dependencies
 and generated JSON are needed for hosting. Use an empty output directory
 for publication. Assets and data URLs are relative to the site root.
+
+## Publishing
+
+With the Pages source set to **GitHub Actions**, pushes to `master` run
+[Publish patch review](../.github/workflows/review.yml). To republish, use
+**Actions → Publish patch review → Run workflow** on `master`. The workflow
+requires public visibility, runs the tests, builds the full snapshot and
+uploads only `_review/dist`. A separate job deploys that artifact with
+Pages and OIDC permissions. No generated assets are committed.

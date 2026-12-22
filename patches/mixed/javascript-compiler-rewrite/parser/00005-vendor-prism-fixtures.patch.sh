@@ -32,4 +32,6 @@ tar -xzf "$tmp/gem/data.tar.gz" -C "$tmp/gem" lib/prism/dispatcher.rb lib/prism/
 cp "$tmp/gem/lib/prism/dispatcher.rb" benchmark/parser/corpus/s4_114kb.rb
 cp "$tmp/gem/lib/prism/node.rb" benchmark/parser/corpus/s5_639kb.rb
 find spec/lib/fixtures/parser spec/lib/fixtures/parser_errors benchmark/parser/corpus -type f -exec chmod 644 {} +
+# The fixture corpus includes names that may match local Git exclude rules.
+git add -f spec/lib/fixtures/parser spec/lib/fixtures/parser_errors benchmark/parser/corpus
 echo 'Subject: parser: import Prism 1.9.0 test and benchmark fixtures'
