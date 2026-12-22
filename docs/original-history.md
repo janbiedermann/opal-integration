@@ -33,9 +33,10 @@ consolidated tree:
   commit's historical-layout benchmark compatibility and documentation.
 - Patch 0009 moves the base CLI support assets to their final dependency paths
   during the JavaScript CLI migration, incorporating the relocation from
-  `263fd2a0eebeb267e881f2990500935a8adfaa74` (0182). Ruby runners use the
+  `263fd2a0eebeb267e881f2990500935a8adfaa74` (formerly 0182). Ruby runners use the
   new paths until their original removal; later patches use the new paths too.
-  Patch 0182 retains the independent headless-browser documentation correction.
+  Patch 0069 incorporates that commit's headless-browser documentation
+  correction alongside the runner documentation update.
   Since runner paths are also introduced early, 0009 preserves the working CDP
   dependency lookup at its new location. Patch 0368 reproduces the change in
   lookup resolution caused by the original runner move, which left the relative
