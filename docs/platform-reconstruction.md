@@ -40,8 +40,8 @@ driver changes follow in 0057015, and dependency lockfiles in 0057017.
 Process implementation and its filters are separated in 0057055.
 Runtime coercion helper definitions and their runtime call sites are in
 0057019, ahead of the other patches that use them.
-Kernel formatting and its associated String#% filter removals are separated
-in 00570515; exception and errno changes and
+Kernel formatting and its associated String#% and Kernel formatting filter
+changes are separated in 00570515; exception and errno changes and
 their path-specific tests and filters are separated in 00570525.
 The singleton-method enumeration change and its related filter updates
 are grouped in 0057050498.
