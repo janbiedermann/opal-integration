@@ -1,0 +1,1768 @@
+From 639610a2ce11ed14b94b64e51f3c7f4cc9e14d70 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 22 Oct 2026 19:31:05 +0000
+Subject: [PATCH] bundler: the bundle command - a Thor-free CLI with
+ install/lock/list/check
+
+exe/bundler (tasks/bundler.mjs + tasks/bundler/bundle.mjs, the shape of
+the gem bundle, and tasks/bundler_exe.mjs for the SEA): lib/opal/exe/
+bundler.rb inside Bundler.with_friendly_errors, dispatching install/
+lock/list/check (plus clean/version/help) through cli.rb and the
+faithful cli/{common,install,lock,list,check,clean}.rb. Thor is not
+vendored: CLI restates every method_option in per-command tables a
+hand-rolled scanner turns into Thor's options hash, prints those
+tables for help, and answers Thor's unknown-command message.
+friendly_errors.rb loses its Thor arms and the Env.report line (env.rb
+waits for bundle env); runtime.rb joins so bundle list and Bundler.load
+answer, its setup half still waits for M8.3; the root gains definition,
+load, auto_install and configure_custom_gemfile, and the plugin stub a
+no-op gemfile_install. 10 hermetic e2e runs in bundler_cli.test.mjs
+pin the command, the exit statuses and the M8.3/M8.4 boundaries.
+
+
+diff --git a/lib/opal/exe/bundler.rb b/lib/opal/exe/bundler.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..afaa509e6dcbaf07201a146901cb1bf5f375793d
+--- /dev/null
++++ b/lib/opal/exe/bundler.rb
+@@ -0,0 +1,29 @@
++# frozen_string_literal: true
++
++# The `bundle` command: lock and install the gems of a Gemfile (GEMS.md's
++# milestone M8). tasks/bundler.mjs builds it into exe/bundler: a standalone
++# Node.js program bundling opal/full, the single-thread shim, RubyGems and
++# Bundler (stdlib/bundler.rb, which requires its layer eagerly), plus this
++# script. Like upstream's exe/bundle it only hands the command line to
++# Bundler::CLI inside Bundler.with_friendly_errors; a failing command ends
++# the run through exit_status and Kernel#exit, and an uncaught SystemExit
++# ends an Opal program with that status, so nothing here translates it.
++#
++# Not yet: the remote sources (M8.4 - `bundle install` runs with --local
++# until Source::Rubygems::Remote and Bundler::Fetcher land), the runtime
++# setup half behind `bundle exec` and `bundle setup` (M8.3), and the
++# `config`/`update`/`inject` command cluster.
++#
++# Opal: upstream's exe installs a SIGINT trap to print the interrupt's
++# backtrace; the port's corelib has no Signal.trap and node answers SIGINT
++# itself, so there is none here. Upstream also reformats a `--help` flag
++# into `bundle help COMMAND` through Thor's reformatted_help_args; the
++# port's CLI reads the flag itself.
++
++require "bundler"
++require "bundler/friendly_errors"
++require "bundler/cli"
++
++Bundler.with_friendly_errors do
++  Bundler::CLI.start(ARGV, debug: true)
++end
+diff --git a/package.json b/package.json
+index 8391649195e959aa90ff7affccaaf2ae7d03ebc1..38853a04ffe1e2866b737d23a0760558d8b4201d 100644
+--- a/package.json
++++ b/package.json
+@@ -24,6 +24,8 @@
+     "build-ruby-exe": "node tasks/ruby_exe.mjs",
+     "build-gem": "node tasks/gem.mjs",
+     "build-gem-exe": "node tasks/gem_exe.mjs",
++    "build-bundler": "node tasks/bundler.mjs",
++    "build-bundler-exe": "node tasks/bundler_exe.mjs",
+     "build-parser": "node tasks/build-parser.mjs",
+     "parser-assemble": "node tasks/parser/assemble.mjs",
+     "parser-gen-converter": "node tasks/parser/gen_convert.mjs",
+diff --git a/spec/lib/gems/bundler_cli.test.mjs b/spec/lib/gems/bundler_cli.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..61333ac15b0cc8ac4cfbabbff96b3e7390ec9e9c
+--- /dev/null
++++ b/spec/lib/gems/bundler_cli.test.mjs
+@@ -0,0 +1,240 @@
++// The `bundle` command over the port's own repository (M8.2): exe/bundler
++// locks, installs (--local, the remote sources wait for M8.4), lists and
++// checks a fixture application against the gems exe/gem installed in a
++// temporary repository, with a path gem beside the Gemfile. The runs stay
++// hermetic: a private HOME, GEM_HOME and GEM_SPEC_CACHE, GEM_SOURCES empty,
++// and every run gets its own application directory so a written
++// Gemfile.lock never leaks between tests.
++import { test, describe, before, after } from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { spawnSync } from "node:child_process";
++import { OPAL_ROOT } from "../../../lib/opal/compiler/paths.mjs";
++
++const GEM = join(OPAL_ROOT, "exe", "gem");
++const RUBY = join(OPAL_ROOT, "exe", "ruby");
++const BUNDLE = join(OPAL_ROOT, "exe", "bundler");
++const DIR = mkdtempSync(join(tmpdir(), "opal-bundler-cli-"));
++
++function env(extra = {}) {
++  return {
++    ...process.env,
++    HOME: join(DIR, "home"),
++    GEM_HOME: join(DIR, "repo"),
++    GEM_PATH: join(DIR, "repo"),
++    GEM_SPEC_CACHE: join(DIR, "specs"),
++    GEM_SOURCES: "",
++    ...extra,
++  };
++}
++
++function run(command, cwd, extra, args) {
++  const started = spawnSync(process.execPath, [command, ...args], { cwd, env: env(extra), encoding: "utf8" });
++  return { out: started.stdout, err: started.stderr, status: started.status };
++}
++
++function bundle(cwd, ...args) {
++  return run(BUNDLE, cwd, {}, args);
++}
++
++// A gem source tree like bundler_local.test.mjs builds them, with optional
++// runtime dependencies spliced into the gemspec.
++function gemTree(name, version, dependencies = []) {
++  const dir = join(DIR, `build-${name}`);
++  mkdirSync(join(dir, "lib"), { recursive: true });
++  const module = name[0].toUpperCase() + name.slice(1);
++  writeFileSync(join(dir, "lib", `${name}.rb`), `module ${module}\nend\n`);
++  const deps = dependencies.map(([dep, req]) => `  s.add_dependency ${JSON.stringify(dep)}, ${JSON.stringify(req)}`).join("\n");
++  writeFileSync(join(dir, `${name}.gemspec`), `Gem::Specification.new do |s|
++  s.name = ${JSON.stringify(name)}
++  s.version = ${JSON.stringify(version)}
++  s.summary = "the ${name} gem"
++  s.authors = ["Opal"]
++  s.licenses = ["MIT"]
++  s.homepage = "https://example.com/${name}"
++  s.files = ["lib/${name}.rb"]
++  s.require_paths = ["lib"]
++${deps}
++end
++`);
++  return dir;
++}
++
++function builtGem(name, version, dependencies) {
++  const dir = gemTree(name, version, dependencies);
++  const built = run(RUBY, dir, {}, ["-e", "puts Gem::Package.build(Gem::Specification.load(ARGV[0]))", `${name}.gemspec`]);
++  assert.equal(built.status, 0, built.err);
++  return join(dir, built.out.trim().split("\n").pop());
++}
++
++// A path gem next to the application, declaring an executable so the
++// install slice has a binstub to generate.
++const PATHGEM = `Gem::Specification.new do |s|
++  s.name = "pathgem"
++  s.version = "0.1"
++  s.summary = "the pathgem gem"
++  s.authors = ["Opal"]
++  s.licenses = ["MIT"]
++  s.homepage = "https://example.com/pathgem"
++  s.files = ["lib/pathgem.rb", "bin/pathgem-bin"]
++  s.executables = ["pathgem-bin"]
++  s.require_paths = ["lib"]
++  s.add_dependency "hello", ">= 1.0"
++end
++`;
++
++const GEMFILE = "source 'https://rubygems.org'\n\ngem 'hello', '~> 1.0'\ngem 'world'\ngem 'pathgem', path: 'pathgem'\n";
++
++// every run gets its own application directory: the Gemfile.lock one test
++// writes must not satisfy or shadow the next test's
++let appCount = 0;
++function app() {
++  const dir = join(DIR, `app${appCount++}`);
++  mkdirSync(join(dir, "pathgem", "lib"), { recursive: true });
++  mkdirSync(join(dir, "pathgem", "bin"), { recursive: true });
++  writeFileSync(join(dir, "Gemfile"), GEMFILE);
++  writeFileSync(join(dir, "pathgem", "pathgem.gemspec"), PATHGEM);
++  writeFileSync(join(dir, "pathgem", "lib", "pathgem.rb"), "module Pathgem\nend\n");
++  writeFileSync(join(dir, "pathgem", "bin", "pathgem-bin"), "puts :pathgem\n");
++  return dir;
++}
++
++describe("bundle command over a local repository", () => {
++  before(() => {
++    mkdirSync(join(DIR, "home"), { recursive: true });
++    for (const gem of [builtGem("hello", "1.0.0"), builtGem("world", "0.5", [["hello", "~> 1.0"]])]) {
++      const install = run(GEM, DIR, {}, ["install", "--local", "--no-document", gem]);
++      assert.equal(install.status, 0, install.err + install.out);
++    }
++  });
++
++  after(() => rmSync(DIR, { recursive: true, force: true }));
++
++  test("--version and version answer the port's version", () => {
++    const dir = app();
++    for (const args of [["--version"], ["-v"], ["version"]]) {
++      const r = bundle(dir, ...args);
++      assert.equal(r.status, 0, r.err);
++      assert.equal(r.out.trim(), "4.1.0.opal");
++    }
++  });
++
++  test("lock --local writes a readable lockfile", () => {
++    const dir = app();
++    const r = bundle(dir, "lock", "--local");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /Writing lockfile to/);
++    const lock = readFileSync(join(dir, "Gemfile.lock"), "utf8");
++    assert.match(lock, /pathgem \(0\.1\)/);
++    assert.match(lock, /hello \(1\.0\.0\)/);
++    assert.match(lock, /world \(0\.5\)/);
++    assert.match(lock, /BUNDLED WITH\n\s+4\.1\.0\.opal/);
++    // the lock reads back: check finds everything installed
++    const check = bundle(dir, "check");
++    assert.equal(check.status, 0, check.err);
++    assert.match(check.out, /The Gemfile's dependencies are satisfied/);
++  });
++
++  test("install --local resolves, installs the path gem and writes the lock", () => {
++    const dir = app();
++    const r = bundle(dir, "install", "--local");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /Bundle complete! 3 Gemfile dependencies, 3 gems now installed/);
++    assert.ok(existsSync(join(dir, "Gemfile.lock")), "install wrote the lockfile");
++    // the path source's executable got its binstub in the repository's bin
++    assert.ok(existsSync(join(DIR, "repo", "bin", "pathgem-bin")), "the path gem got its binstub");
++    // the lockfile check and list read the install back
++    const check = bundle(dir, "check");
++    assert.equal(check.status, 0, check.err);
++    assert.match(check.out, /dependencies are satisfied/);
++  });
++
++  test("list answers the bundle in human and json form", () => {
++    const dir = app();
++    const install = bundle(dir, "install", "--local");
++    assert.equal(install.status, 0, install.err);
++
++    const r = bundle(dir, "list");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /Gems included by the bundle:/);
++    assert.match(r.out, /\* hello \(1\.0\.0\)/);
++    assert.match(r.out, /\* pathgem \(0\.1\)/);
++
++    const json = bundle(dir, "ls", "--format", "json", "--name-only");
++    assert.equal(json.status, 0, json.err);
++    const answer = JSON.parse(json.out.split("\n").filter((line) => line.startsWith("{")).pop());
++    assert.deepEqual(answer.gems.map((g) => g.name), ["hello", "pathgem", "world"]);
++
++    const only = bundle(dir, "list", "--name-only");
++    assert.equal(only.status, 0, only.err);
++    assert.deepEqual(only.out.trim().split("\n"), ["hello", "pathgem", "world"]);
++  });
++
++  test("aliases and global flags answer the same commands", () => {
++    const dir = app();
++    const install = bundle(dir, "i", "-j", "2", "--local", "--no-color");
++    assert.equal(install.status, 0, install.err);
++    assert.match(install.out, /Bundle complete!/);
++
++    const check = bundle(dir, "c");
++    assert.equal(check.status, 0, check.err);
++    assert.match(check.out, /dependencies are satisfied/);
++  });
++
++  test("an unknown command and an unknown option answer exit 15", () => {
++    const dir = app();
++    const unknown = bundle(dir, "frobnicate");
++    assert.equal(unknown.status, 15);
++    assert.match(unknown.err, /Could not find command "frobnicate"\./);
++
++    const option = bundle(dir, "install", "--frobnicate");
++    assert.equal(option.status, 15);
++    assert.match(option.err, /Could not find command-line option --frobnicate/);
++  });
++
++  test("removed remembered flags are rejected with their config replacement", () => {
++    const dir = app();
++    const r = bundle(dir, "install", "--deployment");
++    assert.equal(r.status, 15);
++    assert.match(r.err, /The `--deployment` flag has been removed/);
++    assert.match(r.err, /bundle config set deployment true/);
++  });
++
++  test("help prints the ported command tables", () => {
++    const dir = app();
++    const r = bundle(dir, "help", "install");
++    assert.equal(r.status, 0, r.err);
++    assert.match(r.out, /bundle install \[options\]/);
++    assert.match(r.out, /--local Do not attempt to fetch gems remotely/);
++
++    const bare = bundle(dir, "-h");
++    assert.equal(bare.status, 0, bare.err);
++    assert.match(bare.out, /4\.1\.0\.opal/);
++    assert.match(bare.out, /Bundler commands:/);
++  });
++
++  test("the unported exec and update commands answer the Thor message", () => {
++    // M8.3 takes over `exec` (runtime setup), later slices `update`: until
++    // then they are unknown commands, the answer Thor gives when no
++    // bundler-#{name} executable sits on the PATH either.
++    const dir = app();
++    for (const command of ["exec", "update", "config"]) {
++      const r = bundle(dir, command);
++      assert.equal(r.status, 15);
++      assert.match(r.err, new RegExp(`Could not find command "${command}"`));
++    }
++  });
++
++  test("a bare lock walks into the unported remote sources, documented by M8.4", () => {
++    // setup_domain! asks the rubygems source to go remote, and the
++    // Remote/Fetcher pair is M8.4's; the run ends in the unexpected-error
++    // report rather than a lockfile.
++    const dir = app();
++    const r = bundle(dir, "lock");
++    assert.equal(r.status, 1);
++    assert.match(r.err, /Bundler::Source::Rubygems::Remote|unexpected error/);
++    assert.ok(!existsSync(join(dir, "Gemfile.lock")), "no lockfile was written");
++  });
++});
+diff --git a/spec/lib/gems/bundler_local.test.mjs b/spec/lib/gems/bundler_local.test.mjs
+index 04ed7cd9fe35557c22e82624de6cdd1ddbb428f3..b1fe89ee65133f3acbf96614e181485bf432bc82 100644
+--- a/spec/lib/gems/bundler_local.test.mjs
++++ b/spec/lib/gems/bundler_local.test.mjs
+@@ -294,8 +294,8 @@ describe("Bundler over a local repository", () => {
+     assert.equal(r.status, 0, r.err);
+     const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
+ 
+-    assert.equal(answer.bundle_path, true, "the installer created the bundle path")
+-    assert.equal(answer.lock_released, true, "the ProcessLock lock file goes when the block ends")
++    assert.equal(answer.bundle_path, true, "the installer created the bundle path");
++    assert.equal(answer.lock_released, true, "the ProcessLock lock file goes when the block ends");
+     assert.deepEqual(answer.post_install_messages, {});
+     assert.deepEqual(answer.installed_lock_specs, ["hello-1.0.0", "pathgem-0.1", "world-0.5"]);
+     assert.equal(answer.path_bin, true, "the path gem got its binstub");
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
+index b9072c14d218f95c8a508b8edcf2e8daf719e7f4..9501a6caf4bb765453f2f97028f0d3eba5223001 100644
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
+@@ -52,6 +52,7 @@ require_relative "bundler/definition"
+ require_relative "bundler/resolver"
+ require_relative "bundler/gem_version_promoter"
+ require_relative "bundler/source/rubygems_aggregate"
++require_relative "bundler/runtime"
+ require_relative "bundler/installer"
+ require_relative "bundler/rubygems_gem_installer"
+ require_relative "bundler/source/path/installer"
+@@ -152,6 +153,47 @@ module Bundler
+       SharedHelpers.default_bundle_dir
+     end
+ 
++    def load
++      @load ||= Runtime.new(root, definition)
++    end
++
++    # @param unlock [Hash, Boolean, nil] Gems that have been requested
++    #   to be updated or true if all gems should be updated
++    # @param lockfile [Pathname] Path to Gemfile.lock
++    # @return [Bundler::Definition]
++    def definition(unlock = nil, lockfile = default_lockfile)
++      @definition = nil if unlock
++      @definition ||= begin
++        configure
++        Definition.build(default_gemfile, lockfile, unlock)
++      end
++    end
++
++    # Note that this method `nil`s out the global Definition object, so it
++    # should be called first, before you instantiate anything like an
++    # `Installer` that'll keep a reference to the old one instead.
++    def auto_install
++      return unless Bundler.settings[:auto_install]
++
++      begin
++        definition.specs
++      rescue GemNotFound, GitError
++        ui.info "Automatically installing missing gems."
++        reset!
++        CLI::Install.new({}).run
++        reset!
++      end
++    end
++
++    def configure_custom_gemfile(custom_gemfile = nil)
++      custom_gemfile ||= Bundler.settings[:gemfile]
++
++      if custom_gemfile && !custom_gemfile.empty?
++        Bundler::SharedHelpers.set_env "BUNDLE_GEMFILE", File.expand_path(custom_gemfile)
++        reset_settings_and_root!
++      end
++    end
++
+     def app_config_path
+       if app_config = ENV["BUNDLE_APP_CONFIG"]
+         app_config_pathname = Pathname.new(app_config)
+diff --git a/stdlib/bundler/cli.rb b/stdlib/bundler/cli.rb
+index c6796c8b15c8450e0ab547b8cb1b893d48c6464e..efcad82fe6538454409583e4863279b1c5780795 100644
+--- a/stdlib/bundler/cli.rb
++++ b/stdlib/bundler/cli.rb
+@@ -1,17 +1,27 @@
+ # frozen_string_literal: true
+ 
+-require_relative "vendored_thor"
+-
+ module Bundler
+-  class CLI < Thor
++  # Opal: upstream's CLI is a Thor subcommand - bundler vendors Thor, and
++  # desc/long_desc/method_option/map, the help rendering and dispatch all
++  # come from it. The port vendors no Thor, and keeps the same entry points
++  # (.start, the constants, the per-command methods the exe and
++  # auto_install reach) while driving argv through a scanner of its own:
++  # the OPTIONS tables below restate upstream's per-command method_option
++  # declarations (name, type, switches, default, lazy_default, repeatable),
++  # and the parser builds the same options hash Thor handed the command
++  # classes - where upstream read a key as a Symbol or a String makes no
++  # difference here, since the port's Symbol is a String. Three Thor
++  # surfaces stay out: the man pages and help text were never bundled (help
++  # prints these tables), warn_on_outdated_bundler needs the compact-index
++  # fetcher of M8.4, and handle_no_command_error would exec a
++  # bundler-#{command} executable this port does not ship, so an unknown
++  # command answers the message Thor itself would print.
++  class CLI
+     require_relative "cli/common"
+     require_relative "cli/install"
+ 
+-    package_name "Bundler"
+-
+     AUTO_INSTALL_CMDS = %w[show binstubs outdated exec open console licenses clean].freeze
+     PARSEABLE_COMMANDS = %w[check config help exec platform show version].freeze
+-    EXTENSIONS = ["c", "rust", "go"].freeze
+ 
+     COMMAND_ALIASES = {
+       "check" => "c",
+@@ -23,21 +33,90 @@ module Bundler
+       "version" => ["-v", "--version"],
+     }.freeze
+ 
+-    def self.start(*)
+-      check_invalid_ext_option(ARGV) if ARGV.include?("--ext")
++    # The class_options every command carries, and the per-command
++    # method_option tables: name => type, extra switches, pre-set default,
++    # lazy_default for a flag given bare, and whether repeats collect.
++    GLOBAL_OPTIONS = {
++      "no-color" => {type: :boolean},
++      "retry" => {type: :numeric, switches: ["-r"], desc: "Specify the number of times you wish to attempt network commands"},
++      "verbose" => {type: :boolean, switches: ["-V"], desc: "Enable verbose output mode"},
++    }.freeze
++
++    OPTIONS = {
++      "install" => {
++        "binstubs" => {type: :string, desc: "Generate bin stubs for bundled gems to ./bin (removed)"},
++        "clean" => {type: :boolean, desc: "Run bundle clean automatically after install (removed)"},
++        "deployment" => {type: :boolean, desc: "Install using defaults tuned for deployment environments (removed)"},
++        "frozen" => {type: :boolean, desc: "Do not allow the Gemfile.lock to be updated after this install (removed)"},
++        "full-index" => {type: :boolean, desc: "Fall back to using the single-file index of all gems"},
++        "gemfile" => {type: :string, desc: "Use the specified gemfile instead of Gemfile"},
++        "jobs" => {type: :numeric, switches: ["-j"], desc: "Specify the number of jobs to run in parallel"},
++        "local" => {type: :boolean, desc: "Do not attempt to fetch gems remotely and use the gem cache instead"},
++        "lockfile" => {type: :string, desc: "Use the specified lockfile instead of the default."},
++        "prefer-local" => {type: :boolean, desc: "Only attempt to fetch gems remotely if not present locally, even if newer versions are available remotely"},
++        "no-cache" => {type: :boolean, desc: "Don't update the existing gem cache."},
++        "no-lock" => {type: :boolean, desc: "Don't create a lockfile."},
++        "force" => {type: :boolean, desc: "Force reinstalling every gem, even if already installed"},
++        "redownload" => {type: :boolean, desc: "Alias of --force"},
++        "no-prune" => {type: :boolean, desc: "Don't remove stale gems from the cache (removed)."},
++        "path" => {type: :string, desc: "Specify a different path than the system default (removed)."},
++        "quiet" => {type: :boolean, desc: "Only output warnings and errors."},
++        "shebang" => {type: :string, desc: "Specify a different shebang executable name than the default (removed)"},
++        "standalone" => {type: :array, lazy_default: [], desc: "Make a bundle that can work without the Bundler runtime"},
++        "system" => {type: :boolean, desc: "Install to the system location (removed)"},
++        "trust-policy" => {type: :string, switches: ["-P"], desc: "Gem trust policy (like gem install -P)"},
++        "target-rbconfig" => {type: :string, desc: "Path to rbconfig.rb for the deployment target platform"},
++        "without" => {type: :array, desc: "Exclude gems that are part of the specified named group (removed)."},
++        "with" => {type: :array, desc: "Include gems that are part of the specified named group (removed)."},
++        "cooldown" => {type: :numeric, desc: "Only consider gem versions published at least N days ago. Use 0 to disable."},
++      },
++      "check" => {
++        "dry-run" => {type: :boolean, default: false, desc: "Lock the Gemfile"},
++        "gemfile" => {type: :string, desc: "Use the specified gemfile instead of Gemfile"},
++        "path" => {type: :string, desc: "Specify a different path than the system default (removed)"},
++      },
++      "list" => {
++        "name-only" => {type: :boolean, desc: "print only the gem names"},
++        "only-group" => {type: :array, default: [], desc: "print gems from a given set of groups"},
++        "without-group" => {type: :array, default: [], desc: "print all gems except from a given set of groups"},
++        "format" => {type: :string, desc: "format output ('json' is the only supported format)"},
++        "paths" => {type: :boolean, desc: "print the path to each gem in the bundle"},
++      },
++      "lock" => {
++        "update" => {type: :array, lazy_default: true, repeatable: true, desc: "ignore the existing lockfile, update all gems by default, or update list of given gems"},
++        "local" => {type: :boolean, default: false, desc: "do not attempt to fetch remote gemspecs and use the local gem cache only"},
++        "print" => {type: :boolean, default: false, desc: "print the lockfile to STDOUT instead of writing to the file system"},
++        "gemfile" => {type: :string, desc: "Use the specified gemfile instead of Gemfile"},
++        "lockfile" => {type: :string, default: nil, desc: "the path the lockfile should be written to"},
++        "full-index" => {type: :boolean, default: false, desc: "Fall back to using the single-file index of all gems"},
++        "add-checksums" => {type: :boolean, default: false, desc: "Adds checksums to the lockfile"},
++        "add-platform" => {type: :array, default: [], repeatable: true, desc: "Add a new platform to the lockfile"},
++        "remove-platform" => {type: :array, default: [], repeatable: true, desc: "Remove a platform from the lockfile"},
++        "normalize-platforms" => {type: :boolean, default: false, desc: "Normalize lockfile platforms"},
++        "patch" => {type: :boolean, desc: "If updating, prefer updating only to next patch version"},
++        "minor" => {type: :boolean, desc: "If updating, prefer updating only to next minor version"},
++        "major" => {type: :boolean, desc: "If updating, prefer updating to latest major version (default)"},
++        "pre" => {type: :boolean, desc: "If updating, always choose the highest allowed version, regardless of prerelease status"},
++        "strict" => {type: :boolean, desc: "If updating, do not allow any gem to be updated past latest --patch | --minor | --major"},
++        "conservative" => {type: :boolean, desc: "If updating, use bundle install conservative update behavior and do not allow shared dependencies to be updated"},
++        "bundler" => {type: :string, lazy_default: ">= #{Bundler::VERSION}", desc: "Update the locked version of bundler"},
++        "cooldown" => {type: :numeric, desc: "Only consider gem versions published at least N days ago. Use 0 to disable."},
++      },
++      "clean" => {
++        "dry-run" => {type: :boolean, default: false, desc: "Only print out changes, do not clean gems"},
++        "force" => {type: :boolean, default: false, desc: "Forces cleaning up unused gems even if Bundler is configured to use globally installed gems"},
++      },
++      "version" => {},
++      "cli_help" => {},
++      "help" => {},
++    }.freeze
+ 
+-      super
++    def self.start(argv = ARGV, _options = {})
++      new(argv).run
+     ensure
+       Bundler::SharedHelpers.print_major_deprecations!
+     end
+ 
+-    def self.dispatch(*)
+-      super do |i|
+-        i.send(:print_command)
+-        i.send(:warn_on_outdated_bundler)
+-      end
+-    end
+-
+     def self.all_aliases
+       @all_aliases ||= begin
+                          command_aliases = {}
+@@ -56,83 +135,9 @@ module Bundler
+       COMMAND_ALIASES.select {|k, _| k == command_name }.invert
+     end
+ 
+-    def initialize(*args)
+-      super
+-
+-      current_cmd = args.last[:current_command].name
+-
+-      # `bundle config` manages stored settings, so avoid promoting settings
+-      # like `gemfile` or `lockfile` to environment variables before it runs.
+-      unless current_cmd == "config"
+-        Bundler.configure_custom_gemfile(options[:gemfile])
+-
+-        # lock --lockfile works differently than install --lockfile
+-        unless current_cmd == "lock"
+-          custom_lockfile = options[:lockfile] || ENV["BUNDLE_LOCKFILE"] || Bundler.settings[:lockfile]
+-          if custom_lockfile && !custom_lockfile.empty?
+-            Bundler::SharedHelpers.set_env "BUNDLE_LOCKFILE", File.expand_path(custom_lockfile)
+-            reset_settings = true
+-          end
+-        end
+-      end
+-
+-      Bundler.reset_settings_and_root! if reset_settings
+-
+-      Bundler.auto_switch
+-
+-      Bundler.settings.set_command_option_if_given :retry, options[:retry]
+-
+-      Bundler.auto_install if AUTO_INSTALL_CMDS.include?(current_cmd)
+-    rescue UnknownArgumentError => e
+-      raise InvalidOption, e.message
+-    ensure
+-      self.options ||= {}
+-      unprinted_warnings = Bundler.ui.unprinted_warnings
+-      Bundler.ui = UI::Shell.new(options)
+-      Bundler.ui.level = "debug" if options[:verbose] || Bundler.settings[:verbose]
+-      unprinted_warnings.each {|w| Bundler.ui.warn(w) }
+-    end
+-
+-    check_unknown_options!(except: [:config, :exec])
+-    stop_on_unknown_option! :exec
+-
+-    desc "cli_help", "Prints a summary of bundler commands", hide: true
+-    def cli_help
+-      version
+-      Bundler.ui.info "\n"
+-
+-      primary_commands = ["install", "update", "cache", "exec", "config", "help"]
+-
+-      list = self.class.printable_commands(true)
+-      by_name = list.group_by {|name, _message| name.match(/^bundler? (\w+)/)[1] }
+-      utilities = by_name.keys.sort - primary_commands
+-      primary_commands.map! {|name| (by_name[name] || raise("no primary command #{name}")).first }
+-      utilities.map! {|name| by_name[name].first }
+-
+-      shell.say "Bundler commands:\n\n"
+-
+-      shell.say "  Primary commands:\n"
+-      shell.print_table(primary_commands, indent: 4, truncate: true)
+-      shell.say
+-      shell.say "  Utilities:\n"
+-      shell.print_table(utilities, indent: 4, truncate: true)
+-      shell.say
+-      self.class.send(:class_options_help, shell)
+-    end
+-
+-    desc "install_or_cli_help", "Deprecated alias of install", hide: true
+-    def install_or_cli_help
+-      Bundler.ui.warn <<~MSG
+-        `bundle install_or_cli_help` is a deprecated alias of `bundle install`.
+-        It might be called due to the 'default_cli_command' being set to 'install_or_cli_help',
+-        if so fix that by running `bundle config set default_cli_command install --global`.
+-      MSG
+-      invoke_other_command("install")
+-    end
+-
+-    def self.default_command(meth = nil)
+-      return super if meth
+-
++    # Opal: Thor's default_command class method, pared to what the port
++    # needs: which command a bare `bundle` runs, and its one-time notice.
++    def self.default_command
+       unless Bundler.settings[:default_cli_command]
+         Bundler.ui.info <<~MSG
+           In a future version of Bundler, running `bundle` without argument will no longer run `bundle install`.
+@@ -147,87 +152,77 @@ module Bundler
+       Bundler.settings[:default_cli_command] || "install"
+     end
+ 
+-    class_option "no-color", type: :boolean, desc: "Disable colorization in output"
+-    class_option "retry", type: :numeric, aliases: "-r", banner: "NUM",
+-                          desc: "Specify the number of times you wish to attempt network commands"
+-    class_option "verbose", type: :boolean, desc: "Enable verbose output mode", aliases: "-V"
+-
+-    def help(cli = nil)
+-      cli = self.class.all_aliases[cli] if self.class.all_aliases[cli]
+-
+-      if Bundler.settings[:plugins] && Bundler::Plugin.command?(cli) && !self.class.all_commands.key?(cli)
+-        return Bundler::Plugin.exec_command(cli, ["--help"])
+-      end
+-
+-      case cli
+-      when "gemfile" then command = "gemfile"
+-      when nil       then command = "bundle"
+-      else command = "bundle-#{cli}"
++    attr_reader :options, :current_command
++
++    def initialize(argv)
++      # @options is set before the parse so the ensure below still has a
++      # hash to build the UI from when the parser raises InvalidOption.
++      @options = {}
++      @help_subject = nil
++      tokens = argv.clone.map {|t| t.to_s }
++
++      # Opal: Thor's exe reformats `--help` into `bundle help COMMAND`
++      # through reformatted_help_args; the port reads the flag here.
++      help_index = tokens.index {|t| t == "-h" || t == "--help" }
++      if help_index
++        tokens.delete_at(help_index)
++        subject_index = tokens.index {|t| !t.start_with?("-") }
++        @help_subject = tokens.delete_at(subject_index) if subject_index
++        @current_command = "help"
++        @options = parse(tokens, OPTIONS["help"])
++      else
++        @current_command = extract_command!(tokens)
++        # `bundle help COMMAND` carries its subject as a positional, like
++        # Thor's help method argument; it goes out before the parse.
++        if @current_command == "help"
++          subject_index = tokens.index {|t| !t.start_with?("-") }
++          @help_subject = tokens.delete_at(subject_index) if subject_index
++        end
++        # an unported command must reach run's "Could not find command"
++        # answer rather than the parser's stray-positional one: Thor's
++        # option parser likewise never inspects an unknown command's
++        # arguments, dispatch fails first.
++        @options = parse(tokens, OPTIONS.fetch(@current_command, {})) if OPTIONS.key?(@current_command)
+       end
+ 
+-      man_path = File.expand_path("man", __dir__)
+-      man_pages = Hash[Dir.glob(File.join(man_path, "**", "*")).grep(/.*\.\d*\Z/).collect do |f|
+-        [File.basename(f, ".*"), f]
+-      end]
++      # Opal: two calls of upstream's initialize are skipped:
++      # check_invalid_ext_option guards `bundle gem`, which is unported,
++      # and auto_switch asks the self-manager, which has nothing to
++      # restart under a locked bundler version.
++      unless current_command == "config"
++        Bundler.configure_custom_gemfile(options[:gemfile])
+ 
+-      if man_pages.include?(command)
+-        man_page = man_pages[command]
+-        if Bundler.which("man") && !man_path.match?(%r{^(?:file:/.+!|uri:classloader:)/META-INF/jruby.home/.+})
+-          Kernel.exec("man", man_page)
+-        else
+-          puts File.read("#{man_path}/#{File.basename(man_page)}.ronn")
++        # lock --lockfile works differently than install --lockfile
++        unless current_command == "lock"
++          custom_lockfile = options[:lockfile] || ENV["BUNDLE_LOCKFILE"] || Bundler.settings[:lockfile]
++          if custom_lockfile && !custom_lockfile.empty?
++            Bundler::SharedHelpers.set_env "BUNDLE_LOCKFILE", File.expand_path(custom_lockfile)
++            reset_settings = true
++          end
+         end
+-      elsif command_path = self.class.bundler_command_path(cli)
+-        Kernel.exec(command_path, "--help")
+-      else
+-        super
+       end
+-    end
+ 
+-    def self.handle_no_command_error(command, has_namespace = $thor_runner)
+-      if Bundler.settings[:plugins] && Bundler::Plugin.command?(command)
+-        return Bundler::Plugin.exec_command(command, ARGV[1..-1])
+-      end
++      Bundler.reset_settings_and_root! if reset_settings
+ 
+-      return super unless command_path = bundler_command_path(command)
++      Bundler.settings.set_command_option_if_given :retry, options[:retry]
+ 
+-      Kernel.exec(command_path, *ARGV[1..-1])
++      Bundler.auto_install if AUTO_INSTALL_CMDS.include?(current_command)
++    ensure
++      unprinted_warnings = Bundler.ui.unprinted_warnings
++      Bundler.ui = UI::Shell.new(options)
++      Bundler.ui.level = "debug" if options[:verbose] || Bundler.settings[:verbose]
++      unprinted_warnings.each {|w| Bundler.ui.warn(w) }
+     end
+ 
+-    # Only PATH is searched, unlike Bundler.which, which also finds a file in
+-    # the current directory and returns a bare name that Kernel.exec cannot run.
+-    def self.bundler_command_path(command)
+-      ENV.fetch("PATH", "").split(File::PATH_SEPARATOR).each do |path|
+-        path = path[1..-2] if path.start_with?('"') && path.end_with?('"')
+-        command_path = Bundler.find_executable(File.expand_path("bundler-#{command}", path))
+-        return command_path if command_path
++    def run
++      unless OPTIONS.key?(current_command)
++        # Opal: the message Thor's handle_no_command_error answers when no
++        # bundler-#{name} executable sits on the PATH either.
++        raise InvalidOption, "Could not find command \"#{current_command}\"."
+       end
+-
+-      nil
++      send(current_command)
+     end
+ 
+-    desc "init [OPTIONS]", "Generates a Gemfile into the current working directory"
+-    long_desc <<-D
+-      Init generates a default Gemfile in the current working directory. When adding a
+-      Gemfile to a gem with a gemspec, the --gemspec option will automatically add each
+-      dependency listed in the gemspec file to the newly created Gemfile.
+-    D
+-    method_option "gemspec", type: :string, banner: "Use the specified .gemspec to create the Gemfile"
+-    method_option "gemfile", type: :string, banner: "Use the specified name for the gemfile instead of 'Gemfile'"
+-    def init
+-      require_relative "cli/init"
+-      Init.new(options.dup).run
+-    end
+-
+-    desc "check [OPTIONS]", "Checks if the dependencies listed in Gemfile are satisfied by currently installed gems"
+-    long_desc <<-D
+-      Check searches the local machine for each of the gems requested in the Gemfile. If
+-      all gems are found, Bundler prints a success message and exits with a status of 0.
+-      If not, the first missing gem is listed and Bundler exits status 1.
+-    D
+-    method_option "dry-run", type: :boolean, default: false, banner: "Lock the Gemfile"
+-    method_option "gemfile", type: :string, banner: "Use the specified gemfile instead of Gemfile"
+-    method_option "path", type: :string, banner: "Specify a different path than the system default, namely, $BUNDLE_PATH or $GEM_HOME (removed)"
+     def check
+       remembered_flag_deprecation("path")
+ 
+@@ -235,58 +230,6 @@ module Bundler
+       Check.new(options).run
+     end
+ 
+-    map aliases_for("check")
+-
+-    desc "remove [GEM [GEM ...]]", "Removes gems from the Gemfile"
+-    long_desc <<-D
+-      Removes the given gems from the Gemfile while ensuring that the resulting Gemfile is still valid. If the gem is not found, Bundler prints a error message and if gem could not be removed due to any reason Bundler will display a warning.
+-    D
+-    method_option "install", type: :boolean, banner: "Runs 'bundle install' after removing the gems from the Gemfile (removed)"
+-    def remove(*gems)
+-      if ARGV.include?("--install")
+-        removed_message = "The `--install` flag has been removed. `bundle install` is triggered by default."
+-        raise InvalidOption, removed_message
+-      end
+-
+-      require_relative "cli/remove"
+-      Remove.new(gems, options).run
+-    end
+-
+-    desc "install [OPTIONS]", "Install the current environment to the system"
+-    long_desc <<-D
+-      Install will install all of the gems in the current bundle, making them available
+-      for use. In a freshly checked out repository, this command will give you the same
+-      gem versions as the last person who updated the Gemfile and ran `bundle update`.
+-
+-      Passing [DIR] to install (e.g. vendor) will cause the unpacked gems to be installed
+-      into the [DIR] directory rather than into system gems.
+-
+-      If the bundle has already been installed, bundler will tell you so and then exit.
+-    D
+-    method_option "binstubs", type: :string, lazy_default: "bin", banner: "Generate bin stubs for bundled gems to ./bin (removed)"
+-    method_option "clean", type: :boolean, banner: "Run bundle clean automatically after install (removed)"
+-    method_option "deployment", type: :boolean, banner: "Install using defaults tuned for deployment environments (removed)"
+-    method_option "frozen", type: :boolean, banner: "Do not allow the Gemfile.lock to be updated after this install (removed)"
+-    method_option "full-index", type: :boolean, banner: "Fall back to using the single-file index of all gems"
+-    method_option "gemfile", type: :string, banner: "Use the specified gemfile instead of Gemfile"
+-    method_option "jobs", aliases: "-j", type: :numeric, banner: "Specify the number of jobs to run in parallel"
+-    method_option "local", type: :boolean, banner: "Do not attempt to fetch gems remotely and use the gem cache instead"
+-    method_option "lockfile", type: :string, banner: "Use the specified lockfile instead of the default."
+-    method_option "prefer-local", type: :boolean, banner: "Only attempt to fetch gems remotely if not present locally, even if newer versions are available remotely"
+-    method_option "no-cache", type: :boolean, banner: "Don't update the existing gem cache."
+-    method_option "no-lock", type: :boolean, banner: "Don't create a lockfile."
+-    method_option "force", type: :boolean, aliases: "--redownload", banner: "Force reinstalling every gem, even if already installed"
+-    method_option "no-prune", type: :boolean, banner: "Don't remove stale gems from the cache (removed)."
+-    method_option "path", type: :string, banner: "Specify a different path than the system default, namely, $BUNDLE_PATH or $GEM_HOME (removed)."
+-    method_option "quiet", type: :boolean, banner: "Only output warnings and errors."
+-    method_option "shebang", type: :string, banner: "Specify a different shebang executable name than the default, usually 'ruby' (removed)"
+-    method_option "standalone", type: :array, lazy_default: [], banner: "Make a bundle that can work without the Bundler runtime"
+-    method_option "system", type: :boolean, banner: "Install to the system location ($BUNDLE_PATH or $GEM_HOME) even if the bundle was previously installed somewhere else for this application (removed)"
+-    method_option "trust-policy", alias: "P", type: :string, banner: "Gem trust policy (like gem install -P). Must be one of #{Bundler.rubygems.security_policy_keys.join("|")}"
+-    method_option "target-rbconfig", type: :string, banner: "Path to rbconfig.rb for the deployment target platform"
+-    method_option "without", type: :array, banner: "Exclude gems that are part of the specified named group (removed)."
+-    method_option "with", type: :array, banner: "Include gems that are part of the specified named group (removed)."
+-    method_option "cooldown", type: :numeric, banner: "Only consider gem versions published at least N days ago. Use 0 to disable."
+     def install
+       %w[clean deployment frozen path shebang without with].each do |option|
+         remembered_flag_deprecation(option)
+@@ -304,531 +247,212 @@ module Bundler
+       end
+ 
+       require_relative "cli/install"
+-      options = self.options.dup
+-      options["lockfile"] ||= ENV["BUNDLE_LOCKFILE"]
++      # Opal: upstream rebinds the `options` method name to a local here;
++      # a local by that name would be hoisted over the reader across the
++      # whole method in this compiler, so the copy keeps its own name.
++      command_options = self.options.dup
++      command_options["lockfile"] ||= ENV["BUNDLE_LOCKFILE"]
+       Bundler.settings.temporary(no_install: false) do
+-        Install.new(options).run
++        Install.new(command_options).run
+       end
+     rescue GemfileNotFound => error
+-      invoke_other_command("cli_help")
++      cli_help
+       raise error # re-raise to show the error and get a failing exit status
+     end
+ 
+-    map aliases_for("install")
+-
+-    desc "update [OPTIONS]", "Update the current environment"
+-    long_desc <<-D
+-      Update will install the newest versions of the gems listed in the Gemfile. Use
+-      update when you have changed the Gemfile, or if you want to get the newest
+-      possible versions of the gems in the bundle.
+-    D
+-    method_option "full-index", type: :boolean, banner: "Fall back to using the single-file index of all gems"
+-    method_option "gemfile", type: :string, banner: "Use the specified gemfile instead of Gemfile"
+-    method_option "group", aliases: "-g", type: :array, banner: "Update a specific group"
+-    method_option "jobs", aliases: "-j", type: :numeric, banner: "Specify the number of jobs to run in parallel"
+-    method_option "local", type: :boolean, banner: "Do not attempt to fetch gems remotely and use the gem cache instead"
+-    method_option "quiet", type: :boolean, banner: "Only output warnings and errors."
+-    method_option "source", type: :array, banner: "Update a specific source (and all gems associated with it)"
+-    method_option "force", type: :boolean, aliases: "--redownload", banner: "Force reinstalling every gem, even if already installed"
+-    method_option "ruby", type: :boolean, banner: "Update ruby specified in Gemfile.lock"
+-    method_option "bundler", type: :string, lazy_default: ">= #{Bundler::VERSION}", banner: "Update the locked version of bundler"
+-    method_option "patch", type: :boolean, banner: "Prefer updating only to next patch version"
+-    method_option "minor", type: :boolean, banner: "Prefer updating only to next minor version"
+-    method_option "major", type: :boolean, banner: "Prefer updating to latest major version (default)"
+-    method_option "pre", type: :boolean, banner: "Always choose the highest allowed version when updating gems, regardless of prerelease status"
+-    method_option "strict", type: :boolean, banner: "Do not allow any gem to be updated past latest --patch | --minor | --major"
+-    method_option "conservative", type: :boolean, banner: "Use bundle install conservative update behavior and do not allow shared dependencies to be updated."
+-    method_option "all", type: :boolean, banner: "Update everything."
+-    method_option "cooldown", type: :numeric, banner: "Only consider gem versions published at least N days ago. Use 0 to disable."
+-    def update(*gems)
+-      require_relative "cli/update"
+-      Bundler.settings.temporary(no_install: false) do
+-        Update.new(options, gems).run
+-      end
+-    end
+-
+-    desc "show GEM [OPTIONS]", "Shows all gems that are part of the bundle, or the path to a given gem"
+-    long_desc <<-D
+-      Show lists the names and versions of all gems that are required by your Gemfile.
+-      Calling show with [GEM] will list the exact location of that gem on your machine.
+-    D
+-    method_option "paths", type: :boolean, banner: "List the paths of all gems that are required by your Gemfile."
+-    method_option "outdated", type: :boolean, banner: "Show verbose output including whether gems are outdated (removed)."
+-    method_option "exact-match", type: :boolean, banner: "Only match gems whose names exactly match the given name"
+-    def show(gem_name = nil)
+-      if ARGV.include?("--outdated")
+-        removed_message = "the `--outdated` flag to `bundle show` has been removed in favor of `bundle show --verbose`"
+-        raise InvalidOption, removed_message
+-      end
+-      require_relative "cli/show"
+-      Show.new(options, gem_name).run
+-    end
+-
+-    desc "list", "List all gems in the bundle"
+-    method_option "name-only", type: :boolean, banner: "print only the gem names"
+-    method_option "only-group", type: :array, default: [], banner: "print gems from a given set of groups"
+-    method_option "without-group", type: :array, default: [], banner: "print all gems except from a given set of groups"
+-    method_option "format", type: :string, banner: "format output ('json' is the only supported format)"
+-    method_option "paths", type: :boolean, banner: "print the path to each gem in the bundle"
+     def list
+       require_relative "cli/list"
+       List.new(options).run
+     end
+ 
+-    map aliases_for("list")
+-
+-    desc "info GEM [OPTIONS]", "Show information for the given gem"
+-    method_option "path", type: :boolean, banner: "Print full path to gem"
+-    method_option "version", type: :boolean, banner: "Print gem version"
+-    method_option "exact-match", type: :boolean, banner: "Only match gems whose names exactly match the given name"
+-    def info(gem_name)
+-      require_relative "cli/info"
+-      Info.new(options, gem_name).run
+-    end
+-
+-    desc "binstubs GEM [OPTIONS]", "Install the binstubs of the listed gem"
+-    long_desc <<-D
+-      Generate binstubs for executables in [GEM]. Binstubs are put into bin,
+-      or the --binstubs directory if one has been set. Calling binstubs with [GEM [GEM]]
+-      will create binstubs for all given gems.
+-    D
+-    method_option "force", type: :boolean, default: false, banner: "Overwrite existing binstubs if they exist"
+-    method_option "path", type: :string, lazy_default: "bin", banner: "Binstub destination directory, `bin` by default (removed)"
+-    method_option "shebang", type: :string, banner: "Specify a different shebang executable name than the default (usually 'ruby')"
+-    method_option "standalone", type: :boolean, banner: "Make binstubs that can work without the Bundler runtime"
+-    method_option "all", type: :boolean, banner: "Install binstubs for all gems"
+-    method_option "all-platforms", type: :boolean, default: false, banner: "Install binstubs for all platforms"
+-    def binstubs(*gems)
+-      remembered_flag_deprecation("path", option_name: "bin")
+-
+-      require_relative "cli/binstubs"
+-      Binstubs.new(options, gems).run
+-    end
+-
+-    desc "add GEM VERSION", "Add gem to Gemfile and run bundle install"
+-    long_desc <<-D
+-      Adds the specified gem to Gemfile (if valid) and run 'bundle install' in one step.
+-    D
+-    method_option "version", aliases: "-v", type: :string
+-    method_option "group", aliases: "-g", type: :string
+-    method_option "source", aliases: "-s", type: :string
+-    method_option "require", aliases: "-r", type: :string, banner: "Adds require path to gem. Provide false, or a path as a string."
+-    method_option "path", type: :string
+-    method_option "git", type: :string
+-    method_option "github", type: :string
+-    method_option "branch", type: :string
+-    method_option "ref", type: :string
+-    method_option "glob", type: :string, banner: "The location of a dependency's .gemspec, expanded within Ruby (single quotes recommended)"
+-    method_option "quiet", type: :boolean, banner: "Only output warnings and errors."
+-    method_option "skip-install", type: :boolean, banner: "Adds gem to the Gemfile but does not install it"
+-    method_option "optimistic", type: :boolean, banner: "Ignored (now default behavior)"
+-    method_option "pessimistic", type: :boolean, banner: "Adds pessimistic declaration of version to gem"
+-    method_option "strict", type: :boolean, banner: "Adds strict declaration of version to gem"
+-    method_option "cooldown", type: :numeric, banner: "Only consider gem versions published at least N days ago. Use 0 to disable."
+-    def add(*gems)
+-      require_relative "cli/add"
+-      Add.new(options.dup, gems).run
++    def lock
++      require_relative "cli/lock"
++      Lock.new(options).run
+     end
+ 
+-    desc "outdated GEM [OPTIONS]", "List installed gems with newer versions available"
+-    long_desc <<-D
+-      Outdated lists the names and versions of gems that have a newer version available
+-      in the given source. Calling outdated with [GEM [GEM]] will only check for newer
+-      versions of the given gems. Prerelease gems are ignored by default. If your gems
+-      are up to date, Bundler will exit with a status of 0. Otherwise, it will exit 1.
+-
+-      For more information on patch level options (--major, --minor, --patch,
+-      --strict) see documentation on the same options on the update command.
+-    D
+-    method_option "group", type: :string, banner: "List gems from a specific group"
+-    method_option "groups", type: :boolean, banner: "List gems organized by groups"
+-    method_option "local", type: :boolean, banner: "Do not attempt to fetch gems remotely and use the gem cache instead"
+-    method_option "pre", type: :boolean, banner: "Check for newer pre-release gems"
+-    method_option "source", type: :array, banner: "Check against a specific source"
+-    method_option "filter-strict", type: :boolean, aliases: "--strict", banner: "Only list newer versions allowed by your Gemfile requirements"
+-    method_option "update-strict", type: :boolean, banner: "Strict conservative resolution, do not allow any gem to be updated past latest --patch | --minor | --major"
+-    method_option "minor", type: :boolean, banner: "Prefer updating only to next minor version"
+-    method_option "major", type: :boolean, banner: "Prefer updating to latest major version (default)"
+-    method_option "patch", type: :boolean, banner: "Prefer updating only to next patch version"
+-    method_option "filter-major", type: :boolean, banner: "Only list major newer versions"
+-    method_option "filter-minor", type: :boolean, banner: "Only list minor newer versions"
+-    method_option "filter-patch", type: :boolean, banner: "Only list patch newer versions"
+-    method_option "parseable", aliases: "--porcelain", type: :boolean, banner: "Use minimal formatting for more parseable output"
+-    method_option "only-explicit", type: :boolean, banner: "Only list gems specified in your Gemfile, not their dependencies"
+-    method_option "cooldown", type: :numeric, banner: "Only consider gem versions published at least N days ago. Use 0 to disable."
+-    def outdated(*gems)
+-      require_relative "cli/outdated"
+-      Outdated.new(options, gems).run
++    def clean
++      require_relative "cli/clean"
++      Clean.new(options.dup).run
+     end
+ 
+-    desc "fund [OPTIONS]", "Lists information about gems seeking funding assistance"
+-    method_option "group", aliases: "-g", type: :array, banner: "Fetch funding information for a specific group"
+-    def fund
+-      require_relative "cli/fund"
+-      Fund.new(options).run
++    def version
++      # Opal: upstream stamps "(timestamp commit sha)" through the bundler
++      # gem's BuildMetadata, stamped at gem-build time; this port runs no
++      # such package, so the version answers bare.
++      Bundler.ui.info Bundler.verbose_version
+     end
+ 
+-    desc "cache [OPTIONS]", "Locks and then caches all of the gems into vendor/cache"
+-    method_option "all", type: :boolean, default: Bundler.settings[:cache_all], banner: "Include all sources (including path and git) (removed)."
+-    method_option "all-platforms", type: :boolean, banner: "Include gems for all platforms present in the lockfile, not only the current one"
+-    method_option "cache-path", type: :string, banner: "Specify a different cache path than the default (vendor/cache)."
+-    method_option "gemfile", type: :string, banner: "Use the specified gemfile instead of Gemfile"
+-    method_option "no-install", type: :boolean, banner: "Don't install the gems, only update the cache."
+-    method_option "no-prune", type: :boolean, banner: "Don't remove stale gems from the cache (removed)."
+-    method_option "path", type: :string, banner: "Specify a different path than the system default, namely, $BUNDLE_PATH or $GEM_HOME (removed)."
+-    method_option "quiet", type: :boolean, banner: "Only output warnings and errors."
+-    method_option "frozen", type: :boolean, banner: "Do not allow the Gemfile.lock to be updated after this bundle cache operation's install (removed)"
+-    method_option "cooldown", type: :numeric, banner: "Only consider gem versions published at least N days ago. Use 0 to disable."
+-    long_desc <<-D
+-      The cache command will copy the .gem files for every gem in the bundle into the
+-      directory ./vendor/cache. If you then check that directory into your source
+-      control repository, others who check out your source will be able to install the
+-      bundle without having to download any additional gems.
+-    D
+-    def cache
+-      print_remembered_flag_deprecation("--all", "cache_all", "true") if ARGV.include?("--all")
+-      print_remembered_flag_deprecation("--no-all", "cache_all", "false") if ARGV.include?("--no-all")
+-
+-      remembered_flag_deprecation("frozen")
+-      remembered_flag_deprecation("no-prune", option_name: "keep_outdated_cache")
+-
+-      if flag_passed?("--path")
+-        removed_message =
+-          "The `--path` flag has been removed because its semantics were unclear. " \
+-          "Use `bundle config cache_path` to configure the path of your cache of gems, " \
+-          "and `bundle config path` to configure the path where your gems are installed, " \
+-          "and stop using this flag"
+-        raise InvalidOption, removed_message
+-      end
+-
+-      require_relative "cli/cache"
+-      Cache.new(options).run
+-    end
++    def cli_help
++      version
++      Bundler.ui.info "\n"
+ 
+-    map aliases_for("cache")
+-
+-    desc "exec [OPTIONS]", "Run the command in context of the bundle"
+-    method_option :keep_file_descriptors, type: :boolean, default: true, banner: "Passes all file descriptors to the new processes. Default is true, and setting it to false is not permitted (removed)."
+-    method_option :gemfile, type: :string, required: false, banner: "Use the specified gemfile instead of Gemfile"
+-    long_desc <<-D
+-      Exec runs a command, providing it access to the gems in the bundle. While using
+-      bundle exec you can require and call the bundled gems as if they were installed
+-      into the system wide RubyGems repository.
+-    D
+-    def exec(*args)
+-      if ARGV.include?("--no-keep-file-descriptors")
+-        removed_message = "The `--no-keep-file-descriptors` has been removed. `bundle exec` no longer mess with your file descriptors. Close them in the exec'd script if you need to"
+-        raise InvalidOption, removed_message
++      # Opal: Thor renders printable_commands through man-page one-line
++      # descriptions; the port lists the ported commands directly.
++      Bundler.ui.info "Bundler commands:\n\n"
++      OPTIONS.each_key do |name|
++        next if %w[cli_help help].include?(name)
++        Bundler.ui.info "    #{name}"
+       end
+-
+-      require_relative "cli/exec"
+-      Exec.new(options, args).run
+     end
+ 
+-    map aliases_for("exec")
+-
+-    desc "config NAME [VALUE]", "Retrieve or set a configuration value"
+-    long_desc <<-D
+-      Retrieves or sets a configuration value. If only one parameter is provided, retrieve the value. If two parameters are provided, replace the
+-      existing value with the newly provided one.
+-
+-      By default, setting a configuration value sets it for all projects
+-      on the machine.
+-
+-      If a global setting is superseded by local configuration, this command
+-      will show the current value, as well as any superseded values and
+-      where they were specified.
+-    D
+-    require_relative "cli/config"
+-    subcommand "config", Config
+-
+-    desc "open GEM", "Opens the source directory of the given bundled gem"
+-    method_option "path", type: :string, lazy_default: "", banner: "Open relative path of the gem source."
+-    method_option "exact-match", type: :boolean, banner: "Only match gems whose names exactly match the given name"
+-    def open(name)
+-      require_relative "cli/open"
+-      Open.new(options, name).run
+-    end
+-
+-    desc "console [GROUP]", "Opens an IRB session with the bundle pre-loaded"
+-    def console(group = nil)
+-      require_relative "cli/console"
+-      Console.new(options, group).run
+-    end
++    def help(cli = @help_subject)
++      # the alias table maps alias -> command; a canonical name passes
++      # through it unchanged.
++      cli = self.class.all_aliases[cli] || cli if cli
+ 
+-    desc "version", "Prints Bundler version information"
+-    def version
+-      cli_help = current_command.name == "cli_help"
+-      if cli_help || ARGV.include?("version")
+-        build_info = " (#{BuildMetadata.timestamp} commit #{BuildMetadata.git_commit_sha})"
++      # Opal: man pages ship with the bundler gem and the builder bundles
++      # no non-Ruby files, so help prints this file's own option tables.
++      if cli.nil?
++        cli_help
++        return
+       end
+ 
+-      if !cli_help
+-        Bundler.ui.info "#{Bundler.verbose_version}#{build_info}"
+-      else
+-        Bundler.ui.info "Bundler version #{Bundler.verbose_version}#{build_info}"
++      unless OPTIONS.key?(cli)
++        raise InvalidOption, "Could not find command \"#{cli}\"."
+       end
+-    end
+ 
+-    map aliases_for("version")
+-
+-    desc "licenses", "Prints the license of all gems in the bundle"
+-    def licenses
+-      Bundler.load.specs.sort_by {|s| s.license.to_s }.reverse_each do |s|
+-        gem_name = s.name
+-        license  = s.license || s.licenses
+-
+-        if license.empty?
+-          Bundler.ui.warn "#{gem_name}: Unknown"
+-        else
+-          Bundler.ui.info "#{gem_name}: #{license}"
+-        end
++      Bundler.ui.info "bundle #{cli} [options]"
++      GLOBAL_OPTIONS.merge(OPTIONS[cli]).each do |name, spec|
++        line = "    --#{name}"
++        line += " (#{spec[:type]})" unless spec[:type] == :boolean
++        line += " #{spec[:desc]}" if spec[:desc]
++        Bundler.ui.info line
+       end
+     end
+ 
+-    desc "viz [OPTIONS]", "Generates a visual dependency graph", hide: true
+-    def viz
+-      SharedHelpers.feature_removed! "The `viz` command has been renamed to `graph` and moved to a plugin. See https://github.com/rubygems/bundler-graph"
+-    end
+-
+-    desc "gem NAME [OPTIONS]", "Creates a skeleton for creating a rubygem"
+-    method_option :exe, type: :boolean, default: false, aliases: ["--bin", "-b"], banner: "Generate a binary executable for your library."
+-    method_option :coc, type: :boolean, banner: "Generate a code of conduct file. Set a default with `bundle config set --global gem.coc true`."
+-    method_option :edit, type: :string, aliases: "-e", required: false, lazy_default: [ENV["BUNDLER_EDITOR"], ENV["VISUAL"], ENV["EDITOR"]].find {|e| !e.nil? && !e.empty? }, banner: "Open generated gemspec in the specified editor (defaults to $EDITOR or $BUNDLER_EDITOR)"
+-    method_option :ext, type: :string, banner: "Generate the boilerplate for C extension code.", enum: EXTENSIONS
+-    method_option :git, type: :boolean, default: true, banner: "Initialize a git repo inside your library."
+-    method_option :mit, type: :boolean, banner: "Generate an MIT license file. Set a default with `bundle config set --global gem.mit true`."
+-    method_option :rubocop, type: :boolean, banner: "Add rubocop to the generated Rakefile and gemspec. Set a default with `bundle config set --global gem.rubocop true` (removed)."
+-    method_option :changelog, type: :boolean, banner: "Generate changelog file. Set a default with `bundle config set --global gem.changelog true`."
+-    method_option :test, type: :string, lazy_default: Bundler.settings["gem.test"] || "", aliases: "-t", banner: "Use the specified test framework for your library", enum: %w[rspec minitest test-unit], desc: "Generate a test directory for your library, either rspec, minitest or test-unit. Set a default with `bundle config set --global gem.test (rspec|minitest|test-unit)`."
+-    method_option :ci, type: :string, lazy_default: Bundler.settings["gem.ci"] || "", enum: %w[github gitlab circle], banner: "Generate CI configuration, either GitHub Actions, GitLab CI or CircleCI. Set a default with `bundle config set --global gem.ci (github|gitlab|circle)`"
+-    method_option :linter, type: :string, lazy_default: Bundler.settings["gem.linter"] || "", enum: %w[rubocop standard], banner: "Add a linter and code formatter, either RuboCop or Standard. Set a default with `bundle config set --global gem.linter (rubocop|standard)`"
+-    method_option :github_username, type: :string, default: Bundler.settings["gem.github_username"], banner: "Set your username on GitHub", desc: "Fill in GitHub username on README so that you don't have to do it manually. Set a default with `bundle config set --global gem.github_username <your_username>`."
+-    method_option :bundle, type: :boolean, default: Bundler.settings["gem.bundle"], banner: "Automatically run `bundle install` after creation. Set a default with `bundle config set --global gem.bundle true`"
+-
+-    def gem(name)
+-      require_relative "cli/gem"
+-
+-      raise InvalidOption, "--rubocop has been removed, use --linter=rubocop" if ARGV.include?("--rubocop")
+-      raise InvalidOption, "--no-rubocop has been removed, use --no-linter" if ARGV.include?("--no-rubocop")
+-
+-      cmd_args = args + [self]
+-      cmd_args.unshift(options)
+-
+-      Gem.new(*cmd_args).run
+-    end
++    private
+ 
+-    def self.source_root
+-      File.expand_path("templates", __dir__)
+-    end
++    def extract_command!(tokens)
++      index = tokens.index {|t| !t.start_with?("-") }
+ 
+-    desc "clean [OPTIONS]", "Cleans up unused gems in your bundler directory"
+-    method_option "dry-run", type: :boolean, default: false, banner: "Only print out changes, do not clean gems"
+-    method_option "force", type: :boolean, default: false, banner: "Forces cleaning up unused gems even if Bundler is configured to use globally installed gems. As a consequence, removes all system gems except for the ones in the current application."
+-    def clean
+-      require_relative "cli/clean"
+-      Clean.new(options.dup).run
+-    end
+-
+-    desc "platform [OPTIONS]", "Displays platform compatibility information"
+-    method_option "ruby", type: :boolean, default: false, banner: "only display ruby related platform information"
+-    def platform
+-      require_relative "cli/platform"
+-      Platform.new(options).run
+-    end
++      if index
++        token = tokens.delete_at(index)
++        return self.class.all_aliases[token] || token
++      end
+ 
+-    desc "inject GEM VERSION", "Add the named gem, with version requirements, to the resolved Gemfile", hide: true
+-    def inject(*)
+-      SharedHelpers.feature_removed! "The `inject` command has been replaced by the `add` command"
+-    end
++      # a flag-only call: `bundle -v` and `bundle --version` map to the
++      # version command through the alias table
++      alias_index = tokens.index {|t| self.class.all_aliases.key?(t) }
++      if alias_index
++        token = tokens.delete_at(alias_index)
++        return self.class.all_aliases[token]
++      end
+ 
+-    desc "lock", "Creates a lockfile without installing"
+-    method_option "update", type: :array, lazy_default: true, repeatable: true, banner: "ignore the existing lockfile, update all gems by default, or update list of given gems"
+-    method_option "local", type: :boolean, default: false, banner: "do not attempt to fetch remote gemspecs and use the local gem cache only"
+-    method_option "print", type: :boolean, default: false, banner: "print the lockfile to STDOUT instead of writing to the file system"
+-    method_option "gemfile", type: :string, banner: "Use the specified gemfile instead of Gemfile"
+-    method_option "lockfile", type: :string, default: nil, banner: "the path the lockfile should be written to"
+-    method_option "full-index", type: :boolean, default: false, banner: "Fall back to using the single-file index of all gems"
+-    method_option "add-checksums", type: :boolean, default: false, banner: "Adds checksums to the lockfile"
+-    method_option "add-platform", type: :array, default: [], repeatable: true, banner: "Add a new platform to the lockfile"
+-    method_option "remove-platform", type: :array, default: [], repeatable: true, banner: "Remove a platform from the lockfile"
+-    method_option "normalize-platforms", type: :boolean, default: false, banner: "Normalize lockfile platforms"
+-    method_option "patch", type: :boolean, banner: "If updating, prefer updating only to next patch version"
+-    method_option "minor", type: :boolean, banner: "If updating, prefer updating only to next minor version"
+-    method_option "major", type: :boolean, banner: "If updating, prefer updating to latest major version (default)"
+-    method_option "pre", type: :boolean, banner: "If updating, always choose the highest allowed version, regardless of prerelease status"
+-    method_option "strict", type: :boolean, banner: "If updating, do not allow any gem to be updated past latest --patch | --minor | --major"
+-    method_option "conservative", type: :boolean, banner: "If updating, use bundle install conservative update behavior and do not allow shared dependencies to be updated"
+-    method_option "bundler", type: :string, lazy_default: ">= #{Bundler::VERSION}", banner: "Update the locked version of bundler"
+-    method_option "cooldown", type: :numeric, banner: "Only consider gem versions published at least N days ago. Use 0 to disable."
+-    def lock
+-      require_relative "cli/lock"
+-      Lock.new(options).run
++      self.class.default_command
+     end
+ 
+-    desc "env", "Print information about the environment Bundler is running under"
+-    def env
+-      Env.write($stdout)
+-    end
++    def parse(tokens, table)
++      options = {}
++      table.each {|name, spec| options[name] = spec[:default] if spec.key?(:default) }
+ 
+-    desc "doctor [OPTIONS]", "Checks the bundle for common problems"
+-    require_relative "cli/doctor"
+-    subcommand("doctor", Doctor)
++      switches = {}
++      table.each do |name, spec|
++        (Array(spec[:switches]) + ["--#{name}"]).each {|s| switches[s] = name }
++      end
++      CLI::GLOBAL_OPTIONS.each do |name, spec|
++        options[name] = spec[:default] if spec.key?(:default)
++        (Array(spec[:switches]) + ["--#{name}"]).each {|s| switches[s] = name }
++      end
+ 
+-    desc "issue", "Learn how to report an issue in Bundler"
+-    def issue
+-      require_relative "cli/issue"
+-      Issue.new.run
+-    end
++      i = 0
++      while i < tokens.size
++        token = tokens[i]
++        i += 1
+ 
+-    desc "pristine [GEMS...]", "Restores installed gems to pristine condition"
+-    long_desc <<-D
+-      Restores installed gems to pristine condition from files located in the
+-      gem cache. Gems installed from a git repository will be issued `git
+-      checkout --force`.
+-    D
+-    def pristine(*gems)
+-      require_relative "cli/pristine"
+-      Bundler.settings.temporary(no_install: false) do
+-        Pristine.new(gems).run
+-      end
+-    end
++        unless token.start_with?("-")
++          # Opal: Thor swept stray positionals into its
++          # UnknownArgumentError message; the port rejects them in place.
++          raise InvalidOption, "bundle #{current_command} does not take positional argument `#{token}`."
++        end
+ 
+-    if Bundler.settings[:plugins]
+-      require_relative "cli/plugin"
+-      desc "plugin", "Manage the bundler plugins"
+-      subcommand "plugin", Plugin
+-    end
++        flag, eq, inline = token.partition("=")
+ 
+-    # Reformat the arguments passed to bundle that include a --help flag
+-    # into the corresponding `bundle help #{command}` call
+-    def self.reformatted_help_args(args)
+-      bundler_commands = (COMMAND_ALIASES.keys + COMMAND_ALIASES.values).flatten
++        name = switches[flag]
++        negated = false
++        if name.nil? && flag.start_with?("--no-")
++          base = flag.sub(/\A--no-/, "")
++          base_spec = table[base] || CLI::GLOBAL_OPTIONS[base]
++          if base_spec && base_spec[:type] == :boolean
++            name = base
++            negated = true
++          end
++        end
+ 
+-      help_flags = %w[--help -h]
+-      exec_commands = ["exec"] + COMMAND_ALIASES["exec"]
++        if name.nil?
++          raise InvalidOption, "Could not find command-line option #{flag}."
++        end
+ 
+-      help_used = args.index {|a| help_flags.include? a }
+-      exec_used = args.index {|a| exec_commands.include? a }
++        spec = table[name] || CLI::GLOBAL_OPTIONS[name]
+ 
+-      command = args.find {|a| bundler_commands.include? a }
++        if negated
++          value = false
++        elsif eq.empty?
++          value, consumed = read_option_value(spec, tokens[(i)..])
++          i += consumed
++        else
++          value = cast_inline(spec, inline)
++        end
+ 
+-      if exec_used && help_used
+-        if exec_used + help_used == 1
+-          %w[help exec]
++        if spec[:repeatable]
++          options[name] = [] unless options[name].is_a?(Array)
++          options[name] << value
+         else
+-          args
++          options[name] = value
+         end
+-      elsif help_used
+-        args = args.dup
+-        args.delete_at(help_used)
+-        ["help", command || args].flatten.compact
+-      else
+-        args
+       end
+-    end
+ 
+-    def self.check_invalid_ext_option(arguments)
+-      # when invalid version of `--ext` is called
+-      if invalid_ext_value?(arguments)
+-        removed_message = "Extensions can now be generated using C or Rust, so `--ext` with no arguments has been removed. Please select a language, e.g. `--ext=rust` to generate a Rust extension."
+-        raise InvalidOption, removed_message
++      options
++    end
++
++    # Answers [value, consumed-tokens]; consumes the space-separated form
++    # Thor's :array options take, and applies lazy_default when a value
++    # option is given bare.
++    def read_option_value(spec, rest)
++      case spec[:type]
++      when :boolean
++        [true, 0]
++      when :numeric
++        peek = rest[0]
++        return [spec[:lazy_default], 0] if peek.nil? || peek.start_with?("-")
++        [peek.to_i, 1]
++      when :string
++        peek = rest[0]
++        return [spec[:lazy_default], 0] if peek.nil? || peek.start_with?("-")
++        [peek, 1]
++      when :array
++        consumed = 0
++        collected = []
++        rest.each do |t|
++          break if t.start_with?("-")
++          collected << t
++          consumed += 1
++        end
++        value = collected.empty? ? (spec.key?(:lazy_default) ? spec[:lazy_default] : []) : collected
++        [value, consumed]
+       end
+     end
+ 
+-    def self.invalid_ext_value?(arguments)
+-      index = arguments.index("--ext")
+-      next_argument = arguments[index + 1]
+-
+-      # it is ok when --ext is followed with valid extension value
+-      # for example `bundle gem hello --ext c`
+-      return false if EXTENSIONS.include?(next_argument)
+-
+-      # invalid call when --ext is called with no value in last position
+-      # for example `bundle gem hello_gem --ext`
+-      return true if next_argument.nil?
+-
+-      # invalid call when --ext is followed by other parameter
+-      # for example `bundle gem --ext --no-ci hello_gem`
+-      return true if next_argument.start_with?("-")
+-
+-      # invalid call when --ext is followed by gem name
+-      # for example `bundle gem --ext hello_gem`
+-      return true if next_argument
+-
+-      false
+-    end
+-
+-    private
+-
+-    def current_command
+-      _, _, config = @_initializer
+-      config[:current_command]
+-    end
+-
+-    def invoke_other_command(name)
+-      _, _, config = @_initializer
+-      original_command = config[:current_command]
+-      command = self.class.all_commands[name]
+-      config[:current_command] = command
+-      send(name)
+-    ensure
+-      config[:current_command] = original_command
+-    end
+-
+-    def print_command
+-      return unless Bundler.ui.debug?
+-      cmd = current_command
+-      command_name = cmd.name
+-      return if PARSEABLE_COMMANDS.include?(command_name)
+-      command = ["bundle", command_name] + args
+-      options_to_print = options.dup
+-      options_to_print.delete_if do |k, v|
+-        next unless o = cmd.options[k]
+-        o.default == v
++    def cast_inline(spec, inline)
++      case spec[:type]
++      when :boolean then Settings.to_bool(inline)
++      when :numeric then inline.to_i
++      when :array then inline.split(" ")
++      else inline
+       end
+-      command << Thor::Options.to_switches(options_to_print.sort_by(&:first)).strip
+-      command.reject!(&:empty?)
+-      Bundler.ui.info "Running `#{command * " "}` with bundler #{Bundler.verbose_version}"
+     end
+ 
+-    def warn_on_outdated_bundler
+-      return if Bundler.settings[:disable_version_check]
+-
+-      command_name = current_command.name
+-      return if PARSEABLE_COMMANDS.include?(command_name)
+-
+-      return unless SharedHelpers.md5_available?
+-
+-      require_relative "vendored_uri"
+-      require "rubygems/compact_index_client"
+-      if Gem::CompactIndexClient.respond_to?(:filesystem_access=)
+-        Gem::CompactIndexClient.filesystem_access = SharedHelpers.method(:filesystem_access)
+-      end
+-      remote = Source::Rubygems::Remote.new(Gem::URI("https://rubygems.org"))
+-      cache_path = Bundler.user_cache.join("compact_index", remote.cache_slug)
+-      latest = Gem::CompactIndexClient.new(cache_path).latest_version("bundler")
+-      return unless latest
+-
+-      current = Gem::Version.new(VERSION)
+-      return if current >= latest
+-
+-      Bundler.ui.warn \
+-        "The latest bundler is #{latest}, but you are currently running #{current}.\n" \
+-        "To update to the most recent version, run `bundle update --bundler`"
+-    rescue RuntimeError
+-      nil
++    def flag_passed?(name)
++      ARGV.any? {|arg| name == arg.to_s.split("=")[0] }
+     end
+ 
+     def remembered_flag_deprecation(name, negative: false, option_name: nil)
+-      option = current_command.options[name]
+-      flag_name = option.switch_name
+-      flag_name = "--no-" + flag_name.gsub(/\A--/, "") if negative
++      flag_name = "--#{name}"
++      flag_name = "--no-" + name if negative
+       return unless flag_passed?(flag_name)
+ 
+       value = options[name]
+-      value = value.join(" ").to_s if option.type == :array
+-      value = "'#{value}'" unless option.type == :boolean
++      value = value.join(" ").to_s if option_type(name) == :array
++      value = "'#{value}'" unless option_type(name) == :boolean
+ 
+       print_remembered_flag_deprecation(flag_name, option_name || name.tr("-", "_"), value)
+     end
+@@ -842,8 +466,9 @@ module Bundler
+       raise InvalidOption, removed_message
+     end
+ 
+-    def flag_passed?(name)
+-      ARGV.any? {|arg| name == arg.split("=")[0] }
++    def option_type(name)
++      spec = OPTIONS[current_command][name]
++      spec && spec[:type]
+     end
+   end
+ end
+diff --git a/stdlib/bundler/cli/install.rb b/stdlib/bundler/cli/install.rb
+index f8e4001ed06209eb5dfdd8feb878b5d9bc62b8bb..61564ded251c23b9b53da23c3279f429056af965 100644
+--- a/stdlib/bundler/cli/install.rb
++++ b/stdlib/bundler/cli/install.rb
+@@ -12,14 +12,11 @@ module Bundler
+ 
+       warn_if_root
+ 
+-      if options[:local]
+-        Bundler.self_manager.restart_with_locked_bundler_if_needed
+-      else
+-        Bundler.self_manager.install_locked_bundler_and_restart_with_it_if_needed
+-      end
+-
+-      Bundler::SharedHelpers.set_env "RB_USER_INSTALL", "1" if Gem.freebsd_platform?
+-
++      # Opal: the self-manager (which restarts the process under the lockfile's
++      # bundler version) is not ported - the port has no bundler gem installed
++      # to restart under - so its two calls here go, as does the
++      # RB_USER_INSTALL line for freebsd: the port's rubygems_ext leaves
++      # Gem.freebsd_platform? undefined because the answer is never asked.
+       if target_rbconfig_path = options[:"target-rbconfig"]
+         Bundler.rubygems.set_target_rbconfig(target_rbconfig_path)
+       end
+@@ -36,7 +33,9 @@ module Bundler
+ 
+       normalize_settings
+ 
+-      Bundler::Fetcher.disable_endpoint = options["full-index"]
++      # Opal: the Fetcher this configures (and the `--full-index` flag that
++      # feeds it) waits for M8.4's remote sources; the flag is parsed and
++      # ignored here.
+ 
+       Plugin.gemfile_install(Bundler.default_gemfile, Bundler.default_lockfile) if Bundler.settings[:plugins]
+ 
+diff --git a/stdlib/bundler/cli/lock.rb b/stdlib/bundler/cli/lock.rb
+index 5db0dc7bf96bd2a4e8f068e7a45091c27234c7f9..a11f38f79cf4c8ea56e10c155887830efadc5f7f 100644
+--- a/stdlib/bundler/cli/lock.rb
++++ b/stdlib/bundler/cli/lock.rb
+@@ -22,7 +22,8 @@ module Bundler
+       previous_output_stream = Bundler.ui.output_stream
+       Bundler.ui.output_stream = :stderr if print
+ 
+-      Bundler::Fetcher.disable_endpoint = options["full-index"]
++      # Opal: like install's, the Fetcher this configures waits for M8.4;
++      # `--full-index` is parsed and ignored.
+ 
+       update = options[:update]
+       # --update is repeatable, so it parses as an array with one entry per
+diff --git a/stdlib/bundler/friendly_errors.rb b/stdlib/bundler/friendly_errors.rb
+index 5e8eaee6bbc4b179f97ca5824cdd73555a8c870f..27985d11ad5586d1937807b5fd7a1cf03d8c4052 100644
+--- a/stdlib/bundler/friendly_errors.rb
++++ b/stdlib/bundler/friendly_errors.rb
+@@ -1,8 +1,12 @@
+ # frozen_string_literal: true
+ 
+-require_relative "vendored_thor"
+-
+ module Bundler
++  # Opal: two deviations from upstream's file. The `Thor::Error` arms (in
++  # log_error and exit_status) go, since the port's CLI raises InvalidOption
++  # (a BundlerError, whose status_code the BundlerError arm already reads)
++  # where Thor raised; and the report template names the version where
++  # upstream embeds Bundler::Env.report - env.rb, the `bundle env` command's
++  # body, waits for a later slice.
+   module FriendlyErrors
+     module_function
+ 
+@@ -34,8 +38,8 @@ module Bundler
+         else
+           Bundler.ui.error error.message, wrap: true
+         end
+-      when Thor::Error
+-        Bundler.ui.error error.message
++      # Opal: the `when Thor::Error` arm goes; the port's CLI raises
++      # InvalidOption (a BundlerError) where Thor raised.
+       when Interrupt
+         Bundler.ui.error "\nQuitting..."
+         Bundler.ui.trace error
+@@ -54,13 +58,15 @@ module Bundler
+     def exit_status(error)
+       case error
+       when BundlerError then error.status_code
+-      when Thor::Error then 15
+       when SystemExit then error.status
+       else 1
+       end
+     end
+ 
+     def request_issue_report_for(e)
++      # Opal: the report template names this build where upstream embeds
++      # Bundler::Env.report (env.rb, the `bundle env` command body, waits
++      # for a later slice).
+       Bundler.ui.error <<~EOS, nil, nil
+         --- ERROR REPORT TEMPLATE -------------------------------------------------------
+ 
+@@ -68,7 +74,7 @@ module Bundler
+         #{exception_message(e)}
+         ```
+ 
+-        #{Bundler::Env.report}
++        Bundler #{Bundler.verbose_version}, ruby #{RUBY_VERSION} (#{RUBY_PLATFORM})
+         --- TEMPLATE END ----------------------------------------------------------------
+ 
+       EOS
+@@ -102,8 +108,10 @@ module Bundler
+     def issues_url(exception)
+       message = exception.message.lines.first.tr(":", " ").chomp
+       message = message.split("-").first if exception.is_a?(Errno)
+-      require "cgi/escape"
+-      require "cgi/util" unless defined?(CGI::EscapeExt)
++      # Opal: upstream requires CRuby's cgi/escape and falls back to
++      # cgi/util; the port's stdlib cgi is a single file, cgi/util, and its
++      # CGI.escape is there, so that one require does it.
++      require "cgi/util"
+       "https://github.com/ruby/rubygems/search?q=" \
+         "#{CGI.escape(message)}&type=Issues"
+     end
+diff --git a/stdlib/bundler/plugin.rb b/stdlib/bundler/plugin.rb
+index a0be73d1eb317cd15cd5e4da816b28d231b9f99f..bf98d98a887d6844e9de53d42b03695473d8f59f 100644
+--- a/stdlib/bundler/plugin.rb
++++ b/stdlib/bundler/plugin.rb
+@@ -27,6 +27,11 @@ module Bundler
+ 
+     def self.hook(event, *args); end
+ 
++    # `bundle install` calls this to install the plugins a Gemfile asks for
++    # with its `plugin` directives; with no plugin system there is nothing
++    # to install and the DSL's plugin-directive reader raises on its own.
++    def self.gemfile_install(*_args); end
++
+     # Upstream defines its event names in plugin/events.rb; the hooks are
+     # no-ops here, the constants only need to exist for the call sites.
+     module Events
+diff --git a/stdlib/bundler/runtime.rb b/stdlib/bundler/runtime.rb
+index b76e2b3e98303f1077d99cbd65f0acb86eff18d5..48a6fc831d211f3348487c6ae74d70bfaa6abb7c 100644
+--- a/stdlib/bundler/runtime.rb
++++ b/stdlib/bundler/runtime.rb
+@@ -1,5 +1,12 @@
+ # frozen_string_literal: true
+ 
++# Opal: Runtime lands with M8.2 because `bundle list`, `Bundler.load` and the
++# install layer ask it for specs, cache and clean. The setup/require half is
++# not reachable yet: setup calls SharedHelpers.set_bundle_environment and the
++# rubygems activation patches (replace_entrypoints, mark_loaded's counterpart,
++# Gem.add_to_load_path), clean calls add_default_gems_to, and those arrive
++# with M8.3's `bundle exec` and setup; until then those two methods raise at
++# the missing call while the rest of the class runs.
+ module Bundler
+   class Runtime
+     include SharedHelpers
+diff --git a/tasks/bundler.mjs b/tasks/bundler.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..90a811b051736193f4b85f9fd4ab044aa507f70d
+--- /dev/null
++++ b/tasks/bundler.mjs
+@@ -0,0 +1,14 @@
++#!/usr/bin/env node
++// Builds the `bundle` command (lib/opal/exe/bundler.rb) into exe/bundler (or
++// OUT): a standalone minified Node.js program that locks and installs the
++// gems of a Gemfile. See tasks/bundler/bundle.mjs for the bundle's contents.
++import { writeFileSync, chmodSync, mkdirSync } from "node:fs";
++import { dirname, join } from "node:path";
++import { ROOT } from "./testing/common.mjs";
++import { buildBundlerBundle } from "./bundler/bundle.mjs";
++
++const out = join(ROOT, process.env.OUT || "exe/bundler");
++mkdirSync(dirname(out), { recursive: true });
++writeFileSync(out, `#!/usr/bin/env node\n${await buildBundlerBundle()}`);
++chmodSync(out, 0o755);
++console.log(`built ${out}`);
+diff --git a/tasks/bundler/bundle.mjs b/tasks/bundler/bundle.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c259285b7309a94d34ea4079e086357e3bdcebe
+--- /dev/null
++++ b/tasks/bundler/bundle.mjs
+@@ -0,0 +1,59 @@
++// The JS bundle of the `bundle` command, shared by tasks/bundler.mjs
++// (exe/bundler) and tasks/bundler_exe.mjs (exe/bundler.exe): the full
++// corelib (opal and opal/full), the single-thread shim, RubyGems
++// (stdlib/rubygems.rb), Bundler (stdlib/bundler.rb, which requires its layer
++// eagerly) and lib/opal/exe/bundler.rb, minified with terser.
++//
++// It carries opal-parser as a requirable module like the `gem` bundle does:
++// a Gemfile and a .gemspec are Ruby source, so Bundler compiles when it
++// reads one (Dsl#eval_gemfile and Bundler.load_gemspec_uncached require
++// "opal-parser" themselves before the eval), and a run that never parses
++// either never pays for loading the compiler.
++import { readFileSync } from "node:fs";
++import { join } from "node:path";
++import { Builder } from "../../lib/opal/compiler/builder/builder.mjs";
++import { minifyJs } from "../../lib/opal/compiler/cli/minify.mjs";
++import { ROOT } from "../testing/common.mjs";
++import { compilerKey } from "../ruby/bundle.mjs";
++
++export async function buildBundlerBundle() {
++  // dynamic_require_severity: Runtime#require requires each Gemfile
++  // dependency by name, and the CLI reaches its command classes through
++  // paths the scan cannot follow; those requires are deliberate, not
++  // mistakes, and the files they ask for are the user's or already bundled.
++  const builder = new Builder({ compilerOptions: { dynamic_require_severity: "ignore" }, warn: (msg) => process.stderr.write(msg + "\n") });
++  // load: true puts them in the bundle's boot index, as the CLI does for
++  // its requires, so they run before the program.
++  builder.build("opal", { requirable: true, load: true });
++  // opal/full is what gives the port FileTest, Marshal, pack/unpack, Set
++  // and the Dir and ENV classes Bundler reads the environment with.
++  builder.build("opal/full", { requirable: true, load: true });
++  // stdlib/thread.rb: Thread::Mutex (the ProcessLock and the rubygems
++  // locks take it) and Thread::Backtrace::Location. No Thread.new (D13).
++  builder.build("thread", { requirable: true, load: true });
++  // RubyGems first: Bundler sits on top of it (Bundler.rubygems is the
++  // rubygems_integration shim over the ported Gem namespace).
++  builder.build("rubygems", { requirable: true, load: true });
++  // Bundler: building this one file carries the whole ported layer -
++  // definition, resolver, sources, settings, installers and the UI - the
++  // way building rubygems carries the gem port. cli.rb joins through the
++  // program's require below, as it does upstream.
++  builder.build("bundler", { requirable: true, load: true });
++  // opal-parser, requirable but not loaded at boot (see the header).
++  builder.build("opal-parser", { requirable: true });
++  // OPAL_HOME, the same constant tasks/ruby/bundle.mjs bakes in: the
++  // transport (Gem::HTTPTransport.transport_path) finds
++  // lib/opal/gems/http.mjs through it, and a bundle has no source tree of
++  // its own to look in.
++  builder.buildStr(`OPAL_HOME = ${JSON.stringify(ROOT)}\n`, "(opal-home)", { no_export: true });
++  // The compiled-tree digest of `gem compile` (Gem::CompiledTree) names
++  // its output with this key, and a bundle finding a gem's compiled tree
++  // re-computes it to find the tree back; every bundle stamps the same
++  // value (tasks/ruby/bundle.mjs exports the digest for exactly this).
++  builder.buildStr(`OPAL_COMPILER_KEY = ${JSON.stringify(compilerKey())}\n`, "(opal-compiler-key)", { no_export: true });
++  builder.buildStr(readFileSync(join(ROOT, "lib", "opal", "exe", "bundler.rb"), "utf8"), "lib/opal/exe/bundler.rb");
++  builder.buildStr("::Kernel.exit", "(exit)", { no_export: true });
++
++  // the same terser the CLI's --minify/--mangle use
++  return minifyJs(`${builder}`, { minify: true, mangle: true });
++}
+diff --git a/tasks/bundler_exe.mjs b/tasks/bundler_exe.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..28a8865b7c773918587a9ed95871e3c4c6be9833
+--- /dev/null
++++ b/tasks/bundler_exe.mjs
+@@ -0,0 +1,14 @@
++#!/usr/bin/env node
++// Builds exe/bundler.exe (or OUT): the `bundle` command as a Node.js single
++// executable application. The bundle is the one tasks/bundler/bundle.mjs
++// answers, and the re-run under a Node.js that has the SEA fuse is in
++// tasks/sea_exe.mjs.
++import { buildSeaExecutable } from "./sea_exe.mjs";
++import { buildBundlerBundle } from "./bundler/bundle.mjs";
++
++process.exitCode = await buildSeaExecutable({
++  bundle: buildBundlerBundle,
++  task: new URL(import.meta.url).pathname,
++  envFlag: "OPAL_BUNDLER_EXE_NODE",
++  out: "exe/bundler.exe",
++});

@@ -1,0 +1,540 @@
+From 3991f9a9404f67e919a8a8233c32f7a084979d7c Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 22 Oct 2026 09:15:04 +0000
+Subject: [PATCH] rubygems: Bundler's definition - Gemfile plus lockfile to a
+ resolve-ready state
+
+The second half of M8.1c: definition.rb, with the pieces it pulls in -
+lockfile_generator.rb (the builder resolves to_lock's require_relative at
+compile time, so it lands now), the GemVersionPromoter,
+Source::RubygemsAggregate and the full Plugin::Events set.
+
+worker.rb lands as a sequential queue behind the same enq/deq/stop
+surface: Opal has no preemptive threads and its Queue has no blocking
+deq. The settings Definition consults during construction answer as
+documented deviations until bundle config arrives: frozen_bundle?
+answers false, converge_locals walks an empty hash, lockfile_checksums
+defaults off; upstream's reset_paths!/reset_settings_and_root! land so
+specs can drop the memoized root. resolve itself still asks for the
+unported Bundler::Resolver - the resolver glue is the next slice.
+
+
+diff --git a/spec/opal/gems/bundler_definition_spec.rb b/spec/opal/gems/bundler_definition_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a6f972cc766089b08e5f5dfd8fcbefc348770f4
+--- /dev/null
++++ b/spec/opal/gems/bundler_definition_spec.rb
+@@ -0,0 +1,121 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++require 'fileutils'
++
++describe 'Bundler::Definition' do
++  def bundle_dir
++    @bundle_dir ||= begin
++      dir = File.expand_path(tmp('bundler_definition'))
++      FileUtils.mkdir_p(dir)
++      Dir.chdir(dir) do
++        File.write("Gemfile", <<~GEMFILE)
++          source "https://rubygems.org"
++
++          gem "hello", "~> 1.0"
++          gem "world", path: "vendor/world"
++        GEMFILE
++        FileUtils.mkdir_p("vendor/world")
++        File.write("vendor/world/world.gemspec", <<~GEMSPEC)
++          Gem::Specification.new do |s|
++            s.name = "world"
++            s.version = "0.3"
++            s.summary = "local world"
++            s.authors = ["t"]
++          end
++        GEMSPEC
++        File.write("Gemfile.lock", <<~LOCK)
++          PATH
++            remote: vendor/world
++            specs:
++              world (0.3)
++
++          GEM
++            remote: https://rubygems.org/
++            specs:
++              hello (1.0.0)
++
++          PLATFORMS
++            ruby
++
++          DEPENDENCIES
++            hello (~> 1.0)
++            world!
++
++          BUNDLED WITH
++             4.1.0
++        LOCK
++      end
++      dir
++    end
++  end
++
++  def build_definition(unlock = nil)
++    Dir.chdir(bundle_dir) do
++      Bundler.reset_settings_and_root!
++      Bundler::Definition.build(
++        File.join(bundle_dir, "Gemfile"),
++        File.join(bundle_dir, "Gemfile.lock"),
++        unlock
++      )
++    end
++  end
++
++  it "raises GemfileNotFound without a Gemfile" do
++    -> { Bundler::Definition.build(File.join(tmp('nope'), "Gemfile"), nil, nil) }
++      .should raise_error(Bundler::GemfileNotFound)
++  end
++
++  it "reads the Gemfile, the locked specs and the sources" do
++    defn = build_definition
++    defn.dependencies.map(&:name).sort.should == ["hello", "world"]
++    defn.locked_gems.specs.map(&:full_name).sort.should == ["hello-1.0.0", "world-0.3"]
++    defn.locked_deps.keys.sort.should == ["hello", "world"]
++    defn.sources.path_sources.size.should == 1
++    defn.sources.lock_sources.map {|s| s.identifier }.should ==
++      ["source at `vendor/world`", "rubygems repository https://rubygems.org/"]
++  end
++
++  it "needs no resolution when Gemfile and lockfile agree" do
++    defn = build_definition
++    (!!defn.resolve_needed?).should == false
++    defn.instance_variable_get(:@source_changes).should == false
++    defn.instance_variable_get(:@path_changes).should == false
++    defn.instance_variable_get(:@dependency_changes).should == false
++  end
++
++  it "needs a resolution and reports the reason when the Gemfile gains a gem" do
++    dir = bundle_dir
++    original = File.read(File.join(dir, "Gemfile"))
++    begin
++      File.write(File.join(dir, "Gemfile"), original + %{\ngem "extra"\n})
++      defn = build_definition
++      defn.resolve_needed?.should == true
++      defn.new_deps.map(&:name).should == ["extra"]
++      defn.send(:lockfile_changed_reason).should == "the dependencies in your gemfile changed"
++    ensure
++      File.write(File.join(dir, "Gemfile"), original)
++    end
++  end
++
++  it "drops the locked state when unlocking everything" do
++    defn = build_definition(true)
++    defn.resolve_needed?.should == true
++    defn.instance_variable_get(:@locked_specs).to_a.should == []
++  end
++
++  it "unlocks the gems named in the hash unlock" do
++    defn = build_definition({gems: ["hello"]})
++    defn.instance_variable_get(:@gems_to_unlock).sort.should == ["hello"]
++  end
++
++  it "keeps the current platform in the platforms list" do
++    defn = build_definition
++    defn.platforms.map(&:to_s).should == ["ruby"]
++  end
++
++  it "answers the running Bundler version for the BUNDLED WITH section" do
++    defn = build_definition
++    defn.bundler_version_to_lock.to_s.should == Bundler::VERSION
++  end
++end
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
+index d34255ff4a151d1d3d10dea3331b2ddcae637eef..647585490dc26d2fdc5176f1c25cf5bb12e57d20 100644
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
+@@ -45,6 +45,9 @@ require_relative "bundler/source_list"
+ require_relative "bundler/source_map"
+ require_relative "bundler/lockfile_parser"
+ require_relative "bundler/dsl"
++require_relative "bundler/definition"
++require_relative "bundler/gem_version_promoter"
++require_relative "bundler/source/rubygems_aggregate"
+ 
+ # Bundler provides a consistent environment for Ruby projects by
+ # tracking and installing the exact gems and versions that are needed.
+@@ -93,6 +96,41 @@ module Bundler
+       Gem::Platform.generic(local_platform)
+     end
+ 
++    # Opal: upstream answers settings[:frozen] and falls back to
++    # settings[:deployment]; Bundler.settings is not ported yet (it lands
++    # with the `bundle` command slices), so the settings default - not
++    # frozen - answers until then.
++    def frozen_bundle?
++      false
++    end
++
++    # Opal: upstream's reset! also resets the plugin system (not ported) and
++    # undoes the RubyGems activation patches (they arrive with M8.3's setup),
++    # so reset! is just reset_paths! for now. The path resets matter because
++    # specs need to be able to drop the memoized root.
++    def reset!
++      reset_paths!
++    end
++
++    def reset_settings_and_root!
++      @settings = nil
++      @root = nil
++    end
++
++    def reset_paths!
++      @bin_path = nil
++      @bundle_path = nil
++      @configure = nil
++      @configured_bundle_path = nil
++      @definition = nil
++      @load = nil
++      @locked_gems = nil
++      @root = nil
++      @settings = nil
++      @setup = nil
++      @user_home = nil
++    end
++
+     def root
+       @root ||= begin
+                   SharedHelpers.root
+diff --git a/stdlib/bundler/definition.rb b/stdlib/bundler/definition.rb
+index fa1b2b55fd55ca0f43f0aa267de2c57d3583e170..6c011c54500dfd60dc1243a4839801bd0dd52d08 100644
+--- a/stdlib/bundler/definition.rb
++++ b/stdlib/bundler/definition.rb
+@@ -145,7 +145,10 @@ module Bundler
+         @locked_sources = []
+         @originally_locked_specs = @locked_specs
+         @originally_locked_sources = @locked_sources
+-        @locked_checksums = Bundler.settings[:lockfile_checksums]
++        # Opal: Bundler.settings is not ported yet (it arrives with the
++        # `bundle` command slices); its default for lockfile_checksums is
++        # off, so that answer goes here until settings lands.
++        @locked_checksums = false
+       end
+ 
+       @unlocking_ruby ||= if @ruby_version && locked_ruby_version_object
+@@ -440,7 +443,8 @@ module Bundler
+       # reading in text mode strips carriage returns on Windows, which would
+       # otherwise defeat this check and rewrite a `\r\n` lockfile with `\n`.
+       if File.exist?(file) && SharedHelpers.filesystem_access(file, :read) {|p| File.binread(p).include?("\r\n") }
+-        contents.gsub!(/\n/, "\r\n")
++        # Opal: corelib has no mutating gsub!, the local rebinds.
++        contents = contents.gsub(/\n/, "\r\n")
+       end
+ 
+       begin
+@@ -494,7 +498,8 @@ module Bundler
+         suggested_command = unless Bundler.settings.locations("frozen").keys.include?(:env)
+           "bundle config set frozen false"
+         end
+-        msg << "\n\nIf this is a development machine, remove the #{SharedHelpers.relative_lockfile_path} " \
++        # Opal: no mutable String#<<, the message concatenates.
++        msg += "\n\nIf this is a development machine, remove the #{SharedHelpers.relative_lockfile_path} " \
+                "freeze by running `#{suggested_command}`." if suggested_command
+       end
+ 
+@@ -617,13 +622,14 @@ module Bundler
+ 
+       return unless added.any? || deleted.any? || changed.any? || resolve_needed?
+ 
++      # Opal: no mutable String#<<, the message concatenates.
+       msg = String.new("#{change_reason[0].upcase}#{change_reason[1..-1].strip}, but ")
+-      msg << "the lockfile " unless msg.start_with?("Your lockfile")
+-      msg << "can't be updated because #{update_refused_reason}"
+-      msg << "\n\nYou have added to the Gemfile:\n" << added.join("\n") if added.any?
+-      msg << "\n\nYou have deleted from the Gemfile:\n" << deleted.join("\n") if deleted.any?
+-      msg << "\n\nYou have changed in the Gemfile:\n" << changed.join("\n") if changed.any?
+-      msg << "\n\nRun `bundle install` elsewhere and add the updated #{SharedHelpers.relative_lockfile_path} to version control.\n" unless unlocking?
++      msg += "the lockfile " unless msg.start_with?("Your lockfile")
++      msg += "can't be updated because #{update_refused_reason}"
++      msg += "\n\nYou have added to the Gemfile:\n" + added.join("\n") if added.any?
++      msg += "\n\nYou have deleted from the Gemfile:\n" + deleted.join("\n") if deleted.any?
++      msg += "\n\nYou have changed in the Gemfile:\n" + changed.join("\n") if changed.any?
++      msg += "\n\nRun `bundle install` elsewhere and add the updated #{SharedHelpers.relative_lockfile_path} to version control.\n" unless unlocking?
+       msg
+     end
+ 
+@@ -858,10 +864,11 @@ module Bundler
+       non_api_sources = sources.non_global_rubygems_sources.reject(&:dependency_api_available?)
+       non_api_source_names = non_api_sources.map {|d| "  * #{d}" }.join("\n")
+ 
++      # Opal: no mutable String#<<, the message concatenates.
+       msg = String.new
+-      msg << "Your Gemfile contains scoped sources that don't implement a dependency API, namely:\n\n"
+-      msg << non_api_source_names
+-      msg << "\n\nUsing the above gem servers may result in installing unexpected gems. " \
++      msg += "Your Gemfile contains scoped sources that don't implement a dependency API, namely:\n\n"
++      msg += non_api_source_names
++      msg += "\n\nUsing the above gem servers may result in installing unexpected gems. " \
+         "To resolve this warning, make sure you use gem servers that implement dependency APIs, " \
+         "such as gemstash or geminabox gem servers."
+       Bundler.ui.warn msg
+@@ -981,7 +988,11 @@ module Bundler
+     def converge_locals
+       locals = []
+ 
+-      Bundler.settings.local_overrides.map do |k, v|
++      # Opal: Bundler.settings is not ported yet (it lands with the `bundle`
++      # command slices); its local_overrides answer is {} until then, so the
++      # loop body never runs and converge_locals answers false - what upstream
++      # does with an unconfigured `bundle config local.`.
++      {}.map do |k, v|
+         spec   = @dependencies.find {|s| s.name == k }
+         source = spec&.source
+         if source&.respond_to?(:local_override!)
+diff --git a/stdlib/bundler/lockfile_generator.rb b/stdlib/bundler/lockfile_generator.rb
+index 5fecaf1bbf3919b8907db61862874a406e439bc0..d1e0cbadc0e85be8a248c981d9fa707fae807c5f 100644
+--- a/stdlib/bundler/lockfile_generator.rb
++++ b/stdlib/bundler/lockfile_generator.rb
+@@ -8,6 +8,8 @@ module Bundler
+     # @private
+     def initialize(definition)
+       @definition = definition
++      # Opal: no mutable String#<< in corelib, every append below becomes a
++      # reassignment; out still answers the accumulated lockfile.
+       @out = String.new
+     end
+ 
+@@ -31,10 +33,10 @@ module Bundler
+ 
+     def add_sources
+       definition.sources.lock_sources.each_with_index do |source, idx|
+-        out << "\n" unless idx.zero?
++        out += "\n" unless idx.zero?
+ 
+         # Add the source header
+-        out << source.to_lock
++        out += source.to_lock
+ 
+         # Find all specs for this source
+         specs = definition.resolve.select {|s| source.can_lock?(s) }
+@@ -48,7 +50,7 @@ module Bundler
+       # are ordered consistently
+       specs.sort_by(&:full_name).each do |spec|
+         next if spec.name == "bundler"
+-        out << spec.to_lock
++        out += spec.to_lock
+       end
+     end
+ 
+@@ -57,12 +59,12 @@ module Bundler
+     end
+ 
+     def add_dependencies
+-      out << "\nDEPENDENCIES\n"
++      out += "\nDEPENDENCIES\n"
+ 
+       handled = []
+       definition.dependencies.sort_by(&:to_s).each do |dep|
+         next if handled.include?(dep.name)
+-        out << dep.to_lock << "\n"
++        out += dep.to_lock + "\n"
+         handled << dep.name
+       end
+     end
+@@ -107,18 +109,18 @@ module Bundler
+     end
+ 
+     def add_section(name, value)
+-      out << "\n#{name}\n"
++      out += "\n#{name}\n"
+       case value
+       when Array
+         value.map(&:to_s).sort.each do |val|
+-          out << "  #{val}\n"
++          out += "  #{val}\n"
+         end
+       when Hash
+         value.to_a.sort_by {|k, _| k.to_s }.each do |key, val|
+-          out << "  #{key}: #{val}\n"
++          out += "  #{key}: #{val}\n"
+         end
+       when String
+-        out << "  #{value}\n"
++        out += "  #{value}\n"
+       else
+         raise ArgumentError, "#{value.inspect} can't be serialized in a lockfile"
+       end
+diff --git a/stdlib/bundler/plugin.rb b/stdlib/bundler/plugin.rb
+index ff9ee5325d8f4c7b1238a82489a45979934586b6..a0be73d1eb317cd15cd5e4da816b28d231b9f99f 100644
+--- a/stdlib/bundler/plugin.rb
++++ b/stdlib/bundler/plugin.rb
+@@ -27,9 +27,23 @@ module Bundler
+ 
+     def self.hook(event, *args); end
+ 
++    # Upstream defines its event names in plugin/events.rb; the hooks are
++    # no-ops here, the constants only need to exist for the call sites.
+     module Events
+-      GEM_BEFORE_FETCH = :gem_before_fetch
+-      GEM_AFTER_FETCH = :gem_after_fetch
++      GEM_BEFORE_EVAL = "before-eval"
++      GEM_AFTER_EVAL = "after-eval"
++      GEM_BEFORE_INSTALL_ALL = "before-install-all"
++      GEM_BEFORE_FETCH = "before-fetch"
++      GEM_AFTER_FETCH = "after-fetch"
++      GIT_BEFORE_FETCH = "before-git-fetch"
++      GIT_AFTER_FETCH = "after-git-fetch"
++      GEM_BEFORE_INSTALL = "before-install"
++      GEM_AFTER_INSTALL = "after-install"
++      GEM_AFTER_INSTALL_ALL = "after-install-all"
++      GEM_BEFORE_REQUIRE_ALL = "before-require-all"
++      GEM_BEFORE_REQUIRE = "before-require"
++      GEM_AFTER_REQUIRE = "after-require"
++      GEM_AFTER_REQUIRE_ALL = "after-require-all"
+     end
+   end
+ end
+diff --git a/stdlib/bundler/worker.rb b/stdlib/bundler/worker.rb
+index f4e99de305d810f6db8059178621e078481ccaa9..f4b5afbb6ef91d0aab143397b096c11a9c671662 100644
+--- a/stdlib/bundler/worker.rb
++++ b/stdlib/bundler/worker.rb
+@@ -1,6 +1,14 @@
+ # frozen_string_literal: true
+ 
+ module Bundler
++  # Opal: upstream's Worker is a pool of Thread-backed queue consumers. Opal
++  # has no preemptive threads (stdlib/thread.rb runs handlers cooperatively
++  # and its Queue offers no blocking deq), so the pool becomes a sequential
++  # queue behind the same enq/deq/stop surface: enq stores the object, deq
++  # runs the job function on the next stored object and answers its result
++  # (raising the job's exception, wrapped on the way, exactly as the threads
++  # did). Callers that enqueue a batch and then drain get the same values,
++  # one at a time. The size argument is kept for the interface.
+   class Worker
+     POISON = Object.new
+ 
+@@ -14,113 +22,47 @@ module Bundler
+     # @return [String] the name of the worker
+     attr_reader :name
+ 
+-    # Creates a worker pool of specified size
++    # Creates a sequential worker with the pool's interface.
+     #
+-    # @param size [Integer] Size of pool
++    # @param size [Integer] ignored - there is a single inline "worker"
+     # @param name [String] name the name of the worker
+-    # @param func [Proc] job to run in inside the worker pool
+-    # @param response_queue [Thread::Queue] queue that receives completed jobs
+-    def initialize(size, name, func, response_queue: Thread::Queue.new)
++    # @param func [Proc] job to run inside the worker
++    # @param response_queue [Object] ignored - results answer from deq
++    def initialize(size, name, func, response_queue: nil)
+       @name = name
+-      @request_queue = Thread::Queue.new
+-      @request_queue_with_priority = Thread::Queue.new
+-      @response_queue = response_queue
+       @func = func
+       @size = size
+-      @threads = nil
+-      @previous_interrupt_handler = nil
++      @requests = []
++      @priority_requests = []
+     end
+ 
+-    # Enqueue a request to be executed in the worker pool
++    # Enqueue a request to be executed by the worker
+     #
+     # @param obj [String] mostly it is name of spec that should be downloaded
+     def enq(obj, priority: false)
+-      queue = priority ? @request_queue_with_priority : @request_queue
+-      create_threads unless @threads
+-      queue.enq obj
++      (priority ? @priority_requests : @requests) << obj
+     end
+ 
+-    # Retrieves results of job function being executed in worker pool
++    # Retrieves results of job function being executed by the worker
+     def deq
+-      result = @response_queue.deq
++      return nil if @priority_requests.empty? && @requests.empty?
++
++      obj = @priority_requests.empty? ? @requests.shift : @priority_requests.shift
++      result = apply_func(obj, 0)
+       raise result.exception if result.is_a?(WrappedException)
+       result
+     end
+ 
+     def stop
+-      stop_threads
++      # nothing runs in the background, there is nothing to stop
+     end
+ 
+     private
+ 
+-    def process_queue(i)
+-      loop do
+-        obj = begin
+-          @request_queue_with_priority.deq(true)
+-        rescue ThreadError
+-          @request_queue.deq(false, timeout: 0.05)
+-        end
+-
+-        next if obj.nil?
+-        break if obj.equal? POISON
+-        @response_queue.enq apply_func(obj, i)
+-      end
+-    end
+-
+     def apply_func(obj, i)
+       @func.call(obj, i)
+     rescue Exception => e # rubocop:disable Lint/RescueException
+       WrappedException.new(e)
+     end
+-
+-    # Stop the worker threads by sending a poison object down the request queue
+-    # so as worker threads after retrieving it, shut themselves down
+-    def stop_threads
+-      return unless @threads
+-
+-      @threads.each { @request_queue.enq POISON }
+-      @threads.each(&:join)
+-
+-      remove_interrupt_handler
+-
+-      @threads = nil
+-    end
+-
+-    def abort_threads
+-      Bundler.ui.debug("\n#{caller.join("\n")}")
+-      @threads.each(&:exit)
+-      exit 1
+-    end
+-
+-    def create_threads
+-      creation_errors = []
+-
+-      @threads = Array.new(@size) do |i|
+-        Thread.start { process_queue(i) }.tap do |thread|
+-          thread.name = "#{name} Worker ##{i}"
+-        end
+-      rescue ThreadError => e
+-        creation_errors << e
+-        nil
+-      end.compact
+-
+-      add_interrupt_handler unless @threads.empty?
+-
+-      return if creation_errors.empty?
+-
+-      message = "Failed to create threads for the #{name} worker: #{creation_errors.map(&:to_s).uniq.join(", ")}"
+-      raise ThreadCreationError, message if @threads.empty?
+-      Bundler.ui.info message
+-    end
+-
+-    def add_interrupt_handler
+-      @previous_interrupt_handler = trap("INT") { abort_threads }
+-    end
+-
+-    def remove_interrupt_handler
+-      return unless @previous_interrupt_handler
+-
+-      trap "INT", @previous_interrupt_handler
+-    end
+   end
+ end
