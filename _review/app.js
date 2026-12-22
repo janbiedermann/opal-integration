@@ -72,7 +72,10 @@ const selected = new Set()
 const route = (id, index, hunk) => `#${id}` + (index == null ? '' : `/${index + 1}` + (hunk == null ? '' : `/${hunk + 1}`))
 const lineURL = t => route(t.id, t.index) + `/${t.side}-${t.number}`
 async function load(path) {
-  const response = await fetch(path)
+  const response = await fetch(path, {cache:path === 'series.json' ? 'no-cache' : 'default'})
+  if (response.status === 404 && path.startsWith('patch/')) {
+    throw Error('This snapshot is no longer available. Save any drafts, then reload to review the latest series.')
+  }
   if (!response.ok) throw Error(`${path}: HTTP ${response.status}`)
   return response.json()
 }
