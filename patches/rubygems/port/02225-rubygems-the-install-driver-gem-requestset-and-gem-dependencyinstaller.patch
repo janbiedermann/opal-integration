@@ -1,0 +1,688 @@
+From a659f04f0bc5d96b03216df84f02667de4399a24 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 19 Oct 2026 09:11:36 +0000
+Subject: [PATCH] rubygems: the install driver, Gem::RequestSet and
+ Gem::DependencyInstaller
+
+One call now turns "install this gem" into a resolution, a download and a set
+of installs in the right order: Gem::DependencyInstaller#install (275 upstream
+lines) builds a Gem::Resolver::InstallerSet, hands it to Gem::RequestSet (553),
+and installs the ActivationRequests in RequestSet#sorted_requests order - TSort
+over the requests, so a gem comes after the gems it needs, which is the order
+Gem::Installer accepts; #specs keeps the order the resolver answered in.
+Gem::AvailableSet (165) comes along because the installer requires it.
+
+Four deviations, all of them the transport or a feature GEMS.md section 1 drops:
+
+* request_set.rb mixes in the tsort of stdlib/tsort.rb under its own name, as
+  dependency_list.rb does, and its #install downloads sequentially - upstream
+  hands the downloads to a pool of Thread::Queue workers sized by
+  Gem.configuration.concurrent_downloads, and this port has no threads (D13).
+* install_from_gemdeps, load_gemdeps, load_lockfile and the two files upstream
+  requires at the bottom (the Gemfile DSL and request_set/lockfile) are out:
+  they need the git, vendor and lock sets section 1 leaves out and Bundler's
+  lockfile parser, which is M8. git_set, vendor_set and source_set stay nil and
+  #resolve drops them.
+* Gem::Cooldown, the --cooldown supply-chain filter, is not ported: it wants
+  the publish timestamps the compact index will bring, so cooldown stays nil on
+  the resolver, the request set and the installer - upstream's own state when no
+  cooldown is configured - and both cooldown paths in resolver.rb stay inert.
+* DependencyInstaller#in_background loses its fork. Process.fork answers here,
+  but it is not a fork: it hands the block to the Opal system runner. Section 1
+  does not install documentation anyway, so the work runs inline.
+
+One trap worth recording: RequestSet#resolve hands the set its remote=, and
+InstallerSet#remote=(true) widens a :local domain to :both, which sends the
+lookup into the remote set. An offline caller has to answer that back with
+request_set.remote = set.consider_remote?, as upstream's installer does.
+
+Specs: spec/opal/gems/dependency_installer_spec.rb, 8 examples - a tree from a
+directory of .gem files, the .gem named on the command line with its dependency,
+--ignore-dependencies, a second run reinstalling only the gem in always_install
+and not its dependency, the two failure paths, and RequestSet#sorted_requests
+against --install-dir. The exe/ruby suite gained two cases that the driver rides
+in the compiled bundle: one run resolves helper (~> 0.1.0) to tiny-0.1.0 rather
+than the 0.2.0 next to it and installs the pair, and require 'helper' with no -I
+then activates the gem and what it pulls in. Those runs get their own cwd,
+because find_feature searches the current directory last and an earlier test in
+that file writes a helper.rb into the shared temporary directory.
+
+exe/ruby rebuilt: 2039KB -> 2056KB, the driver rides along.
+
+
+
+diff --git a/spec/lib/ruby/ruby_exe.test.mjs b/spec/lib/ruby/ruby_exe.test.mjs
+index e7cdd02f8e0d2dd10572e015569c3c747677a380..54bd038efb427094f33bd8488e41383e69e9e716 100644
+--- a/spec/lib/ruby/ruby_exe.test.mjs
++++ b/spec/lib/ruby/ruby_exe.test.mjs
+@@ -25,8 +25,16 @@ function ruby(...args) {
+ }
+ 
+ function rubyEnv(env, ...args) {
++  return rubyIn(DIR, env, ...args);
++}
++
++// The same with another working directory: find_feature searches the current
++// directory after $LOAD_PATH (lib/opal/exe/ruby.rb), and the tests share DIR,
++// so a run that stays in DIR could load a file another test wrote there
++// instead of an installed gem of the same name.
++function rubyIn(cwd, env, ...args) {
+   const run = spawnSync(process.execPath, [RUBY, ...args], {
+-    encoding: "utf8", cwd: DIR, env: { ...process.env, OPAL_CACHE_DIR: CACHE, ...env },
++    encoding: "utf8", cwd, env: { ...process.env, OPAL_CACHE_DIR: CACHE, ...env },
+   });
+   return { out: run.stdout, err: run.stderr, status: run.status };
+ }
+@@ -188,6 +196,73 @@ describe("the ruby command", () => {
+     });
+   });
+ 
++  describe("installing a gem with its dependencies", () => {
++    // The resolver and the install driver are built into the bundle too: one
++    // run resolves a tree against a directory of .gem files, picks the version
++    // the requirement allows rather than the newest, and installs the result
++    // (GEMS.md M5, offline half).
++    const HOME = join(DIR, "driver_home");
++    const REPO = join(DIR, "driver_repo");
++    let install;
++
++    before(() => {
++      for (const [name, version] of [["tiny", "0.1.0"], ["tiny", "0.2.0"], ["helper", "1.0.0"]]) {
++        const src = join(REPO, `${name}-${version}`);
++        mkdirSync(join(src, "lib"), { recursive: true });
++        // helper loads its dependency, the way a real gem does
++        const body = name === "helper" ? "require 'tiny'\n" : "";
++        writeFileSync(join(src, "lib", `${name}.rb`), `${body}module ${name[0].toUpperCase()}${name.slice(1)}\n  VERSION = '${version}'\nend\n`);
++      }
++
++      const build = script("build_repo.rb", `
++        require "fileutils"
++        ARGV[1].split(",").each do |name_and_version|
++          name, version = name_and_version.split ":"
++          Dir.chdir File.join(ARGV[0], "#{name}-#{version}") do
++            spec = Gem::Specification.new do |s|
++              s.name = name
++              s.version = version
++              s.summary = "the #{name} gem"
++              s.authors = ["Opal"]
++              s.license = "MIT"
++              s.files = ["lib/#{name}.rb"]
++              s.require_paths = ["lib"]
++              s.add_runtime_dependency "tiny", "~> 0.1.0" if name == "helper"
++            end
++            FileUtils.mv Gem::Package.build(spec), File.join(ARGV[0], "#{name}-#{version}.gem")
++          end
++        end
++      `);
++      const built = rubyIn(REPO, {}, build, REPO, "tiny:0.1.0,tiny:0.2.0,helper:1.0.0");
++      assert.equal(built.status, 0, built.err);
++
++      const at = script("install_helper.rb", `
++        Dir.chdir ARGV[0] do
++          installed = Gem::DependencyInstaller
++            .new(domain: :local, install_dir: ENV["GEM_HOME"])
++            .install("helper")
++          puts installed.map {|spec| spec.full_name }.sort.join(" ")
++        end
++      `);
++      install = rubyIn(REPO, { GEM_HOME: HOME }, at, REPO);
++    });
++
++    test("the run installs the set the resolver asked for", () => {
++      // ~> 0.1.0 means the 0.x line below 0.2.0, so 0.2.0 stays out
++      assert.equal(install.out.trim(), "helper-1.0.0 tiny-0.1.0", install.err);
++      assert.ok(!existsSync(join(HOME, "gems", "tiny-0.2.0")), "installed beyond the resolved set");
++    });
++
++    test("what it installed loads by require, with no -I", () => {
++      // from an unrelated directory: what finds the files is the gem, not -I
++      // and not the cwd, which find_feature searches last
++      const work = join(DIR, "driver_work");
++      mkdirSync(work, { recursive: true });
++      const r = rubyIn(work, { GEM_HOME: HOME }, "-e", "require 'helper'; puts Tiny::VERSION");
++      assert.equal(r.out, "0.1.0\n", r.err);
++    });
++  });
++
+   test("a precompiled .js feature is loaded as it stands", () => {
+     // what a precompiled gem will put in its compiled/ tree (GEMS.md D7)
+     const js = new Compiler("PRECOMP = 'from js'\n", { requirable: true, file: "precomp" }).compile();
+diff --git a/spec/opal/gems/dependency_installer_spec.rb b/spec/opal/gems/dependency_installer_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d6e3ec4d0cef7e158c74148a4d4541be443aeea
+--- /dev/null
++++ b/spec/opal/gems/dependency_installer_spec.rb
+@@ -0,0 +1,197 @@
++require 'spec_helper'
++require 'rubygems'
++require 'fileutils'
++
++# The driver that turns "install this gem" into a resolution, a download and a
++# set of installs in the right order: Gem::DependencyInstaller, which builds a
++# Gem::RequestSet over a Gem::Resolver::InstallerSet. Everything here runs
++# against a directory of .gem files - the domain is :local - because the
++# network half of M5 is still the seam raise of Gem::Source.
++
++def build_local_gem(dir, name, version, deps: {})
++  src = File.join dir, "src-#{name}-#{version}"
++  FileUtils.mkdir_p File.join(src, 'lib')
++  File.write File.join(src, "lib/#{name}.rb"), "module #{name.capitalize}\nend\n"
++
++  spec = Gem::Specification.new(name, version)
++  spec.summary       = "the #{name} gem"
++  spec.authors       = ['Opal']
++  spec.files         = ["lib/#{name}.rb"]
++  spec.require_paths = ['lib']
++  deps.each {|dep, req| spec.add_runtime_dependency dep, req }
++
++  Dir.chdir src do
++    FileUtils.mv File.join(src, Gem::Package.build(spec)),
++                 File.join(dir, "#{name}-#{version}.gem")
++  end
++end
++
++def isolate_gem_home(dir)
++  Gem.paths = Gem::PathSupport.new(
++    "GEM_HOME" => File.join(dir, 'home'), "GEM_PATH" => File.join(dir, 'home'),
++    "GEM_SPEC_CACHE" => File.join(dir, 'specs')
++  )
++  Gem::Specification.reset
++end
++
++describe 'Gem::DependencyInstaller' do
++  before :each do
++    @dir  = tmp('gem_dependency_installer')
++    @repo = File.join @dir, 'repo'
++    @home = File.join @dir, 'home'
++    FileUtils.mkdir_p @repo
++
++    build_local_gem @repo, 'tiny', '0.1.0'
++    build_local_gem @repo, 'tiny', '0.2.0'
++    build_local_gem @repo, 'helper', '1.0.0', deps: { 'tiny' => '~> 0.1' }
++
++    @paths = Gem.paths
++    isolate_gem_home @dir
++  end
++
++  after :each do
++    Gem.loaded_specs.clear
++    Gem.paths = @paths
++    Gem::Specification.reset
++    rm_r @dir
++  end
++
++  it 'installs a gem of the local repository together with what it needs' do
++    installed = Dir.chdir(@repo) do
++      Gem::DependencyInstaller.new(domain: :local, install_dir: @home)
++        .install('helper')
++    end
++
++    installed.map(&:full_name).should == ['helper-1.0.0', 'tiny-0.2.0']
++
++    Gem::Specification.reset
++    Gem::Specification.to_a.map(&:full_name).sort.should ==
++      ['helper-1.0.0', 'tiny-0.2.0']
++
++    # the newest tiny the requirement allows, and nothing of the older one
++    File.exist?(File.join(@home, 'gems', 'tiny-0.2.0')).should == true
++    File.exist?(File.join(@home, 'gems', 'tiny-0.1.0')).should == false
++  end
++
++  it 'installs the .gem named on the command line, dependencies included' do
++    installed = Dir.chdir(@repo) do
++      Gem::DependencyInstaller.new(domain: :local, install_dir: @home)
++        .install('./helper-1.0.0.gem')
++    end
++
++    installed.map(&:full_name).should == ['helper-1.0.0', 'tiny-0.2.0']
++  end
++
++  it 'installs only the named gem when its dependencies are ignored' do
++    installed = Dir.chdir(@repo) do
++      Gem::DependencyInstaller.new(
++        domain: :local, install_dir: @home, ignore_dependencies: true
++      ).install('helper')
++    end
++
++    installed.map(&:full_name).should == ['helper-1.0.0']
++
++    Gem::Specification.reset
++    Gem::Specification.to_a.map(&:full_name).should == ['helper-1.0.0']
++  end
++
++  it 'reinstalls the named gem on a second run, but not its dependency' do
++    Dir.chdir(@repo) do
++      Gem::DependencyInstaller.new(domain: :local, install_dir: @home).install('helper')
++
++      # the gem named on the command line is in the set's always_install, which
++      # is exactly the list Gem::RequestSet#install_into refuses to skip; what
++      # the resolution added beside it stays as it is
++      again = Gem::DependencyInstaller.new(domain: :local, install_dir: @home).install('helper')
++      again.map(&:full_name).should == ['helper-1.0.0']
++    end
++
++    Gem::Specification.reset
++    Gem::Specification.find_all_by_name('tiny').size.should == 1
++  end
++
++  it 'says which gem nothing in the repository can satisfy' do
++    error = nil
++    begin
++      Dir.chdir(@repo) do
++        Gem::DependencyInstaller.new(domain: :local, install_dir: @home).install('nope')
++      end
++    rescue Gem::UnsatisfiableDependencyError => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.message.should.include? "user requested 'nope"
++  end
++
++  it 'stops at the seam where a remote index would be read' do
++    error = nil
++    begin
++      Dir.chdir(@repo) do
++        Gem::DependencyInstaller.new(domain: :remote, install_dir: @home).install('helper')
++      end
++    rescue Gem::Exception => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.message.should.include? 'remote sources are not available yet'
++  end
++end
++
++describe 'Gem::RequestSet' do
++  before :each do
++    @dir  = tmp('gem_request_set')
++    @repo = File.join @dir, 'repo'
++    FileUtils.mkdir_p @repo
++
++    build_local_gem @repo, 'tiny', '0.2.0'
++    build_local_gem @repo, 'helper', '1.0.0', deps: { 'tiny' => '~> 0.1' }
++
++    @paths = Gem.paths
++    isolate_gem_home @dir
++  end
++
++  after :each do
++    Gem.loaded_specs.clear
++    Gem.paths = @paths
++    Gem::Specification.reset
++    rm_r @dir
++  end
++
++  it 'sorts the resolved requests so a gem comes after its dependencies' do
++    Dir.chdir(@repo) do
++      set = Gem::Resolver::InstallerSet.new :local
++      request_set = Gem::RequestSet.new Gem::Dependency.new('helper', '>= 0')
++
++      # RequestSet#resolve hands the set its #remote=, and InstallerSet widens a
++      # :local domain to :both under a true remote - which is why Gem's own
++      # installer passes the set's own domain back, as here
++      request_set.remote = set.consider_remote?
++      request_set.resolve set
++
++      # the order Gem::Installer accepts: a gem's own dependencies first, while
++      # #specs keeps the order the resolver answered in
++      request_set.sorted_requests.map(&:full_name).should ==
++        ['tiny-0.2.0', 'helper-1.0.0']
++      request_set.specs.map(&:full_name).sort.should ==
++        ['helper-1.0.0', 'tiny-0.2.0']
++    end
++  end
++
++  it 'installs into --install-dir without consulting the installed gems' do
++    Dir.chdir(@repo) do
++      set = Gem::Resolver::InstallerSet.new :local
++      set.ignore_installed = true
++      request_set = Gem::RequestSet.new Gem::Dependency.new('helper', '>= 0')
++      request_set.remote = set.consider_remote?
++      request_set.resolve set
++
++      installed = request_set.install install_dir: File.join(@dir, 'elsewhere')
++
++      installed.map(&:full_name).sort.should == ['helper-1.0.0', 'tiny-0.2.0']
++    end
++
++    File.exist?(File.join(@dir, 'elsewhere', 'gems', 'helper-1.0.0')).should == true
++  end
++end
+diff --git a/spec/opal/gems/resolver_spec.rb b/spec/opal/gems/resolver_spec.rb
+index 85d1f7e0a1009d4585105d4b03d94b70634d0854..c152ea4ca79454eb78c8d946688228362c03314a 100644
+--- a/spec/opal/gems/resolver_spec.rb
++++ b/spec/opal/gems/resolver_spec.rb
+@@ -122,7 +122,7 @@ describe 'Gem::Resolver' do
+ 
+       # the installer refuses a gem whose own dependencies are not in place yet,
+       # so a resolved set has to go in dependency order and not in resolution
+-      # order - the job Gem::RequestSet does for `gem install` once M6 lands
++      # order - what Gem::RequestSet#sorted_requests does for the install driver
+       list = Gem::DependencyList.new
+       list.add(*requests.map {|request| request.spec.spec })
+       order = list.dependency_order.reverse
+diff --git a/stdlib/rubygems.rb b/stdlib/rubygems.rb
+index fc1f49b8b6874e4af7d94c6ca3ddae278a621df5..41169d6904d36f2bb0f934a6b5289e8d27791dc6 100644
+--- a/stdlib/rubygems.rb
++++ b/stdlib/rubygems.rb
+@@ -73,6 +73,9 @@ require_relative "rubygems/installer"
+ require_relative "rubygems/uninstaller"
+ require_relative "rubygems/spec_fetcher"
+ require_relative "rubygems/resolver"
++require_relative "rubygems/available_set"
++require_relative "rubygems/request_set"
++require_relative "rubygems/dependency_installer"
+ 
+ module Gem
+   ##
+diff --git a/stdlib/rubygems/dependency_installer.rb b/stdlib/rubygems/dependency_installer.rb
+index f3076472850467b4621bf645991f3312c87e2aa2..eb9cd64dc3d1a24977c9ad1a7c42904306d033d5 100644
+--- a/stdlib/rubygems/dependency_installer.rb
++++ b/stdlib/rubygems/dependency_installer.rb
+@@ -1,7 +1,10 @@
+ # frozen_string_literal: true
+ 
+ require_relative "../rubygems"
+-require_relative "cooldown"
++# Opal: rubygems/cooldown.rb, the --cooldown supply-chain filter, is not ported
++# yet (it needs the publish timestamps the compact index will bring, and the
++# gemrc setting M6 reads); the option stays inert, which is upstream's own
++# behaviour when no cooldown is configured.
+ require_relative "dependency_list"
+ require_relative "package"
+ require_relative "installer"
+@@ -97,7 +100,9 @@ class Gem::DependencyInstaller
+     @prog_mode = options[:prog_mode]
+     @build_extension = options[:build_extension]
+     @install_plugin = options[:install_plugin]
+-    @cooldown = Gem::Cooldown.from_options options
++    # Opal: Gem::Cooldown is not ported yet (see rubygems/request_set.rb), so
++    # this stays nil and the resolution applies no cooldown.
++    @cooldown = nil
+     @cooldown_skipped = []
+ 
+     # Indicates that we should not try to update any deps unless
+@@ -130,18 +135,13 @@ class Gem::DependencyInstaller
+   end
+ 
+   def in_background(what) # :nodoc:
+-    fork_happened = false
+-    if @build_docs_in_background && Process.respond_to?(:fork)
+-      begin
+-        Process.fork do
+-          yield
+-        end
+-        fork_happened = true
+-        say "#{what} in a background process."
+-      rescue NotImplementedError
+-      end
+-    end
+-    yield unless fork_happened
++    # Opal: the fork path is left out. Process.fork answers here, but it is not
++    # a fork - it hands the block to the Opal system runner, which needs a built
++    # bundle and a node binary (opal/corelib/process.rb) - and this port neither
++    # installs documentation (GEMS.md §1) nor has threads to fall back on
++    # (D13). So the option stays accepted, and the work it would move off the
++    # critical path simply runs inline.
++    yield
+   end
+ 
+   ##
+diff --git a/stdlib/rubygems/request_set.rb b/stdlib/rubygems/request_set.rb
+index 4c8cfde29f4b607e900534e068d1b72bd9a0c068..49ddec3f6e5a21cfee17303dcf0635bf27fe955e 100644
+--- a/stdlib/rubygems/request_set.rb
++++ b/stdlib/rubygems/request_set.rb
+@@ -1,7 +1,12 @@
+ # frozen_string_literal: true
+ 
+-require_relative "cooldown"
+-require_relative "vendored_tsort"
++# Opal: upstream requires its vendored tsort here as Gem::TSort and mixes that
++# in; this port uses the tsort library of stdlib/tsort.rb under its own name
++# (M1), as rubygems/dependency_list.rb does. And Gem::Cooldown, which upstream
++# reads the --cooldown option through here, is not ported yet: @cooldown stays
++# nil, which is what upstream itself runs with when no cooldown is configured,
++# so every filter it would apply is inert and M6 restores the option.
++require "tsort"
+ 
+ ##
+ # A RequestSet groups a request to activate a set of dependencies.
+@@ -17,7 +22,7 @@ require_relative "vendored_tsort"
+ #   #=> ["nokogiri-1.6.0", "mini_portile-0.5.1", "pg-0.17.0"]
+ 
+ class Gem::RequestSet
+-  include Gem::TSort
++  include TSort
+ 
+   ##
+   # Array of gems to install even if already installed
+@@ -159,33 +164,15 @@ class Gem::RequestSet
+     @prerelease = options[:prerelease]
+ 
+     requests = []
+-    download_queue = Thread::Queue.new
+ 
+-    # Create a thread-safe list of gems to download
++    # Opal: upstream hands the downloads to a pool of Thread::Queue workers
++    # (Gem.configuration.concurrent_downloads). There are no threads here and
++    # installs run sequentially (GEMS.md D13), so the same downloads just happen
++    # one after another before anything is written.
+     sorted_requests.each do |req|
+-      download_queue << req
++      req.spec.download options unless req.installed?
+     end
+ 
+-    # Create N threads in a pool, have them download all the gems
+-    threads = Array.new(Gem.configuration.concurrent_downloads) do
+-      # When a thread pops this item, it knows to stop running. The symbol
+-      # is queued here so that there will be one symbol per thread.
+-      download_queue << :stop
+-
+-      Thread.new do
+-        # The pop method will block waiting for items, so the only way
+-        # to stop a thread from running is to provide a final item that
+-        # means the thread should stop.
+-        while req = download_queue.pop
+-          break if req == :stop
+-          req.spec.download options unless req.installed?
+-        end
+-      end
+-    end
+-
+-    # Wait for all the downloads to finish before continuing
+-    threads.each(&:value)
+-
+     # Install requested gems after they have been downloaded
+     sorted_requests.each do |req|
+       if req.installed? && @always_install.none? {|spec| spec == req.spec.spec }
+@@ -216,44 +203,12 @@ class Gem::RequestSet
+     requests
+   end
+ 
+-  ##
+-  # Installs from the gem dependencies files in the +:gemdeps+ option in
+-  # +options+, yielding to the +block+ as in #install.
+-  #
+-  # If +:without_groups+ is given in the +options+, those groups in the gem
+-  # dependencies file are not used.  See Gem::Installer for other +options+.
+-
+-  def install_from_gemdeps(options, &block)
+-    gemdeps = options[:gemdeps]
+-
+-    @install_dir = options[:install_dir] || Gem.dir
+-    @prerelease  = options[:prerelease]
+-    @remote      = options[:domain] != :local
+-    @conservative = true if options[:conservative]
+-    @cooldown = Gem::Cooldown.from_options options
+-
+-    gem_deps_api = load_gemdeps gemdeps, options[:without_groups], true
+-
+-    resolve
+-
+-    if options[:explain]
+-      puts "Gems to install:"
+-
+-      sorted_requests.each do |spec|
+-        puts "  #{spec.full_name}"
+-      end
+-    else
+-      installed = install options, &block
+-
+-      if options.fetch :lock, true
+-        lockfile =
+-          Gem::RequestSet::Lockfile.build self, gemdeps, gem_deps_api.dependencies
+-        lockfile.write
+-      end
+-
+-      installed
+-    end
+-  end
++  # Opal: #install_from_gemdeps, #load_gemdeps and #load_lockfile are left out.
++  # They read a Gemfile or a `gem install -g` lockfile through
++  # Gem::RequestSet::GemDependencyAPI and Bundler::LockfileParser and fill the
++  # git, vendor and lock sets, for which this port has no source classes
++  # (GEMS.md §1); #git_set, #vendor_set and #source_set stay nil and #resolve
++  # drops them. Writing a lockfile belongs to Bundler's side, which is M8.
+ 
+   def install_into(dir, force = true, options = {})
+     gem_home = ENV["GEM_HOME"]
+@@ -315,112 +270,6 @@ class Gem::RequestSet
+     end unless Gem.done_installing_hooks.empty?
+   end
+ 
+-  ##
+-  # Load a dependency management file.
+-
+-  def load_gemdeps(path, without_groups = [], installing = false)
+-    @git_set    = Gem::Resolver::GitSet.new
+-    @vendor_set = Gem::Resolver::VendorSet.new
+-    @source_set = Gem::Resolver::SourceSet.new
+-
+-    @git_set.root_dir = @install_dir
+-
+-    lock_file = "#{File.expand_path(path)}.lock"
+-    if File.exist?(lock_file)
+-      load_lockfile lock_file
+-    end
+-
+-    gf = Gem::RequestSet::GemDependencyAPI.new self, path
+-    gf.installing = installing
+-    gf.without_groups = without_groups if without_groups
+-    gf.load
+-  end
+-
+-  def load_lockfile(lock_file) # :nodoc:
+-    require "bundler"
+-    require "bundler/lockfile_parser"
+-
+-    # Bundler::Source::Path resolves relative `remote:` paths against
+-    # Bundler.root, which raises when there is no Gemfile in the working
+-    # directory. Anchor it to the lockfile's directory so PATH sections in a
+-    # `gem install -g` lockfile can be parsed without a Bundler environment.
+-    previous_root = Bundler.instance_variable_get(:@root)
+-    Bundler.instance_variable_set(:@root, Pathname.new(File.expand_path(File.dirname(lock_file))))
+-    root_swapped = true
+-
+-    # A PLUGIN SOURCE section otherwise sends Bundler::Plugin.from_lock looking
+-    # for the plugin that handles it, which loads and runs that plugin's
+-    # `plugins.rb`. Nothing here can use a plugin source anyway, so borrow the
+-    # flag Bundler itself uses to keep lockfile parsing inert.
+-    previous_gemfile_parse = Bundler::Plugin.instance_variable_get(:@gemfile_parse)
+-    Bundler::Plugin.instance_variable_set(:@gemfile_parse, true)
+-    gemfile_parse_swapped = true
+-
+-    parser = Bundler::LockfileParser.new(File.read(lock_file), lockfile_path: lock_file)
+-
+-    locked_versions = {}
+-
+-    parser.specs.group_by(&:source).each do |source, specs|
+-      case source
+-      when Bundler::Source::Rubygems
+-        # Bundler::Source::Rubygems stores remotes in reverse of the lockfile
+-        # order (Bundler::Source::Rubygems#to_lock reverses them back), so
+-        # restore the lockfile order here.
+-        remotes = source.remotes.reverse.map {|remote| Gem::Source.new(remote.to_s) }
+-        remotes << Gem::Source.new(Gem::DEFAULT_HOST) if remotes.empty?
+-        lock_set = Gem::Resolver::LockSet.new(remotes)
+-        specs.each do |spec|
+-          added = lock_set.add(spec.name, spec.version.to_s, spec.platform)
+-          locked_versions[spec.name] ||= spec.version
+-          spec.dependencies.each do |dep|
+-            added.each {|s| s.add_dependency dep }
+-          end
+-        end
+-        @sets << lock_set
+-      when Bundler::Source::Git
+-        git_set = Gem::Resolver::GitSet.new
+-        git_set.root_dir = @install_dir
+-        specs.each do |spec|
+-          git_spec = git_set.add_git_spec(
+-            spec.name,
+-            spec.version.to_s,
+-            source.uri.to_s,
+-            source.revision,
+-            source.submodules || false
+-          )
+-          locked_versions[spec.name] ||= spec.version
+-          spec.dependencies.each {|dep| git_spec.add_dependency dep }
+-        end
+-        @sets << git_set
+-      when Bundler::Source::Path
+-        vendor_set = Gem::Resolver::VendorSet.new
+-        specs.each do |spec|
+-          loaded = vendor_set.add_vendor_gem(spec.name, source.path.to_s)
+-          locked_versions[spec.name] ||= loaded.version
+-          spec.dependencies.each {|dep| loaded.dependencies << dep }
+-        end
+-        @sets << vendor_set
+-      end
+-    end
+-
+-    parser.dependencies.each_value do |dep|
+-      requirements = dep.requirement.as_list
+-
+-      # A dependency the lockfile ties to a source replaces whatever it asks
+-      # for with the version that source resolved, the way the parser this
+-      # replaced did. For a PATH section that is the version of the gemspec on
+-      # disk, not the one the lockfile records.
+-      if dep.source && (version = locked_versions[dep.name])
+-        requirements = [version]
+-      end
+-
+-      gem dep.name, *requirements
+-    end
+-  ensure
+-    Bundler.instance_variable_set(:@root, previous_root) if root_swapped
+-    Bundler::Plugin.instance_variable_set(:@gemfile_parse, previous_gemfile_parse) if gemfile_parse_swapped
+-  end
+-
+   def pretty_print(q) # :nodoc:
+     q.group 2, "[RequestSet:", "]" do
+       q.breakable
+@@ -549,5 +398,6 @@ class Gem::RequestSet
+   end
+ end
+ 
+-require_relative "request_set/gem_dependency_api"
+-require_relative "request_set/lockfile"
++# Opal: the two files upstream requires here, request_set/gem_dependency_api
++# (the Gemfile DSL) and request_set/lockfile (`gem dependencies`), go with the
++# methods above.
+diff --git a/stdlib/rubygems/resolver.rb b/stdlib/rubygems/resolver.rb
+index 83617db5a0949f054269ca8c496fbb33c91bab1b..8b403ef493ad7c3e92700f1ffff7d2ce0e8ef569 100644
+--- a/stdlib/rubygems/resolver.rb
++++ b/stdlib/rubygems/resolver.rb
+@@ -36,6 +36,11 @@ class Gem::Resolver
+ 
+   ##
+   # The Gem::Cooldown applied to release candidates, if any.
++  #
++  # Opal: Gem::Cooldown, the supply-chain filter that keeps gems published in
++  # the last N days out of a resolution, is not ported yet. Nothing sets this,
++  # so @cooldown stays nil and both cooldown paths below stay inert - which is
++  # what upstream does when no --cooldown is configured. M6 brings the option.
+ 
+   attr_accessor :cooldown
+ 

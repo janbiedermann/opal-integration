@@ -1,0 +1,326 @@
+From 4cc5d48c78e86a62af2b0f99fcbe41ef4906ea0b Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Wed, 21 Oct 2026 22:43:11 +0000
+Subject: [PATCH] rubygems: gem build, fetch and unpack, and the Strings a real
+ install mutates
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The packaging trio of the command line: Gem::GemspecHelpers (the one-gemspec
+search the build command uses), BuildCommand, which loads a gemspec and hands
+it to Gem::Package.build with the --force/--strict/--output/--ruby-abi/
+--content-addressable set, FetchCommand, which resolves a dependency and asks
+its source for the package without installing it, and UnpackCommand, which
+takes a .gem apart again - or writes its raw gemspec with --spec.
+
+UnpackCommand is the one deviation here: upstream takes a signing policy
+(-P/--trust-policy, from Gem::SecurityOption) and forwards it to Gem::Package
+and Gem::Package.raw_spec, and this port has no Gem::Security::Policy to
+validate against (§1 leaves signing out), so the option and its require are
+what is dropped and the two places it was passed answer nil.
+
+Then two fixes that only a real source shows, because both sit in code the
+fixtures never reach:
+
+* SpecFetcher's name suggestion normalized its candidate with tr!, which
+  Opal refuses, so a lookup failure that had candidates to suggest crashed
+  instead of answering "did you mean". A miss against the fixture source now
+  runs through that code in the CLI spec.
+* YAMLSerializer folded the continuation lines of a plain scalar onto the
+  scalar with <<, so reading a package whose summary or description wraps -
+  thread_safe, addressable - raised NotImplementedError while parsing its
+  metadata.gz. Both scalars now collect their parts and join them, and
+  spec/opal/gems/yaml_spec.rb pins the shape.
+
+With those in, the port installs from rubygems.org: gem search rake answers
+from the compact index, gem fetch rake writes rake-13.4.2.gem where it runs,
+gem install rake resolves, downloads, checks and installs, and gem install
+addressable resolves a real dependency and installs two gems. exe/ruby then
+requires public_suffix; addressable itself does not load, but for a reason
+outside this port - Opal compiles one of its regexp literals into a JS
+expression JavaScript rejects.
+
+The spec grows the build/unpack round trip (gem build, gem unpack of the file
+and of the installed cache, --spec into a target directory, and the missing
+gemspec message), splits the fixture helper into gemTree and buildWithRuby so
+a tree can be built by either command, and teaches the source fixture's test
+to answer a fetch that finds nothing. exe/gem and exe/ruby rebuilt.
+
+
+diff --git a/spec/lib/gems/cli.test.mjs b/spec/lib/gems/cli.test.mjs
+index d7fddf36fc33af5a6f0504a24a8c4c0ad26bb70e..06e661dedda393fcea8fa9a6b5b7871ef851f954 100644
+--- a/spec/lib/gems/cli.test.mjs
++++ b/spec/lib/gems/cli.test.mjs
+@@ -59,12 +59,10 @@ function runAsync(command, cwd, extra, args) {
+   });
+ }
+ 
+-// A gem of the port's own making: Gem::Package builds it through exe/ruby, so
+-// what `gem install` unpacks is a package this code wrote, in a directory of
+-// its own (exe/ruby searches the current directory last, and the runs share
+-// this tree).
+-function builtGem(name, version) {
+-  const dir = join(DIR, `build-${name}`);
++// The source tree of a gem of the port's own making, in a directory of its own
++// (exe/ruby searches the current directory last, and the runs share this tree).
++function gemTree(name, version, dirName = `build-${name}`) {
++  const dir = join(DIR, dirName);
+   mkdirSync(join(dir, "lib"), { recursive: true });
+   const module = name[0].toUpperCase() + name.slice(1);
+   writeFileSync(join(dir, "lib", `${name}.rb`), `module ${module}\n  def self.hello\n    ${JSON.stringify(name)}\n  end\nend\n`);
+@@ -79,9 +77,20 @@ function builtGem(name, version) {
+   s.require_paths = ["lib"]
+ end
+ `);
++  return dir;
++}
++
++// The .gem that tree builds through exe/ruby's Gem::Package, so what
++// `gem install` unpacks is a package this code wrote through the API.
++function buildWithRuby(dir, name) {
+   const built = run(RUBY, dir, {}, ["-e", "puts Gem::Package.build(Gem::Specification.load(ARGV[0]))", `${name}.gemspec`]);
+   assert.equal(built.status, 0, built.err);
+-  return { dir, path: join(dir, built.out.trim().split("\n").pop()) };
++  return join(dir, built.out.trim().split("\n").pop());
++}
++
++function builtGem(name, version) {
++  const dir = gemTree(name, version);
++  return { dir, path: buildWithRuby(dir, name) };
+ }
+ 
+ // The committed fixture gem, copied under the name its specification uses.
+@@ -244,6 +253,28 @@ describe("the gem command", () => {
+     assert.equal(missing.status, 1);
+   });
+ 
++  test("build writes a gem from a gemspec, and unpack takes it apart", () => {
++    const tree = gemTree("packed", "2.1.0", "packed-src");
++
++    const built = gemIn(tree, {}, "build", "packed.gemspec");
++    assert.match(built.out, /Successfully built RubyGem/, `${built.out}${built.err}`);
++    assert.equal(built.status, 0, built.err);
++    assert.ok(existsSync(join(tree, "packed-2.1.0.gem")));
++
++    const unpacked = gemIn(tree, {}, "unpack", "packed-2.1.0.gem");
++    assert.match(unpacked.out, /^Unpacked gem: /m, unpacked.out);
++    assert.equal(unpacked.status, 0, unpacked.err);
++    assert.ok(existsSync(join(tree, "packed-2.1.0", "lib", "packed.rb")));
++
++    const dumped = gemIn(tree, {}, "unpack", "--spec", "--target", "dumped", "packed-2.1.0.gem");
++    assert.equal(dumped.status, 0, dumped.err);
++    assert.ok(existsSync(join(tree, "dumped", "packed-2.1.0.gemspec")));
++
++    const noGemspec = gemIn(join(DIR, "nowhere"), {}, "build", "nosuch");
++    assert.match(noGemspec.err, /^ERROR: {2}Couldn't find a gemspec file matching 'nosuch' in /m, noGemspec.err);
++    assert.equal(noGemspec.status, 1);
++  });
++
+   test("a gem no source provides is reported as missing, not as a crash", () => {
+     const r = gem("install", "nosuchgem-at-all");
+     assert.match(r.err, /ERROR: {2}Could not find a valid gem 'nosuchgem-at-all' \(>= 0\) in any repository/);
+@@ -302,6 +333,16 @@ describe("the gem command", () => {
+         ["search", "tin", "--clear-sources", "--source", `http://127.0.0.1:${port}/ci/`]);
+       assert.match(searched.out, /^tiny \(0\.1\.0\)$/m, `${searched.out}${searched.err}`);
+       assert.equal(searched.status, 0, `${searched.out}${searched.err}`);
++
++      // And a name that is not there at all comes back from fetch as a
++      // lookup failure rather than as a crash.
++      const fetchedCwd = join(DIR, "fetched");
++      mkdirSync(fetchedCwd, { recursive: true });
++      const fetched = await runAsync(GEM, fetchedCwd, {
++        GEM_SPEC_CACHE: join(DIR, "fetch-specs"), no_proxy: "127.0.0.1,localhost",
++      }, ["fetch", "nosuchgem-at-all", "--clear-sources", "--source", `http://127.0.0.1:${port}/ci/`]);
++      assert.match(fetched.err, /^ERROR: {2}Could not find a valid gem 'nosuchgem-at-all' \(>= 0\)/m, `${fetched.out}${fetched.err}`);
++      assert.equal(fetched.status, 2);
+     } finally {
+       await new Promise((resolve) => server.close(resolve));
+     }
+diff --git a/spec/opal/gems/yaml_spec.rb b/spec/opal/gems/yaml_spec.rb
+index 713b64bf934fd00ba000c87fada68f7bf970a816..8fefc1439e36642f1c0e8b8a4f58e7fc18217c0c 100644
+--- a/spec/opal/gems/yaml_spec.rb
++++ b/spec/opal/gems/yaml_spec.rb
+@@ -58,4 +58,14 @@ describe 'Gem::YAMLSerializer' do
+     Gem::ConfigFile.deep_transform_config_keys(loaded).should ==
+       { "update_sources" => false, "bulk_threshold" => 3 }
+   end
++
++  it "joins the lines a plain scalar is folded onto and stops at the next key" do
++    # The shape a gem's metadata.gz writes for a summary or description longer
++    # than a line, which is where reading a real package reaches this.
++    loaded = Gem::YAMLSerializer.load(
++      "name: wrapped\nsummary: a summary that goes on\n  past the end of its line\nversion: 1.0.0\n"
++    )
++    loaded["summary"].should == "a summary that goes on past the end of its line"
++    loaded["version"].should == "1.0.0"
++  end
+ end
+diff --git a/stdlib/rubygems.rb b/stdlib/rubygems.rb
+index 94dbf980f0c08a58911d3467248ec9cb9ae467a1..f420f877cb4a2f41ca4c8407ea01cc59f9aff229 100644
+--- a/stdlib/rubygems.rb
++++ b/stdlib/rubygems.rb
+@@ -96,7 +96,9 @@ require_relative "rubygems/local_remote_options"
+ require_relative "rubygems/install_update_options"
+ require_relative "rubygems/command_manager"
+ require_relative "rubygems/gem_runner"
++require_relative "rubygems/commands/build_command"
+ require_relative "rubygems/commands/contents_command"
++require_relative "rubygems/commands/fetch_command"
+ require_relative "rubygems/commands/help_command"
+ require_relative "rubygems/commands/info_command"
+ require_relative "rubygems/commands/install_command"
+@@ -104,6 +106,7 @@ require_relative "rubygems/commands/list_command"
+ require_relative "rubygems/commands/search_command"
+ require_relative "rubygems/commands/specification_command"
+ require_relative "rubygems/commands/uninstall_command"
++require_relative "rubygems/commands/unpack_command"
+ require_relative "rubygems/commands/which_command"
+ 
+ module Gem
+diff --git a/stdlib/rubygems/command_manager.rb b/stdlib/rubygems/command_manager.rb
+index 7c8ec4d14bbb78ef6d6dec583a950c08c820e0c6..d640cb29cc7b66f8a84047bb2eaa2d26601d629a 100644
+--- a/stdlib/rubygems/command_manager.rb
++++ b/stdlib/rubygems/command_manager.rb
+@@ -50,7 +50,9 @@ class Gem::CommandManager
+   include Gem::UserInteraction
+ 
+   BUILTIN_COMMANDS = [ # :nodoc:
++    :build,
+     :contents,
++    :fetch,
+     :help,
+     :info,
+     :install,
+@@ -58,6 +60,7 @@ class Gem::CommandManager
+     :search,
+     :specification,
+     :uninstall,
++    :unpack,
+     :which,
+   ].freeze
+ 
+diff --git a/stdlib/rubygems/commands/unpack_command.rb b/stdlib/rubygems/commands/unpack_command.rb
+index c2fc72029775d89abf8698fb1fa75d94831a0d8a..a86f0f93d70137827ae6415c14f59dd20fb4634f 100644
+--- a/stdlib/rubygems/commands/unpack_command.rb
++++ b/stdlib/rubygems/commands/unpack_command.rb
+@@ -2,20 +2,17 @@
+ 
+ require_relative "../command"
+ require_relative "../version_option"
+-require_relative "../security_option"
+ require_relative "../remote_fetcher"
+ require_relative "../package"
+ 
+-# forward-declare
+-
+-module Gem::Security # :nodoc:
+-  class Policy # :nodoc:
+-  end
+-end
+-
++# Opal: upstream's UnpackCommand takes a signing policy (-P/--trust-policy,
++# from Gem::SecurityOption) and forwards it to Gem::Package and to
++# Gem::Package.raw_spec. Gem::Security here has no Policy to validate against
++# (§1 leaves signing out), so the option and its require are what is dropped;
++# the two places the policy was passed answer nil, which is the value upstream
++# itself passes when no --trust-policy is given.
+ class Gem::Commands::UnpackCommand < Gem::Command
+   include Gem::VersionOption
+-  include Gem::SecurityOption
+ 
+   def initialize
+     require "fileutils"
+@@ -33,7 +30,6 @@ class Gem::Commands::UnpackCommand < Gem::Command
+       options[:spec] = true
+     end
+ 
+-    add_security_option
+     add_version_option
+   end
+ 
+@@ -73,8 +69,6 @@ command help for an example.
+   # at the same time.)
+ 
+   def execute
+-    security_policy = options[:security_policy]
+-
+     get_all_gem_names.each do |name|
+       dependency = Gem::Dependency.new name, options[:version]
+       path = get_path dependency
+@@ -85,7 +79,7 @@ command help for an example.
+       end
+ 
+       if @options[:spec]
+-        spec, metadata = Gem::Package.raw_spec(path, security_policy)
++        spec, metadata = Gem::Package.raw_spec(path)
+ 
+         if metadata.nil?
+           alert_error "--spec is unsupported on '#{name}' (old format gem)"
+@@ -109,7 +103,7 @@ command help for an example.
+         basename = File.basename path, ".gem"
+         target_dir = File.expand_path basename, options[:target]
+ 
+-        package = Gem::Package.new path, security_policy
++        package = Gem::Package.new path
+         package.extract_files target_dir
+ 
+         say "Unpacked gem: '#{target_dir}'"
+diff --git a/stdlib/rubygems/spec_fetcher.rb b/stdlib/rubygems/spec_fetcher.rb
+index a320999f107c7e016c354466938e6e9edb524c41..620359c2ffbac3530d25f568f299873d412abc2c 100644
+--- a/stdlib/rubygems/spec_fetcher.rb
++++ b/stdlib/rubygems/spec_fetcher.rb
+@@ -225,9 +225,10 @@ class Gem::SpecFetcher
+       # This would be rejected later, so we skip it for performance.
+       next if len <= min_length
+ 
+-      # The candidate name, normalized the same as gem_name.
+-      normalized_name = n.name.downcase
+-      normalized_name.tr!("_-", "")
++      # The candidate name, normalized the same as gem_name. (Opal: upstream
++      # trs in place; Strings are immutable here, so the copy is what tr
++      # answers.)
++      normalized_name = n.name.downcase.tr("_-", "")
+ 
+       # If the gem is "{NAME}-ruby" and "ruby-{NAME}", we want to return it.
+       # But we already removed hyphens, so we check "{NAME}ruby" and "ruby{NAME}".
+diff --git a/stdlib/rubygems/yaml_serializer.rb b/stdlib/rubygems/yaml_serializer.rb
+index b600f3ac01bfb1c52673501d0817d70e1827fb0f..cc7c841add9a4f80036a8207e18785d2794aa13d 100644
+--- a/stdlib/rubygems/yaml_serializer.rb
++++ b/stdlib/rubygems/yaml_serializer.rb
+@@ -286,10 +286,17 @@ module Gem
+         result = coerce(@lines.shift.strip)
+         return register_anchor(anchor, result) if result.is_a?(Mapping) || result.is_a?(Sequence)
+ 
++        # Opal: Strings are immutable here (String#<< raises), so the folded
++        # continuation lines are collected and joined at the end instead of
++        # appended to the scalar as it goes.
++        parts = nil
+         while result.is_a?(String) && @lines.any? &&
+               !@lines[0].strip.empty? && current_indent > indent
+-          result << " " << @lines.shift.strip
++          parts ||= [result]
++          parts << " " << @lines.shift.strip
+         end
++        result = parts.join if parts
++
+         register_anchor(anchor, Scalar.new(value: result))
+       end
+ 
+@@ -297,10 +304,15 @@ module Gem
+         result = coerce(val)
+         return result if result.is_a?(Mapping) || result.is_a?(Sequence)
+ 
++        # Opal: the same rewrite as parse_plain_scalar's.
++        parts = nil
+         while result.is_a?(String) && @lines.any? &&
+               !@lines[0].strip.empty? && current_indent > indent
+-          result << " " << @lines.shift.strip
++          parts ||= [result]
++          parts << " " << @lines.shift.strip
+         end
++        result = parts.join if parts
++
+         Scalar.new(value: result)
+       end
+ 

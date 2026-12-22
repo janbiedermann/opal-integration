@@ -1,0 +1,1846 @@
+From 495395cd4e3a4fe72de45fdb17da325a4b77b91b Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 22 Oct 2026 05:05:30 +0000
+Subject: [PATCH] rubygems: Bundler's foundation slice - the leaf files of
+ lib/bundler
+
+M8.1a: the parts of Bundler that lean on nothing unported yet. The root
+require file (eager requires, no autoloads - the bundle rule), version,
+errors with the full status-code table, current_ruby with its platform
+map, match_platform, constants, deprecate, force_platform, shared_helpers,
+the Gemfile Dependency, and the trimmed rubygems_ext: Gem::Dependency's
+to_lock/source/groups/eql+ForcePlatform patches and the StubSpecification
+permission wrapper, the sections of upstream's file that patch deeper
+waiting for their consumers.
+
+Bundler::VERSION follows Gem::VERSION, the way the two ship in step.
+shared_helpers' subprocess-environment block (set_env/set_path/set_rubyopt
+and the bin/gemspec finders) waits for M8.3's exec; md5_available? answers
+true outright (no openssl to probe, and the corelib's digest ships the MD5
+upstream's LoadError branch then answers with); pwd/chdir run without the
+extension builds' ext_lock.
+
+corelib traps met on the way: the builder resolves literal requires in
+method bodies (openssl became a build error before any rescue could
+answer), and dynamic requires skip silently at run time rather than
+raising LoadError; String#<< is mutable-string territory that corelib
+refuses, so to_lock/pretty_dependency concatenate now; method_defined?
+takes only the name.
+
+spec/opal/gems/bundler_spec.rb: 23 examples over versions, errors and
+their codes, the platform map, Dependency metadata/groups/
+gem_platforms/env-gate/lock writing, the Gem::Dependency patch, and
+SharedHelpers' gemfile/lockfile/root finding through BUNDLE_GEMFILE.
+
+diff --git a/spec/opal/gems/bundler_spec.rb b/spec/opal/gems/bundler_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3530f2bb30ad1f5b1b27387792dd619e9a90e95
+--- /dev/null
++++ b/spec/opal/gems/bundler_spec.rb
+@@ -0,0 +1,192 @@
++require 'spec_helper'
++require 'rubygems'
++require 'fileutils'
++require 'bundler'
++require 'bundler/deprecate'
++
++describe 'Bundler' do
++  describe 'Bundler::Version' do
++    it "keeps the version in step with the ported RubyGems" do
++      Bundler::VERSION.should == Gem::VERSION
++      Bundler.bundler_major_version.should == 4
++      Bundler.gem_version.should be_kind_of(Gem::Version)
++    end
++  end
++
++  describe 'Bundler::CurrentRuby' do
++    it "answers the current engine and platform" do
++      Bundler.current_ruby.ruby?.should == true
++      Bundler.current_ruby.jruby?.should == false
++      Bundler.current_ruby.windows?.should == false
++    end
++
++    it "knows the running Ruby version" do
++      Bundler.current_ruby.on_32?.should == true
++      Bundler.current_ruby.ruby_32?.should == true
++    end
++
++    it "maps the Gemfile platform names onto Gem::Platform" do
++      Bundler::CurrentRuby::PLATFORM_MAP[:ruby].should == Gem::Platform::RUBY
++      Bundler::CurrentRuby::PLATFORM_MAP[:jruby].should == Gem::Platform::JAVA
++      Bundler::CurrentRuby::PLATFORM_MAP[:mswin].should == Gem::Platform::MSWIN
++      Bundler::CurrentRuby::PLATFORM_MAP[:x64_mingw].should == Gem::Platform::UNIVERSAL_MINGW
++    end
++  end
++
++  describe 'Bundler::Dependency' do
++    it "carries the Gemfile metadata through to readers" do
++      dep = Bundler::Dependency.new("foo", ">= 1.0", {
++        "group" => [:test, "dev"],
++        "platforms" => ["jruby", "mswin"],
++        "require" => false,
++      })
++      dep.groups.should == [:test, :dev]
++      dep.platforms.should == [:jruby, :mswin]
++      # require => false asks for nothing to be required: the list comes back empty
++      dep.autorequire.should == []
++      dep.name.should == 'foo'
++      dep.requirement.to_s.should == ">= 1.0"
++    end
++
++    it "defaults to the default group and full inclusion" do
++      dep = Bundler::Dependency.new("plain", ">= 0")
++      dep.groups.should == [:default]
++      dep.should_include?.should == true
++      dep.autorequire.should == nil
++      dep.gemfile_dep?.should == true
++    end
++
++    it "expands platform names through the platform map" do
++      dep = Bundler::Dependency.new("foo", ">= 1.0", {"platforms" => ["jruby"]})
++      dep.gem_platforms([Gem::Platform::RUBY, Gem::Platform::JAVA]).should == [Gem::Platform::JAVA]
++    end
++
++    it "excludes itself on a non-matching platform" do
++      dep = Bundler::Dependency.new("foo", ">= 1.0", {"platforms" => ["jruby", "mswin"]})
++      dep.current_platform?.should == false
++      dep.should_include?.should == false
++    end
++
++    it "reads the env option as an inclusion gate" do
++      ENV['BUNDLER_SPEC_ONLY_ENV'] = 'yes'
++      begin
++        dep = Bundler::Dependency.new("foo", ">= 1.0", {"env" => {'BUNDLER_SPEC_ONLY_ENV' => 'yes'}})
++        dep.current_env?.should == true
++        other = Bundler::Dependency.new("bar", ">= 1.0", {"env" => {'BUNDLER_SPEC_ONLY_ENV' => 'no'}})
++        other.current_env?.should == false
++      ensure
++        ENV.delete 'BUNDLER_SPEC_ONLY_ENV'
++      end
++    end
++
++    it "writes itself for the lockfile, marking a source with a bang" do
++      Bundler::Dependency.new("foo", ">= 1.0").to_lock.should == "  foo (>= 1.0)"
++      dep = Bundler::Dependency.new("bar", "1.0", {"source" => "https://rubygems.org/"})
++      dep.to_lock.should == "  bar (= 1.0)!"
++    end
++
++    it "lets SharedHelpers print it with the platforms" do
++      dep = Bundler::Dependency.new("foo", ">= 1.0", {"platforms" => ["jruby"]})
++      Bundler::SharedHelpers.pretty_dependency(dep).should == "foo (>= 1.0) jruby"
++      plain = Bundler::Dependency.new("plain", ">= 0")
++      Bundler::SharedHelpers.pretty_dependency(plain).should == "plain"
++    end
++  end
++
++  describe 'Gem::Dependency as Bundler patches it' do
++    it "locks a plain Gem::Dependency the same way" do
++      Gem::Dependency.new("a", ">= 1").to_lock.should == "  a (>= 1)"
++      Gem::Dependency.new("b", ">= 0").to_lock.should == "  b"
++    end
++
++    it "answers the source and groups accessors for gemspec dependencies" do
++      dep = Gem::Dependency.new("c", ">= 1")
++      dep.source = :rubygems
++      dep.groups = [:default]
++      dep.source.should == :rubygems
++      dep.groups.should == [:default]
++    end
++
++    it "compares by value" do
++      Gem::Dependency.new("d", ">= 1").should eql(Gem::Dependency.new("d", ">= 1"))
++    end
++  end
++
++  describe 'SharedHelpers gemfile finding' do
++    before :each do
++      @dir = tmp('bundler_gemfiles')
++      FileUtils.mkdir_p(@dir)
++      @gemfile = File.join(@dir, 'Gemfile')
++      File.write(@gemfile, "source 'https://rubygems.org/'\n")
++      @old_gemfile = ENV['BUNDLE_GEMFILE']
++      @old_lockfile = ENV['BUNDLE_LOCKFILE']
++      ENV['BUNDLE_GEMFILE'] = @gemfile
++      ENV.delete 'BUNDLE_LOCKFILE'
++    end
++
++    after :each do
++      if @old_gemfile
++        ENV['BUNDLE_GEMFILE'] = @old_gemfile
++      else
++        ENV.delete 'BUNDLE_GEMFILE'
++      end
++      if @old_lockfile
++        ENV['BUNDLE_LOCKFILE'] = @old_lockfile
++      else
++        ENV.delete 'BUNDLE_LOCKFILE'
++      end
++    end
++
++    it "takes the gemfile from BUNDLE_GEMFILE" do
++      Bundler.default_gemfile.to_s.should == @gemfile
++      Bundler::SharedHelpers.in_bundle?.should == @gemfile
++    end
++
++    it "names the lockfile after the gemfile" do
++      Bundler.default_lockfile.to_s.should == "#{@gemfile}.lock"
++      ENV['BUNDLE_LOCKFILE'] = File.join(@dir, 'other.lock')
++      Bundler.default_lockfile.to_s.should == File.join(@dir, 'other.lock')
++    end
++
++    it "roots the bundle at the gemfile's directory" do
++      Bundler.root.to_s.should == @dir
++    end
++
++    it "raises GemfileNotFound when there is no gemfile" do
++      ENV['BUNDLE_GEMFILE'] = ''
++      -> { Bundler.default_gemfile }.should raise_error(Bundler::GemfileNotFound)
++    end
++  end
++
++  describe 'Bundler::SharedHelpers.feature_removed!' do
++    it "raises the RemovedError" do
++      -> { Bundler::SharedHelpers.feature_removed!('go away') }.should raise_error(Bundler::RemovedError)
++    end
++  end
++
++  describe 'Bundler errors' do
++    it "answers the exit status of each class" do
++      Bundler::GemNotFound.new.status_code.should == 7
++      Bundler::ProductionError.new.status_code.should == 16
++      Bundler::RemovedError.new.status_code.should == 9
++      Bundler::BundlerError.all_errors[Bundler::LockfileError].should == 20
++    end
++
++    it "refuses to register a status code twice" do
++      -> { Class.new(Bundler::BundlerError) { status_code(7) } }.should raise_error(ArgumentError)
++    end
++
++    it "keeps the error hierarchy the CLI relies on" do
++      Bundler::GemfileEvalError.ancestors.should include(Bundler::GemfileError)
++      Bundler::OperationNotSupportedError.ancestors.should include(Bundler::PermissionError)
++      Bundler::BundlerError.ancestors.should include(StandardError)
++    end
++
++    it "phrases the permission error around the path" do
++      error = Bundler::PermissionError.new('vendor/cache', :create)
++      error.message.should include('trying to create')
++      error.message.should include('vendor/cache')
++      error.message.should include('executable permissions for all parent directories')
++    end
++  end
++end
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
+index 6841897186853998217d5aaf87716b9e51f6adaa..d0e25e9fb708cdc2fc2731afc2de1e43476952a6 100644
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
+@@ -1,17 +1,22 @@
+ # frozen_string_literal: true
+ 
+-require_relative "bundler/rubygems_ext"
+-require_relative "bundler/vendored_fileutils"
+-autoload :Pathname, "pathname" unless defined?(Pathname)
+-require "rbconfig"
++# Opal: the port's entry point to Bundler. Upstream reaches for a host
++# RubyGems wrapper (rubygems_ext), FileUtils, Pathname autoloads, an
++# EnvironmentPreserver for the ORIGINAL_ENV constant and the plugin system
++# here; the port keeps the requires it has (no plugin system, no environment
++# preserving until M8.3's exec) and requires everything eagerly - an
++# autoload would leave the constant outside a compiled bundle.
++require "rubygems"
++require "pathname"
+ 
+-require_relative "bundler/errors"
+-require_relative "bundler/environment_preserver"
+-require_relative "bundler/plugin"
+-require_relative "bundler/rubygems_integration"
+ require_relative "bundler/version"
++require_relative "bundler/errors"
++require_relative "bundler/rubygems_ext"
++require_relative "bundler/constants"
+ require_relative "bundler/current_ruby"
+-require_relative "bundler/build_metadata"
++require_relative "bundler/match_platform"
++require_relative "bundler/shared_helpers"
++require_relative "bundler/dependency"
+ 
+ # Bundler provides a consistent environment for Ruby projects by
+ # tracking and installing the exact gems and versions that are needed.
+@@ -26,291 +31,24 @@ require_relative "bundler/build_metadata"
+ # or Bundler.setup to setup environment where only specified gems and their
+ # specified versions could be used.
+ #
+-# See {Bundler documentation}[https://guides.rubygems.org/command-reference/bundle/] for extensive documentation
+-# on gemfiles creation and Bundler usage.
++# See {Bundler documentation}[https://guides.rubygems.org/command-reference/bundle/] for extensive
++# documentation on gemfiles creation and Bundler usage.
+ #
+ # As a standard library inside project, Bundler could be used for introspection
+ # of loaded and required modules.
+ #
+ module Bundler
+-  environment_preserver = EnvironmentPreserver.from_env
+-  ORIGINAL_ENV = environment_preserver.restore
+-  environment_preserver.replace_with_backup
+-  SUDO_MUTEX = Thread::Mutex.new
+-
+-  autoload :Checksum,               File.expand_path("bundler/checksum", __dir__)
+-  autoload :CLI,                    File.expand_path("bundler/cli", __dir__)
+-  autoload :CIDetector,             File.expand_path("bundler/ci_detector", __dir__)
+-  autoload :Definition,             File.expand_path("bundler/definition", __dir__)
+-  autoload :Dependency,             File.expand_path("bundler/dependency", __dir__)
+-  autoload :Deprecate,              File.expand_path("bundler/deprecate", __dir__)
+-  autoload :Digest,                 File.expand_path("bundler/digest", __dir__)
+-  autoload :Dsl,                    File.expand_path("bundler/dsl", __dir__)
+-  autoload :EndpointSpecification,  File.expand_path("bundler/endpoint_specification", __dir__)
+-  autoload :Env,                    File.expand_path("bundler/env", __dir__)
+-  autoload :Fetcher,                File.expand_path("bundler/fetcher", __dir__)
+-  autoload :FeatureFlag,            File.expand_path("bundler/feature_flag", __dir__)
+-  autoload :FREEBSD,                File.expand_path("bundler/constants", __dir__)
+-  autoload :GemHelper,              File.expand_path("bundler/gem_helper", __dir__)
+-  autoload :GemVersionPromoter,     File.expand_path("bundler/gem_version_promoter", __dir__)
+-  autoload :Index,                  File.expand_path("bundler/index", __dir__)
+-  autoload :Injector,               File.expand_path("bundler/injector", __dir__)
+-  autoload :Installer,              File.expand_path("bundler/installer", __dir__)
+-  autoload :LazySpecification,      File.expand_path("bundler/lazy_specification", __dir__)
+-  autoload :LockfileParser,         File.expand_path("bundler/lockfile_parser", __dir__)
+-  autoload :MatchRemoteMetadata,    File.expand_path("bundler/match_remote_metadata", __dir__)
+-  autoload :Materialization,        File.expand_path("bundler/materialization", __dir__)
+-  autoload :NULL,                   File.expand_path("bundler/constants", __dir__)
+-  autoload :Override,               File.expand_path("bundler/override", __dir__)
+-  autoload :ProcessLock,            File.expand_path("bundler/process_lock", __dir__)
+-  autoload :RemoteSpecification,    File.expand_path("bundler/remote_specification", __dir__)
+-  autoload :Resolver,               File.expand_path("bundler/resolver", __dir__)
+-  autoload :Retry,                  File.expand_path("bundler/retry", __dir__)
+-  autoload :RubyDsl,                File.expand_path("bundler/ruby_dsl", __dir__)
+-  autoload :RubyVersion,            File.expand_path("bundler/ruby_version", __dir__)
+-  autoload :Runtime,                File.expand_path("bundler/runtime", __dir__)
+-  autoload :SelfManager,            File.expand_path("bundler/self_manager", __dir__)
+-  autoload :Settings,               File.expand_path("bundler/settings", __dir__)
+-  autoload :SharedHelpers,          File.expand_path("bundler/shared_helpers", __dir__)
+-  autoload :Source,                 File.expand_path("bundler/source", __dir__)
+-  autoload :SourceList,             File.expand_path("bundler/source_list", __dir__)
+-  autoload :SourceMap,              File.expand_path("bundler/source_map", __dir__)
+-  autoload :SpecSet,                File.expand_path("bundler/spec_set", __dir__)
+-  autoload :StubSpecification,      File.expand_path("bundler/stub_specification", __dir__)
+-  autoload :UI,                     File.expand_path("bundler/ui", __dir__)
+-  autoload :URICredentialsFilter,   File.expand_path("bundler/uri_credentials_filter", __dir__)
+-  autoload :URINormalizer,          File.expand_path("bundler/uri_normalizer", __dir__)
+-  autoload :WINDOWS,                File.expand_path("bundler/constants", __dir__)
+-  autoload :SafeMarshal,            File.expand_path("bundler/safe_marshal", __dir__)
+-
+   class << self
+-    def configure
+-      @configure ||= configure_gem_home_and_path
+-    end
+-
+-    def ui
+-      (defined?(@ui) && @ui) || (self.ui = UI::Shell.new)
+-    end
+-
+-    def ui=(ui)
+-      Bundler.rubygems.ui = UI::RGProxy.new(ui)
+-      @ui = ui
+-    end
+-
+-    # Returns absolute path of where gems are installed on the filesystem.
+-    def bundle_path
+-      @bundle_path ||= Pathname.new(configured_bundle_path.path).expand_path(root)
+-    end
+-
+-    def create_bundle_path
+-      mkdir_p(bundle_path) unless bundle_path.exist?
+-
+-      @bundle_path = bundle_path.realpath
+-    rescue Errno::EEXIST
+-      raise PathError, "Could not install to path `#{bundle_path}` " \
+-        "because a file already exists at that path. Either remove or rename the file so the directory can be created."
+-    end
+-
+-    def configured_bundle_path
+-      @configured_bundle_path ||= Bundler.settings.path.tap(&:validate!)
+-    end
+-
+-    # Returns absolute location of where binstubs are installed to.
+-    def bin_path
+-      @bin_path ||= begin
+-        path = Bundler.settings[:bin] || "bin"
+-        Pathname.new(path).expand_path(root).expand_path
+-      end
+-    end
+-
+-    # Turns on the Bundler runtime. After +Bundler.setup+ call, all +load+ or
+-    # +require+ of the gems would be allowed only if they are part of
+-    # the Gemfile or Ruby's standard library. If the versions specified
+-    # in Gemfile, only those versions would be loaded.
+-    #
+-    # Assuming Gemfile
+-    #
+-    #    gem 'first_gem', '= 1.0'
+-    #    group :test do
+-    #      gem 'second_gem', '= 1.0'
+-    #    end
+-    #
+-    # The code using Bundler.setup works as follows:
+-    #
+-    #    require 'third_gem' # allowed, required from global gems
+-    #    require 'first_gem' # allowed, loads the last installed version
+-    #    Bundler.setup
+-    #    require 'fourth_gem' # fails with LoadError
+-    #    require 'second_gem' # loads exactly version 1.0
+-    #
+-    # +Bundler.setup+ can be called only once, all subsequent calls are no-op.
+-    #
+-    # If _groups_ list is provided, only gems from specified groups would
+-    # be allowed (gems specified outside groups belong to special +:default+ group).
+-    #
+-    # To require all gems from Gemfile (or only some groups), see Bundler.require.
+-    #
+-    def setup(*groups)
+-      # Return if all groups are already loaded
+-      return @setup if defined?(@setup) && @setup
+-
+-      configure_custom_gemfile
+-      definition.validate_runtime!
+-
+-      SharedHelpers.print_major_deprecations!
+-
+-      if groups.empty?
+-        # Load all groups, but only once
+-        @setup = load.setup
+-      else
+-        load.setup(*groups)
+-      end
+-    end
+-
+-    def auto_switch
+-      self_manager.restart_with_locked_bundler_if_needed
+-    end
+-
+-    # Automatically install dependencies if <tt>settings[:auto_install]</tt> exists.
+-    # This is set through config cmd `bundle config set --global auto_install 1`.
+-    #
+-    # Note that this method `nil`s out the global Definition object, so it
+-    # should be called first, before you instantiate anything like an
+-    # `Installer` that'll keep a reference to the old one instead.
+-    def auto_install
+-      return unless Bundler.settings[:auto_install]
+-
+-      begin
+-        definition.specs
+-      rescue GemNotFound, GitError
+-        ui.info "Automatically installing missing gems."
+-        reset!
+-        CLI::Install.new({}).run
+-        reset!
+-      end
+-    end
+-
+-    # Setups Bundler environment (see Bundler.setup) if it is not already set,
+-    # and loads all gems from groups specified. Unlike ::setup, can be called
+-    # multiple times with different groups (if they were allowed by setup).
+-    #
+-    # Assuming Gemfile
+-    #
+-    #    gem 'first_gem', '= 1.0'
+-    #    group :test do
+-    #      gem 'second_gem', '= 1.0'
+-    #    end
+-    #
+-    # The code will work as follows:
+-    #
+-    #    Bundler.setup # allow all groups
+-    #    Bundler.require(:default) # requires only first_gem
+-    #    # ...later
+-    #    Bundler.require(:test)   # requires second_gem
+-    #
+-    def require(*groups)
+-      setup(*groups).require(*groups)
+-    end
+-
+-    def load
+-      @load ||= Runtime.new(root, definition)
+-    end
+-
+-    def environment
+-      SharedHelpers.feature_removed! "Bundler.environment has been removed in favor of Bundler.load"
+-    end
+-
+-    # Returns an instance of Bundler::Definition for given Gemfile and lockfile
+-    #
+-    # @param unlock [Hash, Boolean, nil] Gems that have been requested
+-    #   to be updated or true if all gems should be updated
+-    # @param lockfile [Pathname] Path to Gemfile.lock
+-    # @return [Bundler::Definition]
+-    def definition(unlock = nil, lockfile = default_lockfile)
+-      @definition = nil if unlock
+-      @definition ||= begin
+-        configure
+-        Definition.build(default_gemfile, lockfile, unlock)
+-      end
+-    end
+-
+-    def frozen_bundle?
+-      frozen = Bundler.settings[:frozen]
+-      return frozen unless frozen.nil?
+-
+-      Bundler.settings[:deployment]
+-    end
+-
+-    def locked_gems
+-      @locked_gems ||=
+-        if defined?(@definition) && @definition
+-          definition.locked_gems
+-        elsif Bundler.default_lockfile.file?
+-          lock = Bundler.read_file(Bundler.default_lockfile)
+-          LockfileParser.new(lock)
+-        end
+-    end
+-
+-    def ruby_scope
+-      "#{Bundler.rubygems.ruby_engine}/#{RbConfig::CONFIG["ruby_version"]}"
+-    end
+-
+-    def user_home
+-      @user_home ||= begin
+-        home = Bundler.rubygems.user_home
+-        bundle_home = home ? File.join(home, ".bundle") : nil
+-
+-        warning = if home.nil?
+-          "Your home directory is not set."
+-        elsif !File.directory?(home)
+-          "`#{home}` is not a directory."
+-        elsif !File.writable?(home) && (!File.directory?(bundle_home) || !File.writable?(bundle_home))
+-          "`#{home}` is not writable."
+-        end
+-
+-        if warning
+-          Bundler.ui.warn "#{warning}\n"
+-          user_home = tmp_home_path
+-          Bundler.ui.warn "Bundler will use `#{user_home}' as your home directory temporarily.\n"
+-          user_home
+-        else
+-          Pathname.new(home)
+-        end
+-      end
+-    end
+-
+-    def user_bundle_path(dir = "home")
+-      env_var, fallback = case dir
+-                          when "home"
+-                            ["BUNDLE_USER_HOME", proc { Pathname.new(user_home).join(".bundle") }]
+-                          when "cache"
+-                            ["BUNDLE_USER_CACHE", proc { user_bundle_path.join("cache") }]
+-                          when "config"
+-                            ["BUNDLE_USER_CONFIG", proc { user_bundle_path.join("config") }]
+-                          when "plugin"
+-                            ["BUNDLE_USER_PLUGIN", proc { user_bundle_path.join("plugin") }]
+-                          else
+-                            raise BundlerError, "Unknown user path requested: #{dir}"
+-      end
+-      # `fallback` will already be a Pathname, but Pathname.new() is
+-      # idempotent so it's OK
+-      Pathname.new(ENV.fetch(env_var, &fallback))
+-    end
+-
+-    def user_cache
+-      user_bundle_path("cache")
+-    end
+-
+-    def home
+-      bundle_path.join("bundler")
+-    end
+-
+-    def install_path
+-      home.join("gems")
++    # Opal: upstream's `local_platform` first obeys settings'
++    # :force_ruby_platform; settings arrives with M8.2 and the guard comes
++    # back with it. Nothing else to ask here: the port's platform is the
++    # plain "ruby" one (see Gem::Platform.local).
++    def local_platform
++      Gem::Platform.local
+     end
+ 
+-    def specs_path
+-      bundle_path.join("specifications")
++    def generic_local_platform
++      Gem::Platform.generic(local_platform)
+     end
+ 
+     def root
+@@ -323,122 +61,6 @@ module Bundler
+                 end
+     end
+ 
+-    def app_config_path
+-      if app_config = ENV["BUNDLE_APP_CONFIG"]
+-        app_config_pathname = Pathname.new(app_config)
+-
+-        if app_config_pathname.absolute?
+-          app_config_pathname
+-        else
+-          app_config_pathname.expand_path(root)
+-        end
+-      else
+-        root.join(".bundle")
+-      end
+-    end
+-
+-    def app_cache(custom_path = nil)
+-      path = custom_path || root
+-      Pathname.new(path).join(Bundler.settings.app_cache_path)
+-    end
+-
+-    def tmp(name = Process.pid.to_s)
+-      Kernel.send(:require, "tmpdir")
+-      Pathname.new(Dir.mktmpdir(["bundler", name]))
+-    end
+-
+-    def rm_rf(path)
+-      FileUtils.remove_entry_secure(path) if path && File.exist?(path)
+-    end
+-
+-    def settings
+-      @settings ||= Settings.new(app_config_path)
+-    rescue GemfileNotFound
+-      @settings = Settings.new
+-    end
+-
+-    # @return [Hash] Environment present before Bundler was activated
+-    def original_env
+-      ORIGINAL_ENV.clone
+-    end
+-
+-    def clean_env
+-      removed_message =
+-        "`Bundler.clean_env` has been removed in favor of `Bundler.unbundled_env`. " \
+-        "If you instead want the environment before bundler was originally loaded, use `Bundler.original_env`"
+-      Bundler::SharedHelpers.feature_removed!(removed_message)
+-    end
+-
+-    # @return [Hash] Environment with all bundler-related variables removed
+-    def unbundled_env
+-      unbundle_env(original_env)
+-    end
+-
+-    # Remove all bundler-related variables from ENV
+-    def unbundle_env!
+-      ENV.replace(unbundle_env(ENV))
+-    end
+-
+-    # Run block with environment present before Bundler was activated
+-    def with_original_env
+-      with_env(original_env) { yield }
+-    end
+-
+-    def with_clean_env
+-      removed_message =
+-        "`Bundler.with_clean_env` has been removed in favor of `Bundler.with_unbundled_env`. " \
+-        "If you instead want the environment before bundler was originally loaded, use `Bundler.with_original_env`"
+-      Bundler::SharedHelpers.feature_removed!(removed_message)
+-    end
+-
+-    # Run block with all bundler-related variables removed
+-    def with_unbundled_env
+-      with_env(unbundled_env) { yield }
+-    end
+-
+-    # Run subcommand with the environment present before Bundler was activated
+-    def original_system(*args)
+-      with_original_env { Kernel.system(*args) }
+-    end
+-
+-    def clean_system(*args)
+-      removed_message =
+-        "`Bundler.clean_system` has been removed in favor of `Bundler.unbundled_system`. " \
+-        "If you instead want to run the command in the environment before bundler was originally loaded, use `Bundler.original_system`"
+-      Bundler::SharedHelpers.feature_removed!(removed_message)
+-    end
+-
+-    # Run subcommand in an environment with all bundler related variables removed
+-    def unbundled_system(*args)
+-      with_unbundled_env { Kernel.system(*args) }
+-    end
+-
+-    # Run a `Kernel.exec` to a subcommand with the environment present before Bundler was activated
+-    def original_exec(*args)
+-      with_original_env { Kernel.exec(*args) }
+-    end
+-
+-    def clean_exec(*args)
+-      removed_message =
+-        "`Bundler.clean_exec` has been removed in favor of `Bundler.unbundled_exec`. " \
+-        "If you instead want to exec to a command in the environment before bundler was originally loaded, use `Bundler.original_exec`"
+-      Bundler::SharedHelpers.feature_removed!(removed_message)
+-    end
+-
+-    # Run a `Kernel.exec` to a subcommand in an environment with all bundler related variables removed
+-    def unbundled_exec(*args)
+-      with_env(unbundled_env) { Kernel.exec(*args) }
+-    end
+-
+-    def local_platform
+-      return Gem::Platform::RUBY if Bundler.settings[:force_ruby_platform]
+-      Gem::Platform.local
+-    end
+-
+-    def generic_local_platform
+-      Gem::Platform.generic(local_platform)
+-    end
+-
+     def default_gemfile
+       SharedHelpers.default_gemfile
+     end
+@@ -451,249 +73,8 @@ module Bundler
+       SharedHelpers.default_bundle_dir
+     end
+ 
+-    def system_bindir
+-      # Gem.bindir doesn't always return the location that RubyGems will install
+-      # system binaries. If you put '-n foo' in your .gemrc, RubyGems will
+-      # install binstubs there instead. Unfortunately, RubyGems doesn't expose
+-      # that directory at all, so rather than parse .gemrc ourselves, we allow
+-      # the directory to be set as well, via `bundle config set --local bindir foo`.
+-      Bundler.settings[:system_bindir] || Bundler.rubygems.gem_bindir
+-    end
+-
+-    def preferred_gemfile_name
+-      Bundler.settings[:init_gems_rb] ? "gems.rb" : "Gemfile"
+-    end
+-
+-    def use_system_gems?
+-      configured_bundle_path.use_system_gems?
+-    end
+-
+-    def mkdir_p(path)
+-      SharedHelpers.filesystem_access(path, :create) do |p|
+-        FileUtils.mkdir_p(p)
+-      end
+-    end
+-
+-    def which(executable)
+-      executable_path = find_executable(executable)
+-      return executable_path if executable_path
+-
+-      if (paths = ENV["PATH"])
+-        quote = '"'
+-        paths.split(File::PATH_SEPARATOR).find do |path|
+-          path = path[1..-2] if path.start_with?(quote) && path.end_with?(quote)
+-          executable_path = find_executable(File.expand_path(executable, path))
+-          return executable_path if executable_path
+-        end
+-      end
+-    end
+-
+-    def find_executable(path)
+-      extensions = RbConfig::CONFIG["EXECUTABLE_EXTS"]&.split
+-      extensions = [RbConfig::CONFIG["EXEEXT"]] unless extensions&.any?
+-      candidates = extensions.map {|ext| "#{path}#{ext}" }
+-
+-      candidates.find {|candidate| File.file?(candidate) && File.executable?(candidate) }
+-    end
+-
+-    def read_file(file)
+-      SharedHelpers.filesystem_access(file, :read) do
+-        File.open(file, "r:UTF-8", &:read)
+-      end
+-    end
+-
+-    def safe_load_marshal(data)
+-      if Gem.respond_to?(:load_safe_marshal)
+-        Gem.load_safe_marshal
+-        begin
+-          Gem::SafeMarshal.safe_load(data)
+-        rescue Gem::SafeMarshal::Reader::Error, Gem::SafeMarshal::Visitors::ToRuby::Error => e
+-          raise MarshalError, "#{e.class}: #{e.message}"
+-        end
+-      else
+-        load_marshal(data, marshal_proc: SafeMarshal.proc)
+-      end
+-    end
+-
+-    def load_gemspec(file, validate = false)
+-      @gemspec_cache ||= {}
+-      key = File.expand_path(file)
+-      @gemspec_cache[key] ||= load_gemspec_uncached(file, validate)
+-      # Protect against caching side-effected gemspecs by returning a
+-      # new instance each time.
+-      @gemspec_cache[key]&.dup
+-    end
+-
+-    def load_gemspec_uncached(file, validate = false)
+-      path = Pathname.new(file).expand_path
+-      contents = read_file(path.to_s)
+-      spec = eval_gemspec(path, contents)
+-      return unless spec
+-      spec.loaded_from = path.to_s
+-      Bundler.rubygems.validate(spec) if validate
+-      spec
+-    end
+-
+-    def clear_gemspec_cache
+-      @gemspec_cache = {}
+-    end
+-
+-    def git_present?
+-      return @git_present if defined?(@git_present)
+-      @git_present = Bundler.which("git")
+-    end
+-
+-    def feature_flag
+-      @feature_flag ||= FeatureFlag.new(Bundler.settings[:simulate_version] || VERSION)
+-    end
+-
+-    def reset!
+-      reset_paths!
+-      Plugin.reset!
+-      reset_rubygems!
+-    end
+-
+-    def reset_settings_and_root!
+-      @settings = nil
+-      @root = nil
+-    end
+-
+-    def reset_paths!
+-      @bin_path = nil
+-      @bundle_path = nil
+-      @configure = nil
+-      @configured_bundle_path = nil
+-      @definition = nil
+-      @load = nil
+-      @locked_gems = nil
+-      @root = nil
+-      @settings = nil
+-      @setup = nil
+-      @user_home = nil
+-    end
+-
+-    def reset_rubygems!
+-      return unless defined?(@rubygems) && @rubygems
+-      rubygems.undo_replacements
+-      rubygems.reset
+-      @rubygems = nil
+-    end
+-
+-    def configure_gem_home_and_path(path = bundle_path)
+-      configure_gem_path
+-      configure_gem_home(path)
+-      Bundler.rubygems.clear_paths
+-    end
+-
+-    def configure_custom_gemfile(custom_gemfile = nil)
+-      custom_gemfile ||= Bundler.settings[:gemfile]
+-
+-      if custom_gemfile && !custom_gemfile.empty?
+-        Bundler::SharedHelpers.set_env "BUNDLE_GEMFILE", File.expand_path(custom_gemfile)
+-        reset_settings_and_root!
+-      end
+-    end
+-
+-    def self_manager
+-      @self_manager ||= begin
+-                          require_relative "bundler/self_manager"
+-                          Bundler::SelfManager.new
+-                        end
+-    end
+-
+-    private
+-
+-    def unbundle_env(env)
+-      if env.key?("BUNDLER_ORIG_MANPATH")
+-        env["MANPATH"] = env["BUNDLER_ORIG_MANPATH"]
+-      end
+-
+-      env.delete_if {|k, _| k[0, 7] == "BUNDLE_" }
+-      env.delete("BUNDLER_SETUP")
+-
+-      if env.key?("RUBYOPT")
+-        rubyopt = env["RUBYOPT"].split(" ")
+-        rubyopt.delete("-r#{File.expand_path("bundler/setup", __dir__)}")
+-        rubyopt.delete("-rbundler/setup")
+-        env["RUBYOPT"] = rubyopt.join(" ")
+-      end
+-
+-      if env.key?("RUBYLIB")
+-        rubylib = env["RUBYLIB"].split(File::PATH_SEPARATOR)
+-        rubylib.delete(__dir__)
+-        env["RUBYLIB"] = rubylib.join(File::PATH_SEPARATOR)
+-      end
+-
+-      env
+-    end
+-
+-    def load_marshal(data, marshal_proc: nil)
+-      Marshal.load(data, marshal_proc)
+-    rescue TypeError => e
+-      raise MarshalError, "#{e.class}: #{e.message}"
+-    end
+-
+-    def eval_yaml_gemspec(path, contents)
+-      Kernel.require "psych"
+-
+-      Gem::Specification.from_yaml(contents)
+-    end
+-
+-    def eval_gemspec(path, contents)
+-      if contents.start_with?("---") # YAML header
+-        eval_yaml_gemspec(path, contents)
+-      else
+-        # Eval the gemspec from its parent directory, because some gemspecs
+-        # depend on "./" relative paths. The caller expands `path` first, since
+-        # expanding it here would resolve against the gemspec directory once
+-        # the chdir is active.
+-        SharedHelpers.chdir(path.dirname.to_s) do
+-          # TOPLEVEL_BINDING always belongs to the main box, so inside a
+-          # Ruby::Box use a binding from the box Bundler is loaded in, where
+-          # Gem::Specification carries Bundler's own monkey patches.
+-          eval_binding = if defined?(Ruby::Box) && Ruby::Box.enabled?
+-            Ruby::Box.current.eval("binding")
+-          else
+-            TOPLEVEL_BINDING.dup
+-          end
+-          eval(contents, eval_binding, path.to_s)
+-        end
+-      end
+-    rescue ScriptError, StandardError => e
+-      msg = "There was an error while loading `#{path.basename}`: #{e.message}"
+-
+-      raise GemspecError, Dsl::DSLError.new(msg, path.to_s, e.backtrace, contents)
+-    end
+-
+-    def configure_gem_path
+-      unless use_system_gems?
+-        # this needs to be empty string to cause
+-        # PathSupport.split_gem_path to only load up the
+-        # Bundler --path setting as the GEM_PATH.
+-        Bundler::SharedHelpers.set_env "GEM_PATH", ""
+-      end
+-    end
+-
+-    def configure_gem_home(path)
+-      Bundler::SharedHelpers.set_env "GEM_HOME", path.to_s
+-    end
+-
+-    def tmp_home_path
+-      Kernel.send(:require, "tmpdir")
+-      SharedHelpers.filesystem_access(Dir.tmpdir) do
+-        path = Bundler.tmp
+-        at_exit { Bundler.rm_rf(path) }
+-        path
+-      end
+-    end
+-
+-    # @param env [Hash]
+-    def with_env(env)
+-      backup = ENV.to_hash
+-      ENV.replace(env)
+-      yield
+-    ensure
+-      ENV.replace(backup)
+-    end
++    # Opal: bundle_path, specs_path, user_home, configure, ui and the reset
++    # family wait for M8.2, where settings and the bundle directory become
++    # live code.
+   end
+ end
+diff --git a/stdlib/bundler/constants.rb b/stdlib/bundler/constants.rb
+index 4d86b1ac89b77acd0ae5116a457433661b39d2a7..fd26dd106e15c4c79919f8a9c2905800dcfa3923 100644
+--- a/stdlib/bundler/constants.rb
++++ b/stdlib/bundler/constants.rb
+@@ -2,13 +2,14 @@
+ 
+ require "rbconfig"
+ 
++# Opal: upstream autoloads these from this file through a `constants` path;
++# the port requires it eagerly - an autoloaded constant would sit outside a
++# compiled bundle. NULL is left out: Opal's File has no NULL device constant,
++# and it lands where shell redirection does, with M8.3's binstubs.
+ module Bundler
+   WINDOWS = RbConfig::CONFIG["host_os"] =~ /(mswin|mingw)/
+   deprecate_constant :WINDOWS
+ 
+   FREEBSD = RbConfig::CONFIG["host_os"].to_s.include?("bsd")
+   deprecate_constant :FREEBSD
+-
+-  NULL = File::NULL
+-  deprecate_constant :NULL
+ end
+diff --git a/stdlib/bundler/current_ruby.rb b/stdlib/bundler/current_ruby.rb
+index 17c7655adb588f3a00b8e3e5f6974d08a2ddb9d7..5ac83d406ddb44740f34cb75148aefcac07fc521 100644
+--- a/stdlib/bundler/current_ruby.rb
++++ b/stdlib/bundler/current_ruby.rb
+@@ -1,7 +1,8 @@
+ # frozen_string_literal: true
+ 
+-require_relative "rubygems_ext"
+-
++# Opal: upstream requires "bundler/rubygems_ext" here for the patches it puts
++# over a host Gem; the port already runs on the ported Gem, so there is
++# nothing to patch under and the require goes.
+ module Bundler
+   # Returns current version of Ruby
+   #
+diff --git a/stdlib/bundler/dependency.rb b/stdlib/bundler/dependency.rb
+index 7a7f7944c8492f5dbfdff55a20fa99a9fd2c729d..e19677d70e1d4bcda780b1bd1ecaa35c9d7799a9 100644
+--- a/stdlib/bundler/dependency.rb
++++ b/stdlib/bundler/dependency.rb
+@@ -141,8 +141,9 @@ module Bundler
+     end
+ 
+     def to_lock
++      # Opal: String#<< is not in corelib, see Gem::Dependency#to_lock.
+       out = super
+-      out << "!" if source
++      out += "!" if source
+       out
+     end
+ 
+diff --git a/stdlib/bundler/errors.rb b/stdlib/bundler/errors.rb
+index dff5d931288706746210433295ccbc1b06586847..95b3706b252da0b0a7e0fc315cf5657e3fc54d5b 100644
+--- a/stdlib/bundler/errors.rb
++++ b/stdlib/bundler/errors.rb
+@@ -1,5 +1,7 @@
+ # frozen_string_literal: true
+ 
++# The error classes Bundler raises, ported whole: each status_code is the
++# exit code `bundle` answers with, so the table is part of the CLI contract.
+ module Bundler
+   class BundlerError < StandardError
+     def self.status_code(code)
+@@ -37,6 +39,7 @@ module Bundler
+   class HTTPError < BundlerError
+     status_code(17)
+     def filter_uri(uri)
++      # Opal: URICredentialsFilter arrives with M8.4's remote sources.
+       URICredentialsFilter.credential_filtered_uri(uri)
+     end
+   end
+@@ -76,15 +79,16 @@ module Bundler
+ 
+     def mismatch_resolution_instructions
+       removable, remote = [@existing, @checksum].partition(&:removable?)
++      # Opal: no String#<< in corelib, the message concatenates.
+       case removable.size
+       when 1
+         msg = +"If you trust #{remote.first.sources.first}, to resolve this issue you can:\n"
+-        msg << removable.first.removal_instructions
++        msg += removable.first.removal_instructions
+       when 2
+         msg = +"To resolve this issue you can either:\n"
+-        msg << @checksum.removal_instructions
+-        msg << "or if you are sure that the new checksum from #{@checksum.sources.first} is correct:\n"
+-        msg << @existing.removal_instructions
++        msg += @checksum.removal_instructions
++        msg += "or if you are sure that the new checksum from #{@checksum.sources.first} is correct:\n"
++        msg += @existing.removal_instructions
+       end
+     end
+ 
+diff --git a/stdlib/bundler/rubygems_ext.rb b/stdlib/bundler/rubygems_ext.rb
+index d3c4ce6d9dcf94fe837b3ea9b3c23dcd6812e993..9cf119591ed09989fe3b3521e07cdab3ced5fdcb 100644
+--- a/stdlib/bundler/rubygems_ext.rb
++++ b/stdlib/bundler/rubygems_ext.rb
+@@ -1,387 +1,16 @@
+ # frozen_string_literal: true
+ 
+-require "rubygems" unless defined?(Gem)
+-
+-# We can't let `Gem::Source` be autoloaded in the `Gem::Specification#source`
+-# redefinition below, so we need to load it upfront. The reason is that if
+-# Bundler monkeypatches are loaded before RubyGems activates an executable (for
+-# example, through `ruby -rbundler -S irb`), gem activation might end up calling
+-# the redefined `Gem::Specification#source` and triggering the `Gem::Source`
+-# autoload. That would result in requiring "rubygems/source" inside another
+-# require, which would trigger a monitor error and cause the `autoload` to
+-# eventually fail. A better solution is probably to completely avoid autoloading
+-# `Gem::Source` from the redefined `Gem::Specification#source`.
+-require "rubygems/source"
+-
+-# Can be removed once RubyGems 4.0.0 support is dropped
+-unless Gem::BasicSpecification.method_defined?(:content_address)
+-  Gem::BasicSpecification.attr_accessor :content_address
+-end
+-
+-# Can be removed once RubyGems 4.0.0 support is dropped
+-unless Gem::NameTuple.method_defined?(:content_address)
+-  Gem::NameTuple.attr_reader :content_address
+-end
+-
++require "rubygems/dependency"
++require "rubygems/stub_specification"
++
++# Opal: a partial port of upstream's rubygems_ext.rb. Upstream patches a host
++# RubyGems it does not control; the port sits on the ported one, so only the
++# additions Bundler's own files expect go on top. The Platform, Specification,
++# BasicSpecification, NameTuple and compact-index sections arrive with their
++# consumers (M8.1's sources and lockfile, M8.4's remote index), and the
++# FilterIgnoredSpecs backport goes: the port's Gem is 4.1, beyond the version
++# that needed it.
+ module Gem
+-  # Can be removed once RubyGems 4.0.0 support is dropped
+-  unless defined?(Gem::ContentAddress)
+-    module ContentAddress
+-      def self.match?(token)
+-        false
+-      end
+-
+-      def self.eligible?(spec, validate_ruby_abi: true)
+-        false
+-      end
+-
+-      def self.content_addressed?(spec, validate_ruby_abi: true)
+-        false
+-      end
+-
+-      def self.content_addressed_row?(suffix, platform, required_ruby_version = nil, validate_ruby_abi: true)
+-        false
+-      end
+-    end
+-  end
+-
+-  # Can be removed once RubyGems 4.0.0 support is dropped
+-  class SpecificationRecord
+-    unless respond_to?(:specification_dir_for)
+-      def self.specification_dir_for(spec, base_dir)
+-        File.join(base_dir, "specifications")
+-      end
+-    end
+-
+-    unless respond_to?(:dirs_from)
+-      def self.dirs_from(paths)
+-        paths.map {|path| File.join(path, "specifications") }
+-      end
+-    end
+-  end
+-
+-  # Can be removed once RubyGems 3.5.11 support is dropped
+-  unless Gem.respond_to?(:freebsd_platform?)
+-    def self.freebsd_platform?
+-      RbConfig::CONFIG["host_os"].to_s.include?("bsd")
+-    end
+-  end
+-
+-  # Can be removed once RubyGems 3.5.18 support is dropped
+-  unless Gem.respond_to?(:open_file_with_lock)
+-    class << self
+-      remove_method :open_file_with_flock if Gem.respond_to?(:open_file_with_flock)
+-
+-      def open_file_with_flock(path, &block)
+-        # read-write mode is used rather than read-only in order to support NFS
+-        mode = IO::RDWR | IO::APPEND | IO::CREAT | IO::BINARY
+-        mode |= IO::SHARE_DELETE if IO.const_defined?(:SHARE_DELETE)
+-
+-        File.open(path, mode) do |io|
+-          begin
+-            io.flock(File::LOCK_EX)
+-          rescue Errno::ENOSYS, Errno::ENOTSUP
+-          end
+-          yield io
+-        end
+-      end
+-
+-      def open_file_with_lock(path, &block)
+-        file_lock = "#{path}.lock"
+-        open_file_with_flock(file_lock, &block)
+-      ensure
+-        FileUtils.rm_f file_lock
+-      end
+-    end
+-  end
+-
+-  require "rubygems/platform"
+-
+-  class Platform
+-    # Can be removed once RubyGems 3.6.9 support is dropped
+-    unless respond_to?(:generic)
+-      JAVA  = Gem::Platform.new("java") # :nodoc:
+-      MSWIN = Gem::Platform.new("mswin32") # :nodoc:
+-      MSWIN64 = Gem::Platform.new("mswin64") # :nodoc:
+-      MINGW = Gem::Platform.new("x86-mingw32") # :nodoc:
+-      X64_MINGW_LEGACY = Gem::Platform.new("x64-mingw32") # :nodoc:
+-      X64_MINGW = Gem::Platform.new("x64-mingw-ucrt") # :nodoc:
+-      UNIVERSAL_MINGW = Gem::Platform.new("universal-mingw") # :nodoc:
+-      WINDOWS = [MSWIN, MSWIN64, UNIVERSAL_MINGW].freeze # :nodoc:
+-      X64_LINUX = Gem::Platform.new("x86_64-linux") # :nodoc:
+-      X64_LINUX_MUSL = Gem::Platform.new("x86_64-linux-musl") # :nodoc:
+-
+-      GENERICS = [JAVA, *WINDOWS].freeze # :nodoc:
+-      private_constant :GENERICS
+-
+-      GENERIC_CACHE = GENERICS.each_with_object({}) {|g, h| h[g] = g } # :nodoc:
+-      private_constant :GENERIC_CACHE
+-
+-      class << self
+-        ##
+-        # Returns the generic platform for the given platform.
+-
+-        def generic(platform)
+-          return Gem::Platform::RUBY if platform.nil? || platform == Gem::Platform::RUBY
+-
+-          GENERIC_CACHE[platform] ||= begin
+-            found = GENERICS.find do |match|
+-              platform === match
+-            end
+-            found || Gem::Platform::RUBY
+-          end
+-        end
+-
+-        ##
+-        # Returns the platform specificity match for the given spec platform and user platform.
+-
+-        def platform_specificity_match(spec_platform, user_platform)
+-          return -1 if spec_platform == user_platform
+-          return 1_000_000 if spec_platform.nil? || spec_platform == Gem::Platform::RUBY || user_platform == Gem::Platform::RUBY
+-
+-          os_match(spec_platform, user_platform) +
+-            cpu_match(spec_platform, user_platform) * 10 +
+-            version_match(spec_platform, user_platform) * 100
+-        end
+-
+-        ##
+-        # Sorts and filters the best platform match for the given matching specs and platform.
+-
+-        def sort_and_filter_best_platform_match(matching, platform)
+-          return matching if matching.one?
+-
+-          exact = matching.select {|spec| spec.platform == platform }
+-          return exact if exact.any?
+-
+-          sorted_matching = sort_best_platform_match(matching, platform)
+-          exemplary_spec = sorted_matching.first
+-
+-          sorted_matching.take_while {|spec| same_specificity?(platform, spec, exemplary_spec) && same_deps?(spec, exemplary_spec) }
+-        end
+-
+-        ##
+-        # Sorts the best platform match for the given matching specs and platform.
+-
+-        def sort_best_platform_match(matching, platform)
+-          matching.sort_by.with_index do |spec, i|
+-            [
+-              platform_specificity_match(spec.platform, platform),
+-              i, # for stable sort
+-            ]
+-          end
+-        end
+-
+-        private
+-
+-        def same_specificity?(platform, spec, exemplary_spec)
+-          platform_specificity_match(spec.platform, platform) == platform_specificity_match(exemplary_spec.platform, platform)
+-        end
+-
+-        def same_deps?(spec, exemplary_spec)
+-          spec.required_ruby_version == exemplary_spec.required_ruby_version &&
+-            spec.required_rubygems_version == exemplary_spec.required_rubygems_version &&
+-            spec.dependencies.sort == exemplary_spec.dependencies.sort
+-        end
+-
+-        def os_match(spec_platform, user_platform)
+-          if spec_platform.os == user_platform.os
+-            0
+-          else
+-            1
+-          end
+-        end
+-
+-        def cpu_match(spec_platform, user_platform)
+-          if spec_platform.cpu == user_platform.cpu
+-            0
+-          elsif spec_platform.cpu == "arm" && user_platform.cpu.to_s.start_with?("arm")
+-            0
+-          elsif spec_platform.cpu.nil? || spec_platform.cpu == "universal"
+-            1
+-          else
+-            2
+-          end
+-        end
+-
+-        def version_match(spec_platform, user_platform)
+-          if spec_platform.version == user_platform.version
+-            0
+-          elsif spec_platform.version.nil?
+-            1
+-          else
+-            2
+-          end
+-        end
+-      end
+-
+-    end
+-  end
+-
+-  require "rubygems/specification"
+-
+-  # Can be removed once RubyGems 3.5.14 support is dropped
+-  VALIDATES_FOR_RESOLUTION = Specification.new.respond_to?(:validate_for_resolution).freeze
+-
+-  class Specification
+-    # Can be removed once RubyGems 3.5.15 support is dropped
+-    correct_array_attributes = @@default_value.select {|_k,v| v.is_a?(Array) }.keys
+-    unless @@array_attributes == correct_array_attributes
+-      @@array_attributes = correct_array_attributes # rubocop:disable Style/ClassVars
+-    end
+-
+-    require_relative "match_metadata"
+-    require_relative "match_platform"
+-
+-    include ::Bundler::MatchMetadata
+-
+-    attr_accessor :remote, :relative_loaded_from
+-
+-    module AllowSettingSource
+-      attr_writer :source
+-
+-      def source
+-        (defined?(@source) && @source) || super
+-      end
+-    end
+-
+-    prepend AllowSettingSource
+-
+-    alias_method :rg_full_gem_path, :full_gem_path
+-    alias_method :rg_loaded_from,   :loaded_from
+-
+-    def full_gem_path
+-      if source.respond_to?(:root)
+-        File.expand_path(File.dirname(loaded_from), source.root)
+-      else
+-        rg_full_gem_path
+-      end
+-    end
+-
+-    def loaded_from
+-      if relative_loaded_from
+-        source.path.join(relative_loaded_from).to_s
+-      else
+-        rg_loaded_from
+-      end
+-    end
+-
+-    def load_paths
+-      full_require_paths
+-    end
+-
+-    alias_method :rg_extension_dir, :extension_dir
+-    def extension_dir
+-      # following instance variable is already used in original method
+-      # and that is the reason to prefix it with bundler_ and add rubocop exception
+-      @bundler_extension_dir ||= if source.respond_to?(:extension_dir_name) # rubocop:disable Naming/MemoizedInstanceVariableName
+-        unique_extension_dir = [source.extension_dir_name, File.basename(full_gem_path)].uniq.join("-")
+-        File.expand_path(File.join(extensions_dir, unique_extension_dir))
+-      else
+-        rg_extension_dir
+-      end
+-    end
+-
+-    alias_method :rg_build_info_dir, :build_info_dir
+-    def build_info_dir
+-      # A git checkout's build logs belong with that checkout's extension build.
+-      # base_dir points at the directory holding every checkout, so logs keyed by
+-      # full_name would collide between revisions of the same gem and would sit
+-      # outside anything `bundle clean` prunes. extension_dir is unique per
+-      # revision and goes away with the checkout.
+-      if source.respond_to?(:extension_dir_name)
+-        extension_dir
+-      else
+-        rg_build_info_dir
+-      end
+-    end
+-
+-    # Can be removed once RubyGems 3.5.21 support is dropped
+-    remove_method :gem_dir if method_defined?(:gem_dir, false)
+-
+-    def gem_dir
+-      full_gem_path
+-    end
+-
+-    def insecurely_materialized?
+-      false
+-    end
+-
+-    def groups
+-      @groups ||= []
+-    end
+-
+-    def git_version
+-      return unless loaded_from && source.is_a?(Bundler::Source::Git)
+-      " #{source.revision[0..6]}"
+-    end
+-
+-    def to_gemfile(path = nil)
+-      gemfile = String.new("source 'https://rubygems.org'\n")
+-      gemfile << dependencies_to_gemfile(nondevelopment_dependencies)
+-      unless development_dependencies.empty?
+-        gemfile << "\n"
+-        gemfile << dependencies_to_gemfile(development_dependencies, :development)
+-      end
+-      gemfile
+-    end
+-
+-    def nondevelopment_dependencies
+-      dependencies - development_dependencies
+-    end
+-
+-    def installation_missing?
+-      !default_gem? && !File.directory?(full_gem_path)
+-    end
+-
+-    def lock_name
+-      @lock_name ||= name_tuple.lock_name
+-    end
+-
+-    unless VALIDATES_FOR_RESOLUTION
+-      def validate_for_resolution
+-        SpecificationPolicy.new(self).validate_for_resolution
+-      end
+-    end
+-
+-    if Gem.rubygems_version < Gem::Version.new("3.5.22")
+-      module FixPathSourceMissingExtensions
+-        def missing_extensions?
+-          return false if %w[Bundler::Source::Path Bundler::Source::Gemspec].include?(source.class.name)
+-
+-          super
+-        end
+-      end
+-
+-      prepend FixPathSourceMissingExtensions
+-    end
+-
+-    private
+-
+-    def dependencies_to_gemfile(dependencies, group = nil)
+-      gemfile = String.new
+-      if dependencies.any?
+-        gemfile << "group :#{group} do\n" if group
+-        dependencies.each do |dependency|
+-          gemfile << "  " if group
+-          gemfile << %(gem "#{dependency.name}")
+-          req = dependency.requirements_list.first
+-          gemfile << %(, "#{req}") if req
+-          gemfile << "\n"
+-        end
+-        gemfile << "end\n" if group
+-      end
+-      gemfile
+-    end
+-  end
+-
+-  unless VALIDATES_FOR_RESOLUTION
+-    class SpecificationPolicy
+-      def validate_for_resolution
+-        validate_required!
+-      end
+-    end
+-  end
+-
+   module BetterPermissionError
+     def data
+       super
+@@ -390,8 +19,6 @@ module Gem
+     end
+   end
+ 
+-  require "rubygems/stub_specification"
+-
+   class StubSpecification
+     prepend BetterPermissionError
+   end
+@@ -407,7 +34,10 @@ module Gem
+ 
+     alias_method :eql?, :==
+ 
+-    unless method_defined?(:encode_with, false)
++    # Opal: corelib's method_defined? answers for inherited methods too and
++    # takes no second argument; the ported Dependency defines encode_with
++    # itself, so the guard reads false here either way.
++    unless method_defined?(:encode_with)
+       def encode_with(coder)
+         [:@name, :@requirement, :@type, :@prerelease, :@version_requirements].each do |ivar|
+           coder[ivar.to_s.sub(/^@/, "")] = instance_variable_get(ivar)
+@@ -416,158 +46,14 @@ module Gem
+     end
+ 
+     def to_lock
++      # Opal: corelib has no mutable String#<< (see unsupported.rb), so the
++      # appends go through concatenation.
+       out = String.new("  #{name}")
+       unless requirement.none?
+         reqs = requirement.requirements.map {|o, v| "#{o} #{v}" }.sort.reverse
+-        out << " (#{reqs.join(", ")})"
++        out += " (#{reqs.join(", ")})"
+       end
+       out
+     end
+-
+-    if Gem.rubygems_version < Gem::Version.new("3.5.22")
+-      module FilterIgnoredSpecs
+-        def matching_specs(platform_only = false)
+-          super.reject(&:ignored?)
+-        end
+-      end
+-
+-      prepend FilterIgnoredSpecs
+-    end
+-  end
+-
+-  # On universal Rubies, resolve the "universal" arch to the real CPU arch, without changing the extension directory.
+-  class BasicSpecification
+-    if /^universal\.(?<arch>.*?)-/ =~ (CROSS_COMPILING || RUBY_PLATFORM)
+-      local_platform = Platform.local
+-      if local_platform.cpu == "universal"
+-        ORIGINAL_LOCAL_PLATFORM = local_platform.to_s.freeze
+-
+-        local_platform.cpu = if arch == "arm64e" # arm64e is only permitted for Apple system binaries
+-          "arm64"
+-        else
+-          arch
+-        end
+-
+-        def extensions_dir
+-          @extensions_dir ||=
+-            Gem.default_ext_dir_for(base_dir) || File.join(base_dir, "extensions", ORIGINAL_LOCAL_PLATFORM, Gem.extension_api_version)
+-        end
+-      end
+-    end
+-
+-    # Can be removed once RubyGems 3.5.22 support is dropped
+-    unless new.respond_to?(:ignored?)
+-      def ignored?
+-        return @ignored unless @ignored.nil?
+-
+-        @ignored = missing_extensions?
+-      end
+-    end
+-
+-    # Can be removed once RubyGems 3.6.9 support is dropped
+-    unless new.respond_to?(:installable_on_platform?)
+-      include(::Bundler::MatchPlatform)
+-    end
+-  end
+-
+-  require "rubygems/name_tuple"
+-
+-  class NameTuple
+-    # Versions of RubyGems before about 3.5.0 don't to_s the platform.
+-    unless Gem::NameTuple.new("a", Gem::Version.new("1"), Gem::Platform.new("x86_64-linux")).platform.is_a?(String)
+-      alias_method :initialize_with_platform, :initialize
+-
+-      def initialize(name, version, platform = Gem::Platform::RUBY, content_address = nil)
+-        @content_address = content_address
+-        if Gem::Platform === platform
+-          initialize_with_platform(name, version, platform.to_s)
+-        else
+-          initialize_with_platform(name, version, platform)
+-        end
+-      end
+-    end
+-
+-    unless instance_method(:initialize).parameters.any? {|kind, name| kind == :key && name == :content_address }
+-      alias_method :initialize_without_content_address, :initialize
+-
+-      def initialize(name, version, platform = Gem::Platform::RUBY, content_address: nil)
+-        initialize_without_content_address(name, version, platform)
+-        @content_address = content_address
+-      end
+-    end
+-
+-    def lock_name
+-      if platform == Gem::Platform::RUBY
+-        "#{name} (#{version})"
+-      else
+-        "#{name} (#{version}-#{platform})"
+-      end
+-    end
+-  end
+-
+-  unless Gem.rubygems_version >= Gem::Version.new("3.5.19")
+-    class Resolver::ActivationRequest
+-      remove_method :installed?
+-
+-      def installed?
+-        case @spec
+-        when Gem::Resolver::VendorSpecification then
+-          true
+-        else
+-          this_spec = full_spec
+-
+-          Gem::Specification.any? do |s|
+-            s == this_spec && s.base_dir == this_spec.base_dir
+-          end
+-        end
+-      end
+-    end
+-  end
+-
+-  unless Gem.rubygems_version >= Gem::Version.new("3.6.7")
+-    module UnfreezeCompactIndexParsedResponse
+-      def parse(line)
+-        version, platform, dependencies, requirements = super
+-        [version, platform, dependencies.frozen? ? dependencies.dup : dependencies, requirements.frozen? ? requirements.dup : requirements]
+-      end
+-    end
+-
+-    Resolver::APISet::GemParser.prepend(UnfreezeCompactIndexParsedResponse)
+-  end
+-
+-  # RubyGems before 4.0.13 split compact index dependency/requirement entries
+-  # on every colon, which mangles metadata values that contain colons such as
+-  # the `created_at` timestamps the cooldown feature relies on. Split only on
+-  # the first colon so those values survive on older RubyGems.
+-  #
+-  # The module is defined unconditionally so it stays testable on any RubyGems,
+-  # but only prepended when the host RubyGems still has the buggy behavior.
+-  module SplitCompactIndexEntryOnFirstColon
+-    private
+-
+-    def parse_dependency(string)
+-      dependency = string.split(":", 2)
+-      dependency[-1] = dependency[-1].split("&") if dependency.size > 1
+-      dependency[0] = -dependency[0]
+-      dependency
+-    end
+-  end
+-
+-  unless Gem.rubygems_version >= Gem::Version.new("4.0.13")
+-    Resolver::APISet::GemParser.prepend(SplitCompactIndexEntryOnFirstColon)
+-  end
+-
+-  if Gem.rubygems_version < Gem::Version.new("3.6.0")
+-    class Package; end
+-    require "rubygems/package/tar_reader"
+-    require "rubygems/package/tar_reader/entry"
+-
+-    module FixFullNameEncoding
+-      def full_name
+-        super.force_encoding(Encoding::UTF_8)
+-      end
+-    end
+-
+-    Package::TarReader::Entry.prepend(FixFullNameEncoding)
+   end
+ end
+diff --git a/stdlib/bundler/shared_helpers.rb b/stdlib/bundler/shared_helpers.rb
+index 09cee899e1a5bb2e48e46976318ca34c1b82c717..00d86ef07e21a525abe5fb4d37209d903eda4efb 100644
+--- a/stdlib/bundler/shared_helpers.rb
++++ b/stdlib/bundler/shared_helpers.rb
+@@ -1,14 +1,19 @@
+ # frozen_string_literal: true
+ 
+ require_relative "version"
+-require_relative "rubygems_integration"
+ require_relative "current_ruby"
+ 
++# Opal: upstream requires "bundler/rubygems_integration" here (its wrapper
++# over a host RubyGems) and autoloads WINDOWS/FREEBSD/NULL from "constants";
++# the port requires no integration layer yet (it arrives with M8.1's sources)
++# and requires "bundler/constants" from "bundler.rb", where autoloads would
++# leave it outside a compiled bundle.
++#
++# The subprocess-environment block - set_bundle_environment, set_env,
++# set_bundle_variables, set_path, set_rubyopt, set_rubylib, bundle_bin_path,
++# gemspec_path, source_root - waits for M8.3, where `bundle exec` and the
++# installer start handing environments to child processes.
+ module Bundler
+-  autoload :WINDOWS, File.expand_path("constants", __dir__)
+-  autoload :FREEBSD, File.expand_path("constants", __dir__)
+-  autoload :NULL, File.expand_path("constants", __dir__)
+-
+   module SharedHelpers
+     def root
+       gemfile = find_gemfile
+@@ -50,16 +55,15 @@ module Bundler
+       find_gemfile
+     end
+ 
++    # Opal: upstream wraps chdir and pwd in Bundler.rubygems.ext_lock so a
++    # native-extension build cannot race a directory change; the port installs
++    # no extensions (GEM_HOME stays Ruby-only), so Dir answers directly.
+     def chdir(dir, &blk)
+-      Bundler.rubygems.ext_lock.synchronize do
+-        Dir.chdir dir, &blk
+-      end
++      Dir.chdir(dir, &blk)
+     end
+ 
+     def pwd
+-      Bundler.rubygems.ext_lock.synchronize do
+-        Dir.pwd
+-      end
++      Dir.pwd
+     end
+ 
+     def with_clean_git_env(&block)
+@@ -75,13 +79,6 @@ module Bundler
+       keys.each {|key| ENV[key] = old_env[key] }
+     end
+ 
+-    def set_bundle_environment
+-      set_bundle_variables
+-      set_path
+-      set_rubyopt
+-      set_rubylib
+-    end
+-
+     # Rescues permissions errors raised by file system operations
+     # (ie. Errno:EACCESS, Errno::EAGAIN) and raises more friendly errors instead.
+     #
+@@ -169,12 +166,13 @@ module Bundler
+     end
+ 
+     def pretty_dependency(dep)
++      # Opal: String#<< is not in corelib, so the appends concatenate.
+       msg = String.new(dep.name)
+-      msg << " (#{dep.requirement})" unless dep.requirement == Gem::Requirement.default
++      msg += " (#{dep.requirement})" unless dep.requirement == Gem::Requirement.default
+ 
+       if dep.is_a?(Bundler::Dependency)
+         platform_string = dep.platforms.join(", ")
+-        msg << " " << platform_string if !platform_string.empty? && platform_string != Gem::Platform::RUBY
++        msg += " #{platform_string}" if !platform_string.empty? && platform_string != Gem::Platform::RUBY
+       end
+ 
+       msg
+@@ -182,15 +180,14 @@ module Bundler
+ 
+     def md5_available?
+       return @md5_available if defined?(@md5_available)
+-      @md5_available = begin
+-        require "openssl"
+-        ::OpenSSL::Digest.digest("MD5", "")
+-        true
+-      rescue LoadError
+-        true
+-      rescue ::OpenSSL::Digest::DigestError
+-        false
+-      end
++      # Opal: there is no openssl to probe here - the stdlib is not vendored,
++      # a literal require of it would break the builder's static scan even
++      # inside a method body, and a dynamic one only skips at run time.
++      # Upstream's LoadError branch answers true when openssl is absent,
++      # because MD5 then comes from the digest library, and this corelib
++      # ships that (stdlib/digest.rb's Digest::MD5) - so true is the honest
++      # answer without the probe.
++      @md5_available = true
+     end
+ 
+     def digest(name)
+@@ -302,88 +299,10 @@ module Bundler
+       end
+     end
+ 
+-    def set_env(key, value)
+-      raise ArgumentError, "new key #{key}" unless EnvironmentPreserver::BUNDLER_KEYS.include?(key)
+-      orig_key = "#{EnvironmentPreserver::BUNDLER_PREFIX}#{key}"
+-      orig = ENV[key]
+-      orig ||= EnvironmentPreserver::INTENTIONALLY_NIL
+-      ENV[orig_key] ||= orig
+-
+-      ENV[key] = value
+-    end
+-    public :set_env
+-
+-    def set_bundle_variables
+-      Bundler::SharedHelpers.set_env "BUNDLE_BIN_PATH", bundle_bin_path
+-      Bundler::SharedHelpers.set_env "BUNDLE_GEMFILE", find_gemfile.to_s
+-      Bundler::SharedHelpers.set_env "BUNDLE_LOCKFILE", default_lockfile.to_s
+-      Bundler::SharedHelpers.set_env "BUNDLER_VERSION", Bundler::VERSION
+-      Bundler::SharedHelpers.set_env "BUNDLER_SETUP", File.expand_path("setup", __dir__)
+-    end
+-
+-    def bundle_bin_path
+-      # bundler exe & lib folders have same root folder, typical gem installation
+-      exe_file = File.join(source_root, "exe/bundle")
+-
+-      # for Ruby core repository testing
+-      exe_file = File.join(source_root, "libexec/bundle") unless File.exist?(exe_file)
+-
+-      # bundler is a default gem, exe path is separate
+-      exe_file = Gem.bin_path("bundler", "bundle", VERSION) unless File.exist?(exe_file)
+-
+-      exe_file
+-    end
+-    public :bundle_bin_path
+-
+-    def gemspec_path
+-      # inside a gem repository, typical gem installation
+-      gemspec_file = File.join(source_root, "../../specifications/bundler-#{VERSION}.gemspec")
+-
+-      # for Ruby core repository testing
+-      gemspec_file = File.expand_path("bundler.gemspec", __dir__) unless File.exist?(gemspec_file)
+-
+-      # bundler is a default gem
+-      gemspec_file = File.join(Gem.default_specifications_dir, "bundler-#{VERSION}.gemspec") unless File.exist?(gemspec_file)
+-
+-      gemspec_file
+-    end
+-    public :gemspec_path
+-
+-    def source_root
+-      File.expand_path("../..", __dir__)
+-    end
+-
+-    def set_path
+-      validate_bundle_path
+-      paths = (ENV["PATH"] || "").split(File::PATH_SEPARATOR)
+-      paths.unshift "#{Bundler.bundle_path}/bin"
+-      Bundler::SharedHelpers.set_env "PATH", paths.uniq.join(File::PATH_SEPARATOR)
+-    end
+-
+-    def set_rubyopt
+-      rubyopt = [ENV["RUBYOPT"]].compact
+-      setup_path = File.expand_path("setup", __dir__)
+-      # RUBYOPT is split on whitespace with no quoting mechanism, so an
+-      # absolute path containing spaces would be torn apart. Fall back to
+-      # requiring by feature name; set_rubylib puts our lib directory first
+-      # on the child's load path.
+-      setup_require = /\s/.match?(setup_path) ? "-rbundler/setup" : "-r#{setup_path}"
+-      return if !rubyopt.empty? && rubyopt.first.include?(setup_require)
+-      rubyopt.unshift setup_require
+-      Bundler::SharedHelpers.set_env "RUBYOPT", rubyopt.join(" ")
+-    end
+-
+-    def set_rubylib
+-      rubylib = (ENV["RUBYLIB"] || "").split(File::PATH_SEPARATOR)
+-      rubylib.unshift bundler_ruby_lib unless RbConfig::CONFIG["rubylibdir"] == bundler_ruby_lib
+-      Bundler::SharedHelpers.set_env "RUBYLIB", rubylib.uniq.join(File::PATH_SEPARATOR)
+-    end
+-
+-    def bundler_ruby_lib
+-      File.expand_path("..", __dir__)
+-    end
+-
+     def clean_load_path
++      # Opal: Bundler.rubygems (the wrapper that tracks loaded gem paths)
++      # arrives with M8.1's source; the shape is kept so the runtime setup of
++      # M8.3 finds it here.
+       loaded_gem_paths = Bundler.rubygems.loaded_gem_paths
+ 
+       $LOAD_PATH.reject! do |p|
+diff --git a/stdlib/bundler/version.rb b/stdlib/bundler/version.rb
+index f72e1d05b794193fee55cc171028e1306d3dc6ca..2bcbaa59b93c88bcfda604bd8a7bcd169b53c186 100644
+--- a/stdlib/bundler/version.rb
++++ b/stdlib/bundler/version.rb
+@@ -1,7 +1,10 @@
+-# frozen_string_literal: false
++# frozen_string_literal: true
+ 
+ module Bundler
+-  VERSION = "4.1.0.beta2".freeze
++  # Opal: upstream pins VERSION to the released version (shared with
++  # RubyGems' GEM_VERSION in released trees); the port keeps it tied to the
++  # ported RubyGems' version, the way the two have always shipped in step.
++  VERSION = Gem::VERSION
+ 
+   def self.bundler_major_version
+     @bundler_major_version ||= gem_version.segments.first
+@@ -16,6 +19,7 @@ module Bundler
+   end
+ 
+   def self.simulated_version
++    # Opal: Bundler.settings lands with M8.2; nothing reaches this before.
+     @simulated_version ||= Bundler.settings[:simulate_version]
+   end
+ end
