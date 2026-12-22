@@ -77,6 +77,8 @@ consolidated tree:
 - Patches 0718 and 0719 incorporate core BigDecimal and Float#to_d filter
   changes respectively from original commit
   `b4d263894bbce4d624eec5ffa3301f76f1e8629f` (formerly 0720).
+- Patch 0715 incorporates encoding filter updates from original commit
+  `0e334f6721cc4d5fe43be59a8e31c92c34cc7425` (formerly 0716).
 - Patch 00570525 incorporates the browser TestOpalError test-class fix from
   original `6c80da93f911b11ee75432e4432085f5be76ed60` (formerly 0117),
   alongside the exclusions that require it.
