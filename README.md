@@ -1,5 +1,8 @@
 # opal-integration
 
+[Browse the patches](https://janbiedermann.github.io/opal-integration/) ·
+[Review guide and local setup](docs/review.md)
+
 Historical `handle_rack` patches, adapted to produce the previously
 documented consolidated tree. The first-parent series retains later revisions;
 the platform merge diff is split into topical patches.
@@ -11,10 +14,11 @@ the platform merge diff is split into topical patches.
 ## Layout
 
 - `patches/` contains the adapted first-parent series, organized by subsystem
-  and feature. See [original history](metadata/original-history.md).
-- `metadata/` documents the source commits and [platform merge split](metadata/platform-reconstruction.md).
+  and feature. See [original history](docs/original-history.md).
+- `metadata/` is reserved for structured review data.
 - `scripts/` contains tools for working with the series.
-- `docs/` contains documentation for this integration repository.
+- `docs/` contains the integration guides, source history and
+  [platform merge split](docs/platform-reconstruction.md).
 
 ## Applying
 
