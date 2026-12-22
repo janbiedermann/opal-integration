@@ -160,9 +160,9 @@ consolidated tree:
   `2f6fbb52e9b51860593f50b01069398a2e4cd5bb` (formerly 0668).
 - Patch 0710 incorporates the browser realpath fallback from original commit
   `07dee7565488e37bab187e3518c40cdb1b157eae` (formerly 0832).
-- Patches 0689 and 0710 incorporate their respective singleton-class display
-  and Module#extend_object filter removals from original commit
-  `46d4ac39705655595f787608c66ac38a4c720512` (patch 0713).
+- Patches 0689, 0697 and 0710 incorporate their respective singleton-class
+  display, BigDecimal#remainder and Module#extend_object filter removals from
+  original commit `46d4ac39705655595f787608c66ac38a4c720512` (patch 0713).
 - Patches 0731 and 0733 incorporate the process lint corrections from original
   commit `c80cfe95dfa133389bcbc3c2d4132f523f1f20e8` (formerly 0739).
 - Patch 0198 incorporates the unused catch-binding cleanup from original
