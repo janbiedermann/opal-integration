@@ -57,6 +57,9 @@ consolidated tree:
   commit `11473a1aac2058e2affe4a76068cb1c5d8c65e77` (formerly 0116).
 - Patch 0094 incorporates the valid_encoding? filter removals from original
   commit `d1fb16b623e9aee6e667c8eb595ad262d09e4cef` (formerly 0095).
+- Patch 0066 removes the Bun and Deno CI jobs and setup steps alongside their
+  drivers, moving those workflow changes from original benchmark repair
+  `ff3495223fe7c4003ccb36f6249b665cdb6b1151` (0389).
 - Patch 0573 incorporates the backtrace filter removals from original commit
   `3de530183ca58cc72e687570422d58b2948ffcd9` (formerly 0574).
 - Patch 0585 incorporates the Process.ppid filter removal from original
