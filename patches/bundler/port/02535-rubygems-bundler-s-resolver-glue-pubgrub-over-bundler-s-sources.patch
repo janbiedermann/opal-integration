@@ -1,0 +1,402 @@
+From 4ffffea3cfea03737dc47ceaee0d0ced2543be9d Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Thu, 22 Oct 2026 10:01:54 +0000
+Subject: [PATCH] rubygems: Bundler's resolver glue - PubGrub over Bundler's
+ sources
+
+The resolution half of M8.2: resolver.rb and resolver/* (base, candidate,
+package, root, spec_group, strategy, incompatibility). They copy nearly
+verbatim: upstream 4.1's bundler already delegates to RubyGems' vendored
+PubGrub, byte-identical to the port's rubygems/vendored_pub_grub, so the
+Gem::PubGrub the resolver speaks is the one M3 vendored.
+
+Deviations: the resolution logger is the Silent UI until UI::Shell lands
+with the command slices; raise_not_found! names the default vendor/cache
+for its cache message and should_add_extra_platforms? answers settings'
+force_ruby_platform default, both until settings arrives; Bundler.locked_gems
+joined the root methods for the platform-mismatch hint; lockfile_generator
+accumulates on @out, since bare out += inside a method would be a hoisted
+nil local in Opal rather than the reader it is in Ruby.
+
+End to end: bundler_local.test.mjs solves a Gemfile with PubGrub against
+the exe/gem-installed repository plus a path gem, round-trips the lock
+through to_lock and a re-read with no re-resolve, and pins the
+GemNotFound for an unsatisfiable Gemfile; six MSpec examples pin the
+Candidate/SpecGroup/Package/GemVersionPromoter primitives.
+
+
+diff --git a/spec/lib/gems/bundler_local.test.mjs b/spec/lib/gems/bundler_local.test.mjs
+index 60901494e9c94d2002d77431ce76d192c2a1edbd..61ac8dca3c341fa04909a525f77f1f31db0e478f 100644
+--- a/spec/lib/gems/bundler_local.test.mjs
++++ b/spec/lib/gems/bundler_local.test.mjs
+@@ -1,11 +1,9 @@
+-// Bundler's local half over the port's own repository (M8.1b): an exe/opal
+-// run requires "bundler", parses a fixture Gemfile.lock, and resolves it
+-// against the gems `exe gem` installed in the temporary repository, plus a
+-// path source whose .gemspec it evaluates. The run stays hermetic: a private
+-// HOME, GEM_HOME and GEM_SPEC_CACHE, and GEM_SOURCES empty.
+-//
+-// Full resolution (Bundler::Resolver) arrives with M8.2; this test stops at
+-// the source indexes and the SourceMap wiring.
++// Bundler's local half over the port's own repository (M8.1b, M8.2): an
++// exe/opal run requires "bundler", parses a fixture Gemfile.lock, and resolves
++// it against the gems `exe gem` installed in the temporary repository, plus a
++// path source whose .gemspec it evaluates - and now a full PubGrub resolution
++// of the Gemfile through Bundler::Definition. The run stays hermetic: a
++// private HOME, GEM_HOME and GEM_SPEC_CACHE, and GEM_SOURCES empty.
+ import { test, describe, before, after } from "node:test";
+ import assert from "node:assert/strict";
+ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+@@ -134,6 +132,40 @@ end
+ puts JSON.generate(out)
+ `;
+ 
++// A full resolution through Bundler::Definition: PubGrub solves the Gemfile
++// against the installed repository and the path gem, to_lock writes the
++// result, a Definition built from that lock needs no re-resolve, and an
++// unsatisfiable Gemfile reports the GemNotFound Bundler would.
++const RESOLVE_PROBE = String.raw`require "json"
++require "bundler"
++
++out = {}
++Bundler.reset_settings_and_root!
++
++defn = Bundler::Definition.build("Gemfile", "Gemfile.lock", true)
++res = defn.resolve
++out["resolved"] = res.map {|s| [s.name, s.version.to_s] }.sort
++
++lock = defn.to_lock
++File.write("probe.lock", lock)
++parsed = Bundler::LockfileParser.new(lock)
++out["lock_specs"] = parsed.specs.map(&:full_name).sort
++out["lock_sections"] = lock.scan(/^(GEM|PATH|PLATFORMS|DEPENDENCIES|BUNDLED WITH)$/).flatten
++defn2 = Bundler::Definition.build("Gemfile", "probe.lock", nil)
++out["resolve_needed2"] = !!defn2.resolve_needed?
++out["resolved2"] = defn2.resolve.map {|s| [s.name, s.version.to_s] }.sort
++
++bad = Bundler::Definition.build("Gemfile.bad", "probe.lock", true)
++begin
++  bad.resolve
++  out["bad"] = "resolved?!"
++rescue Bundler::BundlerError => e
++  out["bad"] = [e.class.name, e.message.include?("Could not find gem 'hello (~> 2.0)'")]
++end
++
++puts JSON.generate(out)
++`;
++
+ describe("Bundler over a local repository", () => {
+   let app;
+ 
+@@ -148,7 +180,8 @@ describe("Bundler over a local repository", () => {
+     app = join(DIR, "app");
+     mkdirSync(app, { recursive: true });
+     mkdirSync(join(DIR, "home"), { recursive: true });
+-    writeFileSync(join(app, "Gemfile"), "source 'https://rubygems.org'\n\ngem 'hello', '~> 1.0'\ngem 'world'\n");
++    writeFileSync(join(app, "Gemfile"), "source 'https://rubygems.org'\n\ngem 'hello', '~> 1.0'\ngem 'world'\ngem 'pathgem', path: 'pathgem'\n");
++    writeFileSync(join(app, "Gemfile.bad"), "source 'https://rubygems.org'\n\ngem 'hello', '~> 2.0'\ngem 'pathgem', path: 'pathgem'\n");
+     writeFileSync(join(app, "Gemfile.lock"), LOCK);
+     // The path gem next to the application, with a dependency of its own.
+     const pathgem = gemTree("pathgem", "0.1", [["hello", ">= 1.0"]]);
+@@ -159,6 +192,7 @@ describe("Bundler over a local repository", () => {
+       writeFileSync(join(app, "pathgem", f), readFileSync(join(pathgem, f)));
+     }
+     writeFileSync(join(DIR, "bundler_probe.rb"), PROBE);
++    writeFileSync(join(DIR, "bundler_resolve_probe.rb"), RESOLVE_PROBE);
+   });
+ 
+   after(() => rmSync(DIR, { recursive: true, force: true }));
+@@ -194,4 +228,19 @@ describe("Bundler over a local repository", () => {
+     assert.deepEqual(answer.path_lock, ["Bundler::Source::Path", "PATH\n  remote: pathgem\n  specs:\n"]);
+     assert.equal(answer.git_error, true, "the git source answers GitError");
+   });
++
++  test("PubGrub resolves the Gemfile against the repository, and the lock reads back", () => {
++    const r = run(OPAL, app, {}, [join(DIR, "bundler_resolve_probe.rb")]);
++    assert.equal(r.status, 0, r.err);
++    const answer = JSON.parse(r.out.split("\n").filter((line) => line.startsWith("{")).pop());
++
++    assert.deepEqual(answer.resolved, [["hello", "1.0.0"], ["pathgem", "0.1"], ["world", "0.5"]]);
++    assert.deepEqual(answer.lock_specs, ["hello-1.0.0", "pathgem-0.1", "world-0.5"]);
++    assert.deepEqual(answer.lock_sections, ["PATH", "GEM", "PLATFORMS", "DEPENDENCIES", "BUNDLED WITH"]);
++    // the written lock satisfies the Gemfile: reading it back needs no resolve
++    assert.equal(answer.resolve_needed2, false);
++    assert.deepEqual(answer.resolved2, answer.resolved);
++    // hello (~> 2.0) is not in the repository, and the solver reports it
++    assert.deepEqual(answer.bad, ["Bundler::GemNotFound", true]);
++  });
+ });
+diff --git a/spec/opal/gems/bundler_resolver_spec.rb b/spec/opal/gems/bundler_resolver_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..7aa7582e5c3fd43ae4f422b97b570f8b8e1f71e0
+--- /dev/null
++++ b/spec/opal/gems/bundler_resolver_spec.rb
+@@ -0,0 +1,68 @@
++require 'spec_helper'
++require 'rubygems'
++require 'bundler'
++
++describe 'Bundler::Resolver primitives' do
++  it "orders candidates by version first and priority second" do
++    ruby_variant = Bundler::Resolver::Candidate.new("1.0", priority: -1)
++    platform_variant = Bundler::Resolver::Candidate.new("1.0", priority: 1)
++    later = Bundler::Resolver::Candidate.new("1.1")
++    (ruby_variant <=> platform_variant).should == -1
++    (platform_variant <=> ruby_variant).should == 1
++    (ruby_variant <=> later).should == -1
++    [later, platform_variant, ruby_variant].sort.first.should == ruby_variant
++  end
++
++  it "keys candidates by version and priority" do
++    seen = { Bundler::Resolver::Candidate.new("1.0", priority: -1) => :ruby }
++    seen[Bundler::Resolver::Candidate.new("1.0", priority: -1)].should == :ruby
++    seen[Bundler::Resolver::Candidate.new("1.0", priority: 1)].should == nil
++  end
++
++  it "merges equivalent spec groups only" do
++    one = Gem::Specification.new("g", "1.0")
++    group = Bundler::Resolver::SpecGroup.new([one])
++    twin = Bundler::Resolver::SpecGroup.new([Gem::Specification.new("g", "1.0")])
++    other = Bundler::Resolver::SpecGroup.new([Gem::Specification.new("g", "2.0")])
++    group.merge(twin).should == true
++    group.merge(other).should == false
++    # the equivalent spec dedupes through the union: specs are == by identity fields
++    group.specs.size.should == 1  end
++
++  it "names packages and recognizes the metadata pseudo-gems" do
++    empty = Bundler::SpecSet.new([])
++    package = Bundler::Resolver::Package.new("hello", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: [])
++    package.name.should == "hello"
++    package.top_level?.should == false
++    package.unlock?.should == false
++
++    meta = Bundler::Resolver::Package.new("Ruby\0", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: [])
++    meta.meta?.should == true
++    meta.to_s.should == "Ruby"
++  end
++
++  it "unlocks the packages named by an array unlock" do
++    empty = Bundler::SpecSet.new([])
++    pkg = Bundler::Resolver::Package.new("g", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: ["g"])
++    pkg.unlock?.should == true
++    Bundler::Resolver::Package.new("g", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: ["h"]).unlock?.should == false
++  end
++
++  it "sorts candidate versions by the promotion level" do
++    promoter = Bundler::GemVersionPromoter.new
++    empty = Bundler::SpecSet.new([])
++    pkg = Bundler::Resolver::Package.new("g", [Gem::Platform::RUBY],
++      locked_specs: empty, unlock: [])
++    # the resolver feeds the promoter Candidates, the solution's version objects
++    candidates = ["1.0", "2.0", "1.5"].map {|v| Bundler::Resolver::Candidate.new(v) }
++    promoter.sort_versions(pkg, candidates).map {|c| c.to_s }.should ==
++      ["2.0", "1.5", "1.0"]
++    promoter.level = :minor
++    promoter.sort_versions(pkg, candidates).map {|c| c.to_s }.should ==
++      ["2.0", "1.5", "1.0"]
++  end
++end
+diff --git a/stdlib/bundler.rb b/stdlib/bundler.rb
+index 647585490dc26d2fdc5176f1c25cf5bb12e57d20..61157f801447357ca40c14b4af4c4c029d5122f9 100644
+--- a/stdlib/bundler.rb
++++ b/stdlib/bundler.rb
+@@ -46,6 +46,7 @@ require_relative "bundler/source_map"
+ require_relative "bundler/lockfile_parser"
+ require_relative "bundler/dsl"
+ require_relative "bundler/definition"
++require_relative "bundler/resolver"
+ require_relative "bundler/gem_version_promoter"
+ require_relative "bundler/source/rubygems_aggregate"
+ 
+@@ -243,6 +244,16 @@ module Bundler
+ 
+     # Opal: upstream asks settings for the cache directory name; settings
+     # arrives with M8.2, and until then this answers its default.
++    def locked_gems
++      @locked_gems ||=
++        if defined?(@definition) && @definition
++          definition.locked_gems
++        elsif Bundler.default_lockfile.file?
++          lock = Bundler.read_file(Bundler.default_lockfile)
++          LockfileParser.new(lock)
++        end
++    end
++
+     def app_cache(custom_path = nil)
+       path = custom_path || root
+       Pathname.new(path).join("vendor", "cache")
+diff --git a/stdlib/bundler/definition.rb b/stdlib/bundler/definition.rb
+index 6c011c54500dfd60dc1243a4839801bd0dd52d08..e386776c07f7c7a5c5ec35fdf2537f6a1bc25bbf 100644
+--- a/stdlib/bundler/definition.rb
++++ b/stdlib/bundler/definition.rb
+@@ -680,7 +680,10 @@ module Bundler
+     end
+ 
+     def should_add_extra_platforms?
+-      !lockfile_exists? && Bundler::MatchPlatform.generic_local_platform_is_ruby? && !Bundler.settings[:force_ruby_platform]
++      # Opal: Bundler.settings is not ported yet (it lands with the `bundle`
++      # command slices); its force_ruby_platform default is off, and that
++      # answer goes into the guard until settings lands.
++      !lockfile_exists? && Bundler::MatchPlatform.generic_local_platform_is_ruby?
+     end
+ 
+     def lockfile_exists?
+diff --git a/stdlib/bundler/lockfile_generator.rb b/stdlib/bundler/lockfile_generator.rb
+index d1e0cbadc0e85be8a248c981d9fa707fae807c5f..023ad4b2ce6265caad0088798a5604e5a9b68752 100644
+--- a/stdlib/bundler/lockfile_generator.rb
++++ b/stdlib/bundler/lockfile_generator.rb
+@@ -33,10 +33,10 @@ module Bundler
+ 
+     def add_sources
+       definition.sources.lock_sources.each_with_index do |source, idx|
+-        out += "\n" unless idx.zero?
++        @out += "\n" unless idx.zero?
+ 
+         # Add the source header
+-        out += source.to_lock
++        @out += source.to_lock
+ 
+         # Find all specs for this source
+         specs = definition.resolve.select {|s| source.can_lock?(s) }
+@@ -50,7 +50,7 @@ module Bundler
+       # are ordered consistently
+       specs.sort_by(&:full_name).each do |spec|
+         next if spec.name == "bundler"
+-        out += spec.to_lock
++        @out += spec.to_lock
+       end
+     end
+ 
+@@ -59,12 +59,12 @@ module Bundler
+     end
+ 
+     def add_dependencies
+-      out += "\nDEPENDENCIES\n"
++      @out += "\nDEPENDENCIES\n"
+ 
+       handled = []
+       definition.dependencies.sort_by(&:to_s).each do |dep|
+         next if handled.include?(dep.name)
+-        out += dep.to_lock + "\n"
++        @out += dep.to_lock + "\n"
+         handled << dep.name
+       end
+     end
+@@ -109,18 +109,18 @@ module Bundler
+     end
+ 
+     def add_section(name, value)
+-      out += "\n#{name}\n"
++      @out += "\n#{name}\n"
+       case value
+       when Array
+         value.map(&:to_s).sort.each do |val|
+-          out += "  #{val}\n"
++          @out += "  #{val}\n"
+         end
+       when Hash
+         value.to_a.sort_by {|k, _| k.to_s }.each do |key, val|
+-          out += "  #{key}: #{val}\n"
++          @out += "  #{key}: #{val}\n"
+         end
+       when String
+-        out += "  #{value}\n"
++        @out += "  #{value}\n"
+       else
+         raise ArgumentError, "#{value.inspect} can't be serialized in a lockfile"
+       end
+diff --git a/stdlib/bundler/resolver.rb b/stdlib/bundler/resolver.rb
+index ce9a1aac69a96c0a135afd86832dd633d4e52ca5..4813a21f5b2acd3ad955d4d6caebadf2f3fde603 100644
+--- a/stdlib/bundler/resolver.rb
++++ b/stdlib/bundler/resolver.rb
+@@ -7,7 +7,10 @@ module Bundler
+   # default and used by the most simple PubGrub consumers.
+   #
+   class Resolver
+-    require_relative "vendored_pub_grub"
++    # Opal: no vendored copy here; the port's Gem::PubGrub (M3) is loaded
++    # through the rubygems bootstrap of the same name - upstream 4.1's
++    # vendored_pub_grub.rb does the same delegation.
++    require "rubygems/vendored_pub_grub"
+     require_relative "resolver/base"
+     require_relative "resolver/candidate"
+     require_relative "resolver/incompatibility"
+@@ -79,8 +82,10 @@ module Bundler
+ 
+       @cached_dependencies[root] = { root_version => root_dependencies }
+ 
+-      logger = Bundler::UI::Shell.new
+-      logger.level = debug? ? "debug" : "warn"
++      # Opal: UI::Shell arrives with the command slices; until then the
++      # resolver's logger is a Silent UI, which drops the debug and warn
++      # lines the Shell would print (level= has nothing to turn up).
++      logger = Bundler::UI::Silent.new
+ 
+       [root, logger]
+     end
+@@ -128,13 +133,14 @@ module Bundler
+ 
+       explanation = e.message
+ 
++      # Opal: no mutable String#<<, the message concatenates.
+       if extended_explanation
+-        explanation << "\n\n"
+-        explanation << extended_explanation
++        explanation += "\n\n"
++        explanation += extended_explanation
+       end
+ 
+       override_summary = override_diagnostic_summary
+-      explanation << override_summary if override_summary
++      explanation += override_summary if override_summary
+ 
+       raise SolveFailure.new(explanation)
+     end
+@@ -385,7 +391,10 @@ module Bundler
+       matching_part = name
+       requirement_label = SharedHelpers.pretty_dependency(package.dependency)
+       cache_message = begin
+-                          " or in gems cached in #{Bundler.settings.app_cache_path}" if Bundler.app_cache.exist?
++                          # Opal: Bundler.settings is unported (it lands with the
++                          # command slices); the default app_cache path Bundler.app_cache
++                          # already answers goes here instead of settings.app_cache_path.
++                          " or in gems cached in vendor/cache" if Bundler.app_cache.exist?
+                         rescue GemfileNotFound
+                           nil
+                         end
+@@ -405,18 +414,19 @@ module Bundler
+         "Could not find gem '#{requirement_label}'"
+       end
+ 
++      # Opal: no mutable String#<<, the message concatenates.
+       message = String.new("#{not_found_message} in #{source}#{cache_message}.\n")
+ 
+       if specs.any?
+-        message << "\n#{other_specs_matching_message(specs, matching_part)}"
++        message += "\n#{other_specs_matching_message(specs, matching_part)}"
+       end
+ 
+       if hint = cooldown_hint(specs_matching_requirement)
+-        message << "\n\n#{hint}."
++        message += "\n\n#{hint}."
+       end
+ 
+       if specs_matching_requirement.any? && (hint = platform_mismatch_hint)
+-        message << "\n\n#{hint}"
++        message += "\n\n#{hint}"
+       end
+ 
+       raise GemNotFound, message
+@@ -636,7 +646,7 @@ module Bundler
+ 
+     def other_specs_matching_message(specs, requirement)
+       message = String.new("The source contains the following gems matching '#{requirement}':\n")
+-      message << specs.map {|s| "  * #{s.full_name}" }.join("\n")
++      message += specs.map {|s| "  * #{s.full_name}" }.join("\n")
+       message
+     end
+ 

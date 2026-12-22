@@ -1,0 +1,497 @@
+From d606b0cb753421a1ce7bf6d7504513a39793e0f1 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 19 Oct 2026 07:53:37 +0000
+Subject: [PATCH] rubygems: Gem::Resolver, the PubGrub glue, and the sets that
+ reach a gem offline
+
+Resolution on Opal is RubyGems' own: Gem::Resolver is the source object the
+vendored VersionSolver drives (package_for, all_versions_for,
+incompatibilities_for, the Gem::Requirement -> constraint bridge in
+PubGrub::RubyGems), and what comes back is ActivationRequests. Ported with the
+sets that answer without a network: InstallerSet - 4.1 composes local,
+installed and remote there, upstream has no Gem::Source::Aggregate any more -
+plus Set, ComposedSet, BestSet, CurrentSet, IndexSet, RequirementList and the
+five specification classes. Gem::SpecFetcher comes with them, since InstallerSet
+builds one.
+
+Six deviations, all of them the transport or a feature GEMS.md section 1 drops:
+
+* resolver.rb requires only what is ported: api_set and source_set (compact
+  index, needs the HTTP of M5's second half) and the git, lock and vendor sets
+  and specifications (upstream's gem-dependencies machinery) are not there.
+* Gem::Source#dependency_resolver_set / #new_dependency_resolver_set are ported
+  with the choice made for now: picking compact index over marshal index is one
+  HTTP fetch upstream makes, so a remote source answers the same raise as its
+  other remote methods, and a file:// source gets the marshal-index set - whose
+  reader, Gem::SafeMarshal, is the other thing that half brings.
+* SpecFetcher rescues Gem::Exception where upstream rescues
+  Gem::RemoteFetcher::FetchError (that class is a Gem::Exception subclass, and
+  every remote read currently raises the plain one), and its @fetcher, which
+  this file never reads back, stays nil.
+* ActivationRequest#installed? loses its VendorSpecification branch.
+* exceptions.rb gains Gem::DependencyResolutionError, whose message is PubGrub's
+  explanation, and Gem::UnsatisfiableDependencyError takes 4.1's shape
+  (dep_request, platform_mismatch) with attr_accessor :errors: the 3.x-era shape
+  the port had died on resolver.rb's new(dep_request, all), where all is an
+  Array.
+* one thing the specs had to learn rather than port: a resolved set installs in
+  Gem::DependencyList#dependency_order.reverse order, dependents first, because
+  Gem::Installer refuses a gem whose dependencies are not in place yet.
+
+Spec: spec/opal/gems/resolver_spec.rb, 7 examples - find_all over a directory
+of .gem files, a solve that pulls a dependency, the two failure classes with
+their messages, download through Gem::Source::Local plus an install in
+dependency order, a solve against the installed gems through
+Resolver.for_current_gems, and the remote seam. exe/ruby rebuilt: 1931KB ->
+2039KB, the resolver and PubGrub now ride along.
+
+
+diff --git a/spec/opal/gems/resolver_spec.rb b/spec/opal/gems/resolver_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..85d1f7e0a1009d4585105d4b03d94b70634d0854
+--- /dev/null
++++ b/spec/opal/gems/resolver_spec.rb
+@@ -0,0 +1,170 @@
++require 'spec_helper'
++require 'rubygems'
++require 'rubygems/resolver'
++require 'fileutils'
++
++# Gem::Resolver, the layer that turns a dependency tree into the list of gems to
++# activate or install, on top of the PubGrub solver RubyGems vendors. The sets
++# here are the ones this port can reach without a network: the .gem files of a
++# directory (Gem::Source::Local) and the gems already installed
++# (Gem::Source::Installed). What stays out of reach until the transport of
++# M5's second half is the remote index, and the last example pins the seam down
++# so that a resolution which silently wanted the network fails where it should.
++describe 'Gem::Resolver' do
++  def build_gem(name, version, deps: {})
++    src = File.join @repo, "src-#{name}-#{version}"
++    FileUtils.mkdir_p File.join(src, 'lib')
++    File.write File.join(src, "lib/#{name}.rb"), "module #{name.capitalize}\nend\n"
++
++    spec = Gem::Specification.new(name, version)
++    spec.summary       = "the #{name} gem"
++    spec.authors       = ['Opal']
++    spec.files         = ["lib/#{name}.rb"]
++    spec.require_paths = ['lib']
++    deps.each {|dep, req| spec.add_runtime_dependency dep, req }
++
++    Dir.chdir src do
++      FileUtils.mv File.join(src, Gem::Package.build(spec)),
++                   File.join(@repo, "#{name}-#{version}.gem")
++    end
++  end
++
++  before :each do
++    @dir  = tmp('gem_resolver')
++    @repo = File.join @dir, 'repo'
++    FileUtils.mkdir_p @repo
++
++    build_gem 'tiny', '0.1.0'
++    build_gem 'tiny', '0.2.0'
++    build_gem 'helper', '1.0.0', deps: { 'tiny' => '~> 0.1' }
++    # a gem whose own dependency is out of reach in this repository
++    build_gem 'farseeker', '1.0.0', deps: { 'tiny' => '> 0.2.0' }
++
++    @paths = Gem.paths
++    Gem.paths = Gem::PathSupport.new(
++      "GEM_HOME" => File.join(@dir, 'home'), "GEM_PATH" => File.join(@dir, 'home'),
++      "GEM_SPEC_CACHE" => File.join(@dir, 'specs')
++    )
++    Gem::Specification.reset
++  end
++
++  after :each do
++    Gem.loaded_specs.clear
++    Gem.paths = @paths
++    Gem::Specification.reset
++    rm_r @dir
++  end
++
++  it 'finds a gem of the local repository as a specification of that source' do
++    set = Gem::Resolver::InstallerSet.new :local
++    request = Gem::Resolver::DependencyRequest.new Gem::Dependency.new('helper', '>= 0'), nil
++
++    found = Dir.chdir(@repo) { set.find_all request }
++
++    found.map {|s| s.spec.full_name }.should == ['helper-1.0.0']
++    found.first.class.should == Gem::Resolver::IndexSpecification
++    found.first.source.class.should == Gem::Source::Local
++
++    # only a LocalSpecification - a .gem named on the command line rather than
++    # found through a source - answers true here
++    found.first.local?.should == false
++  end
++
++  it 'resolves the dependencies of a local gem into activation requests' do
++    requests = Dir.chdir(@repo) do
++      set = Gem::Resolver::InstallerSet.new :local
++      Gem::Resolver.new([Gem::Dependency.new('helper', '>= 0')], set).resolve
++    end
++
++    requests.map {|r| r.spec.full_name }.sort.should == ['helper-1.0.0', 'tiny-0.2.0']
++
++    # the newest tiny the requirement allows is 0.2.0, and nothing is installed
++    requests.map {|r| r.installed? }.should == [false, false]
++  end
++
++  it 'says which dependency nothing here can satisfy' do
++    error = nil
++    begin
++      Dir.chdir(@repo) do
++        set = Gem::Resolver::InstallerSet.new :local
++        Gem::Resolver.new([Gem::Dependency.new('nope', '>= 0')], set).resolve
++      end
++    rescue Gem::UnsatisfiableDependencyError => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.dependency.dependency.name.should == 'nope'
++    error.message.should.include? "user requested 'nope"
++  end
++
++  it 'fails the solve when the tree a gem brings in cannot be satisfied' do
++    error = nil
++    begin
++      Dir.chdir(@repo) do
++        set = Gem::Resolver::InstallerSet.new :local
++        Gem::Resolver.new([Gem::Dependency.new('farseeker', '>= 0')], set).resolve
++      end
++    rescue Gem::DependencyResolutionError => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.explanation.should.include? 'every version of farseeker depends on tiny > 0.2.0'
++    error.explanation.should.include? 'no versions satisfy tiny > 0.2.0'
++    error.message.should == error.explanation
++  end
++
++  it 'installs what the resolution asks for, dependencies first' do
++    Dir.chdir(@repo) do
++      set = Gem::Resolver::InstallerSet.new :local
++      requests = Gem::Resolver.new([Gem::Dependency.new('helper', '>= 0')], set).resolve
++
++      # the installer refuses a gem whose own dependencies are not in place yet,
++      # so a resolved set has to go in dependency order and not in resolution
++      # order - the job Gem::RequestSet does for `gem install` once M6 lands
++      list = Gem::DependencyList.new
++      list.add(*requests.map {|request| request.spec.spec })
++      order = list.dependency_order.reverse
++      order.map(&:full_name).should == ['tiny-0.2.0', 'helper-1.0.0']
++
++      by_name = requests.to_h {|request| [request.full_name, request] }
++      order.each do |spec|
++        gem = by_name[spec.full_name].download File.join(@dir, 'download')
++        Gem::Installer.at(gem, install_dir: Gem.dir).install
++      end
++    end
++    Gem::Specification.reset
++
++    Gem::Specification.find_all_by_name('tiny').map {|s| s.version.to_s }.should == ['0.2.0']
++    Gem::Specification.find_by_name('helper').runtime_dependencies.map(&:name).should == ['tiny']
++    File.exist?(File.join(Gem.dir, 'gems', 'helper-1.0.0', 'lib', 'helper.rb')).should == true
++  end
++
++  it 'resolves against the gems that are already installed' do
++    Dir.chdir(@repo) do
++      Gem::Installer.at('tiny-0.1.0.gem', install_dir: Gem.dir).install
++    end
++    Gem::Specification.reset
++
++    requests = Gem::Resolver.for_current_gems([Gem::Dependency.new('tiny', '~> 0.1')]).resolve
++
++    requests.map {|r| r.spec.full_name }.should == ['tiny-0.1.0']
++    requests.map {|r| r.installed? }.should == [true]
++  end
++
++  it 'asks the remote index for what the local repository does not hold' do
++    error = nil
++    begin
++      Dir.chdir(@repo) do
++        set = Gem::Resolver::InstallerSet.new :remote
++        set.add_always_install Gem::Dependency.new('helper', '>= 0')
++      end
++    rescue Gem::Exception => e
++      error = e
++    end
++
++    error.should_not == nil
++    error.message.should.include? 'remote sources are not available yet'
++  end
++end
+diff --git a/stdlib/rubygems.rb b/stdlib/rubygems.rb
+index 855d1d702e893559eb9d378d76932dda4947d0fa..fc1f49b8b6874e4af7d94c6ca3ddae278a621df5 100644
+--- a/stdlib/rubygems.rb
++++ b/stdlib/rubygems.rb
+@@ -71,6 +71,8 @@ require_relative "rubygems/source_list"
+ require_relative "rubygems/dependency_list"
+ require_relative "rubygems/installer"
+ require_relative "rubygems/uninstaller"
++require_relative "rubygems/spec_fetcher"
++require_relative "rubygems/resolver"
+ 
+ module Gem
+   ##
+diff --git a/stdlib/rubygems/exceptions.rb b/stdlib/rubygems/exceptions.rb
+index bca4a2185b2e854fdf493c35a8e93a83c3a1d1e7..b7201cb151d41e0d4b0ff1d7f2194d29e8adba00 100644
+--- a/stdlib/rubygems/exceptions.rb
++++ b/stdlib/rubygems/exceptions.rb
+@@ -27,6 +27,28 @@ class Gem::DependencyError < Gem::Exception; end
+ 
+ class Gem::DependencyRemovalException < Gem::Exception; end
+ 
++##
++# Raised by Gem::Resolver when dependency resolution fails.
++
++class Gem::DependencyResolutionError < Gem::DependencyError
++  def initialize(conflict)
++    @explanation = conflict.explanation
++    super @explanation
++  end
++
++  def explanation
++    @explanation
++  end
++
++  def conflict
++    nil
++  end
++
++  def conflicting_dependencies
++    []
++  end
++end
++
+ class Gem::GemNotInHomeException < Gem::Exception
+   attr_accessor :spec
+ 
+@@ -119,29 +141,34 @@ class Gem::SystemExitException < SystemExit
+ end
+ 
+ class Gem::UnsatisfiableDependencyError < Gem::DependencyError
+-  attr_reader :original
+-
+-  def initialize(dependency, original = nil)
+-    search = nil
+-    if dependency.type == :development
+-      search = " (all user-installed gems, plus development dependencies of those gems)"
+-    elsif dependency.type == :runtime
+-      search = " (only runtime dependencies)"
+-    end
++  ##
++  # The unsatisfiable dependency.  This is a
++  # Gem::Resolver::DependencyRequest, not a Gem::Dependency
++
++  attr_reader :dependency
+ 
+-    msg = "Error installing gem #{dependency}#{search}: "
++  ##
++  # Errors encountered which may have contributed to this exception
+ 
+-    msg += if original
+-      "original error: #{original.message}"
++  attr_accessor :errors
++
++  ##
++  # Creates a new UnsatisfiableDependencyError for the unsatisfiable
++  # Gem::Resolver::DependencyRequest +dep+
++
++  def initialize(dep, platform_mismatch = nil)
++    if platform_mismatch && !platform_mismatch.empty?
++      plats = platform_mismatch.map {|x| x.platform.to_s }.sort.uniq
++      super "Unable to resolve dependency: No match for '#{dep}' on this platform. Found: #{plats.join(", ")}"
+     else
+-      "no matching gem"
++      if dep.explicit?
++        super "Unable to resolve dependency: user requested '#{dep}'"
++      else
++        super "Unable to resolve dependency: '#{dep.request_context}' requires '#{dep}'"
++      end
+     end
+ 
+-    super msg
+-    @original = original
+-  end
+-
+-  def dependency
+-    @dependency
++    @dependency = dep
++    @errors     = []
+   end
+ end
+diff --git a/stdlib/rubygems/resolver.rb b/stdlib/rubygems/resolver.rb
+index ffe0e9f607855fc0fa7068e5ee4b0a5023af39e7..83617db5a0949f054269ca8c496fbb33c91bab1b 100644
+--- a/stdlib/rubygems/resolver.rb
++++ b/stdlib/rubygems/resolver.rb
+@@ -639,29 +639,27 @@ class Gem::Resolver
+   end
+ end
+ 
++# Opal: upstream requires every set and specification here. The compact-index
++# and marshal-index sets (api_set, api_specification, source_set) come with the
++# HTTP transport of GEMS.md M5's second half, and the git, lock and vendor sets
++# with the features this port leaves out (no git or vendored gem sources, no
++# `gem dependencies` lockfiles, §1); Gem::Source#dependency_resolver_set answers
++# the same "remote sources are not available yet" the remote Gem::Source methods
++# do, so nothing reaches the missing classes by accident.
+ require_relative "resolver/activation_request"
+ require_relative "resolver/dependency_request"
+ require_relative "resolver/incompatibility"
+ require_relative "resolver/strategy"
+ require_relative "resolver/requirement_list"
+ require_relative "resolver/set"
+-require_relative "resolver/api_set"
+ require_relative "resolver/composed_set"
+ require_relative "resolver/best_set"
+ require_relative "resolver/current_set"
+-require_relative "resolver/git_set"
+ require_relative "resolver/index_set"
+ require_relative "resolver/installer_set"
+-require_relative "resolver/lock_set"
+-require_relative "resolver/vendor_set"
+-require_relative "resolver/source_set"
+ 
+ require_relative "resolver/specification"
+ require_relative "resolver/spec_specification"
+-require_relative "resolver/api_specification"
+-require_relative "resolver/git_specification"
+ require_relative "resolver/index_specification"
+ require_relative "resolver/installed_specification"
+ require_relative "resolver/local_specification"
+-require_relative "resolver/lock_specification"
+-require_relative "resolver/vendor_specification"
+diff --git a/stdlib/rubygems/resolver/activation_request.rb b/stdlib/rubygems/resolver/activation_request.rb
+index 5c722001b1ae64cb1c7d348c2607244d95d9b377..975a541311538eff4fbe7e6e8e93ce472dd8eb84 100644
+--- a/stdlib/rubygems/resolver/activation_request.rb
++++ b/stdlib/rubygems/resolver/activation_request.rb
+@@ -97,17 +97,17 @@ class Gem::Resolver::ActivationRequest
+ 
+   ##
+   # True if the requested gem has already been installed.
++  #
++  # Opal: upstream answers true outright for a VendorSpecification - a gem read
++  # out of an unpacked directory, a source this port does not have (GEMS.md §1)
++  # - and the comparison below is what the installed, local and index
++  # specifications need.
+ 
+   def installed?
+-    case @spec
+-    when Gem::Resolver::VendorSpecification then
+-      true
+-    else
+-      this_spec = full_spec
++    this_spec = full_spec
+ 
+-      Gem::Specification.any? do |s|
+-        s == this_spec && s.base_dir == this_spec.base_dir
+-      end
++    Gem::Specification.any? do |s|
++      s == this_spec && s.base_dir == this_spec.base_dir
+     end
+   end
+ 
+diff --git a/stdlib/rubygems/source.rb b/stdlib/rubygems/source.rb
+index 92135146bc5411c09526bdfe6b3d7fac7561a5f5..5a3a7ee4abdda3c0d1c153b2e3d3af792b099c7c 100644
+--- a/stdlib/rubygems/source.rb
++++ b/stdlib/rubygems/source.rb
+@@ -72,6 +72,15 @@ class Gem::Source
+ 
+   alias_method :eql?, :== # :nodoc:
+ 
++  ##
++  # Returns a Set that can fetch specifications from this source.
++  #
++  # The set will optionally fetch prereleases if requested.
++
++  def dependency_resolver_set(prerelease = false)
++    new_dependency_resolver_set.tap {|set| set.prerelease = prerelease }
++  end
++
+   def hash # :nodoc:
+     @uri.hash
+   end
+@@ -121,6 +130,24 @@ class Gem::Source
+     remote_not_available
+   end
+ 
++  ##
++  # Which resolver set reads this source: a directory of the old marshal
++  # indexes for a file:// source, otherwise the compact index when the server
++  # publishes one and the marshal index when it does not.
++  #
++  # Opal: that choice is one HTTP request - a fetch of <compact index>/versions,
++  # falling back on a fetch error - so it belongs to the transport of M5's
++  # second half, and a remote source answers the same raise as its other remote
++  # methods. A file:// source already has its index on disk, so it gets the
++  # marshal-index set, whose reader (Gem::SafeMarshal) is the other thing that
++  # half brings.
++
++  def new_dependency_resolver_set
++    return Gem::Resolver::IndexSet.new self if uri.scheme == "file"
++
++    remote_not_available # M5
++  end
++
+   private
+ 
+   def remote_not_available
+diff --git a/stdlib/rubygems/spec_fetcher.rb b/stdlib/rubygems/spec_fetcher.rb
+index 4006c4d3f6f3bff96be620b454098742bbb84776..7be5c62c798c34a6060d3ec99af51a135fffab74 100644
+--- a/stdlib/rubygems/spec_fetcher.rb
++++ b/stdlib/rubygems/spec_fetcher.rb
+@@ -1,6 +1,12 @@
+ # frozen_string_literal: true
+ 
+-require_relative "remote_fetcher"
++# Opal: upstream requires rubygems/remote_fetcher here, the HTTP layer of M5's
++# second half. Until it is ported every remote lookup this class makes ends in
++# the "remote sources are not available yet" raise of Gem::Source, and that is a
++# plain Gem::Exception - upstream's Gem::RemoteFetcher::FetchError is a
++# Gem::Exception subclass too - so the rescues below read for Gem::Exception and
++# collect the failure as a Gem::SourceFetchProblem, as they do upstream when a
++# source is down.
+ require_relative "user_interaction"
+ require_relative "errors"
+ require_relative "text"
+@@ -74,7 +80,10 @@ class Gem::SpecFetcher
+       released: @specs,
+     }
+ 
+-    @fetcher = Gem::RemoteFetcher.fetcher
++    # Opal: upstream stores the transport here and never reads it again in this
++    # file - every remote read goes through Gem::Source - so it stays nil until
++    # Gem::RemoteFetcher lands with M5's transport.
++    @fetcher = nil
+   end
+ 
+   ##
+@@ -164,7 +173,7 @@ class Gem::SpecFetcher
+     tuples.each do |tup, source|
+       spec = source.fetch_spec(tup)
+       spec.content_address = tup.content_address if tup.content_address
+-    rescue Gem::RemoteFetcher::FetchError => e
++    rescue Gem::Exception => e # see the note at the top of the file
+       errors << Gem::SourceFetchProblem.new(source, e)
+     else
+       specs << [spec, source]
+@@ -286,7 +295,7 @@ class Gem::SpecFetcher
+               else
+                 raise Gem::Exception, "Unknown type - :#{type}"
+       end
+-    rescue Gem::RemoteFetcher::FetchError => e
++    rescue Gem::Exception => e # see the note at the top of the file
+       errors << Gem::SourceFetchProblem.new(source, e)
+     else
+       list[source] = names
+@@ -302,7 +311,7 @@ class Gem::SpecFetcher
+   def tuples_for(source, type, gracefully_ignore = false) # :nodoc:
+     @caches[type][source.uri] ||=
+       source.load_specs(type).sort_by(&:name)
+-  rescue Gem::RemoteFetcher::FetchError
++  rescue Gem::Exception # see the note at the top of the file
+     raise unless gracefully_ignore
+     []
+   end

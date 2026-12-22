@@ -1,0 +1,2595 @@
+From 89331fa88458bec51dbd28e63650a72431daa6d0 Mon Sep 17 00:00:00 2001
+From: Opal Contributor <contributor@opal.example>
+Date: Mon, 19 Oct 2026 03:13:23 +0000
+Subject: [PATCH] rubygems: the installed-gem store: install, uninstall and
+ sources
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Gem::Installer and Gem::Uninstaller arrive, trimmed as GEMS.md §1 plans:
+no native extensions - a gem that declares one is refused rather than
+half-installed - no plugins, no Windows stub scripts and no security
+policy. The sources a dependency may come from land with them: Gem::Source,
+SourceList and the Installed, Local and SpecificFile subclasses; what a
+remote source does needs the fetcher and the resolver, so it says what is
+missing instead (M5).
+
+The helpers the port was short of: Gem::Uri (over the URI of stdlib/uri,
+with the escape its RFC 2396 parser would have done - that parser stays
+unported, so URI::Util.escape takes the job for it too), DependencyList,
+Deprecate, AtomicFileWriter, and the Gem module's own bindir,
+ensure_gem_subdirectories, write_binary, ruby, hooks and try_activate.
+Gem.open_file_with_lock locks through an exclusively created lock file:
+Node has no flock, and this is the cross-process lock GEMS.md D13 keeps.
+
+Gem.ruby_version answers a Gem::Version, which the ported code reads the
+segments of, and Gem.default_user_install answers false: Opal's default
+gem directory already is the user's, so answering true would move an
+install the caller asked for out of GEM_HOME.
+
+Specs: spec/opal/gems/{installer,uninstaller,source,activation}_spec.rb.
+
+
+diff --git a/spec/opal/gems/activation_spec.rb b/spec/opal/gems/activation_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..278eb66b3476836152e9f160b9eb5b03d30cd9c0
+--- /dev/null
++++ b/spec/opal/gems/activation_spec.rb
+@@ -0,0 +1,72 @@
++require 'spec_helper'
++require 'rubygems'
++require 'fileutils'
++require 'rubygems/installer'
++
++# The part of activation the runtime needs: a spec knows the files it owns,
++# activating it puts its require paths on $LOAD_PATH, and Gem.try_activate
++# answers the gem a required file belongs to - which is what exe/ruby's
++# loader calls when a path is not on the load path.
++describe 'Gem activation' do
++  before :each do
++    @dir = tmp('gem_activation')
++    @src = File.join @dir, 'src'
++    FileUtils.mkdir_p File.join(@src, 'lib')
++    File.write File.join(@src, 'lib/tiny.rb'), "module Tiny\nend\n"
++
++    spec = Gem::Specification.new('tiny', '0.1.0')
++    spec.summary       = 'A tiny gem.'
++    spec.authors       = ['Opal']
++    spec.files         = ['lib/tiny.rb']
++    spec.require_paths = ['lib']
++
++    path = File.join @src, Dir.chdir(@src) { Gem::Package.build spec }
++    Gem::Installer.at(path, install_dir: @dir).install
++
++    # the gem directory the run looks gems up in, for the duration of one
++    # example: everything the example changes is put back below
++    @paths = Gem.paths
++    Gem.paths = Gem::PathSupport.new(
++      "GEM_HOME" => @dir, "GEM_PATH" => @dir, "GEM_SPEC_CACHE" => File.join(@dir, 'specs')
++    )
++    Gem::Specification.reset
++
++    @load_path_size = $LOAD_PATH.size
++  end
++
++  after :each do
++    Gem.loaded_specs.delete 'tiny'
++    $LOAD_PATH.pop while $LOAD_PATH.size > @load_path_size
++    Gem.paths = @paths
++    Gem::Specification.reset
++    rm_r @dir
++  end
++
++  it 'knows the file it owns by its require path' do
++    stub = Gem::Specification.stubs_for('tiny').first
++    stub.contains_requirable_file?('tiny').should == true
++    stub.contains_requirable_file?('tiny.rb').should == true
++    stub.contains_requirable_file?('other').should == false
++  end
++
++  it 'answers the gem a required file belongs to, through try_activate' do
++    Gem.try_activate('tiny').should == true
++    Gem.loaded_specs['tiny'].full_name.should == 'tiny-0.1.0'
++    Gem.try_activate('missing').should == false
++  end
++
++  it 'puts the require paths of the activated gem on the load path' do
++    Gem.try_activate 'tiny'
++
++    Gem::Specification.find_by_name('tiny').activated?.should == true
++    $LOAD_PATH.include?(File.join(@dir, 'gems/tiny-0.1.0/lib')).should == true
++  end
++
++  it 'answers the file a require asked for, once the gem is activated' do
++    Gem.try_activate 'tiny'
++
++    spec = Gem::Specification.find_by_path 'tiny'
++    spec.full_name.should == 'tiny-0.1.0'
++    spec.to_fullpath('tiny').should == File.join(@dir, 'gems/tiny-0.1.0/lib/tiny.rb')
++  end
++end
+diff --git a/spec/opal/gems/installer_spec.rb b/spec/opal/gems/installer_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..96e1f70d18e197673472352ced76f7afcfd863fd
+--- /dev/null
++++ b/spec/opal/gems/installer_spec.rb
+@@ -0,0 +1,139 @@
++require 'spec_helper'
++require 'rubygems'
++require 'fileutils'
++require 'rubygems/installer'
++
++describe 'Gem::Installer' do
++  before :each do
++    @dir = tmp('gem_installer')
++    @src = File.join @dir, 'src'
++    FileUtils.mkdir_p File.join(@src, 'lib')
++    FileUtils.mkdir_p File.join(@src, 'bin')
++    File.write File.join(@src, 'lib/tiny.rb'), "module Tiny\n  VERSION = '0.1.0'\nend\n"
++    File.write File.join(@src, 'bin/tiny'), "#!/usr/bin/env ruby\nrequire 'tiny'\nputs Tiny::VERSION\n"
++  end
++
++  after :each do
++    rm_r @dir
++  end
++
++  def tiny_spec
++    Gem::Specification.new do |spec|
++      spec.name          = 'tiny'
++      spec.version       = '0.1.0'
++      spec.summary       = 'A tiny gem.'
++      spec.description   = 'A tiny gem for the specs.'
++      spec.authors       = ['Opal']
++      spec.email         = 'opal@example.com'
++      spec.files         = ['lib/tiny.rb', 'bin/tiny']
++      spec.executables   = ['tiny']
++      spec.require_paths = ['lib']
++      spec.homepage      = 'https://example.com/tiny'
++      spec.license       = 'MIT'
++    end
++  end
++
++  # The gem is built in @src, which holds the files its spec names; the path
++  # of the .gem is answered. +skip_validation+ lets a spec that would not
++  # validate - an extension, a dependency the checks below reject - be built
++  # anyway, so the installer itself gets to say no.
++  def build_gem(spec = tiny_spec, skip_validation = false)
++    File.join @src, Dir.chdir(@src) { Gem::Package.build spec, skip_validation }
++  end
++
++  def install(path = build_gem, options = {})
++    Gem::Installer.at(path, {install_dir: @dir, wrappers: true}.merge(options)).install
++  end
++
++  def checks_message(path)
++    installer = Gem::Installer.at(path, install_dir: @dir)
++
++    begin
++      installer.pre_install_checks
++    rescue Gem::InstallError => e
++      return e.message
++    end
++
++    fail 'Gem::InstallError expected, none raised'
++  end
++
++  it 'unpacks the gem, writes the gemspec and caches the gem' do
++    install
++
++    File.directory?(File.join(@dir, 'gems/tiny-0.1.0/lib')).should == true
++    File.read(File.join(@dir, 'gems/tiny-0.1.0/lib/tiny.rb')).should include "VERSION = '0.1.0'"
++    File.exist?(File.join(@dir, 'cache/tiny-0.1.0.gem')).should == true
++
++    gemspec = File.join(@dir, 'specifications/tiny-0.1.0.gemspec')
++    File.exist?(gemspec).should == true
++    Gem::Specification.load(gemspec).full_name.should == 'tiny-0.1.0'
++  end
++
++  it 'records the RubyGems that installed it' do
++    install
++
++    Gem::Specification.load(File.join(@dir, 'specifications/tiny-0.1.0.gemspec'))
++      .installed_by_version.to_s.should == Gem::VERSION
++  end
++
++  it 'makes the installed gem findable by scanning the directory' do
++    install
++
++    record = Gem::SpecificationRecord.from_path @dir
++    record.stubs.map(&:full_name).should == ['tiny-0.1.0']
++    record.find_all_by_name('tiny').first.version.to_s.should == '0.1.0'
++  end
++
++  it 'writes a wrapper that activates the gem and loads its executable' do
++    install
++
++    wrapper_path = File.join @dir, 'bin/tiny'
++    wrapper = File.read wrapper_path
++    wrapper.should include 'This file was generated by RubyGems'
++    wrapper.should include "Gem.activate_and_load_bin_path('tiny', 'tiny'"
++    wrapper.should =~ %r{\A#!/usr/bin/env ruby}
++
++    (File.stat(wrapper_path).mode & 0o111).should > 0
++  end
++
++  it 'links to the executable instead, without wrappers' do
++    install build_gem, wrappers: false
++
++    link = File.join @dir, 'bin/tiny'
++    File.symlink?(link).should == true
++    File.readlink(link).should == File.join(@dir, 'gems/tiny-0.1.0/bin/tiny')
++  end
++
++  it 'leaves a gem that declares native extensions uninstalled' do
++    FileUtils.mkdir_p File.join(@src, 'ext/tiny')
++    File.write File.join(@src, 'ext/tiny/extconf.rb'), ''
++
++    spec = tiny_spec
++    spec.files = spec.files + ['ext/tiny/extconf.rb']
++    spec.extensions = ['ext/tiny/extconf.rb']
++
++    checks_message(build_gem(spec, true)).should include 'native extensions'
++    File.directory?(File.join(@dir, 'gems/tiny-0.1.0')).should == false
++  end
++
++  it 'refuses a gem whose dependencies are not installed' do
++    spec = tiny_spec
++    spec.add_dependency 'rake', '>= 13'
++
++    checks_message(build_gem(spec, true)).should include 'tiny requires'
++  end
++
++  it 'installs over a missing dependency when forced' do
++    spec = tiny_spec
++    spec.add_dependency 'rake', '>= 13'
++
++    install(build_gem(spec, true), force: true).full_name.should == 'tiny-0.1.0'
++  end
++
++  it 'reads the spec of the .gem file it is given' do
++    path = build_gem
++
++    Gem::Package.new(path).spec.full_name.should == 'tiny-0.1.0'
++    Gem::Source::SpecificFile.new(path).spec.full_name.should == 'tiny-0.1.0'
++  end
++end
+diff --git a/spec/opal/gems/source_spec.rb b/spec/opal/gems/source_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..027e016d508c337935a5cdaa044787f126abe9df
+--- /dev/null
++++ b/spec/opal/gems/source_spec.rb
+@@ -0,0 +1,135 @@
++require 'spec_helper'
++require 'rubygems'
++require 'fileutils'
++require 'rubygems/source'
++require 'rubygems/source_list'
++
++describe 'Gem::Source' do
++  it 'names itself by the URI it fetches from' do
++    source = Gem::Source.new 'https://rubygems.org/'
++
++    source.uri.host.should == 'rubygems.org'
++    source.uri.scheme.should == 'https'
++    (source == Gem::Source.new('https://rubygems.org/')).should == true
++    (source == Gem::Source.new('https://example.com/')).should == false
++  end
++
++  it 'escapes a source URI that would not parse as it stands' do
++    source = Gem::Source.new 'https://example.com/a space/'
++
++    source.uri.path.should == '/a%20space/'
++  end
++
++  it 'orders a remote source against the ones that need no fetching' do
++    remote = Gem::Source.new 'https://rubygems.org/'
++
++    (remote <=> Gem::Source::Installed.new).should == -1
++    (Gem::Source::Installed.new <=> remote).should == 1
++    (remote <=> Gem::Source::Local.new).should == -1
++    (Gem::Source::Local.new <=> Gem::Source::Installed.new).should == -1
++
++    # two remote sources that differ keep the order they were given in
++    (Gem::Source.new('https://a.example/') <=> Gem::Source.new('https://b.example/')).should == 1
++  end
++
++  it 'says what it cannot do before the fetcher arrives' do
++    -> { Gem::Source.new('https://rubygems.org/').load_specs(:released) }
++      .should raise_error(Gem::Exception)
++  end
++
++  it 'finds the gem of a specific file, and its spec' do
++    dir = tmp 'gem_source_specific_file'
++    FileUtils.mkdir_p File.join(dir, 'lib')
++    File.write File.join(dir, 'lib/tiny.rb'), "module Tiny\nend\n"
++    spec = Gem::Specification.new('tiny', '0.1.0')
++    spec.summary = 'A tiny gem.'
++    spec.authors = ['Opal']
++    spec.files = ['lib/tiny.rb']
++    path = File.join dir, Dir.chdir(dir) { Gem::Package.build spec }
++
++    source = Gem::Source::SpecificFile.new path
++    source.spec.full_name.should == 'tiny-0.1.0'
++    source.load_specs(:released).map(&:full_name).should == ['tiny-0.1.0']
++    source.fetch_spec(source.spec.name_tuple).full_name.should == 'tiny-0.1.0'
++    source.download(source.spec, nil).should == File.expand_path(path)
++
++    rm_r dir
++  end
++
++  it 'lists the gems of the directory it is run in' do
++    dir = tmp 'gem_source_local'
++    FileUtils.mkdir_p File.join(dir, 'lib')
++    File.write File.join(dir, 'lib/tiny.rb'), "module Tiny\nend\n"
++    spec = Gem::Specification.new('tiny', '0.1.0')
++    spec.summary = 'A tiny gem.'
++    spec.authors = ['Opal']
++    spec.files = ['lib/tiny.rb']
++    Dir.chdir(dir) { Gem::Package.build spec }
++
++    Dir.chdir(dir) do
++      source = Gem::Source::Local.new
++      source.load_specs(:released).map(&:full_name).should == ['tiny-0.1.0']
++      source.find_gem('tiny').full_name.should == 'tiny-0.1.0'
++      source.download(spec, nil).should == File.expand_path(File.join(dir, 'tiny-0.1.0.gem'))
++    end
++
++    rm_r dir
++  end
++end
++
++describe 'Gem::SourceList' do
++  it 'is built from an array of URIs' do
++    list = Gem::SourceList.from %w[https://a.example/ https://b.example/]
++
++    list.to_a.should == %w[https://a.example/ https://b.example/]
++    # include? answers the source it found, as upstream's does, and nil when
++    # there is none
++    list.include?('https://b.example/').nil?.should == false
++    list.include?('https://c.example/').nil?.should == true
++    list.empty?.should == false
++  end
++
++  it 'answers true when compared to the array of its URIs' do
++    list = Gem::SourceList.from %w[https://a.example/ https://b.example/]
++
++    (list == list.to_a).should == true
++  end
++
++  it 'keeps a source only once, and prepends on request' do
++    list = Gem::SourceList.new
++    list << 'https://a.example/'
++    list << 'https://a.example/'
++    list.to_a.should == ['https://a.example/']
++
++    list.append 'https://b.example/'
++    list.prepend 'https://b.example/'
++    list.to_a.should == %w[https://b.example/ https://a.example/]
++
++    list.delete 'https://b.example/'
++    list.to_a.should == ['https://a.example/']
++  end
++
++  it 'holds the sources that are not remote' do
++    list = Gem::SourceList.new
++    list << Gem::Source::Installed.new
++    list.sources.size.should == 1
++    list.first.class.should == Gem::Source::Installed
++  end
++end
++
++describe 'Gem::Uri' do
++  it 'parses a source URI' do
++    Gem::Uri.parse!('https://rubygems.org/').host.should == 'rubygems.org'
++    Gem::Uri.parse('https://example.com:badport/').class.should == String
++  end
++
++  it 'hides the credentials of a source URI' do
++    uri = Gem::Uri.new 'https://user:secret@example.com/path'
++
++    uri.redacted.to_s.should == 'https://user:REDACTED@example.com/path'
++    Gem::Uri.redact('https://user:secret@example.com/path').to_s
++      .should == 'https://user:REDACTED@example.com/path'
++    uri.redact_credentials_from('failed: https://user:secret@example.com/path')
++      .should == 'failed: https://user:REDACTED@example.com/path'
++  end
++end
+diff --git a/spec/opal/gems/uninstaller_spec.rb b/spec/opal/gems/uninstaller_spec.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..20504a61cc88876f32bd594c0cafaa656ad1a3fe
+--- /dev/null
++++ b/spec/opal/gems/uninstaller_spec.rb
+@@ -0,0 +1,75 @@
++require 'spec_helper'
++require 'rubygems'
++require 'fileutils'
++require 'rubygems/installer'
++require 'rubygems/uninstaller'
++
++describe 'Gem::Uninstaller' do
++  before :each do
++    @dir = tmp('gem_uninstaller')
++    @src = File.join @dir, 'src'
++    FileUtils.mkdir_p File.join(@src, 'lib')
++    FileUtils.mkdir_p File.join(@src, 'bin')
++    File.write File.join(@src, 'lib/tiny.rb'), "module Tiny\nend\n"
++    File.write File.join(@src, 'bin/tiny'), "#!/usr/bin/env ruby\n"
++
++    path = File.join @src, Dir.chdir(@src) { Gem::Package.build tiny_spec }
++    Gem::Installer.at(path, install_dir: @dir, wrappers: true).install
++  end
++
++  after :each do
++    rm_r @dir
++  end
++
++  def tiny_spec
++    Gem::Specification.new do |spec|
++      spec.name          = 'tiny'
++      spec.version       = '0.1.0'
++      spec.summary       = 'A tiny gem.'
++      spec.description   = 'A tiny gem for the specs.'
++      spec.authors       = ['Opal']
++      spec.email         = 'opal@example.com'
++      spec.files         = ['lib/tiny.rb', 'bin/tiny']
++      spec.executables   = ['tiny']
++      spec.require_paths = ['lib']
++      spec.homepage      = 'https://example.com/tiny'
++      spec.license       = 'MIT'
++    end
++  end
++
++  def uninstall(options = {})
++    Gem::Uninstaller.new('tiny', {install_dir: @dir, executables: true, force: true}.merge(options)).uninstall
++  end
++
++  it 'removes the gem directory, the gemspec and the cached gem' do
++    uninstall
++
++    File.exist?(File.join(@dir, 'gems/tiny-0.1.0')).should == false
++    File.exist?(File.join(@dir, 'specifications/tiny-0.1.0.gemspec')).should == false
++    File.exist?(File.join(@dir, 'cache/tiny-0.1.0.gem')).should == false
++  end
++
++  it 'removes the wrapper it installed' do
++    uninstall
++
++    File.exist?(File.join(@dir, 'bin/tiny')).should == false
++  end
++
++  it 'leaves the wrapper alone when asked to' do
++    uninstall executables: false
++
++    File.exist?(File.join(@dir, 'bin/tiny')).should == true
++  end
++
++  it 'says the gem is not installed when it is not' do
++    uninstall
++
++    -> { uninstall }.should raise_error(Gem::InstallError)
++  end
++
++  it 'scans the install directory it was given, not the default one' do
++    uninstall
++
++    Gem::SpecificationRecord.from_path(@dir).stubs.map(&:full_name).should == []
++  end
++end
+diff --git a/stdlib/rubygems.rb b/stdlib/rubygems.rb
+index 235b019a6602825aea249732524151f855186e25..957ee53f6a298e46658f1483b67be1b2ed02413f 100644
+--- a/stdlib/rubygems.rb
++++ b/stdlib/rubygems.rb
+@@ -21,14 +21,34 @@ module Gem
+   # The version of the RubyGems behaviour implemented here, so a gemspec or a
+   # message can report one; the `.opal` suffix says which implementation ran.
+   VERSION = "4.1.0.opal"
++
++
++  # The hooks a gem or a command may add, as upstream does; the arrays have
++  # to exist before the hooks are added to them.
++  @loaded_specs          = {}
++  @post_build_hooks      = []
++  @post_install_hooks    = []
++  @post_uninstall_hooks  = []
++  @pre_uninstall_hooks   = []
++  @pre_install_hooks     = []
++  @pre_reset_hooks       = []
++  @post_reset_hooks      = []
++  @done_installing_hooks = []
+ end
+ 
++# Upstream loads its classes lazily with `autoload`; the port requires them
++# here instead: a gem command is shipped as one compiled bundle, where a
++# require decided at run time would have nothing to load (GEMS.md M6).
+ require_relative "rubygems/exceptions"
++require_relative "rubygems/deprecate"
+ require_relative "rubygems/win_platform"
+ require_relative "rubygems/user_interaction"
+ require_relative "rubygems/defaults"
+ require_relative "rubygems/path_support"
+ require_relative "rubygems/config_file"
++require_relative "rubygems/uri"
++require_relative "rubygems/util"
++require_relative "rubygems/util/atomic_file_writer"
+ require_relative "rubygems/platform"
+ require_relative "rubygems/version"
+ require_relative "rubygems/requirement"
+@@ -45,6 +65,11 @@ require_relative "rubygems/specification"
+ require_relative "rubygems/specification_policy"
+ require_relative "rubygems/security"
+ require_relative "rubygems/package"
++require_relative "rubygems/source"
++require_relative "rubygems/source_list"
++require_relative "rubygems/dependency_list"
++require_relative "rubygems/installer"
++require_relative "rubygems/uninstaller"
+ 
+ module Gem
+   ##
+@@ -144,6 +169,29 @@ module Gem
+     paths.spec_cache_dir
+   end
+ 
++  ##
++  # The sources gems are looked for in: the ones the configuration names, or
++  # the default remote one. A local directory or a .gem file becomes a source
++  # of its own (Gem::Source::Local, Gem::Source::SpecificFile).
++
++  def self.sources
++    require_relative "rubygems/source_list"
++
++    source_list = configuration.sources || default_sources
++    @sources ||= Gem::SourceList.from(source_list)
++  end
++
++  def self.sources=(new_sources)
++    require_relative "rubygems/source_list"
++
++    @sources = case new_sources
++               when Gem::SourceList
++                 new_sources
++               else
++                 Gem::SourceList.from new_sources
++    end
++  end
++
+   ##
+   # The index in $LOAD_PATH where the paths of the activated gems go.
+ 
+@@ -195,6 +243,34 @@ module Gem
+     @post_reset_hooks ||= []
+   end
+ 
++  ##
++  # The install, build and uninstall hooks, added by Gem.pre_install and
++  # friends.
++
++  def self.pre_install_hooks
++    @pre_install_hooks
++  end
++
++  def self.post_install_hooks
++    @post_install_hooks
++  end
++
++  def self.post_build_hooks
++    @post_build_hooks
++  end
++
++  def self.done_installing_hooks
++    @done_installing_hooks
++  end
++
++  def self.pre_uninstall_hooks
++    @pre_uninstall_hooks
++  end
++
++  def self.post_uninstall_hooks
++    @post_uninstall_hooks
++  end
++
+   ##
+   # Opal has no default gems installed next to the runtime.
+ 
+@@ -215,13 +291,17 @@ module Gem
+   end
+ 
+   def self.suffix_pattern
+-    @suffix_pattern ||= Regexp.union suffixes
++    @suffix_pattern ||= "{#{suffixes.join(",")}}"
+   end
+ 
+   def self.plugin_suffix_pattern
+     @plugin_suffix_pattern ||= "_plugin#{suffix_pattern}"
+   end
+ 
++  def self.suffix_regexp
++    @suffix_regexp ||= /#{Regexp.union(suffixes)}\z/
++  end
++
+   ##
+   # Where a file was called from, for the warnings a gemspec gets.
+ 
+@@ -304,6 +384,8 @@ module Gem
+   # which is where upstream puts them.
+ 
+   def self.add_to_load_path(*paths)
++    @activated_gem_paths = activated_gem_paths + paths.size
++
+     index = load_path_insert_index
+     if index
+       $LOAD_PATH.insert index, *paths
+@@ -313,10 +395,371 @@ module Gem
+     paths
+   end
+ 
++  ##
++  # How many paths activated gems have added to $LOAD_PATH.
++
++  def self.activated_gem_paths
++    @activated_gem_paths ||= 0
++  end
++
+   ##
+   # The spec a name resolves to among the loaded ones.
+ 
+   def self.activated_spec(name)
+     loaded_specs[name.to_s]
+   end
++
++  ##
++  # Subdirectories in a gem repository.
++  #
++  # Opal: no `extensions` directory - the port refuses native extensions - and
++  # no `plugins` one - plugins are out of scope (GEMS.md §1).
++
++  REPOSITORY_SUBDIRECTORIES = %w[
++    build_info
++    cache
++    doc
++    gems
++    specifications
++  ].freeze
++
++  ##
++  # Try to activate a gem containing +path+. Returns true if
++  # activation succeeded or wasn't needed because it was already
++  # activated. Returns false if it can't find the path in a gem.
++
++  def self.try_activate(path)
++    # finds the _latest_ version... regardless of loaded specs and their deps
++    # if another gem had a requirement that would mean we shouldn't
++    # activate the latest version, then either it would already be activated
++    # or if it was ambiguous (and thus unresolved) the code in our custom
++    # require will try to activate the more specific version.
++
++    spec = Gem::Specification.find_by_path path
++    return false unless spec
++    return true if spec.activated?
++
++    begin
++      spec.activate
++    rescue Gem::LoadError # this could fail due to gem dep collisions, go lax
++      name = spec.name
++      spec = Gem::Specification.find_unloaded_by_path(path)
++      spec ||= Gem::Specification.find_by_name(name)
++      if spec.nil?
++        raise
++      else
++        spec.activate
++      end
++    end
++
++    true
++  end
++
++  ##
++  # The full path to the binary +exec_name+ of the gem +name+, activating it.
++
++  def self.bin_path(name, exec_name = nil, *requirements)
++    requirements = Gem::Requirement.default if
++      requirements.empty?
++
++    find_spec_for_exe(name, exec_name, requirements).bin_file exec_name
++  end
++
++  ##
++  # The spec of the gem +name+ whose executable +exec_name+ runs, activated.
++
++  def self.find_and_activate_spec_for_exe(name, exec_name, requirements)
++    spec = find_spec_for_exe name, exec_name, requirements
++
++    spec.activate
++
++    # Opal: upstream also runs Gem.finish_resolve here, which asks the
++    # resolver (M5) for the gems still unresolved; with only installed gems
++    # to choose from, activate above is all there is.
++    spec
++  end
++
++  # DOC: This method needs documentation
++  def self.find_spec_for_exe(name, exec_name, requirements)
++    raise ArgumentError, "you must supply exec_name" unless exec_name
++
++    dep = Gem::Dependency.new name, requirements
++
++    loaded = Gem.loaded_specs[name]
++
++    return loaded if loaded && dep.matches_spec?(loaded)
++
++    specs = dep.matching_specs(true)
++
++    specs = specs.find_all do |spec|
++      spec.executables.include? exec_name
++    end if exec_name
++
++    unless spec = specs.first
++      msg = "can't find gem #{dep} with executable #{exec_name}"
++      raise Gem::GemNotFoundException, msg
++    end
++
++    spec
++  end
++
++  ##
++  # Activates and loads the binary +exec_name+ of gem +name+.
++
++  def self.activate_and_load_bin_path(name, exec_name = nil, *requirements)
++    load find_and_activate_spec_for_exe(name, exec_name, requirements).bin_file(exec_name)
++  end
++
++  ##
++  # Activates the binary +exec_name+ of gem +name+ and answers its path.
++
++  def self.activate_bin_path(name, exec_name = nil, *requirements) # :nodoc:
++    find_and_activate_spec_for_exe(name, exec_name, requirements).bin_file exec_name
++  end
++
++  ##
++  # The mode a file holding bytes is read and written with.
++
++  def self.binary_mode
++    "rb"
++  end
++
++  ##
++  # The path where gem executables are to be installed.
++
++  def self.bindir(install_dir = Gem.dir)
++    return File.join install_dir, "bin" unless
++      install_dir.to_s == Gem.default_dir.to_s
++    Gem.default_bindir
++  end
++
++  ##
++  # Compresses +data+ with zlib.
++
++  def self.deflate(data)
++    require "zlib"
++    Zlib::Deflate.deflate data
++  end
++
++  ##
++  # Ensure the Gem directory +dir+ contains all the proper
++  # subdirectories. If we can't create a directory due to a permission
++  # problem, then we will silently continue.
++  #
++  # If +mode+ is given, missing directories are created with this mode.
++  #
++  # World-writable directories will never be created.
++
++  def self.ensure_gem_subdirectories(dir = Gem.dir, mode = nil)
++    ensure_subdirectories(dir, mode, REPOSITORY_SUBDIRECTORIES)
++  end
++
++  def self.ensure_subdirectories(dir, mode, subdirs) # :nodoc:
++    old_umask = File.umask
++    File.umask old_umask | 0o002
++
++    options = {}
++
++    options[:mode] = mode if mode
++
++    subdirs.each do |name|
++      subdir = File.join dir, name
++      next if File.exist? subdir
++
++      require "fileutils"
++
++      begin
++        FileUtils.mkdir_p subdir, **options
++      rescue SystemCallError
++      end
++    end
++  ensure
++    File.umask old_umask
++  end
++
++  ##
++  # Adds a hook that runs after Gem::Ext::Builder::build_extensions finishes
++  # (with or without an error).
++
++  def self.post_build(&hook)
++    @post_build_hooks << hook
++  end
++
++  ##
++  # Adds a post-install hook that will be passed an Gem::Installer instance
++  # when Gem::Installer#install is called
++
++  def self.post_install(&hook)
++    @post_install_hooks << hook
++  end
++
++  ##
++  # Adds a post-installs hook that will be passed a Gem::DependencyInstaller
++  # and a list of installed specifications when
++  # Gem::DependencyInstaller#install is complete
++
++  def self.done_installing(&hook)
++    @done_installing_hooks << hook
++  end
++
++  ##
++  # Adds a hook that will get run after Gem::Specification.reset is
++  # run.
++
++  def self.post_reset(&hook)
++    @post_reset_hooks << hook
++  end
++
++  ##
++  # Adds a post-uninstall hook that will be passed a Gem::Uninstaller instance
++  # and the spec that was uninstalled when Gem::Uninstaller#uninstall is
++  # called
++
++  def self.post_uninstall(&hook)
++    @post_uninstall_hooks << hook
++  end
++
++  ##
++  # Adds a pre-install hook that will be passed an Gem::Installer instance
++  # when Gem::Installer#install is called.  If the hook returns +false+ then
++  # the install will be aborted.
++
++  def self.pre_install(&hook)
++    @pre_install_hooks << hook
++  end
++
++  ##
++  # Adds a hook that will get run before Gem::Specification.reset is
++  # run.
++
++  def self.pre_reset(&hook)
++    @pre_reset_hooks << hook
++  end
++
++  ##
++  # Adds a pre-uninstall hook that will be passed an Gem::Uninstaller instance
++  # and the spec that will be uninstalled when Gem::Uninstaller#uninstall is
++  # called
++
++  def self.pre_uninstall(&hook)
++    @pre_uninstall_hooks << hook
++  end
++
++  ##
++  # Safely read a file in binary mode on all platforms.
++
++  def self.read_binary(path)
++    File.binread(path)
++  end
++
++  ##
++  # Atomically write a file in binary mode on all platforms.
++
++  def self.write_binary(path, data)
++    Gem::AtomicFileWriter.open(path) do |file|
++      file.write(data)
++    end
++  end
++
++  ##
++  # Open a file with given flags, and protect access with a lock.
++  #
++  # Opal: Node.js has no flock (upstream's open_file_with_flock), so the lock
++  # is a file created exclusively, `<path>.lock`, and held until the block
++  # returns: another process asking for it waits, and takes it over once it
++  # is older than Gem::LOCK_TIMEOUT seconds, which is how long a stuck process
++  # may keep it. Only cross-process locking is here: separate gem commands
++  # need it, and nothing in this port locks inside one process (GEMS.md D13).
++
++  LOCK_TIMEOUT = 30 # seconds
++
++  def self.open_file_with_lock(path, &block)
++    file_lock = "#{path}.lock"
++    open_file_with_flock(file_lock, &block)
++  ensure
++    require "fileutils"
++    FileUtils.rm_f file_lock
++  end
++
++  def self.open_file_with_flock(path, &block) # :nodoc:
++    require "time"
++
++    deadline = Time.now + LOCK_TIMEOUT
++
++    io = nil
++    warned = false
++    loop do
++      begin
++        io = File.open(path, File::CREAT | File::EXCL | File::WRONLY)
++        break
++      rescue Errno::EEXIST
++        # Steal a lock that its owner died holding.
++        if File.exist?(path) && Time.now - File.mtime(path) > LOCK_TIMEOUT
++          require "fileutils"
++          FileUtils.rm_f path
++          retry
++        end
++
++        unless warned
++          warned = true
++          warn "Waiting for another process to let go of lock: #{path}"
++        end
++        raise "timed out waiting for lock: #{path}" if Time.now > deadline
++
++        sleep 0.05
++      end
++    end
++
++    begin
++      io.puts Process.pid
++      yield io
++    ensure
++      io.close unless io.closed?
++    end
++  end
++
++  ##
++  # The path to the running Ruby interpreter.
++  #
++  # Opal: there is no RbConfig to ask. A gem's binstub runs with this, so it
++  # names whichever `ruby` command speaks Opal: $RUBY when the environment
++  # says one, otherwise the plain command name, which finds the `ruby` of the
++  # PATH (exe/ruby, built by tasks/ruby.mjs, is such a command).
++
++  def self.ruby
++    @ruby ||= begin
++      found = ENV["RUBY"] || "ruby"
++      %("#{found}") # a path with a space in it needs the quotes, as upstream's does
++    end
++  end
++
++  ##
++  # The name of the ruby command, without a directory or an extension.
++
++  def self.ruby_install_name
++    ENV["RUBY"] ? File.basename(ENV["RUBY"]) : "ruby"
++  end
++
++  ##
++  # The version of the RubyGems behaviour implemented here, as a Version.
++
++  def self.rubygems_version
++    return @rubygems_version if defined? @rubygems_version
++    @rubygems_version = Gem::Version.new Gem::VERSION
++  end
++
++  ##
++  # Reports how long +block+ took, when verbose.
++
++  def self.time(msg, width = 0, display = Gem.configuration.verbose)
++    now = Time.now
++
++    value = yield
++
++    elapsed = Time.now - now
++
++    ui.say format("%2$*1$s: %3$3.3fs", -width, msg, elapsed) if display
++
++    value
++  end
+ end
+diff --git a/stdlib/rubygems/defaults.rb b/stdlib/rubygems/defaults.rb
+index 1ed06e2e52ab53b6a6ee22210a9c47aa14124ea3..f0e1daca91e52ba02fa4ff71230671dfa5f9d395 100644
+--- a/stdlib/rubygems/defaults.rb
++++ b/stdlib/rubygems/defaults.rb
+@@ -67,7 +67,7 @@ module Gem
+   def self.user_dir
+     gem_dir = File.join(Gem.user_home, ".gem")
+     gem_dir = File.join(Gem.data_home, "gem") unless File.exist?(gem_dir)
+-    File.join gem_dir, ruby_engine, ruby_version
++    File.join gem_dir, ruby_engine, RUBY_VERSION
+   end
+ 
+   ##
+@@ -78,10 +78,13 @@ module Gem
+   end
+ 
+   ##
+-  # The version a gem directory uses for its versioned subdirectory.
++  # The version a gem directory uses for its versioned subdirectory, and the
++  # version a required_ruby_version is checked against: a Gem::Version, as
++  # upstream's, since the ported code reads its segments.
+ 
+   def self.ruby_version
+-    RUBY_VERSION
++    return @ruby_version if defined? @ruby_version
++    @ruby_version = Gem::Version.new RUBY_VERSION
+   end
+ 
+   ##
+@@ -170,10 +173,15 @@ module Gem
+   end
+ 
+   ##
+-  # A user install is the only install, so it is the default.
++  # Installing "as the user" is upstream's fallback for a default directory
++  # that belongs to the system and cannot be written. Here the default
++  # directory already is the user's own, so there is nothing to fall back
++  # to - and answering true would quietly write over a GEM_HOME the caller
++  # asked for. An unwritable gem directory says so instead, when a file is
++  # written to it (Gem::FilePermissionError).
+ 
+   def self.default_user_install # :nodoc:
+-    true
++    false
+   end
+ 
+   ##
+@@ -183,6 +191,17 @@ module Gem
+     false
+   end
+ 
++  ##
++  # Returns binary extensions dir for specified RubyGems base dir or nil
++  # if such directory cannot be determined.
++  #
++  # By default, the binary extensions are located side by side with their
++  # Ruby counterparts, therefore nil is returned
++
++  def self.default_ext_dir_for(base_dir)
++    nil
++  end
++
+   ##
+   # There is no Ruby installation to vendor gems in.
+ 
+diff --git a/stdlib/rubygems/dependency_list.rb b/stdlib/rubygems/dependency_list.rb
+index d50cfe2d547b6d7e0e4a71c0726cbe90a78d2436..ca0e125af0d689c4afd48858a1d1bab4b5bb0de4 100644
+--- a/stdlib/rubygems/dependency_list.rb
++++ b/stdlib/rubygems/dependency_list.rb
+@@ -6,21 +6,24 @@
+ # See LICENSE.txt for permissions.
+ #++
+ 
+-require_relative "vendored_tsort"
++require "tsort"
+ 
+ ##
+ # Gem::DependencyList is used for installing and uninstalling gems in the
+ # correct order to avoid conflicts.
++#
++# Opal: upstream mixes in its vendored copy of tsort, Gem::TSort; here the
++# library is the one in stdlib/tsort.rb under its own name, TSort (M1).
+ #--
+ # TODO: It appears that all but topo-sort functionality is being duplicated
+-# (or is planned to be duplicated) elsewhere in rubygems.  Is the majority of
+-# this class necessary anymore?  Especially #ok?, #why_not_ok?
++# (or is planned to be duplicated) elsewhere in rubygems.  Especially #ok?,
++# #why_not_ok?
+ 
+ class Gem::DependencyList
+   attr_reader :specs
+ 
+   include Enumerable
+-  include Gem::TSort
++  include TSort
+ 
+   ##
+   # Allows enabling/disabling use of development dependencies
+@@ -62,9 +65,8 @@ class Gem::DependencyList
+   # order so that no gemspec in the list depends on a gemspec earlier in the
+   # list.
+   #
+-  # This is useful when removing gems from a set of installed gems.  By
+-  # removing them in the returned order, you don't get into as many dependency
+-  # issues.
++  # This is useful when removing gems in the returned order, you don't get
++  # into as many dependency issues.
+   #
+   # If there are circular dependencies (yuck!), then gems will be returned in
+   # order until only the circular dependents and anything they reference are
+@@ -115,7 +117,7 @@ class Gem::DependencyList
+   end
+ 
+   def why_not_ok?(quick = false)
+-    unsatisfied = Hash.new {|h,k| h[k] = [] }
++    unsatisfied = Hash.new {|h, k| h[k] = [] }
+     each do |spec|
+       spec.runtime_dependencies.each do |dep|
+         inst = Gem::Specification.any? do |installed_spec|
+@@ -191,7 +193,7 @@ class Gem::DependencyList
+   # gemspecs that have a dependency satisfied by the named gemspec.
+ 
+   def spec_predecessors
+-    result = Hash.new {|h,k| h[k] = [] }
++    result = Hash.new {|h, k| h[k] = [] }
+ 
+     specs = @specs.sort.reverse
+ 
+diff --git a/stdlib/rubygems/installer.rb b/stdlib/rubygems/installer.rb
+index 20a2c3f9830b330bbacf7d233cc4bff03f1f4719..f2b90c6a44f6aef9bb75cdf3060629af9c0b3822 100644
+--- a/stdlib/rubygems/installer.rb
++++ b/stdlib/rubygems/installer.rb
+@@ -6,10 +6,8 @@
+ # See LICENSE.txt for permissions.
+ #++
+ 
+-require_relative "installer_uninstaller_utils"
+ require_relative "exceptions"
+ require_relative "package"
+-require_relative "ext"
+ require_relative "user_interaction"
+ 
+ ##
+@@ -20,27 +18,29 @@ require_relative "user_interaction"
+ # gemspec in the specifications dir, storing the cached gem in the cache dir,
+ # and installing either wrappers or symlinks for executables.
+ #
+-# The installer invokes pre and post install hooks.  Hooks can be added either
++# The installer invokes pre and post install hooks.  Hooks can be added
+ # through a rubygems_plugin.rb file in an installed gem or via a
+ # rubygems/defaults/#{RUBY_ENGINE}.rb or rubygems/defaults/operating_system.rb
+ # file.  See Gem.pre_install and Gem.post_install for details.
++#
++# Opal: what this port leaves out, each one a decision of GEMS.md §1 -
++#
++# * native extensions: there is no compiler, so a gem that declares
++#   extensions is refused (verify_buildable); there is no Gem::Ext, no
++#   build_info of a real build and no extension_dir to clean up.
++# * plugins: no generate_plugins, no plugin wrappers (Gem::InstallerUninstallerUtils
++#   exists upstream to share those helpers, and this port has nothing to share).
++# * Windows: no .bat stub scripts and no build_root path juggling.
++# * signatures: there is no security policy to check a gem against.
++# * default gems: Opal installs no gem next to its own runtime.
++#
++# and one of its own: the binstub it writes is Ruby source naming the
++# `ruby` command of the PATH (see shebang), because a gem's executable is a
++# Ruby script and Opal's ruby command is what runs one.
+ 
+ class Gem::Installer
+-  ##
+-  # Paths where env(1) might live.  Some systems are broken and have it in
+-  # /bin
+-
+-  ENV_PATHS = %w[/usr/bin/env /bin/env].freeze
+-
+-  ##
+-  # Deprecated in favor of Gem::Ext::BuildError
+-
+-  ExtensionBuildError = Gem::Ext::BuildError # :nodoc:
+-
+   include Gem::UserInteraction
+ 
+-  include Gem::InstallerUninstallerUtils
+-
+   ##
+   # The directory a gem's executables will be installed into
+ 
+@@ -139,21 +139,19 @@ class Gem::Installer
+   # :bin_dir:: Where to put a bin wrapper if needed.
+   # :development:: Whether or not development dependencies should be installed.
+   # :env_shebang:: Use /usr/bin/env in bin wrappers.
+-  # :force:: Overrides all version checks and security policy checks, except
+-  #          for a signed-gems-only policy.
++  # :force:: Overrides all version checks, except for the ones that say this
++  #          runtime cannot run the gem at all.
+   # :format_executable:: Format the executable the same as the Ruby executable.
+   #                      If your Ruby is ruby18, foo_exec will be installed as
+   #                      foo_exec18.
+   # :ignore_dependencies:: Don't raise if a dependency is missing.
+   # :install_dir:: The directory to install the gem into.
+-  # :security_policy:: Use the specified security policy.  See Gem::Security
+   # :user_install:: Indicate that the gem should be unpacked into the users
+   #                 personal gem directory.
+   # :only_install_dir:: Only validate dependencies against what is in the
+   #                     install_dir
+   # :wrappers:: Install wrappers if true, symlinks if false.
+-  # :build_args:: An Array of arguments to pass to the extension builder
+-  #               process. If not set, then Gem::Command.build_args is used
++  # :build_args:: An Array of arguments to record for a build (no build here)
+   # :post_install_message:: Print gem post install message if true
+ 
+   def initialize(package, options = {})
+@@ -192,18 +190,10 @@ class Gem::Installer
+     ruby_executable = false
+     existing = nil
+ 
+-    File.open generated_bin, "rb" do |io|
++    File.open generated_bin, Gem.binary_mode do |io|
+       line = io.gets
+-      shebang = /^#!.*ruby/o
+ 
+-      # TruffleRuby uses a bash prelude in default launchers
+-      if load_relative_enabled? || RUBY_ENGINE == "truffleruby"
+-        until line.nil? || shebang.match?(line) do
+-          line = io.gets
+-        end
+-      end
+-
+-      next unless line&.match?(shebang)
++      next unless line&.match?(/^#!.*ruby/)
+ 
+       io.gets # blankline
+ 
+@@ -277,29 +267,21 @@ class Gem::Installer
+ 
+     run_pre_install_hooks
+ 
+-    # Set loaded_from to ensure extension_dir is correct
++    # Set loaded_from to ensure the gem reads itself back from its place
+     spec.loaded_from = spec_file
+ 
+     # Completely remove any previous gem files
+     FileUtils.rm_rf gem_dir
+-    FileUtils.rm_rf spec.extension_dir
+ 
+     dir_mode = options[:dir_mode]
+     FileUtils.mkdir_p gem_dir, mode: dir_mode && 0o755
+ 
+     extract_files
+ 
+-    build_extensions
+     write_build_info_file
+     run_post_build_hooks
+ 
+     generate_bin
+-    if options[:install_plugin] == false
+-      remove_stale_plugins
+-      warn_skipped_plugins
+-    else
+-      generate_plugins
+-    end
+ 
+     write_spec
+     write_cache_file
+@@ -314,8 +296,6 @@ class Gem::Installer
+       Gem::Specification.add_spec(spec) unless @install_dir
+     end
+ 
+-    load_plugin unless options[:install_plugin] == false
+-
+     run_post_install_hooks
+ 
+     spec
+@@ -404,20 +384,6 @@ class Gem::Installer
+     File.join Gem::SpecificationRecord.specification_dir_for(spec, gem_home), "#{spec.full_name}.gemspec"
+   end
+ 
+-  def default_spec_dir
+-    dir = File.join(gem_home, "specifications", "default")
+-    FileUtils.mkdir_p dir
+-    dir
+-  end
+-
+-  ##
+-  # The location of the default spec file for default gems.
+-  #
+-
+-  def default_spec_file
+-    File.join default_spec_dir, "#{spec.full_name}.gemspec"
+-  end
+-
+   ##
+   # Writes the .gemspec specification (in Ruby) to the gem home's
+   # specifications directory.
+@@ -445,32 +411,6 @@ class Gem::Installer
+     end
+   end
+ 
+-  ##
+-  # Writes the full .gemspec specification (in Ruby) to the gem home's
+-  # specifications/default directory.
+-  #
+-  # In contrast to #write_spec, this keeps file lists, so the `gem contents`
+-  # command works.
+-
+-  def write_default_spec
+-    Gem.write_binary(default_spec_file, spec.to_ruby)
+-  end
+-
+-  ##
+-  # Creates windows .bat files for easy running of commands
+-
+-  def generate_windows_script(filename, bindir)
+-    if Gem.win_platform?
+-      script_name = formatted_program_filename(filename) + ".bat"
+-      script_path = File.join bindir, File.basename(script_name)
+-      File.open script_path, "w" do |file|
+-        file.puts windows_stub_script(bindir, filename)
+-      end
+-
+-      verbose script_path
+-    end
+-  end
+-
+   def generate_bin # :nodoc:
+     executables = spec.executables
+     return if executables.nil? || executables.empty?
+@@ -507,27 +447,8 @@ class Gem::Installer
+     end
+   end
+ 
+-  def generate_plugins # :nodoc:
+-    latest = Gem::Specification.latest_spec_for(spec.name)
+-    return if latest && latest.version > spec.version
+-
+-    ensure_writable_dir @plugins_dir
+-
+-    if spec.plugins.empty?
+-      remove_plugins_for(spec, @plugins_dir)
+-    else
+-      regenerate_plugins_for(spec, @plugins_dir)
+-    end
+-  rescue ArgumentError => e
+-    raise e, "#{latest.name} #{latest.version} #{spec.name} #{spec.version}: #{e.message}"
+-  end
+-
+   ##
+   # Creates the scripts to run the applications in the gem.
+-  #--
+-  # The Windows script is generated in addition to the regular one due to a
+-  # bug or misfeature in the Windows shell's pipe.  See
+-  # https://blade.ruby-lang.org/ruby-talk/193379
+ 
+   def generate_bin_script(filename, bindir)
+     bin_script_path = File.join bindir, formatted_program_filename(filename)
+@@ -543,8 +464,6 @@ class Gem::Installer
+     end
+ 
+     verbose bin_script_path
+-
+-    generate_windows_script filename, bindir
+   end
+ 
+   ##
+@@ -564,63 +483,24 @@ class Gem::Installer
+       File.unlink dst
+     end
+ 
+-    FileUtils.symlink src, dst, verbose: Gem.configuration.really_verbose
++    FileUtils.ln_s src, dst, verbose: Gem.configuration.really_verbose
+   rescue NotImplementedError, SystemCallError
+     alert_warning "Unable to use symlinks, installing wrapper"
+     generate_bin_script filename, bindir
+   end
+ 
+   ##
+-  # Generates a #! line for +bin_file_name+'s wrapper copying arguments if
+-  # necessary.
+-  #
+-  # If the :custom_shebang config is set, then it is used as a template
+-  # for how to create the shebang used for to run a gem's executables.
+-  #
+-  # The template supports 4 expansions:
+-  #
+-  #  $env    the path to the unix env utility
+-  #  $ruby   the path to the currently running ruby interpreter
+-  #  $exec   the path to the gem's executable
+-  #  $name   the name of the gem the executable is for
++  # The #! line of a binstub for +bin_file_name+.
+   #
++  # Opal: upstream writes the absolute path of the running ruby (or
++  # /usr/bin/env ruby with --env-shebang), which it reads from RbConfig; there
++  # is none here, and the program doing the install is not necessarily the one
++  # that should run the gem. A gem's executable is Ruby source, so the stub
++  # names the `ruby` command of the PATH - Opal's ruby command (tasks/ruby.mjs)
++  # is the thing that runs it, and $RUBY points the stub somewhere else.
+ 
+   def shebang(bin_file_name)
+-    path = File.join gem_dir, spec.bindir, bin_file_name
+-    first_line = File.open(path, "rb", &:gets) || ""
+-
+-    if first_line.start_with?("#!")
+-      # Preserve extra words on shebang line, like "-w".  Thanks RPA.
+-      shebang = first_line.sub(/\A\#!.*?ruby\S*((\s+\S+)+)/, "#!#{Gem.ruby}")
+-      opts = $1
+-      shebang.strip! # Avoid nasty ^M issues.
+-    end
+-
+-    if which = Gem.configuration[:custom_shebang]
+-      # replace bin_file_name with "ruby" to avoid endless loops
+-      which = which.gsub(/ #{bin_file_name}$/," #{ruby_install_name}")
+-
+-      which = which.gsub(/\$(\w+)/) do
+-        case $1
+-        when "env"
+-          @env_path ||= ENV_PATHS.find {|env_path| File.executable? env_path }
+-        when "ruby"
+-          "#{Gem.ruby}#{opts}"
+-        when "exec"
+-          bin_file_name
+-        when "name"
+-          spec.name
+-        end
+-      end
+-
+-      "#!#{which}"
+-    elsif @env_shebang
+-      # Create a plain shebang line.
+-      @env_path ||= ENV_PATHS.find {|env_path| File.executable? env_path }
+-      "#!#{@env_path} #{ruby_install_name}"
+-    else
+-      "#{bash_prolog_script}#!#{Gem.ruby}#{opts}"
+-    end
++    "#!/usr/bin/env #{Gem.ruby_install_name}"
+   end
+ 
+   ##
+@@ -634,7 +514,7 @@ class Gem::Installer
+       eval spec.to_ruby_for_cache
+     rescue StandardError, SyntaxError => e
+       raise Gem::InstallError,
+-            "The specification for #{spec.full_name} is corrupt (#{e.class})"
++        "The specification for #{spec.full_name} is corrupt (#{e.class})"
+     end
+   end
+ 
+@@ -679,13 +559,10 @@ class Gem::Installer
+     # (or use) a new bin dir under the gem_home.
+     @bin_dir ||= Gem.bindir(@gem_home)
+ 
+-    @plugins_dir = Gem.plugindir(@gem_home)
+-
+     unless @build_root.nil?
+       @bin_dir = File.join(@build_root, @bin_dir.gsub(/^[a-zA-Z]:/, ""))
+       @gem_home = File.join(@build_root, @gem_home.gsub(/^[a-zA-Z]:/, ""))
+-      @plugins_dir = File.join(@build_root, @plugins_dir.gsub(/^[a-zA-Z]:/, ""))
+-      alert_warning "You build with buildroot.\n  Build root: #{@build_root}\n  Bin dir: #{@bin_dir}\n  Gem home: #{@gem_home}\n  Plugins dir: #{@plugins_dir}"
++      alert_warning "You build with buildroot.\n  Build root: #{@build_root}\n  Bin dir: #{@bin_dir}\n  Gem home: #{@gem_home}"
+     end
+   end
+ 
+@@ -740,6 +617,19 @@ class Gem::Installer
+     end
+   end
+ 
++  ##
++  # A gem that declares native extensions cannot be installed here: there is
++  # nothing to compile them with, so the files a require would need are never
++  # there (GEMS.md §1).
++
++  def verify_buildable # :nodoc:
++    return if spec.extensions.empty?
++
++    raise Gem::InstallError,
++      "#{spec.full_name} requires native extensions (#{spec.extensions.join(", ")}), " \
++      "which Opal cannot build"
++  end
++
+   ##
+   # Return the text for an application file.
+ 
+@@ -757,116 +647,22 @@ class Gem::Installer
+       #
+ 
+       require 'rubygems'
+-      #{gemdeps_load(spec.name)}
++
+       version = "#{Gem::Requirement.default_prerelease}"
+ 
+       str = ARGV.first
+       if str
+         str = str.b[/\\A_(.*)_\\z/, 1]
+         if str and Gem::Version.correct?(str)
+-          #{explicit_version_requirement(spec.name)}
++          version = str
+           ARGV.shift
+         end
+       end
+ 
+-      if Gem.respond_to?(:activate_and_load_bin_path)
+-        Gem.activate_and_load_bin_path('#{spec.name}', '#{escaped_bin_file_name}', version)
+-      else
+-        load Gem.activate_bin_path('#{spec.name}', '#{escaped_bin_file_name}', version)
+-      end
++      Gem.activate_and_load_bin_path('#{spec.name}', '#{escaped_bin_file_name}', version)
+     TEXT
+   end
+ 
+-  def gemdeps_load(name)
+-    return "" if name == "bundler"
+-
+-    <<~TEXT
+-
+-      Gem.use_gemdeps
+-    TEXT
+-  end
+-
+-  def explicit_version_requirement(name)
+-    code = "version = str"
+-    return code unless name == "bundler"
+-
+-    code += <<~TEXT
+-
+-      ENV['BUNDLER_VERSION'] = str
+-    TEXT
+-  end
+-
+-  ##
+-  # return the stub script text used to launch the true Ruby script
+-
+-  def windows_stub_script(bindir, bin_file_name)
+-    rb_topdir = RbConfig::TOPDIR || File.dirname(rb_config["bindir"])
+-
+-    # get ruby executable file name from RbConfig
+-    ruby_exe = "#{rb_config["RUBY_INSTALL_NAME"]}#{rb_config["EXEEXT"]}"
+-    ruby_exe = "ruby.exe" if ruby_exe.empty?
+-
+-    if File.exist?(File.join(bindir, ruby_exe))
+-      # stub & ruby.exe within same folder.  Portable
+-      <<~TEXT
+-        @ECHO OFF
+-        @"%~dp0#{ruby_exe}" "%~dpn0" %*
+-      TEXT
+-    elsif bindir.downcase.start_with? rb_topdir.downcase
+-      # stub within ruby folder, but not standard bin.  Portable
+-      require "pathname"
+-      from = Pathname.new bindir
+-      to   = Pathname.new "#{rb_topdir}/bin"
+-      rel  = to.relative_path_from from
+-      <<~TEXT
+-        @ECHO OFF
+-        @"%~dp0#{rel}/#{ruby_exe}" "%~dpn0" %*
+-      TEXT
+-    else
+-      # outside ruby folder, maybe -user-install or bundler.  Portable, but ruby
+-      # is dependent on PATH
+-      <<~TEXT
+-        @ECHO OFF
+-        @#{ruby_exe} "%~dpn0" %*
+-      TEXT
+-    end
+-  end
+-  ##
+-  # Builds extensions.  Valid types of extensions are extconf.rb files,
+-  # configure scripts and rakefiles or mkrf_conf files.
+-
+-  def build_extensions
+-    if options[:build_extension] == false
+-      warn_skipped_extensions
+-      return
+-    end
+-
+-    builder = Gem::Ext::Builder.new spec, build_args, Gem.target_rbconfig, build_jobs
+-
+-    builder.build_extensions
+-  end
+-
+-  def warn_skipped_extensions # :nodoc:
+-    return if spec.extensions.empty?
+-
+-    alert_warning "#{spec.full_name} contains native extensions that were not built.\n" \
+-                  "To build extensions, run: gem pristine #{spec.name} --extensions"
+-  end
+-
+-  def warn_skipped_plugins # :nodoc:
+-    return if spec.plugins.empty?
+-
+-    alert_warning "#{spec.full_name} contains plugins that were not installed.\n" \
+-                  "To install plugins, run: gem pristine #{spec.name} --only-plugins"
+-  end
+-
+-  def remove_stale_plugins # :nodoc:
+-    return unless spec.plugins.empty?
+-
+-    ensure_writable_dir @plugins_dir
+-    remove_plugins_for(spec, @plugins_dir)
+-  end
+-
+   ##
+   # Reads the file index and extracts each file into the gem directory.
+   #
+@@ -929,6 +725,8 @@ class Gem::Installer
+ 
+     ensure_loadable_spec
+ 
++    verify_buildable
++
+     Gem.ensure_gem_subdirectories gem_home
+ 
+     return true if @force
+@@ -941,6 +739,9 @@ class Gem::Installer
+   ##
+   # Writes the file containing the arguments for building this gem's
+   # extensions.
++  #
++  # Opal: there is no build to record arguments for, so this only writes what
++  # a caller passed as :build_args.
+ 
+   def write_build_info_file
+     return if build_args.empty?
+@@ -1009,64 +810,6 @@ class Gem::Installer
+   end
+ 
+   def build_args
+-    @build_args ||= begin
+-                      require_relative "command"
+-                      Gem::Command.build_args
+-                    end
+-  end
+-
+-  def build_jobs
+-    @build_jobs ||= begin
+-                      require "etc"
+-                      Etc.nprocessors + 1
+-                    rescue LoadError
+-                      1
+-                    end
+-  end
+-
+-  def rb_config
+-    Gem.target_rbconfig
+-  end
+-
+-  def ruby_install_name
+-    rb_config["ruby_install_name"]
+-  end
+-
+-  def load_relative_enabled?
+-    rb_config["LIBRUBY_RELATIVE"] == "yes"
+-  end
+-
+-  def bash_prolog_script
+-    if load_relative_enabled?
+-      <<~EOS
+-        #!/bin/sh
+-        # -*- ruby -*-
+-        _=_\\
+-        =begin
+-        bindir="${0%/*}"
+-        ruby="$bindir/#{ruby_install_name}"
+-        if [ ! -f "$ruby" ]; then
+-          ruby="#{ruby_install_name}"
+-        fi
+-        exec "$ruby" "-x" "$0" "$@"
+-        =end
+-      EOS
+-    else
+-      ""
+-    end
+-  end
+-
+-  def load_plugin
+-    specs = Gem::Specification.find_all_by_name(spec.name)
+-    # If old version already exists, this plugin isn't loaded
+-    # immediately. It's for avoiding a case that multiple versions
+-    # are loaded at the same time.
+-    return unless specs.size == 1
+-
+-    plugin_files = spec.plugins.filter_map do |plugin|
+-      path = File.join(@plugins_dir, "#{spec.name}_plugin#{File.extname(plugin)}")
+-      path if File.exist?(path)
+-    end
+-    Gem.load_plugin_files(plugin_files) unless plugin_files.empty?
++    @build_args ||= []
+   end
+ end
+diff --git a/stdlib/rubygems/source.rb b/stdlib/rubygems/source.rb
+index 9f5ce4dc9fa4ecd7521a77c9d210ff8df4a63a7b..92135146bc5411c09526bdfe6b3d7fac7561a5f5 100644
+--- a/stdlib/rubygems/source.rb
++++ b/stdlib/rubygems/source.rb
+@@ -1,12 +1,19 @@
+ # frozen_string_literal: true
+ 
+ require_relative "text"
+-require_relative "cooldown"
++require_relative "uri"
++
+ ##
+ # A Source knows how to list and fetch gems from a RubyGems marshal index.
+ #
+ # There are other Source subclasses for installed gems, local gems, the
+ # Compact Index API and so-forth.
++#
++# Opal: what a remote source does - reading the compact index or the marshal
++# spec indexes, downloading a .gem - needs the fetcher and the resolver, which
++# are milestone M5; here those answers say so. The identity, the ordering and
++# the cache layout of a source are upstream's, so a source can be named,
++# compared and cached the same way before M5 lands.
+ 
+ class Gem::Source
+   include Comparable
+@@ -18,24 +25,6 @@ class Gem::Source
+     prerelease: "prerelease_specs",
+   }.freeze
+ 
+-  ##
+-  # Decoded compact index metadata for one content-addressable gem build:
+-  # its +version+, content-address +suffix+, +ruby_abi+, and +platform+.
+-  # Two infos are equal when their version and suffix match.
+-
+-  ContentAddressableInfo = Struct.new(:version, :suffix, :ruby_abi, :platform) do
+-    def hash
+-      [version, suffix].hash
+-    end
+-
+-    def eql?(other)
+-      other.is_a?(self.class) &&
+-        version == other.version &&
+-        suffix == other.suffix
+-    end
+-    alias_method :==, :eql?
+-  end
+-
+   ##
+   # The URI this source will fetch gems from.
+ 
+@@ -45,22 +34,21 @@ class Gem::Source
+   # Creates a new Source which will use the index located at +uri+.
+ 
+   def initialize(uri)
+-    require_relative "uri"
+     @uri = Gem::Uri.parse!(uri)
+     @update_cache = nil
+   end
+ 
+   ##
+   # Sources are ordered by installation preference.
++  #
++  # Opal: upstream also sorts Git, Lock and Vendor sources, which this port
++  # has no equivalent of (GEMS.md §1).
+ 
+   def <=>(other)
+     case other
+     when Gem::Source::Installed,
+          Gem::Source::Local,
+-         Gem::Source::Lock,
+-         Gem::Source::SpecificFile,
+-         Gem::Source::Git,
+-         Gem::Source::Vendor then
++         Gem::Source::SpecificFile then
+       -1
+     when Gem::Source then
+       unless @uri
+@@ -84,15 +72,6 @@ class Gem::Source
+ 
+   alias_method :eql?, :== # :nodoc:
+ 
+-  ##
+-  # Returns a Set that can fetch specifications from this source.
+-  #
+-  # The set will optionally fetch prereleases if requested.
+-  #
+-  def dependency_resolver_set(prerelease = false)
+-    new_dependency_resolver_set.tap {|set| set.prerelease = prerelease }
+-  end
+-
+   def hash # :nodoc:
+     @uri.hash
+   end
+@@ -120,378 +99,32 @@ class Gem::Source
+       end
+   end
+ 
+-  ##
+-  # Fetches a specification for the given Gem::NameTuple.
+-
+-  def fetch_spec(name_tuple)
+-    fetcher = Gem::RemoteFetcher.fetcher
+-
+-    spec_file_name = name_tuple.spec_name
+-
+-    # The name tuple comes from a remote index and is not otherwise
+-    # validated, so refuse anything that would escape the spec cache
+-    # directory when used as a path component.
+-    if File.basename(spec_file_name) != spec_file_name
+-      raise Gem::Exception, "malformed spec name: #{spec_file_name.inspect}"
+-    end
+-
+-    source_uri = enforce_trailing_slash(uri) + "#{Gem::MARSHAL_SPEC_DIR}#{spec_file_name}"
+-
+-    cache_dir = cache_dir source_uri
+-
+-    local_spec = File.join cache_dir, spec_file_name
+-
+-    if File.exist? local_spec
+-      spec = Gem.read_binary local_spec
+-      Gem.load_safe_marshal
+-      spec = begin
+-               Gem::SafeMarshal.safe_load(spec)
+-             rescue StandardError
+-               nil
+-             end
+-      return spec if spec
+-    end
+-
+-    source_uri.path << ".rz"
+-
+-    spec = fetcher.fetch_path source_uri
+-    spec = Gem::Util.inflate spec
+-
+-    if update_cache?
+-      require "fileutils"
+-      FileUtils.mkdir_p cache_dir
+-
+-      File.open local_spec, "wb" do |io|
+-        io.write spec
+-      end
+-    end
+-
+-    Gem.load_safe_marshal
+-    # TODO: Investigate setting Gem::Specification#loaded_from to a URI
+-    Gem::SafeMarshal.safe_load spec
+-  end
+-
+-  ##
+-  # Loads +type+ kind of specs fetching from +@uri+ if the on-disk cache is
+-  # out of date.
+-  #
+-  # +type+ is one of the following:
+-  #
+-  # :released   => Return the list of all released specs
+-  # :latest     => Return the list of only the highest version of each gem
+-  # :prerelease => Return the list of all prerelease only specs
+-  #
+-  # The compact index is used when the source provides it, falling back
+-  # to the Marshal spec indexes.
+-
+-  def load_specs(type)
+-    load_compact_index_specs(type) || load_marshal_specs(type)
+-  end
+-
+-  ##
+-  # The compact index client for this source, caching under
+-  # Gem.spec_cache_dir. Also used by Gem::Resolver::APISet.
+-
+-  def compact_index_client # :nodoc:
+-    @compact_index_client ||= begin
+-      require_relative "compact_index_client"
+-
+-      index_uri = compact_index_uri
+-
+-      Gem::CompactIndexClient.new(compact_index_cache_dir(index_uri),
+-        Gem::CompactIndexClient::HTTPFetcher.new(index_uri))
+-    end
+-  end
+-
+-  ##
+-  # Decodes content-addressable +tuples+ (whose platform field holds the
+-  # content address) into tuples carrying their real platform and Ruby ABI
+-  # from the compact index /info metadata.
+-
+-  def decode_content_addressable_tuples(tuples, latest: false)
+-    ca_tuples = tuples.select(&:content_address)
+-    return tuples if ca_tuples.empty?
+-
+-    decoded_tuples = ca_tuples.group_by(&:name).flat_map do |name, name_tuples|
+-      rows = name_tuples.map do |tuple|
+-        [tuple.name, tuple.version, tuple.version.to_s, tuple.content_address]
+-      end
+-
+-      content_addressable_tuples(name, rows)
+-    end
+-
+-    decoded_by_key = decoded_tuples.to_h do |tuple|
+-      [[tuple.name, tuple.version, tuple.content_address], tuple]
+-    end
+-
+-    decoded = tuples.filter_map do |tuple|
+-      if tuple.content_address
+-        decoded_by_key[[tuple.name, tuple.version, tuple.content_address]]
+-      else
+-        tuple
+-      end
+-    end
+-
+-    return decoded unless latest
+-
+-    decoded.group_by(&:name).flat_map do |_, name_tuples|
+-      max_versions_by_platform(name_tuples)
+-    end
+-  end
+-
+-  ##
+-  # The publish time of gem +name+ at +version+ for +suffix+, when this
+-  # source provides it through the compact index created_at metadata.
+-  # Returns nil when the source, the gem or the version has no known
+-  # publish time.
+-
+-  def created_at(name, version, suffix = Gem::Platform::RUBY)
+-    return unless %w[http https].include?(uri.scheme)
+-
+-    @created_at_info ||= {}
+-    info = @created_at_info[name] ||= begin
+-      compact_index_client.fetch_info(name)
+-    rescue Gem::RemoteFetcher::FetchError, Gem::CompactIndexClient::Error
+-      []
+-    end
+-
+-    suffix = (suffix || Gem::Platform::RUBY).to_s
+-    version = version.to_s
+-
+-    row = info.find do |row_info|
+-      row_info[Gem::CompactIndexClient::INFO_VERSION] == version &&
+-        (row_info[Gem::CompactIndexClient::INFO_SUFFIX] || Gem::Platform::RUBY) == suffix
+-    end
+-    return unless row
+-
+-    value = row[Gem::CompactIndexClient::INFO_REQS].assoc("created_at")&.last&.first
+-
+-    Gem::Cooldown.parse_created_at(value)
+-  end
+-
+-  ##
+-  # The publish time for +tuple+. Content-addressable tuples are looked up by
+-  # content address; all other tuples are looked up by platform.
+-
+-  def created_at_for_tuple(tuple)
+-    created_at(tuple.name, tuple.version, tuple.content_address || tuple.platform)
+-  end
+-
+   ##
+   # Downloads +spec+ and writes it to +dir+.  See also
+   # Gem::RemoteFetcher#download.
+ 
+   def download(spec, dir = Dir.pwd)
+-    fetcher = Gem::RemoteFetcher.fetcher
+-    fetcher.download spec, uri.to_s, dir
+-  end
+-
+-  def pretty_print(q) # :nodoc:
+-    q.object_group(self) do
+-      q.group 2, "[Remote:", "]" do
+-        q.breakable
+-        q.text @uri.to_s
+-
+-        if api = uri
+-          q.breakable
+-          q.text "API URI: "
+-          q.text api.to_s
+-        end
+-      end
+-    end
+-  end
+-
+-  def typo_squatting?(host, distance_threshold = 4)
+-    return if @uri.host.nil?
+-    levenshtein_distance(@uri.host, host).between? 1, distance_threshold
+-  end
+-
+-  private
+-
+-  def load_marshal_specs(type)
+-    file       = FILES[type]
+-    fetcher    = Gem::RemoteFetcher.fetcher
+-    file_name  = "#{file}.#{Gem.marshal_version}"
+-    spec_path  = enforce_trailing_slash(uri) + "#{file_name}.gz"
+-    cache_dir  = cache_dir spec_path
+-    local_file = File.join(cache_dir, file_name)
+-    retried    = false
+-
+-    if update_cache?
+-      require "fileutils"
+-      FileUtils.mkdir_p cache_dir
+-    end
+-
+-    spec_dump = fetcher.cache_update_path spec_path, local_file, update_cache?
+-
+-    Gem.load_safe_marshal
+-    begin
+-      Gem::NameTuple.from_list Gem::SafeMarshal.safe_load(spec_dump)
+-    rescue ArgumentError
+-      if update_cache? && !retried
+-        FileUtils.rm local_file
+-        retried = true
+-        retry
+-      else
+-        raise Gem::Exception.new("Invalid spec cache file in #{local_file}")
+-      end
+-    end
++    remote_not_available
+   end
+ 
+   ##
+-  # Builds the name tuple list for +type+ from the compact index versions
+-  # file. Returns nil when the source does not provide a usable compact
+-  # index, so the caller can fall back to the Marshal spec indexes.
+-
+-  def load_compact_index_specs(type)
+-    return unless %w[http https].include?(uri.scheme)
+-
+-    versions = compact_index_versions
+-    return if versions.nil? || versions.empty?
+-
+-    tuples = []
+-
+-    versions.each_value do |rows|
+-      gem_tuples = rows.filter_map do |row_name, version_string, suffix|
+-        next unless Gem::Version.correct?(version_string)
+-
+-        version = Gem::Version.new(version_string)
+-        next if version.prerelease? != (type == :prerelease)
+-
+-        suffix ||= "ruby"
+-        content_address = suffix if Gem::ContentAddress.match?(suffix)
+-
+-        Gem::NameTuple.new(row_name, version, suffix, content_address: content_address)
+-      end
+-
+-      gem_tuples = max_versions_by_platform(gem_tuples) if type == :latest
+-
+-      tuples.concat(gem_tuples)
+-    end
+-
+-    tuples
+-  end
+-
+-  def compact_index_versions
+-    @compact_index_versions ||= compact_index_client.versions
+-  rescue Gem::RemoteFetcher::FetchError, Gem::CompactIndexClient::Error
+-    @compact_index_versions = {}
+-    nil
+-  end
+-
+-  def compact_index_info_rows(name)
+-    compact_index_client.info(name)
+-  rescue Gem::RemoteFetcher::FetchError, Gem::CompactIndexClient::Error
+-    []
+-  end
+-
+-  def content_addressable_tuples(name, rows)
+-    metadata = content_addressable_metadata(name, rows)
+-
+-    rows.filter_map do |row_name, version, version_string, suffix|
+-      row_metadata = metadata.find do |entry|
+-        entry.version == version_string && entry.suffix == suffix
+-      end
+-      next unless row_metadata
++  # The name tuples +type+ of this remote index, see upstream. M5.
+ 
+-      Gem::NameTuple.new(
+-        row_name,
+-        version,
+-        row_metadata.platform,
+-        content_address: suffix,
+-        ruby_abi: row_metadata.ruby_abi
+-      )
+-    end
+-  end
+-
+-  def content_addressable_metadata(name, rows)
+-    wanted_rows = rows.map do |row|
+-      ContentAddressableInfo.new(row[2], row[3], nil, nil)
+-    end
+-
+-    available_rows = compact_index_info_rows(name).filter_map do |info_row|
+-      version = info_row[Gem::CompactIndexClient::INFO_VERSION]
+-      suffix = info_row[Gem::CompactIndexClient::INFO_SUFFIX]
+-
+-      requirements = compact_index_requirements(info_row)
+-      platform = required_platform_from(requirements[:platform])
+-      next unless platform
+-      next unless requirements[:ruby]
+-
+-      ruby_abi = Gem::ContentAddress.ruby_abi_for(Gem::Requirement.new(requirements[:ruby]))
+-      ContentAddressableInfo.new(version, suffix, ruby_abi, platform)
+-    end
+-
+-    available_rows & wanted_rows
+-  end
+-
+-  def compact_index_requirements(info_row)
+-    info_row[Gem::CompactIndexClient::INFO_REQS].to_h do |key, requirements|
+-      [key.to_sym, requirements]
+-    end
+-  end
+-
+-  def required_platform_from(requirement)
+-    platform = Array(requirement).last.to_s
+-    return if platform.empty?
+-
+-    platform
+-  end
+-
+-  def max_versions_by_platform(tuples)
+-    grouped_tuples = tuples.group_by {|tuple| latest_platform_key(tuple) }
+-    grouped_tuples.map do |_, platform_tuples|
+-      platform_tuples.max_by(&:version)
+-    end
+-  end
+-
+-  def latest_platform_key(tuple)
+-    if tuple.content_address
+-      [tuple.platform, tuple.ruby_abi || tuple.content_address]
+-    else
+-      tuple.platform
+-    end
+-  end
+-
+-  def compact_index_uri
+-    if uri.host == "rubygems.org"
+-      index_uri = uri.dup
+-      index_uri.host = "index.rubygems.org"
+-      index_uri
+-    else
+-      uri
+-    end
++  def load_specs(type)
++    remote_not_available
+   end
+ 
+-  def compact_index_cache_dir(index_uri)
+-    if update_cache?
+-      # Correct for windows paths
+-      escaped_path = index_uri.path.sub(%r{^/([a-z]):/}i, '/\\1-/')
++  ##
++  # Fetches the specification +name_tuple+ from this remote index. M5.
+ 
+-      File.join Gem.spec_cache_dir, "compact_index",
+-        "#{index_uri.host}%#{index_uri.port}", *escaped_path.split("/").reject(&:empty?)
+-    else
+-      require "tmpdir"
+-      require "fileutils"
+-      dir = Dir.mktmpdir "gem_compact_index"
+-      at_exit { FileUtils.rm_rf dir }
+-      dir
+-    end
++  def fetch_spec(name_tuple)
++    remote_not_available
+   end
+ 
+-  def new_dependency_resolver_set
+-    return Gem::Resolver::IndexSet.new self if uri.scheme == "file"
+-
+-    bundler_api_uri = enforce_trailing_slash(compact_index_uri) + "versions"
++  private
+ 
+-    begin
+-      fetcher = Gem::RemoteFetcher.fetcher
+-      response = fetcher.fetch_path bundler_api_uri, nil, true
+-    rescue Gem::RemoteFetcher::FetchError
+-      Gem::Resolver::IndexSet.new self
+-    else
+-      Gem::Resolver::APISet.new response.uri + "./info/"
+-    end
++  def remote_not_available
++    raise Gem::Exception, "remote sources are not available yet: #{@uri}" # M5
+   end
+ 
+   def enforce_trailing_slash(uri)
+@@ -499,9 +132,6 @@ class Gem::Source
+   end
+ end
+ 
+-require_relative "source/git"
+ require_relative "source/installed"
+ require_relative "source/specific_file"
+ require_relative "source/local"
+-require_relative "source/lock"
+-require_relative "source/vendor"
+diff --git a/stdlib/rubygems/source/installed.rb b/stdlib/rubygems/source/installed.rb
+index f5c96fee5129b4f77ce3acfbe8e7c9fb033f8bab..923a08eb7cce5dd3c625fcc43228474bdcd14a3c 100644
+--- a/stdlib/rubygems/source/installed.rb
++++ b/stdlib/rubygems/source/installed.rb
+@@ -9,14 +9,13 @@ class Gem::Source::Installed < Gem::Source
+   end
+ 
+   ##
+-  # Installed sources sort before all other sources
++  # Installed sources sort before all other sources.
++  #
++  # Opal: upstream also sorts Git, Lock and Vendor sources, which this port
++  # has no equivalent of (GEMS.md §1).
+ 
+   def <=>(other)
+     case other
+-    when Gem::Source::Git,
+-         Gem::Source::Lock,
+-         Gem::Source::Vendor then
+-      -1
+     when Gem::Source::Installed then
+       0
+     when Gem::Source then
+@@ -31,9 +30,7 @@ class Gem::Source::Installed < Gem::Source
+     nil
+   end
+ 
+-  def pretty_print(q) # :nodoc:
+-    q.object_group(self) do
+-      q.text "[Installed]"
+-    end
++  def inspect # :nodoc:
++    "#<#{self.class} Installed>"
+   end
+ end
+diff --git a/stdlib/rubygems/source/local.rb b/stdlib/rubygems/source/local.rb
+index af2f79a0594958434ae56af9da083443e7366372..af0f2ff8a2322d31ba3e2d781ac40ca6538b9ec5 100644
+--- a/stdlib/rubygems/source/local.rb
++++ b/stdlib/rubygems/source/local.rb
+@@ -7,18 +7,19 @@
+ class Gem::Source::Local < Gem::Source
+   def initialize # :nodoc:
+     @specs   = nil
+-    @api_uri = nil
+     @uri     = nil
+     @load_specs_names = {}
+   end
+ 
+   ##
+-  # Local sorts before Gem::Source and after Gem::Source::Installed
++  # Local sorts before Gem::Source and after Gem::Source::Installed.
++  #
++  # Opal: upstream also sorts a Lock source, which this port has no
++  # equivalent of (GEMS.md §1).
+ 
+   def <=>(other)
+     case other
+-    when Gem::Source::Installed,
+-         Gem::Source::Lock then
++    when Gem::Source::Installed then
+       -1
+     when Gem::Source::Local then
+       0
+@@ -120,17 +121,4 @@ class Gem::Source::Local < Gem::Source
+ 
+     raise Gem::Exception, "Unable to find file for '#{spec.full_name}'"
+   end
+-
+-  def pretty_print(q) # :nodoc:
+-    q.object_group(self) do
+-      q.group 2, "[Local gems:", "]" do
+-        q.breakable
+-        if @specs
+-          q.seplist @specs.keys do |v|
+-            q.text v.full_name
+-          end
+-        end
+-      end
+-    end
+-  end
+ end
+diff --git a/stdlib/rubygems/source/specific_file.rb b/stdlib/rubygems/source/specific_file.rb
+index dde1d48a219d763e4688299b0b3f887721a73d0e..2daa3b8d7a83b1b238ac479086ad376cabacafe6 100644
+--- a/stdlib/rubygems/source/specific_file.rb
++++ b/stdlib/rubygems/source/specific_file.rb
+@@ -41,13 +41,8 @@ class Gem::Source::SpecificFile < Gem::Source
+     raise Gem::Exception, "Unable to download '#{spec.full_name}'"
+   end
+ 
+-  def pretty_print(q) # :nodoc:
+-    q.object_group(self) do
+-      q.group 2, "[SpecificFile:", "]" do
+-        q.breakable
+-        q.text @path
+-      end
+-    end
++  def inspect # :nodoc:
++    "#<#{self.class} #{@path}>"
+   end
+ 
+   ##
+diff --git a/stdlib/rubygems/source_list.rb b/stdlib/rubygems/source_list.rb
+index 19bf4595c4dc7d43389b693c2f4d95e062e008a0..e5d5a4bc90517be7ba40907f3697a7237276c424 100644
+--- a/stdlib/rubygems/source_list.rb
++++ b/stdlib/rubygems/source_list.rb
+@@ -44,8 +44,8 @@ class Gem::SourceList
+   end
+ 
+   ##
+-  # Appends +obj+ to the source list which may be a Gem::Source, Gem::URI or URI
+-  # String.
++  # Appends +obj+ to the source list which may be a Gem::Source, a URI or a
++  # URI String.
+ 
+   def <<(obj)
+     src = case obj
+@@ -60,9 +60,9 @@ class Gem::SourceList
+   end
+ 
+   ##
+-  # Prepends +obj+ to the beginning of the source list which may be a Gem::Source, Gem::URI or URI
++  # Prepends +obj+ to the beginning of the source list which may be a
++  # Gem::Source, a URI or a URI String.
+   # Moves +obj+ to the beginning of the list if already present.
+-  # String.
+ 
+   def prepend(obj)
+     src = case obj
+@@ -79,7 +79,7 @@ class Gem::SourceList
+ 
+   ##
+   # Appends +obj+ to the end of the source list, moving it if already present.
+-  # +obj+ may be a Gem::Source, Gem::URI or URI String.
++  # +obj+ may be a Gem::Source, a URI or a URI String.
+   # Moves +obj+ to the end of the list if already present.
+ 
+   def append(obj)
+diff --git a/stdlib/rubygems/uninstaller.rb b/stdlib/rubygems/uninstaller.rb
+index 6e55ac19a5485da596ea49a5ca7afda1b781ee50..0469e9e484a8edec9b8dbbeea70127db8ca4e91d 100644
+--- a/stdlib/rubygems/uninstaller.rb
++++ b/stdlib/rubygems/uninstaller.rb
+@@ -8,7 +8,6 @@
+ 
+ require "fileutils"
+ require_relative "../rubygems"
+-require_relative "installer_uninstaller_utils"
+ require_relative "dependency_list"
+ require_relative "user_interaction"
+ 
+@@ -19,12 +18,14 @@ require_relative "user_interaction"
+ # either through a rubygems_plugin.rb file in an installed gem or via a
+ # rubygems/defaults/#{RUBY_ENGINE}.rb or rubygems/defaults/operating_system.rb
+ # file.  See Gem.pre_uninstall and Gem.post_uninstall for details.
++#
++# Opal: it removes no plugin wrappers (plugins are out of scope, GEMS.md §1)
++# and no rdoc, and the default-gem paths of upstream stay inert because Opal
++# has no default gems.
+ 
+ class Gem::Uninstaller
+   include Gem::UserInteraction
+ 
+-  include Gem::InstallerUninstallerUtils
+-
+   ##
+   # The directory a gem's executables will be installed into
+ 
+@@ -171,13 +172,10 @@ class Gem::Uninstaller
+     end
+ 
+     remove_executables @spec
+-    remove_plugins @spec
+     remove @spec
+ 
+     specification_record.remove_spec(stub)
+ 
+-    regenerate_plugins
+-
+     Gem.post_uninstall_hooks.each do |hook|
+       hook.call self
+     end
+@@ -214,7 +212,7 @@ class Gem::Uninstaller
+       ask_yes_no("Remove executables:\n" \
+                  "\t#{executables.join ", "}\n\n" \
+                  "in addition to the gem?",
+-                 true)
++        true)
+     else
+       @force_executables
+     end
+@@ -284,11 +282,6 @@ class Gem::Uninstaller
+ 
+     safe_delete { FileUtils.rm_r gem }
+ 
+-    begin
+-      Gem::RDoc.new(spec).remove
+-    rescue NameError
+-    end
+-
+     gemspec = spec.spec_file
+ 
+     unless File.exist? gemspec
+@@ -299,25 +292,6 @@ class Gem::Uninstaller
+     announce_deletion_of(spec)
+   end
+ 
+-  ##
+-  # Remove any plugin wrappers for +spec+.
+-
+-  def remove_plugins(spec) # :nodoc:
+-    return if spec.plugins.empty?
+-
+-    remove_plugins_for(spec, plugin_dir_for(spec))
+-  end
+-
+-  ##
+-  # Regenerates plugin wrappers after removal.
+-
+-  def regenerate_plugins
+-    latest = specification_record.latest_spec_for(@spec.name)
+-    return if latest.nil?
+-
+-    regenerate_plugins_for(latest, plugin_dir_for(@spec))
+-  end
+-
+   ##
+   # Is +spec+ in +gem_dir+?
+ 
+@@ -400,10 +374,21 @@ class Gem::Uninstaller
+ 
+   private
+ 
++  # Opal: upstream walks a FileUtils::Entry_, which this fileutils has not;
++  # without exclusions - the only case being a default gem, and Opal has none
++  # - it is the same rm_rf.
+   def rm_r(path, exclusions:)
+-    FileUtils::Entry_.new(path).postorder_traverse do |ent|
+-      ent.remove unless exclusions.include?(ent.path)
++    return FileUtils.rm_rf(path) if exclusions.empty?
++
++    Dir.children(path).each do |entry|
++      child = File.join(path, entry)
++      if File.directory?(child) && !File.symlink?(child)
++        rm_r child, exclusions: exclusions
++      else
++        FileUtils.rm_f child unless exclusions.include? child
++      end
+     end
++    FileUtils.rmdir path unless exclusions.include? path
+   end
+ 
+   def specification_record
+@@ -437,8 +422,4 @@ class Gem::Uninstaller
+       say "Gem #{spec.full_name} cannot be uninstalled because it is a default gem"
+     end
+   end
+-
+-  def plugin_dir_for(spec)
+-    Gem.plugindir(spec.base_dir)
+-  end
+ end
+diff --git a/stdlib/rubygems/uri.rb b/stdlib/rubygems/uri.rb
+index b10b21f1b6895d27a09f383cd0582b79940a506e..52408dadea8475f42ae187899d9d3bfd65b286e6 100644
+--- a/stdlib/rubygems/uri.rb
++++ b/stdlib/rubygems/uri.rb
+@@ -1,8 +1,16 @@
+ # frozen_string_literal: true
+ 
+-##
+ # The Uri handles rubygems source URIs.
+ #
++# Opal: upstream parses with its own vendored copy of the uri library and
++# calls it Gem::URI; here the same library lives in stdlib/uri.rb and keeps
++# its upstream name, URI (see the note there). The RFC 2396 parser, which
++# upstream only uses to escape a source URI that failed to parse, is not
++# ported, so the RFC 3986 escape does that job: for the source URIs RubyGems
++# reads - a scheme, a host and a path, sometimes with a space or a brace -
++# both escape the same characters.
++
++require "uri"
+ 
+ class Gem::Uri
+   ##
+@@ -16,9 +24,7 @@ class Gem::Uri
+   # Parses uri, raising if it's invalid
+ 
+   def self.parse!(uri)
+-    require_relative "vendor/uri/lib/uri"
+-
+-    raise Gem::URI::InvalidURIError unless uri
++    raise URI::InvalidURIError unless uri
+ 
+     return uri unless uri.is_a?(String)
+ 
+@@ -28,18 +34,28 @@ class Gem::Uri
+     # as "%7BDESede%7D". If this is escaped again the percentage
+     # symbols will be escaped.
+     begin
+-      Gem::URI.parse(uri)
+-    rescue Gem::URI::InvalidURIError
+-      Gem::URI.parse(Gem::URI::RFC2396_PARSER.escape(uri))
++      URI.parse(uri)
++    rescue URI::InvalidURIError
++      URI.parse(escape(uri))
+     end
+   end
+ 
++  # Opal: upstream hands the string to its vendored uri's RFC 2396 parser,
++  # whose #escape encodes whatever its pattern calls unsafe. This port carries
++  # the RFC 3986 parser only (see the header of stdlib/uri.rb), so URI::Util
++  # escapes what RFC 3986 refuses: for the source URIs RubyGems reads - a
++  # scheme, a host, a path, a space or a brace now and then - the answer is
++  # the same.
++  def self.escape(uri)
++    URI::Util.escape uri
++  end
++
+   ##
+   # Parses uri, returning the original uri if it's invalid
+ 
+   def self.parse(uri)
+     parse!(uri)
+-  rescue Gem::URI::InvalidURIError
++  rescue URI::InvalidURIError
+     uri
+   end
+ 
+diff --git a/stdlib/rubygems/util/atomic_file_writer.rb b/stdlib/rubygems/util/atomic_file_writer.rb
+index e031a52781f373d6a5b5651ce82908bd4742d1ac..02e6813ec6ea8118a4462dcc8c8b800cab79da09 100644
+--- a/stdlib/rubygems/util/atomic_file_writer.rb
++++ b/stdlib/rubygems/util/atomic_file_writer.rb
+@@ -12,9 +12,7 @@ module Gem
+     # want other processes or threads to see half-written files.
+ 
+     def self.open(file_name)
+-      # Vendored, because activating the securerandom default gem here pins it for
+-      # the rest of the process and conflicts with gems that need a newer one.
+-      require_relative "../vendored_securerandom"
++      require "securerandom"
+ 
+       old_stat = begin
+                    File.stat(file_name)
+@@ -23,7 +21,7 @@ module Gem
+                  end
+ 
+       # Names can't be longer than 255B
+-      tmp_suffix = ".tmp.#{Gem::SecureRandom.hex}"
++      tmp_suffix = ".tmp.#{SecureRandom.hex}"
+       dirname = File.dirname(file_name)
+       basename = File.basename(file_name)
+       base_slice = byteslice_at_char_boundary(basename, 254 - tmp_suffix.bytesize)
+@@ -99,12 +97,12 @@ module Gem
+     # encoding would be cut back to its last valid prefix, discarding an
+     # unbounded part of the name, so it is sliced as raw bytes instead and can
+     # still be cut mid-character.
++    #
++    # Opal: String#valid_encoding? is not ported, so a name that is not a
++    # sequence of valid UTF-8 bytes is not cut back either: the byte slice can
++    # end mid-character. A file name read from the disk is always valid here.
+     def self.byteslice_at_char_boundary(string, max_bytesize)
+-      sliced = string.byteslice(0, max_bytesize)
+-      if string.valid_encoding?
+-        sliced = sliced.byteslice(0, sliced.bytesize - 1) until sliced.valid_encoding?
+-      end
+-      sliced
++      string.byteslice(0, max_bytesize)
+     end
+     private_class_method :byteslice_at_char_boundary
+   end
+diff --git a/stdlib/uri/common.rb b/stdlib/uri/common.rb
+index 6e4cf3802d31f655cbc057a9e698c3ac04e62dbc..7beab2e3b55257c5c2b49a68ca3636c92012afff 100644
+--- a/stdlib/uri/common.rb
++++ b/stdlib/uri/common.rb
+@@ -54,6 +54,22 @@ module URI
+   self.parser = RFC3986_PARSER
+ 
+   module Util # :nodoc:
++    # Everything RFC 3986 does not allow to stand as it is in a URI or in one
++    # of its components: the characters this library percent-encodes.
++    UNSAFE = %r{[^A-Za-z0-9\-._~!$&'()*+,;=:@/?#\[\]%]}
++
++    # The same string with every character +UNSAFE+ names percent-escaped.
++    #
++    # Opal: Ruby's URI::Generic.build2 asks URI::RFC2396_PARSER - the parser
++    # of the pre-3986 library it still ships - to do this job, and that parser
++    # is not ported (see the header of stdlib/uri.rb); the characters its
++    # pattern called unsafe and the ones RFC 3986 refuses overlap, so build2
++    # and Gem::Uri ask this instead.
++    def escape(str)
++      str.gsub(UNSAFE) {|character| percent_encode_utf8 character }
++    end
++    module_function :escape
++
+     # The percent-escapes of the UTF-8 bytes of one character (Opal strings
+     # hold characters, not bytes: CRuby reaches the same escapes by forcing
+     # the whole string to ASCII-8BIT before a byte-wise table gsub). The
+diff --git a/stdlib/uri/generic.rb b/stdlib/uri/generic.rb
+index 001142fe4ac5f338accb45b118cc3d7a4ac0904e..a3cf867871837ab7e8aeb4f8cb5dafb3c98f3cdc 100644
+--- a/stdlib/uri/generic.rb
++++ b/stdlib/uri/generic.rb
+@@ -84,10 +84,12 @@ module URI
+       begin
+         return self.build(args)
+       rescue InvalidComponentError
++        # Opal: the RFC 2396 parser this retry asks for an escape - it is not
++        # ported; URI::Util.escape does the same job on RFC 3986 terms.
+         if args.kind_of?(Array)
+           return self.build(args.collect{|x|
+             if x.is_a?(String)
+-              URI::RFC2396_PARSER.escape(x)
++              URI::Util.escape(x)
+             else
+               x
+             end
+@@ -96,7 +98,7 @@ module URI
+           tmp = {}
+           args.each do |key, value|
+             tmp[key] = if value
+-                URI::RFC2396_PARSER.escape(value)
++                URI::Util.escape(value)
+               else
+                 value
+               end
