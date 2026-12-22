@@ -87,7 +87,11 @@ consolidated tree:
   retains benchmark expansions, comparison behavior and documentation.
 - Patch 0357 incorporates removal of the obsolete `--irb` CLI option from
   original commit `ef8eb027ce98a830c2cf4ec94e0a520a7bbb23d1` (formerly 0366).
-- Patch 0354 incorporates the IRB help-line concatenation fix from original
+- Patches 0354–03548 split original IRB import
+  `d93d3c84d8c4c8beaf3a46e7cfa4891d337c644f` into pristine upstream
+  `ruby/irb` commit `09ba7202c49b81dc7ebe774a7b7e50bf3950a162`,
+  omitted upstream facilities, Opal adaptations, and lint integration.
+  Patch 03547 incorporates the IRB help-line concatenation fix from original
   commit `a1900a66caf33d181d80c40bbf851a8863a4031e` (formerly 0828).
 - Patch 0403 incorporates the removal of the obsolete `/o` language-server
   quickfix from original `e390f62a2924415f0c12be9ed26057114514cd37` (formerly 0405).
