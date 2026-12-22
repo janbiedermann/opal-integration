@@ -1,0 +1,2306 @@
+From: Jan Biedermann <jan@biedermann.technology>
+Date: Tue, 6 Oct 2026 15:45:46 +0000
+Subject: corelib: adapt Kernel for platform support
+
+Extracted by path from the adapted first-parent diff of original merge
+cf05a10588bfbc654c2e27e92819d67e00452f6b. This topical patch is
+not a separately recovered historical commit. See
+metadata/platform-reconstruction.md for the split and limitations.
+
+diff --git a/opal/corelib/kernel.rb b/opal/corelib/kernel.rb
+--- a/opal/corelib/kernel.rb
++++ b/opal/corelib/kernel.rb
+@@ -1,14 +1,37 @@
+-# helpers: truthy, coerce_to, respond_to, Opal, deny_frozen_access, freeze, freeze_props, jsid, each_ivar, slice
++# helpers: truthy, coerce_to, coerce_to_or_nil, coerce_to_or_raise, respond_to, Opal, deny_frozen_access, freeze, freeze_props, jsid, each_ivar, slice, platform
+ # use_strict: true
+ # backtick_javascript: true
+ 
+ module ::Kernel
+   # Opal specific convenience method to be aliased to, to save some code, e.g:
+   #   alias fancy_method __not_implemented__
+   def __not_implemented__(*args)
+     raise ::NotImplementedError
+   end
+ 
++  if `$platform.process_spawn`
++    def `(cmdline)
++      # Returns the $stdout output from running command in a subshell; sets global variable $? to the process status.
++      cmdline = `$coerce_to_or_raise(#{cmdline}, Opal.String, "to_str")`
++      out = `$platform.process_spawn(cmdline.toString(), [], { shell: true, stdio: 'pipe', wait: true })`
++
++      status = `out.status > 128 ? out.status - 128 : out.status`
++      pid = `out.pid == null ? nil : out.pid`
++      $? = ::Process::Status.new(`{ status: status, flags: 4 }`, pid)
++
++      if `out.status == 126 || out.status == 127` ||
++         (`$platform.windows` && `out.stderr.includes("is not recognized as an internal or external command")`)
++        # Windows sadly returns only status code 1 if the command does not exist, so we need to check stderr
++        raise ::Errno::ENOENT, cmdline
++      end
++
++      $stderr.write(`out.stderr`) if `out.stderr`
++      `Opal.str(out.stdout, #{::Encoding.default_external})`
++    end
++  else
++    alias :` __not_implemented__
++  end
++
+   def =~(obj)
+     false
+   end
+@@ -36,82 +111,256 @@
+     }
+   end
+ 
+-  def method(name)
++  def Array(object)
++    # Returns an array converted from object.
+     %x{
+-      var meth = self[$jsid(name)];
++      var coerced;
+ 
+-      if (meth && !meth.$$stub) {
+-        return #{::Method.new(self, `meth.$$owner || #{self.class}`, `meth`, name)};
++      if (object === nil) {
++        return [];
+       }
+ 
+-      var respond_to_missing = self['$respond_to_missing?'];
+-      if (respond_to_missing.$$pristine || !respond_to_missing.call(self, name, true)) {
+-        #{::Kernel.raise ::NameError.new("undefined method `#{name}' for class `#{self.class}'", name)};
++      if (object.$$is_array) {
++        return object;
+       }
+ 
+-      meth = function wrapper() {
+-        var method_missing = self.$method_missing;
+-        if (method_missing == null) {
+-          #{::Kernel.raise ::NameError.new("undefined method `#{name}' for class `#{self.class}'", name)};
+-        }
+-        method_missing.$$p = wrapper.$$p;
+-        return method_missing.apply(self, [name].concat($slice(arguments)));
+-      };
+-      meth.$$parameters = [['rest']]
+-      meth.$$arity = -1;
+-      return #{::Method.new(self, self.class, `meth`, name)};
++      coerced = $coerce_to_or_nil(object, Opal.Array, "to_ary");
++      if (coerced !== nil) { return coerced; }
++
++      coerced = $coerce_to_or_nil(object, Opal.Array, "to_a");
++      if (coerced !== nil) { return coerced; }
++
++      return [object];
+     }
+   end
+ 
+-  def methods(all = true)
++  # Complex - is in corelib/complex/base.rb
++
++  def Float(value, exception: true)
++    # Returns value converted to a float.
+     %x{
+-      if ($truthy(#{all})) {
+-        return Opal.methods(self);
+-      } else {
+-        return Opal.own_methods(self);
++      var str;
++
++      exception = $truthy(#{exception});
++
++      if (value === nil) {
++        if (exception) {
++          #{::Kernel.raise ::TypeError, "can't convert nil into Float"}
++        } else {
++          return nil;
++        }
+       }
+-    }
+-  end
+ 
+-  def public_methods(all = true)
+-    %x{
+-      if ($truthy(#{all})) {
+-        return Opal.methods(self);
++      if (value.$$is_string) {
++        str = value.toString();
++
++        str = str.replace(/(\d)_(?=\d)/g, '$1');
++
++        //Special case for hex strings only:
++        if (/^\s*[-+]?0[xX][0-9a-fA-F]+\s*$/.test(str)) {
++          return #{::Kernel.Integer(`str`)};
++        }
++
++        if (!/^\s*[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?\s*$/.test(str)) {
++          if (exception) {
++            #{::Kernel.raise ::ArgumentError, "invalid value for Float(): \"#{value}\""}
++          } else {
++            return nil;
++          }
++        }
++
++        return parseFloat(str);
++      }
++
++      if (exception) {
++        return $coerce_to_or_raise(value, #{::Float}, "to_f");
+       } else {
+-        return Opal.receiver_methods(self);
++        return $coerce_to(value, #{::Float}, 'to_f');
+       }
+     }
+   end
+ 
+-  def Array(object)
++  def Hash(arg)
++    # Returns a hash converted from object.
++    return {} if arg.nil? || arg == []
++    return arg if ::Hash === arg
++    `$coerce_to_or_raise(arg, Opal.Hash, "to_hash")`
++  end
++
++  def Integer(value, base = undefined, exception: true)
++    # Returns an integer converted from object.
+     %x{
+-      var coerced;
++      var i, str, base_digits;
+ 
+-      if (object === nil) {
+-        return [];
++      exception = $truthy(#{exception});
++
++      if (!value.$$is_string) {
++        if (base !== undefined) {
++          if (exception) {
++            #{::Kernel.raise ::ArgumentError, 'base specified for non string value'}
++          } else {
++            return nil;
++          }
++        }
++        if (value === nil) {
++          if (exception) {
++            #{::Kernel.raise ::TypeError, "can't convert nil into Integer"}
++          } else {
++            return nil;
++          }
++        }
++        if (value.$$is_number) {
++          if (value === Infinity || value === -Infinity || isNaN(value)) {
++            if (exception) {
++              #{::Kernel.raise ::FloatDomainError, value}
++            } else {
++              return nil;
++            }
++          }
++          return Math.floor(value);
++        }
++        if (#{value.respond_to?(:to_int)}) {
++          i = #{value.to_int};
++          if (Opal.is_a(i, #{::Integer})) {
++            return i;
++          }
++        }
++        if (#{value.respond_to?(:to_i)}) {
++          i = #{value.to_i};
++          if (Opal.is_a(i, #{::Integer})) {
++            return i;
++          }
++        }
++
++        if (exception) {
++          #{::Kernel.raise ::TypeError, "can't convert #{value.class} into Integer"}
++        } else {
++          return nil;
++        }
+       }
+ 
+-      if (object.$$is_array) {
+-        return object;
++      if (value === "0") {
++        return 0;
+       }
+ 
+-      coerced = #{::Opal.coerce_to?(object, ::Array, :to_ary)};
+-      if (coerced !== nil) { return coerced; }
++      if (base === undefined) {
++        base = 0;
++      } else {
++        base = $coerce_to(base, #{::Integer}, 'to_int');
++        if (base === 1 || base < 0 || base > 36) {
++          if (exception) {
++            #{::Kernel.raise ::ArgumentError, "invalid radix #{base}"}
++          } else {
++            return nil;
++          }
++        }
++      }
+ 
+-      coerced = #{::Opal.coerce_to?(object, ::Array, :to_a)};
+-      if (coerced !== nil) { return coerced; }
++      str = value.toLowerCase();
+ 
+-      return [object];
++      str = str.replace(/(\d)_(?=\d)/g, '$1');
++
++      str = str.replace(/^(\s*[+-]?)(0[bodx]?)/, function (_, head, flag) {
++        switch (flag) {
++        case '0b':
++          if (base === 0 || base === 2) {
++            base = 2;
++            return head;
++          }
++          // no-break
++        case '0':
++        case '0o':
++          if (base === 0 || base === 8) {
++            base = 8;
++            return head;
++          }
++          // no-break
++        case '0d':
++          if (base === 0 || base === 10) {
++            base = 10;
++            return head;
++          }
++          // no-break
++        case '0x':
++          if (base === 0 || base === 16) {
++            base = 16;
++            return head;
++          }
++          // no-break
++        }
++        if (exception) {
++          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
++        } else {
++          return nil;
++        }
++      });
++
++      base = (base === 0 ? 10 : base);
++
++      base_digits = '0-' + (base <= 10 ? base - 1 : '9a-' + String.fromCharCode(97 + (base - 11)));
++
++      if (!(new RegExp('^\\s*[+-]?[' + base_digits + ']+\\s*$')).test(str)) {
++        if (exception) {
++          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
++        } else {
++          return nil;
++        }
++      }
++
++      i = parseInt(str, base);
++
++      if (isNaN(i)) {
++        if (exception) {
++          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
++        } else {
++          return nil;
++        }
++      }
++
++      return i;
+     }
+   end
+ 
++  # JSON - is in stdlib/json.rb
++
++  # Pathname - is in stdlib/pathname.rb
++
++  # Rational - is in corelib/rational/base.rb
++
++  def String(str)
++    `$coerce_to_or_nil(str, Opal.String, "to_str")` || `$coerce_to_or_raise(str, Opal.String, "to_s")`
++  end
++
++  # URI - is not implemented yet
++
++  def abort(msg = nil)
++    # Terminates execution immediately, effectively by calling Kernel.exit(false).
++    ::Process.abort(msg)
++  end
++
+   def at_exit(&block)
++    # Converts block to a Proc object (and therefore binds it at the point of call)
++    # and registers it for execution when the program exits.
++    # If multiple handlers are registered,
++    # they are executed in reverse order of registration.
++    raise(::ArgumentError, 'called without a block') unless block_given?
+     $__at_exit__ ||= []
+     $__at_exit__ << block
+     block
+   end
+ 
++  # autoload - early stage is in corelib/main.rb and normal stage is in corelib/module.rb
++
++  # autoload? - is in corelib/module.rb
++
++  # binding - is in corelib/binding.rb
++
++  # block_given? - is handled by the compiler
++
++  # callcc - is obsolete and we don't have a 'continuation' module
++
+   def caller(start = 1, length = nil)
++    # Returns the current execution stack—an array containing strings in the form file:line or file:line: in `method'.
+     %x{
+       var stack, result;
+ 
+@@ -129,63 +726,39 @@
+   end
+ 
+   def caller_locations(*args)
++    # Returns the current execution stack—an array containing backtrace location objects.
+     caller(*args).map do |loc|
+       ::Thread::Backtrace::Location.new(loc)
+     end
+   end
+ 
++  def catch(tag = nil)
++    # catch executes its block. If throw is not called, the block executes normally
++    # and catch returns the value of the last expression evaluated.
++    # If throw(tag2, val) is called, Ruby searches up its stack for a catch block
++    # whose tag has the same object_id as tag2. When found, the block stops
++    # executing and returns val (or nil if no second argument was given to throw).
++    tag ||= ::Object.new
++    yield(tag)
++  rescue ::UncaughtThrowError => e
++    return e.value if e.tag == tag
++    ::Kernel.raise
++  end
++
++  # chomp - not supported
++
++  # chop - not supported
++
+   def class
++    # Returns the class of obj.
+     `self.$$class`
+   end
+ 
+-  def copy_instance_variables(other)
+-    %x{
+-      var keys = Object.keys(other), i, ii, name;
+-      for (i = 0, ii = keys.length; i < ii; i++) {
+-        name = keys[i];
+-        if (name.charAt(0) !== '$' && other.hasOwnProperty(name)) {
+-          self[name] = other[name];
+-        }
+-      }
+-    }
+-  end
+-
+-  def copy_singleton_methods(other)
+-    %x{
+-      var i, name, names, length;
+-
+-      if (other.hasOwnProperty('$$meta') && other.$$meta !== null) {
+-        var other_singleton_class = Opal.get_singleton_class(other);
+-        var self_singleton_class = Opal.get_singleton_class(self);
+-        names = Object.getOwnPropertyNames(other_singleton_class.$$prototype);
+-
+-        for (i = 0, length = names.length; i < length; i++) {
+-          name = names[i];
+-          if (Opal.is_method(name)) {
+-            self_singleton_class.$$prototype[name] = other_singleton_class.$$prototype[name];
+-          }
+-        }
+-
+-        self_singleton_class.$$const = Object.assign({}, other_singleton_class.$$const);
+-        Object.setPrototypeOf(
+-          self_singleton_class.$$prototype,
+-          Object.getPrototypeOf(other_singleton_class.$$prototype)
+-        );
+-      }
+-
+-      for (i = 0, names = Object.getOwnPropertyNames(other), length = names.length; i < length; i++) {
+-        name = names[i];
+-        if (name.charAt(0) === '$' && name.charAt(1) !== '$' && other.hasOwnProperty(name)) {
+-          self[name] = other[name];
+-        }
+-      }
+-    }
+-  end
+-
+-  def clone(freeze: nil)
+-    unless freeze.nil? || freeze == true || freeze == false
+-      raise ArgumentError, "unexpected value for freeze: #{freeze.class}"
+-    end
++  def clone(freeze: nil)
++    # Produces a shallow copy of obj—the instance variables of obj are copied, but not the objects they reference.
++    unless freeze.nil? || freeze == true || freeze == false
++      raise ArgumentError, "unexpected value for freeze: #{freeze.class}"
++    end
+ 
+     copy = self.class.allocate
+ 
+@@ -200,95 +725,43 @@
+     copy
+   end
+ 
+-  def initialize_clone(other, freeze: nil)
+-    initialize_copy(other)
+-    self
+-  end
+-
+   def define_singleton_method(name, method = undefined, &block)
++    # Defines a public singleton method in the receiver.
+     singleton_class.define_method(name, method, &block)
+   end
+ 
+-  def dup
+-    copy = self.class.allocate
+-
+-    copy.copy_instance_variables(self)
+-    copy.initialize_dup(self)
+-
+-    copy
+-  end
+-
+-  def initialize_dup(other)
+-    initialize_copy(other)
+-  end
+-
+-  def enum_for(method = :each, *args, &block)
+-    ::Enumerator.for(self, method, *args, &block)
+-  end
++  # eval - is in corelib/unsupported.rb
+ 
+-  def equal?(other)
+-    `self === other`
++  def exec(*argv)
++    # Replaces the current process by doing one of the following:
++    #   Passing string command_line to the shell.
++    #   Invoking the executable at exe_path.
++    ::Process.exec(*argv)
+   end
+ 
+   def exit(status = true)
+-    $__at_exit__ ||= []
+-
+-    until $__at_exit__.empty?
+-      block = $__at_exit__.pop
+-      block.call
+-    end
+-
+-    %x{
+-      if (status.$$is_boolean) {
+-        status = status ? 0 : 1;
+-      } else {
+-        status = $coerce_to(status, #{::Integer}, 'to_int')
+-      }
+-
+-      Opal.exit(status);
+-    }
+-    nil
++    # Initiates termination of the Ruby script by raising SystemExit; the exception may be caught.
++    # Returns exit status status to the underlying operating system.
++    ::Process.exit(status)
+   end
+ 
+-  def extend(*mods)
+-    %x{
+-      if (mods.length == 0) {
+-        #{raise ::ArgumentError, 'wrong number of arguments (given 0, expected 1+)'}
+-      }
+-
+-      $deny_frozen_access(self);
+-
+-      var singleton = #{singleton_class};
+-
+-      for (var i = mods.length - 1; i >= 0; i--) {
+-        var mod = mods[i];
+-
+-        if (!mod.$$is_module) {
+-          #{::Kernel.raise ::TypeError, "wrong argument type #{`mod`.class} (expected Module)"};
+-        }
+-
+-        #{`mod`.append_features `singleton`};
+-        #{`mod`.extend_object self};
+-        #{`mod`.extended self};
+-      }
+-    }
+-
+-    self
++  def exit!(status = false)
++    # Exits the process immediately; no exit handlers are called.
++    # Returns exit status status to the underlying operating system.
++    ::Process.exit!(status)
+   end
+ 
+-  def freeze
+-    return self if frozen?
++  # fail - aliased to raise below
+ 
+-    %x{
+-      if (typeof(self) === "object") {
+-        $freeze_props(self);
+-        return $freeze(self);
+-      }
+-      return self;
+-    }
++  def fork(&block)
++    # Creates a child process.
++    ::Process.fork(&block)
+   end
+ 
++  # format - is in corelib/kernel/format.rb
++
+   def frozen?
++    # Returns the freeze status of obj.
+     %x{
+       switch (typeof(self)) {
+       case "string":
+@@ -305,441 +674,588 @@
+     }
+   end
+ 
++  # gem - not supported yet
++
+   def gets(*args)
+-    $stdin.gets(*args)
++    # Returns (and assigns to $_) the next line from the list of files in ARGV (or $*), or from standard input.
++    ::ARGF.gets(*args)
+   end
+ 
+-  def hash
+-    __id__
++  def global_variables
++    # Returns an array of the names of global variables.
++    `Object.keys(Opal.gvars)`
+   end
+ 
+-  def initialize_copy(other)
++  # gsub - not supported
++
++  # iterator? - deprecated, not supported
++
++  # j - in stdlib/json.rb
++
++  # jj - in stdlib/json.rb; not
++
++  def lambda(&block)
++    # Equivalent to Proc.new, except the resulting Proc objects check the number of parameters passed when called.
++    `Opal.lambda(block)`
+   end
+ 
+-  `var inspect_stack = []`
++  def load(file)
++    # Loads and executes the Ruby program in the file filename.
++    file = `$coerce_to_or_raise(#{file}, Opal.String, "to_str")`
++    `Opal.load(#{file})`
++  end
+ 
+-  def inspect
+-    ivs = ''
+-    id = __id__
+-    if `inspect_stack`.include? id
+-      ivs = ' ...'
+-    else
+-      `inspect_stack` << id
+-      pushed = true
+-      instance_variables.each do |i|
+-        ivar = instance_variable_get(i)
+-        inspect = Opal.inspect(ivar)
+-        ivs += " #{i}=#{inspect}"
++  # local_variables - handled by the compiler
++
++  def loop
++    # Repeatedly executes the block.
++    return enum_for(:loop) { ::Float::INFINITY } unless block_given?
++
++    while true
++      begin
++        yield
++      rescue ::StopIteration => e
++        return e.result
+       end
+     end
+-    "#<#{self.class}:0x#{id.to_s(16)}#{ivs}>"
+-  rescue => e
+-    "#<#{self.class}:0x#{id.to_s(16)}>"
+-  ensure
+-    `inspect_stack`.pop if pushed
+-  end
+ 
+-  def instance_of?(klass)
+-    %x{
+-      if (!klass.$$is_class && !klass.$$is_module) {
+-        #{::Kernel.raise ::TypeError, 'class or module required'};
+-      }
++    self
++  end
+ 
+-      return self.$$class === klass;
+-    }
++  def open(obj, *args, &block)
++    # Creates an IO object connected to the given file.
++    if obj.respond_to?(:to_open)
++      obj = obj.to_open(*args)
++      return yield obj if block_given?
++      obj
++    elsif obj.is_a?(Numeric)
++      raise TypeError
++    else
++      ::File.open(obj, *args, &block)
++    end
+   end
+ 
+-  def instance_variable_defined?(name)
+-    name = ::Opal.instance_variable_name!(name)
++  def p(*args)
++    # For each object obj, executes: $stdout.write(obj.inspect, "\n")
++    args.each { |obj| $stdout.puts obj.inspect }
+ 
+-    `Opal.hasOwnProperty.call(self, name.substr(1))`
++    args.length <= 1 ? args[0] : args
+   end
+ 
+-  def instance_variable_get(name)
+-    name = ::Opal.instance_variable_name!(name)
++  # pp - is in stdlib/pp.rb
+ 
+-    %x{
+-      var ivar = self[Opal.ivar(name.substr(1))];
++  # pretty_inspect - is in stdlib/pp.rb
+ 
+-      return ivar == null ? nil : ivar;
+-    }
++  def print(*strs)
++    # Equivalent to $stdout.print(*objects)
++    $stdout.print(*strs)
+   end
+ 
+-  def instance_variable_set(name, value)
+-    `$deny_frozen_access(self)`
++  # printf - is in corelib/kernel/format.rb
+ 
+-    name = ::Opal.instance_variable_name!(name)
++  def proc(&block)
++    # Equivalent to Proc.new.
++    unless block
++      ::Kernel.raise ::ArgumentError, 'tried to create Proc object without a block'
++    end
+ 
+-    `self[Opal.ivar(name.substr(1))] = value`
++    `block.$$is_lambda = false`
++    block
+   end
+ 
+-  def remove_instance_variable(name)
+-    name = ::Opal.instance_variable_name!(name)
++  def putc(object)
++    # Equivalent to: $stdout.putc(int)
++    $stdout.putc(object)
++  end
++
++  def puts(*strs)
++    # Equivalent to $stdout.puts(objects)
++    $stdout.puts(*strs)
++  end
+ 
++  def raise(exception = undefined, string = nil, backtrace = nil)
++    # Raises an exception
+     %x{
+-      var key = Opal.ivar(name.substr(1)),
+-          val;
+-      if (self.hasOwnProperty(key)) {
+-        val = self[key];
+-        delete self[key];
+-        return val;
++      if (exception == null && #{$!} !== nil) {
++        throw #{$!};
++      }
++      if (exception == null) {
++        exception = #{::RuntimeError.new ''};
++      }
++      else if ($respond_to(exception, '$to_str')) {
++        exception = #{::RuntimeError.new exception.to_str};
++      }
++      // using respond_to? and not an undefined check to avoid method_missing matching as true
++      else if (exception.$$is_class && $respond_to(exception, '$exception')) {
++        exception = #{exception.exception string};
++      }
++      else if (exception.$$is_exception) {
++        // exception is fine
++      }
++      else {
++        exception = #{::TypeError.new 'exception class/object expected'};
+       }
+-    }
+ 
+-    ::Kernel.raise ::NameError, "instance variable #{name} not defined"
+-  end
++      if (backtrace !== nil) {
++        exception.$set_backtrace(backtrace);
++      }
+ 
+-  def instance_variables
+-    %x{
+-      var result = [], name;
++      if (#{$!} !== nil) {
++        Opal.exceptions.push(#{$!});
++      }
+ 
+-      $each_ivar(self, function(name) {
+-        if (name[name.length-1] === '$') {
+-          name = name.slice(0, name.length - 1);
+-        }
+-        result.push('@' + name);
+-      });
++      #{$!} = exception;
+ 
+-      return result;
++      throw exception;
+     }
+   end
+ 
+-  def Integer(value, base = undefined, exception: true)
++  alias fail raise
++
++  def rand(max = undefined)
++    # If called without an argument, or if max.to_i.abs == 0,
++    # rand returns a pseudo-random floating point number between 0.0 and 1.0, including 0.0 and excluding 1.0.
++    # When max.abs is greater than or equal to 1,
++    # rand returns a pseudo-random integer greater than or equal to 0 and less than max.to_i.abs.
+     %x{
+-      var i, str, base_digits;
++      if (max === undefined) {
++        return #{::Random::DEFAULT.rand};
++      }
+ 
+-      exception = $truthy(#{exception});
++      if (max.$$is_number) {
++        if (max < 0) {
++          max = Math.abs(max);
++        }
+ 
+-      if (!value.$$is_string) {
+-        if (base !== undefined) {
+-          if (exception) {
+-            #{::Kernel.raise ::ArgumentError, 'base specified for non string value'}
+-          } else {
+-            return nil;
+-          }
+-        }
+-        if (value === nil) {
+-          if (exception) {
+-            #{::Kernel.raise ::TypeError, "can't convert nil into Integer"}
+-          } else {
+-            return nil;
+-          }
+-        }
+-        if (value.$$is_number) {
+-          if (value === Infinity || value === -Infinity || isNaN(value)) {
+-            if (exception) {
+-              #{::Kernel.raise ::FloatDomainError, value}
+-            } else {
+-              return nil;
+-            }
+-          }
+-          return Math.floor(value);
+-        }
+-        if (#{value.respond_to?(:to_int)}) {
+-          i = #{value.to_int};
+-          if (Opal.is_a(i, #{::Integer})) {
+-            return i;
+-          }
+-        }
+-        if (#{value.respond_to?(:to_i)}) {
+-          i = #{value.to_i};
+-          if (Opal.is_a(i, #{::Integer})) {
+-            return i;
+-          }
++        if (max % 1 !== 0) {
++          max = max.$to_i();
+         }
+ 
+-        if (exception) {
+-          #{::Kernel.raise ::TypeError, "can't convert #{value.class} into Integer"}
+-        } else {
+-          return nil;
++        if (max === 0) {
++          max = undefined;
+         }
+       }
++    }
++    ::Random::DEFAULT.rand(max)
++  end
+ 
+-      if (value === "0") {
+-        return 0;
+-      }
++  def readline(*args)
++    # Equivalent to method Kernel#gets, except that it raises an exception if called at end-of-stream.
++    $stdin.readline(*args)
++  end
+ 
+-      if (base === undefined) {
+-        base = 0;
+-      } else {
+-        base = $coerce_to(base, #{::Integer}, 'to_int');
+-        if (base === 1 || base < 0 || base > 36) {
+-          if (exception) {
+-            #{::Kernel.raise ::ArgumentError, "invalid radix #{base}"}
+-          } else {
+-            return nil;
+-          }
+-        }
++  def readlines(*args)
++    # Returns an array containing the lines returned by calling Kernel#gets until the end-of-stream is reached.
++    $stdin.readlines(*args)
++  end
++
++  def require(file)
++    # If the file can be loaded from the existing Ruby loadpath as crystallized in Opal.modules, it is.
++    %x{
++      // As Object.require refers to Kernel.require once Kernel has been loaded the String
++      // class may not be available yet, the coercion requires both String and Array to be loaded.
++      if (typeof #{file} !== 'string' && Opal.String && Opal.Array) {
++        file = $coerce_to_or_raise(file, Opal.String, "to_str");
+       }
++      return Opal.require(#{file})
++    }
++  end
+ 
+-      str = value.toLowerCase();
++  def require_relative(file)
++    # Ruby tries to load the library named string relative to the directory containing the requiring file.
++    ::Opal.try_convert!(file, ::String, :to_str)
++    file = ::File.expand_path ::File.join(`Opal.current_file`, '..', file)
+ 
+-      str = str.replace(/(\d)_(?=\d)/g, '$1');
++    `Opal.require(#{file})`
++  end
+ 
+-      str = str.replace(/^(\s*[+-]?)(0[bodx]?)/, function (_, head, flag) {
+-        switch (flag) {
+-        case '0b':
+-          if (base === 0 || base === 2) {
+-            base = 2;
+-            return head;
+-          }
+-          // no-break
+-        case '0':
+-        case '0o':
+-          if (base === 0 || base === 8) {
+-            base = 8;
+-            return head;
+-          }
+-          // no-break
+-        case '0d':
+-          if (base === 0 || base === 10) {
+-            base = 10;
+-            return head;
+-          }
+-          // no-break
+-        case '0x':
+-          if (base === 0 || base === 16) {
+-            base = 16;
+-            return head;
+-          }
+-          // no-break
+-        }
+-        if (exception) {
+-          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
+-        } else {
+-          return nil;
+-        }
+-      });
++  # select - not supported
+ 
+-      base = (base === 0 ? 10 : base);
++  # set_trace_func - obsolete
+ 
+-      base_digits = '0-' + (base <= 10 ? base - 1 : '9a-' + String.fromCharCode(97 + (base - 11)));
++  def singleton_class
++    # Returns the singleton class of obj.
++    `Opal.get_singleton_class(self)`
++  end
+ 
+-      if (!(new RegExp('^\\s*[+-]?[' + base_digits + ']+\\s*$')).test(str)) {
+-        if (exception) {
+-          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
+-        } else {
+-          return nil;
+-        }
++  def sleep(seconds = nil)
++    # Suspends execution of the current thread for the number of seconds specified by numeric argument secs,
++    # or forever if secs is nil; returns the integer number of seconds suspended (rounded)
++    %x{
++      if (seconds === nil) {
++        #{::Kernel.raise ::TypeError, "can't convert NilClass into time interval"}
++      }
++      if (!seconds.$$is_number) {
++        #{::Kernel.raise ::TypeError, "can't convert #{seconds.class} into time interval"}
+       }
++      if (seconds < 0) {
++        #{::Kernel.raise ::ArgumentError, 'time interval must be positive'}
++      }
++      $platform.sleep(seconds);
++      return Math.round(seconds);
++    }
++  end
+ 
+-      i = parseInt(str, base);
++  def spawn(*argv)
++    # Creates a new child process by doing one of the following in that process:
++    #   Passing string command_line to the shell.
++    #   Invoking the executable at exe_path.
++    ::Process.spawn(*argv)
++  end
+ 
+-      if (isNaN(i)) {
+-        if (exception) {
+-          #{::Kernel.raise ::ArgumentError, "invalid value for Integer(): \"#{value}\""}
+-        } else {
+-          return nil;
+-        }
+-      }
++  # sprintf - is in corelib/kernel/format.rb
+ 
+-      return i;
+-    }
++  def srand(seed = ::Random.new_seed)
++    # Seeds the system pseudo-random number generator, with number. The previous seed value is returned.
++    ::Random.srand(seed)
+   end
+ 
+-  def Float(value, exception: true)
+-    %x{
+-      var str;
++  # sub - not supported
+ 
+-      exception = $truthy(#{exception});
++  # syscall - not supported
+ 
+-      if (value === nil) {
+-        if (exception) {
+-          #{::Kernel.raise ::TypeError, "can't convert nil into Float"}
+-        } else {
+-          return nil;
+-        }
+-      }
++  if `$platform.process_spawn`
++    def system(*argv, exception: false)
++      # Creates a new child process by doing one of the following in that process:
++      #   Passing string command_line to the shell.
++      #   Invoking the executable at exe_path.
++      cmdname, out = ::Opal.process_spawn_opts_and_execute(
++        argv,
++        `{ stdio: [#{$stdin.fileno}, #{$stdout.fileno}, #{$stderr.fileno}], wait: true }`
++      )
++      status = `out.status > 128 ? out.status - 128 : out.status`
++      pid = `out.pid == null ? nil : out.pid`
++      $? = ::Process::Status.new(`{ status: status, flags: 4 }`, pid)
+ 
+-      if (value.$$is_string) {
+-        str = value.toString();
++      if exception
++        raise ::Errno::ENOENT if `out.status == 126 || out.status == 127`
++        raise "Command failed with exit #{status}: #{cmdname}" if status != 0
++        raise `out.error` if `out.error`
++      end
+ 
+-        str = str.replace(/(\d)_(?=\d)/g, '$1');
++      return nil if `out.error || out.status > 125`
+ 
+-        //Special case for hex strings only:
+-        if (/^\s*[-+]?0[xX][0-9a-fA-F]+\s*$/.test(str)) {
+-          return #{::Kernel.Integer(`str`)};
+-        }
++      status == 0
++    end
++  else
++    alias system __not_implemented__
++  end
+ 
+-        if (!/^\s*[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?\s*$/.test(str)) {
+-          if (exception) {
+-            #{::Kernel.raise ::ArgumentError, "invalid value for Float(): \"#{value}\""}
+-          } else {
+-            return nil;
+-          }
+-        }
++  def tap(&block)
++    # Yields self to the block and then returns self.
++    yield self
++    self
++  end
+ 
+-        return parseFloat(str);
+-      }
++  # test - in corelib/file_test.rb
+ 
+-      if (exception) {
+-        return #{::Opal.coerce_to!(value, ::Float, :to_f)};
+-      } else {
+-        return $coerce_to(value, #{::Float}, 'to_f');
+-      }
+-    }
++  # then - aliased to yield_self below
++
++  def throw(tag, obj = nil)
++    # Transfers control to the end of the active catch block waiting for tag.
++    ::Kernel.raise ::UncaughtThrowError.new(tag, obj)
+   end
+ 
+-  def Hash(arg)
+-    return {} if arg.nil? || arg == []
+-    return arg if ::Hash === arg
+-    ::Opal.coerce_to!(arg, ::Hash, :to_hash)
++  # trace_var - not supported
++
++  def trap(signal, command = nil, &block)
++    if signal.is_a?(::Integer)
++      signal = ::Signal.signame(signal)
++      raise(::ArgumentError, 'unknown signal') unless signal
++    elsif signal.is_a?(::String)
++      signal = signal[1..] if signal[0] == '-'
++      raise(::ArgumentError, 'unknown signal') if signal != signal.upcase
++      signal = signal[3..] if signal.start_with?('SIG')
++      raise(::ArgumentError, 'unknown signal') unless ::Signal.list.key?(signal)
++    else
++      raise(::ArgumentError, 'signal must be Integer or String')
++    end
++    if command.is_a?(::Proc)
++      block = command
++      command = nil
++    end
++    `$platform.process_trap(signal.toString(), command, block)` || nil
+   end
+ 
+-  def is_a?(klass)
++  # untrace_var - not supported
++
++  def warn(*strs, uplevel: nil)
++    # If warnings have been disabled (for example with the -W0 flag), does nothing.
++    # Otherwise, converts each of the messages to strings,
++    # appends a newline character to the string if the string does not end in a newline,
++    # and calls Warning.warn with the string.
++    if uplevel
++      uplevel = `$coerce_to_or_raise(uplevel, Opal.Integer, "to_int")`
++      ::Kernel.raise ::ArgumentError, "negative level (#{uplevel})" if uplevel < 0
++      location = caller(uplevel + 1, 1).first&.split(':in `')&.first
++      location = "#{location}: " if location
++      strs = strs.map { |s| "#{location}warning: #{s}" }
++    end
++
++    $stderr.puts(*strs) unless $VERBOSE.nil? || strs.empty?
++  end
++
++  # y - not supported
++
++  def yield_self
++    # Yields self to the block and returns the result of the block.
++    return enum_for(:yield_self) { 1 } unless block_given?
++    yield self
++  end
++
++  alias then yield_self
++
++  #
++  # methods of BasicObject
++  #
++
++  def equal?(other)
++    # Equality — At the Object level, == returns true only if obj and other are the same object. Typically,
++    # this method is overridden in descendant classes to provide class-specific meaning.
++    `self === other`
++  end
++
++  #
++  # methods of Object
++  #
++
++  def dup
++    # Produces a shallow copy of obj—the instance variables of obj are copied, but not the objects they reference.
++    copy = self.class.allocate
++
++    copy.copy_instance_variables(self)
++    copy.initialize_dup(self)
++
++    copy
++  end
++
++  def enum_for(method = :each, *args, &block)
++    # Creates a new Enumerator which will enumerate by calling method on obj, passing args if any.
++    ::Enumerator.for(self, method, *args, &block)
++  end
++
++  def extend(*mods)
++    # Adds to obj the instance methods from each module given as a parameter.
+     %x{
+-      if (!klass.$$is_class && !klass.$$is_module) {
+-        #{::Kernel.raise ::TypeError, 'class or module required'};
++      if (mods.length == 0) {
++        #{raise ::ArgumentError, 'wrong number of arguments (given 0, expected 1+)'}
+       }
+ 
+-      return Opal.is_a(self, klass);
++      $deny_frozen_access(self);
++
++      var singleton = #{singleton_class};
++
++      for (var i = mods.length - 1; i >= 0; i--) {
++        var mod = mods[i];
++
++        if (!mod.$$is_module) {
++          #{::Kernel.raise ::TypeError, "wrong argument type #{`mod`.class} (expected Module)"};
++        }
++
++        #{`mod`.append_features `singleton`};
++        #{`mod`.extend_object self};
++        #{`mod`.extended self};
++      }
+     }
+-  end
+ 
+-  def itself
+     self
+   end
+ 
+-  def lambda(&block)
+-    `Opal.lambda(block)`
+-  end
++  def freeze
++    # Prevents further modifications to obj.
++    return self if frozen?
+ 
+-  def load(file)
+-    file = ::Opal.coerce_to!(file, ::String, :to_str)
+-    `Opal.load(#{file})`
++    %x{
++      if (typeof(self) === "object") {
++        $freeze_props(self);
++        return $freeze(self);
++      }
++      return self;
++    }
+   end
+ 
+-  def loop
+-    return enum_for(:loop) { ::Float::INFINITY } unless block_given?
++  `var inspect_stack = []`
+ 
+-    while true
+-      begin
+-        yield
+-      rescue ::StopIteration => e
+-        return e.result
++  def inspect
++    # Returns a string containing a human-readable representation of obj.
++    ivs = ''
++    id = __id__
++    if `inspect_stack`.include? id
++      ivs = ' ...'
++    else
++      `inspect_stack` << id
++      pushed = true
++      instance_variables.each do |i|
++        ivar = instance_variable_get(i)
++        inspect = Opal.inspect(ivar)
++        ivs += " #{i}=#{inspect}"
+       end
+     end
++    "#<#{self.class}:0x#{id.to_s(16)}#{ivs}>"
++  rescue
++    "#<#{self.class}:0x#{id.to_s(16)}>"
++  ensure
++    `inspect_stack`.pop if pushed
++  end
+ 
+-    self
++  def instance_of?(klass)
++    # Returns true if obj is an instance of the given class.
++    %x{
++      if (!klass.$$is_class && !klass.$$is_module) {
++        #{::Kernel.raise ::TypeError, 'class or module required'};
++      }
++
++      return self.$$class === klass;
++    }
+   end
+ 
+-  def nil?
+-    false
++  def instance_variable_defined?(name)
++    # Returns true if the given instance variable is defined in obj.
++    name = ::Opal.instance_variable_name!(name)
++
++    `Opal.hasOwnProperty.call(self, name.substr(1))`
+   end
+ 
+-  def printf(*args)
+-    return if args.empty?
++  def instance_variable_get(name)
++    # Returns the value of the given instance variable, or nil if the instance variable is not set.
++    name = ::Opal.instance_variable_name!(name)
+ 
+-    io = `args[0].$$is_string` ? $stdout : args.shift
+-    io.write format(*args)
++    %x{
++      var ivar = self[Opal.ivar(name.substr(1))];
+ 
+-    nil
++      return ivar == null ? nil : ivar;
++    }
+   end
+ 
+-  def proc(&block)
+-    unless block
+-      ::Kernel.raise ::ArgumentError, 'tried to create Proc object without a block'
+-    end
++  def instance_variable_set(name, value)
++    # Sets the instance variable named by symbol to the given object.
++    `$deny_frozen_access(self)`
+ 
+-    `block.$$is_lambda = false`
+-    block
+-  end
++    name = ::Opal.instance_variable_name!(name)
+ 
+-  def puts(*strs)
+-    $stdout.puts(*strs)
++    `self[Opal.ivar(name.substr(1))] = value`
+   end
+ 
+-  def p(*args)
+-    args.each { |obj| $stdout.puts obj.inspect }
++  def instance_variables
++    # Returns an array of instance variable names for the receiver.
++    %x{
++      var result = [], name;
++
++      $each_ivar(self, function(name) {
++        if (name[name.length-1] === '$') {
++          name = name.slice(0, name.length - 1);
++        }
++        result.push('@' + name);
++      });
+ 
+-    args.length <= 1 ? args[0] : args
++      return result;
++    }
+   end
+ 
+-  def print(*strs)
+-    $stdout.print(*strs)
+-  end
++  def is_a?(klass)
++    # Returns true if class is the class of obj,
++    # or if class is one of the superclasses of obj or modules included in obj.
++    %x{
++      if (!klass.$$is_class && !klass.$$is_module) {
++        #{::Kernel.raise ::TypeError, 'class or module required'};
++      }
+ 
+-  def readline(*args)
+-    $stdin.readline(*args)
++      return Opal.is_a(self, klass);
++    }
+   end
+ 
+-  def warn(*strs, uplevel: nil)
+-    if uplevel
+-      uplevel = ::Opal.coerce_to!(uplevel, ::Integer, :to_str)
+-      ::Kernel.raise ::ArgumentError, "negative level (#{uplevel})" if uplevel < 0
+-      location = caller(uplevel + 1, 1).first&.split(':in `')&.first
+-      location = "#{location}: " if location
+-      strs = strs.map { |s| "#{location}warning: #{s}" }
+-    end
+-
+-    $stderr.puts(*strs) unless $VERBOSE.nil? || strs.empty?
++  def itself
++    # Returns the receiver.
++    self
+   end
+ 
+-  def raise(exception = undefined, string = nil, backtrace = nil)
++  alias kind_of? is_a?
++
++  def method(name)
++    # Looks up the named method as a receiver in obj, returning a Method object (or raising NameError).
+     %x{
+-      if (exception == null && #{$!} !== nil) {
+-        throw #{$!};
+-      }
+-      if (exception == null) {
+-        exception = #{::RuntimeError.new ''};
+-      }
+-      else if ($respond_to(exception, '$to_str')) {
+-        exception = #{::RuntimeError.new exception.to_str};
+-      }
+-      // using respond_to? and not an undefined check to avoid method_missing matching as true
+-      else if (exception.$$is_class && $respond_to(exception, '$exception')) {
+-        exception = #{exception.exception string};
+-      }
+-      else if (exception.$$is_exception) {
+-        // exception is fine
+-      }
+-      else {
+-        exception = #{::TypeError.new 'exception class/object expected'};
+-      }
++      var meth = self[$jsid(name)];
+ 
+-      if (backtrace !== nil) {
+-        exception.$set_backtrace(backtrace);
++      if (meth && !meth.$$stub) {
++        return #{::Method.new(self, `meth.$$owner || #{self.class}`, `meth`, name)};
+       }
+ 
+-      if (#{$!} !== nil) {
+-        Opal.exceptions.push(#{$!});
++      var respond_to_missing = self['$respond_to_missing?'];
++      if (respond_to_missing.$$pristine || !respond_to_missing.call(self, name, true)) {
++        #{::Kernel.raise ::NameError.new("undefined method `#{name}' for class `#{self.class}'", name)};
+       }
+ 
+-      #{$!} = exception;
++      meth = function wrapper() {
++        var method_missing = self.$method_missing;
++        if (method_missing == null) {
++          #{::Kernel.raise ::NameError.new("undefined method `#{name}' for class `#{self.class}'", name)};
++        }
++        method_missing.$$p = wrapper.$$p;
++        return method_missing.apply(self, [name].concat($slice(arguments)));
++      };
++      meth.$$parameters = [['rest']]
++      meth.$$arity = -1;
++      return #{::Method.new(self, self.class, `meth`, name)};
++    }
++  end
+ 
+-      throw exception;
++  def methods(all = true)
++    # Returns a list of the names of public and protected methods of obj.
++    %x{
++      if ($truthy(#{all})) {
++        return Opal.methods(self);
++      } else {
++        return Opal.own_methods(self);
++      }
+     }
+   end
+ 
+-  def rand(max = undefined)
++  def nil?
++    # Only the object nil responds true to nil?.
++    false
++  end
++
++  alias object_id __id__ # Returns an integer identifier for obj.
++
++  def public_methods(all = true)
++    # Returns the list of public methods accessible to obj.
+     %x{
+-      if (max === undefined) {
+-        return #{::Random::DEFAULT.rand};
++      if ($truthy(#{all})) {
++        return Opal.methods(self);
++      } else {
++        return Opal.receiver_methods(self);
+       }
++    }
++  end
+ 
+-      if (max.$$is_number) {
+-        if (max < 0) {
+-          max = Math.abs(max);
+-        }
++  alias public_send __send__ # Invokes the method identified by symbol, passing it any arguments specified.
+ 
+-        if (max % 1 !== 0) {
+-          max = max.$to_i();
+-        }
++  def remove_instance_variable(name)
++    # Removes the named instance variable from obj, returning that variable’s value.
++    name = ::Opal.instance_variable_name!(name)
+ 
+-        if (max === 0) {
+-          max = undefined;
+-        }
++    %x{
++      var key = Opal.ivar(name.substr(1)),
++          val;
++      if (self.hasOwnProperty(key)) {
++        val = self[key];
++        delete self[key];
++        return val;
+       }
+     }
+-    ::Random::DEFAULT.rand(max)
++
++    ::Kernel.raise ::NameError, "instance variable #{name} not defined"
+   end
+ 
+   def respond_to?(name, include_all = false)
++    # Returns true if obj responds to the given method.
++    # Private and protected methods are included in the search only if the optional second parameter evaluates to true.
+     %x{
+       var body = self[$jsid(name)];
+ 
+-      if (typeof(body) === "function" && !body.$$stub) {
+-        return true;
++      if (typeof(body) === "function") {
++        if (body.$$alias_of == self.$__not_implemented__) return false;
++        else if (!body.$$stub) return true;
+       }
+ 
+       if (self['$respond_to_missing?'].$$pristine === true) {
+@@ -751,27 +1561,109 @@
+   end
+ 
+   def respond_to_missing?(method_name, include_all = false)
++    # Hook method to return whether the obj can respond to id method or not.
+     false
+   end
+ 
+   ::Opal.pristine(self, :respond_to?, :respond_to_missing?)
+ 
+-  def require(file)
++  alias send __send__ # Invokes the method identified by symbol, passing it any arguments specified.
++
++  def singleton_methods(all = true)
++    # Returns an array of the names of singleton methods for obj. If the optional all parameter is true, the list will include methods in modules included in obj.
++    # Only public and protected singleton methods are returned.
++    res = []
++    origin = self.class
++    singleton = singleton_class
++
++    if singleton
++      if all
++        mods = singleton.ancestors
++        prep_mods = `origin.$$own_prepended_modules`
++        origin = prep_mods.first if prep_mods.any?
++        mods.each do |mod|
++          break if mod == origin
++          res.concat(`Opal.own_instance_methods(mod)`)
++        end
++      else
++        res.concat(`Opal.own_instance_methods(singleton)`)
++      end
++    end
++
++    res.uniq!
++    res
++  end
++
++  alias to_enum enum_for
++
++  def to_s
++    # Returns a string representing obj.
++    `Opal.fallback_to_s(self)`
++  end
++
++  #
++  # Opal specific helpers
++  #
++
++
++  def copy_instance_variables(other)
+     %x{
+-      // As Object.require refers to Kernel.require once Kernel has been loaded the String
+-      // class may not be available yet, the coercion requires both  String and Array to be loaded.
+-      if (typeof #{file} !== 'string' && Opal.String && Opal.Array) {
+-        #{file = ::Opal.coerce_to!(file, ::String, :to_str) }
++      var keys = Object.keys(other), i, ii, name;
++      for (i = 0, ii = keys.length; i < ii; i++) {
++        name = keys[i];
++        if (name.charAt(0) !== '$' && other.hasOwnProperty(name)) {
++          self[name] = other[name];
++        }
+       }
+-      return Opal.require(#{file})
+     }
+   end
+ 
+-  def require_relative(file)
+-    ::Opal.try_convert!(file, ::String, :to_str)
+-    file = ::File.expand_path ::File.join(`Opal.current_file`, '..', file)
++  def copy_singleton_methods(other)
++    %x{
++      var i, name, names, length;
+ 
+-    `Opal.require(#{file})`
++      if (other.hasOwnProperty('$$meta') && other.$$meta !== null) {
++        var other_singleton_class = Opal.get_singleton_class(other);
++        var self_singleton_class = Opal.get_singleton_class(self);
++        names = Object.getOwnPropertyNames(other_singleton_class.$$prototype);
++
++        for (i = 0, length = names.length; i < length; i++) {
++          name = names[i];
++          if (Opal.is_method(name)) {
++            self_singleton_class.$$prototype[name] = other_singleton_class.$$prototype[name];
++          }
++        }
++
++        self_singleton_class.$$const = Object.assign({}, other_singleton_class.$$const);
++        Object.setPrototypeOf(
++          self_singleton_class.$$prototype,
++          Object.getPrototypeOf(other_singleton_class.$$prototype)
++        );
++      }
++
++      for (i = 0, names = Object.getOwnPropertyNames(other), length = names.length; i < length; i++) {
++        name = names[i];
++        if (name.charAt(0) === '$' && name.charAt(1) !== '$' && other.hasOwnProperty(name)) {
++          self[name] = other[name];
++        }
++      }
++    }
++  end
++
++  def initialize_clone(other, freeze: nil)
++    initialize_copy(other)
++    self
++  end
++
++  def initialize_copy(other)
++  end
++
++  def initialize_dup(other)
++    initialize_copy(other)
++  end
++
++  def hash
++    __id__
+   end
+ 
+   # `path` should be the full path to be found in registered modules (`Opal.modules`)
+@@ -796,82 +1852,9 @@
+     }
+   end
+ 
+-  def singleton_class
+-    `Opal.get_singleton_class(self)`
+-  end
+-
+-  def sleep(seconds = nil)
+-    %x{
+-      if (seconds === nil) {
+-        #{::Kernel.raise ::TypeError, "can't convert NilClass into time interval"}
+-      }
+-      if (!seconds.$$is_number) {
+-        #{::Kernel.raise ::TypeError, "can't convert #{seconds.class} into time interval"}
+-      }
+-      if (seconds < 0) {
+-        #{::Kernel.raise ::ArgumentError, 'time interval must be positive'}
+-      }
+-      var get_time = Opal.global.performance ?
+-        function() {return performance.now()} :
+-        function() {return new Date()}
+-
+-      var t = get_time();
+-      while (get_time() - t <= seconds * 1000);
+-      return Math.round(seconds);
+-    }
+-  end
+-
+-  def srand(seed = Random.new_seed)
+-    ::Random.srand(seed)
+-  end
+-
+-  def String(str)
+-    ::Opal.coerce_to?(str, ::String, :to_str) ||
+-      ::Opal.coerce_to!(str, ::String, :to_s)
+-  end
+-
+-  def tap(&block)
+-    yield self
+-    self
+-  end
+-
+   def to_proc
+     self
+   end
+-
+-  def to_s
+-    `Opal.fallback_to_s(self)`
+-  end
+-
+-  def catch(tag = nil)
+-    tag ||= ::Object.new
+-    yield(tag)
+-  rescue ::UncaughtThrowError => e
+-    return e.value if e.tag == tag
+-    ::Kernel.raise
+-  end
+-
+-  def throw(tag, obj = nil)
+-    ::Kernel.raise ::UncaughtThrowError.new(tag, obj)
+-  end
+-
+-  # basic implementation of open, delegate to File.open
+-  def open(*args, &block)
+-    ::File.open(*args, &block)
+-  end
+-
+-  def yield_self
+-    return enum_for(:yield_self) { 1 } unless block_given?
+-    yield self
+-  end
+-
+-  alias fail raise
+-  alias kind_of? is_a?
+-  alias object_id __id__
+-  alias public_send __send__
+-  alias send __send__
+-  alias then yield_self
+-  alias to_enum enum_for
+ end
+ 
+ class ::Object
+@@ -881,3 +1718,5 @@
+   `delete $Object.$$prototype.$require`
+   include ::Kernel
+ end
++
++require 'corelib/process/status'
+diff --git a/spec/filters/bugs/kernel.rb b/spec/filters/bugs/kernel.rb
+index 6347a41957e7edb4945b2f70d879139f9fbbccb1..ff3df0fed6340b4a7aef14a485437dba42630468 100644
+--- a/spec/filters/bugs/kernel.rb
++++ b/spec/filters/bugs/kernel.rb
+@@ -13,11 +13,13 @@ opal_filter "Kernel" do
+   fails "Kernel#Float for hexadecimal literals with binary exponent returns 0 for '0x1p-10000'" # ArgumentError: invalid value for Float(): "0x1p-10000"
+   fails "Kernel#Float for hexadecimal literals with binary exponent returns Infinity for '0x1P10000'" # ArgumentError: invalid value for Float(): "0x1P10000"
+   fails "Kernel#Float for hexadecimal literals with binary exponent returns Infinity for '0x1p10000'" # ArgumentError: invalid value for Float(): "0x1p10000"
+-  fails "Kernel#Pathname returns same argument when called with a pathname argument" # Expected #<Pathname:0xb23c2 @path="foo">.equal? #<Pathname:0xb23c4 @path="foo"> to be truthy but was false
+   fails "Kernel#String calls #to_s if #respond_to?(:to_s) returns true" # TypeError: no implicit conversion of MockObject into String
+   fails "Kernel#String raises a TypeError if #to_s is not defined, even though #respond_to?(:to_s) returns true" # Expected TypeError but got: NoMethodError (undefined method `to_s' for #<Object:0x2961a>)
+   fails "Kernel#__dir__ returns the expanded path of the directory when used in the main script" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x2b0e6>
++  fails "Kernel#__dir__ returns the real name of the directory containing the currently-executing file" # Expected "ruby/core/kernel" == "/home/jan/workspace/opal/spec/ruby/core/kernel" to be truthy but was false
+   fails "Kernel#__dir__ when used in eval with top level binding returns nil" # Expected "." == nil to be truthy but was false
++  fails "Kernel#` is a private method" # Expected Kernel to have private instance method '`' but it does not
++  fails "Kernel#abort is a private method" # Expected Kernel to have private instance method 'abort' but it does not
+   fails "Kernel#autoload calls main.require(path) to load the file" # Expected NameError but got: LoadError (cannot load such file -- main_autoload_not_exist)
+   fails "Kernel#autoload can autoload in instance_eval" # NoMethodError: undefined method `autoload' for #<Object:0x4b3d2>
+   fails "Kernel#autoload inside a Class.new method body should define on the new anonymous class" # NoMethodError: undefined method `autoload' for #<#<Class:0x4b3ee>:0x4b3ec>
+@@ -37,6 +39,9 @@ opal_filter "Kernel" do
+   fails "Kernel#class returns the class of the object" # Expected Number to be identical to Integer
+   fails "Kernel#clone replaces a singleton object's metaclass with a new copy with the same superclass" # NoMethodError: undefined method `singleton_methods' for #<#<Class:0x5537a>:0x55378>
+   fails "Kernel#clone uses the internal allocator and does not call #allocate" # RuntimeError: allocate should not be called
++  fails "Kernel#clone with freeze: anything else raises ArgumentError when passed not true/false/nil" # Expected ArgumentError (unexpected value for freeze: Integer) but got: ArgumentError (unexpected value for freeze: Number)
++  fails "Kernel#clone with freeze: false calls #initialize_clone with kwargs freeze: false even if #initialize_clone only takes a single argument" # Expected ArgumentError (wrong number of arguments (given 2, expected 1)) but got: ArgumentError ([Clone#initialize_clone] wrong number of arguments (given 2, expected 1))
++  fails "Kernel#clone with freeze: true calls #initialize_clone with kwargs freeze: true even if #initialize_clone only takes a single argument" # Expected ArgumentError (wrong number of arguments (given 2, expected 1)) but got: ArgumentError ([Clone#initialize_clone] wrong number of arguments (given 2, expected 1))
+   fails "Kernel#dup uses the internal allocator and does not call #allocate" # RuntimeError: allocate should not be called
+   fails "Kernel#eval allows a binding to be captured inside an eval" # NoMethodError: undefined method `w' for #<MSpecEnv:0x4be5a>
+   fails "Kernel#eval allows creating a new class in a binding" # RuntimeError: Evaluation on a Proc#binding is not supported
+@@ -61,8 +66,19 @@ opal_filter "Kernel" do
+   fails "Kernel#eval with a magic encoding comment uses the magic comment encoding for parsing constants" # Expected ["A", "CoercedObject"] to include "Vπ"
+   fails "Kernel#eval with refinements activates refinements from the binding" # NoMethodError: undefined method `foo' for #<EvalSpecs::A:0x4f966>
+   fails "Kernel#eval with refinements activates refinements from the eval scope" # NoMethodError: undefined method `foo' for #<EvalSpecs::A:0x4fa98>
++  fails "Kernel#exec is a private method" # Expected Kernel to have private instance method 'exec' but it does not
++  fails "Kernel#exit is a private method" # Expected Kernel to have private instance method 'exit' but it does not
++  fails "Kernel#exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
++  fails "Kernel#exit! exits when called from a fiber" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:   <internal:corelib/module.rb>:386:31:in `<top (required)>': uninitialized constant Fiber (NameError)       from <internal:runtime/const.rb>:36:1:in `const_get_relative'     from <internal:runtime/const.rb>:172:1:in `const_get_relative_factory'          from <internal:runtime/const.rb>:231:1:in `Fiber'         from __main__:1:1:in `Opal.modules.__main__'    from <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'           from <internal:runtime/boot.js>:513:5:in `require'      from <internal:corelib/kernel.rb>:605:1:in `require'      from (entry):2:3:in `undefined'         from <internal:runtime/boot.js>:529:9:in `undefined'
++  fails "Kernel#exit! exits when called from a thread" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:   <internal:corelib/module.rb>:386:31:in `<top (required)>': uninitialized constant Thread (NameError)     from <internal:runtime/const.rb>:36:1:in `const_get_relative'     from <internal:runtime/const.rb>:172:1:in `const_get_relative_factory'          from <internal:runtime/const.rb>:231:1:in `Thread'        from __main__:1:1:in `Opal.modules.__main__'    from <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'           from <internal:runtime/boot.js>:513:5:in `require'      from <internal:corelib/kernel.rb>:605:1:in `require'      from (entry):2:3:in `undefined'         from <internal:runtime/boot.js>:529:9:in `undefined'
++  fails "Kernel#exit! is a private method" # Expected Kernel to have private instance method 'exit!' but it does not
++  fails "Kernel#exit! overrides the original exception and exit status when called from #at_exit" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:   <internal:corelib/kernel.rb>:531:37:in `raise': original error (RuntimeError)         from __main__:6:5:in `Opal.modules.__main__'      from <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'         from <internal:runtime/boot.js>:513:5:in `require'        from <internal:corelib/kernel.rb>:605:1:in `require'    from (entry):2:3:in `undefined'         from <internal:runtime/boot.js>:529:9:in `undefined'
+   fails "Kernel#extend does not calls append_features on arguments metaclass" # Expected true == false to be truthy but was false
+   fails "Kernel#fail accepts an Object with an exception method returning an Exception" # Expected StandardError (...) but got: TypeError (exception class/object expected)
++  fails "Kernel#fork is a private method" # Expected Kernel to have private instance method 'fork' but it does not
++  fails "Kernel#fork marks threads from the parent as killed" # NotImplementedError: Thread creation not available
++  fails "Kernel#freeze causes mutative calls to raise RuntimeError" # Expected RuntimeError but no exception was raised (1 was returned)
++  fails "Kernel#gets is a private method" # Expected Kernel to have private instance method 'gets' but it does not
+   fails "Kernel#initialize_copy does nothing if the argument is the same as the receiver" # Expected nil.equal? #<Object:0x3cb42> to be truthy but was false
+   fails "Kernel#initialize_copy raises FrozenError if the receiver is frozen" # Expected FrozenError but no exception was raised (nil was returned)
+   fails "Kernel#initialize_copy raises TypeError if the objects are of different class" # Expected TypeError (initialize_copy should take same class object) but no exception was raised (nil was returned)
+@@ -78,10 +94,14 @@ opal_filter "Kernel" do
+   fails "Kernel#method converts the given name to a String using #to_str raises a TypeError if the given name can't be converted to a String" # Expected TypeError but got: NameError (undefined method `' for class `Class')
+   fails "Kernel#method will see an alias of the original method as == when in a derived class" # Expected #<Method: KernelSpecs::B#aliased_pub_method (defined in KernelSpecs::B in ruby/core/kernel/fixtures/classes.rb:164)> == #<Method: KernelSpecs::B#pub_method (defined in KernelSpecs::A in ruby/core/kernel/fixtures/classes.rb:164)> to be truthy but was false
+   fails "Kernel#methods does not return private singleton methods defined in 'class << self'" # Expected ["ichi", "san", "shi", "roku", "shichi", "hachi", "juu", "juu_ichi", "juu_ni"] not to include "shichi"
+-  fails "Kernel#object_id returns a different value for two Bignum literals" # Expected 4e+100 == 4e+100 to be falsy but was true
+-  fails "Kernel#object_id returns a different value for two String literals" # Expected "hello" == "hello" to be falsy but was true
+-  fails "Kernel#p flushes output if receiver is a File" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x498ec @rs_f="\n" @rs_b=nil @rs_c=nil>
+-  fails "Kernel#p is not affected by setting $\\, $/ or $," # NoMethodError: undefined method `tmp' for #<OutputToFDMatcher:0x49902 @to=#<IO:0xa @fd=1 @flags="w" @eof=false @closed="both" @write_proc=#<Proc:0x40474> @tty=true> @expected="Next time, Gadget, NEXT TIME!\n" @to_name="STDOUT">
++  fails "Kernel#object_id returns a different value for two Bignum literals" # Expected 295330 == 295330 to be falsy but was true
++  fails "Kernel#object_id returns a different value for two String literals" # Expected 133036 == 133036 to be falsy but was true
++  fails "Kernel#open accepts options as keyword arguments" # Expected ArgumentError (wrong number of arguments (given 4, expected 1..3)) but no exception was raised (<File:fd 27> was returned)
++  fails "Kernel#open is a private method" # Expected Kernel to have private instance method 'open' but it does not
++  fails "Kernel#open is not redefined by open-uri" # NotImplementedError: NotImplementedError
++  fails "Kernel#open opens an io for writing" # Expected (STDOUT): "."           but got: "" Backtrace
++  fails "Kernel#open opens an io when called with a block" # Errno::ENOENT: No such file or directory - ENOENT: no such file or directory, open '|date'
++  fails "Kernel#open opens an io when path starts with a pipe" # Errno::ENOENT: No such file or directory - ENOENT: no such file or directory, open '|date'
+   fails "Kernel#pp lazily loads the 'pp' library and delegates the call to that library" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x572a>
+   fails "Kernel#print prints $_ when no arguments are given" # Expected:   $stdout: "foo"       got:   $stdout: ""
+   fails "Kernel#public_method changes the method called for super on a target aliased method" # NoMethodError: undefined method `public_method' for #<#<Class:0x5a558>:0x5a556>
+@@ -95,7 +115,7 @@ opal_filter "Kernel" do
+   fails "Kernel#public_methods when passed nil returns a list of public methods in without its ancestors" # Expected ["f_pub", "f_pro", "f_pri"] == ["f_pub"] to be truthy but was false
+   fails "Kernel#public_send includes `public_send` in the backtrace when passed a single incorrect argument" # Expected "method=\"public_send\" @object=nil> is not a symbol nor a string:in `TypeError: #<MSpecEnv:0x5399c '".include? "`public_send'" to be truthy but was false
+   fails "Kernel#public_send includes `public_send` in the backtrace when passed not enough arguments" # Expected "<internal:corelib/runtime.js>:1546:5:in `Opal.ac'".include? "`public_send'" to be truthy but was false
+-  fails "Kernel#puts delegates to $stdout.puts" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x561c0 @name=nil @stdout=#<IO:0xa @fd=1 @flags="w" @eof=false @closed="both" @write_proc=#<Proc:0x40474> @tty=true>>
++  fails "Kernel#putc is a private instance method" # Expected Kernel to have private instance method 'putc' but it does not
+   fails "Kernel#raise accepts a cause keyword argument that overrides the last exception" # Expected #<RuntimeError: first raise> == #<StandardError: StandardError> to be truthy but was false
+   fails "Kernel#raise accepts a cause keyword argument that sets the cause" # Expected nil == #<StandardError: StandardError> to be truthy but was false
+   fails "Kernel#raise passes no arguments to the constructor when given only an exception class" # Expected #<Class:0x5390e> but got: ArgumentError ([#initialize] wrong number of arguments (given 1, expected 0))
+@@ -104,6 +124,8 @@ opal_filter "Kernel" do
+   fails "Kernel#rand is a private method" # Expected Kernel to have private instance method 'rand' but it does not
+   fails "Kernel#rand is random on boot" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x19c2a>
+   fails "Kernel#rand supports custom object types" # Expected "NaN#<struct KernelSpecs::CustomRangeInteger value=1>" (String) to be an instance of KernelSpecs::CustomRangeInteger
++  fails "Kernel#readline is a private method" # Expected Kernel to have private instance method 'readline' but it does not
++  fails "Kernel#readlines is a private method" # Expected Kernel to have private instance method 'readlines' but it does not
+   fails "Kernel#remove_instance_variable raises a FrozenError if self is frozen" # Expected FrozenError but got: NameError (instance variable @foo not defined)
+   fails "Kernel#remove_instance_variable raises for frozen objects" # Expected FrozenError but got: NameError (instance variable @foo not defined)
+   fails "Kernel#respond_to? throws a type error if argument can't be coerced into a Symbol" # Expected TypeError (/is not a symbol nor a string/) but no exception was raised (false was returned)
+@@ -116,109 +138,30 @@ opal_filter "Kernel" do
+   fails "Kernel#singleton_method only looks at singleton methods and not at methods in the class" # Expected NoMethodError == NameError to be truthy but was false
+   fails "Kernel#singleton_method raises a NameError if there is no such method" # Expected NoMethodError == NameError to be truthy but was false
+   fails "Kernel#singleton_method returns a Method which can be called" # NoMethodError: undefined method `singleton_method' for #<Object:0x453d6>
+-  fails "Kernel#singleton_methods when not passed an argument does not return any included methods for a class including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::D
+-  fails "Kernel#singleton_methods when not passed an argument does not return any included methods for a module including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::N
+-  fails "Kernel#singleton_methods when not passed an argument does not return private singleton methods for an object extended with a module including a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x47396 @name="Object extended, included" @null=nil>
+-  fails "Kernel#singleton_methods when not passed an argument for a module does not return methods in a module prepended to Module itself" # NoMethodError: undefined method `singleton_methods' for SingletonMethodsSpecs::SelfExtending
+-  fails "Kernel#singleton_methods when not passed an argument returns a unique list for a subclass including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::C
+-  fails "Kernel#singleton_methods when not passed an argument returns a unique list for a subclass" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::B
+-  fails "Kernel#singleton_methods when not passed an argument returns a unique list for an object extended with a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x473b6 @name="Object extended" @null=nil>
+-  fails "Kernel#singleton_methods when not passed an argument returns an empty Array for an object with no singleton methods" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x4739a @name="Object with no singleton methods" @null=nil>
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of class methods for a class" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::A
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of inherited singleton methods for a class extended with a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::P
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of inherited singleton methods for a subclass including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::C
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of inherited singleton methods for a subclass of a class including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::E
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of inherited singleton methods for a subclass of a class that includes a module, where the subclass also includes a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::F
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of inherited singleton methods for a subclass" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::B
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of module methods for a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::M
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of singleton methods for an object extended with a module including a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x473ca @name="Object extended, included" @null=nil>
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of singleton methods for an object extended with a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x473c6 @name="Object extended" @null=nil>
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of singleton methods for an object extended with two modules" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x473ae @name="Object extended twice" @null=nil>
+-  fails "Kernel#singleton_methods when not passed an argument returns the names of singleton methods for an object" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x473a2 @name="Object with singleton methods" @null=nil>
+-  fails "Kernel#singleton_methods when passed false does not return any included methods for a class including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::D
+-  fails "Kernel#singleton_methods when passed false does not return any included methods for a module including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::N
+-  fails "Kernel#singleton_methods when passed false does not return names of inherited singleton methods for a subclass" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::B
+-  fails "Kernel#singleton_methods when passed false does not return private singleton methods for an object extended with a module including a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x47450 @name="Object extended, included" @null=nil>
+-  fails "Kernel#singleton_methods when passed false does not return the names of inherited singleton methods for a class extended with a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::P
+-  fails "Kernel#singleton_methods when passed false for a module does not return methods in a module prepended to Module itself" # NoMethodError: undefined method `singleton_methods' for SingletonMethodsSpecs::SelfExtending
+-  fails "Kernel#singleton_methods when passed false returns an empty Array for an object extended with a module including a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x4742c @name="Object extended, included" @null=nil>
+-  fails "Kernel#singleton_methods when passed false returns an empty Array for an object extended with a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x4744c @name="Object extended" @null=nil>
+-  fails "Kernel#singleton_methods when passed false returns an empty Array for an object extended with two modules" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x47428 @name="Object extended twice" @null=nil>
+-  fails "Kernel#singleton_methods when passed false returns an empty Array for an object with no singleton methods" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x47446 @name="Object with no singleton methods" @null=nil>
+-  fails "Kernel#singleton_methods when passed false returns the names of class methods for a class" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::A
+-  fails "Kernel#singleton_methods when passed false returns the names of module methods for a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::M
+-  fails "Kernel#singleton_methods when passed false returns the names of singleton methods for an object" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x47436 @name="Object with singleton methods" @null=nil>
+-  fails "Kernel#singleton_methods when passed false returns the names of singleton methods of the subclass" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::B
+-  fails "Kernel#singleton_methods when passed true does not return any included methods for a class including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::D
+-  fails "Kernel#singleton_methods when passed true does not return any included methods for a module including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::N
+-  fails "Kernel#singleton_methods when passed true does not return private singleton methods for an object extended with a module including a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x473e8 @name="Object extended, included" @null=nil>
+-  fails "Kernel#singleton_methods when passed true for a module does not return methods in a module prepended to Module itself" # NoMethodError: undefined method `singleton_methods' for SingletonMethodsSpecs::SelfExtending
+-  fails "Kernel#singleton_methods when passed true returns a unique list for a subclass including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::C
+-  fails "Kernel#singleton_methods when passed true returns a unique list for a subclass" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::B
+-  fails "Kernel#singleton_methods when passed true returns a unique list for an object extended with a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x47406 @name="Object extended" @null=nil>
+-  fails "Kernel#singleton_methods when passed true returns an empty Array for an object with no singleton methods" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x473f8 @name="Object with no singleton methods" @null=nil>
+-  fails "Kernel#singleton_methods when passed true returns the names of class methods for a class" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::A
+-  fails "Kernel#singleton_methods when passed true returns the names of inherited singleton methods for a class extended with a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::P
+-  fails "Kernel#singleton_methods when passed true returns the names of inherited singleton methods for a subclass including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::C
+-  fails "Kernel#singleton_methods when passed true returns the names of inherited singleton methods for a subclass of a class including a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::E
+-  fails "Kernel#singleton_methods when passed true returns the names of inherited singleton methods for a subclass of a class that includes a module, where the subclass also includes a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::F
+-  fails "Kernel#singleton_methods when passed true returns the names of inherited singleton methods for a subclass" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::B
+-  fails "Kernel#singleton_methods when passed true returns the names of module methods for a module" # NoMethodError: undefined method `singleton_methods' for ReflectSpecs::M
+-  fails "Kernel#singleton_methods when passed true returns the names of singleton methods for an object extended with a module including a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x47402 @name="Object extended, included" @null=nil>
+-  fails "Kernel#singleton_methods when passed true returns the names of singleton methods for an object extended with a module" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x473fc @name="Object extended" @null=nil>
+-  fails "Kernel#singleton_methods when passed true returns the names of singleton methods for an object extended with two modules" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x47412 @name="Object extended twice" @null=nil>
+-  fails "Kernel#singleton_methods when passed true returns the names of singleton methods for an object" # NoMethodError: undefined method `singleton_methods' for #<MockObject:0x473f2 @name="Object with singleton methods" @null=nil>
++  fails "Kernel#singleton_methods when not passed an argument does not return private singleton methods for an object extended with a module including a module" # Expected ["n_pub", "n_pro", "n_pri", "m_pub", "m_pro", "m_pri", "pub", "pro", "pri"] not to include "m_pri"
++  fails "Kernel#singleton_methods when passed true does not return private singleton methods for an object extended with a module including a module" # Expected ["n_pub", "n_pro", "n_pri", "m_pub", "m_pro", "m_pri", "pub", "pro", "pri"] not to include "m_pri"
+   fails "Kernel#sleep accepts any Object that reponds to divmod" # TypeError: can't convert Object into time interval
+-  fails "Kernel#sprintf %c raises error when a codepoint isn't representable in an encoding of a format string" # Expected RangeError (/out of char range/) but no exception was raised ("Ԇ" was returned)
+-  fails "Kernel#sprintf %c uses the encoding of the format string to interpret codepoints" # ArgumentError: unknown encoding name - euc-jp
+-  fails "Kernel#sprintf can produce a string with invalid encoding" # Expected true to be false
+-  fails "Kernel#sprintf flags # applies to format o does nothing for negative argument" # Expected "0..7651" == "..7651" to be truthy but was false
+-  fails "Kernel#sprintf flags # applies to formats aAeEfgG changes format from dd.dddd to exponential form for gG" # Expected "1.234e+02" == "1.e+02" to be truthy but was false
+-  fails "Kernel#sprintf flags # applies to formats aAeEfgG forces a decimal point to be added, even if no digits follow" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf flags (digit)$ specifies the absolute argument number for this field" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf flags * left-justifies the result if specified with $ argument is negative" # Expected "1.095200e+2         " == "1.095200e+02        " to be truthy but was false
+-  fails "Kernel#sprintf flags * left-justifies the result if width is negative" # Expected "1.095200e+2         " == "1.095200e+02        " to be truthy but was false
+-  fails "Kernel#sprintf flags * raises ArgumentError when is mixed with width" # Expected ArgumentError but no exception was raised ("       112" was returned)
+-  fails "Kernel#sprintf flags * uses the previous argument as the field width" # Expected "         1.095200e+02" == "        1.095200e+02" to be truthy but was false
+-  fails "Kernel#sprintf flags * uses the specified argument as the width if * is followed by a number and $" # Expected "         1.095200e+02" == "        1.095200e+02" to be truthy but was false
+-  fails "Kernel#sprintf flags + applies to numeric formats bBdiouxXaAeEfgG adds a leading plus sign to non-negative numbers" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf flags - left-justifies the result of conversion if width is specified" # Expected "1.095200e+2         " == "1.095200e+02        " to be truthy but was false
+-  fails "Kernel#sprintf flags 0 (zero) applies to numeric formats bBdiouxXaAeEfgG and width is specified pads with zeros, not spaces" # Expected "0000000001.095200e+02" == "000000001.095200e+02" to be truthy but was false
+-  fails "Kernel#sprintf flags space applies to numeric formats bBdiouxXeEfgGaA does not leave a space at the start of negative numbers" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf flags space applies to numeric formats bBdiouxXeEfgGaA leaves a space at the start of non-negative numbers" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf flags space applies to numeric formats bBdiouxXeEfgGaA treats several white spaces as one" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf float formats A converts floating point argument as [-]0xh.hhhhp[+-]dd and use uppercase X and P" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf float formats A displays Float::INFINITY as Inf" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf float formats A displays Float::NAN as NaN" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf float formats G otherwise cuts excessive digits in fractional part and keeps only 4 ones" # Expected "12.12341111" == "12.1234" to be truthy but was false
+-  fails "Kernel#sprintf float formats G otherwise cuts fraction part to have only 6 digits at all" # Expected "1.1234567" == "1.12346" to be truthy but was false
+-  fails "Kernel#sprintf float formats G otherwise rounds the last significant digit to the closest one in fractional part" # Expected "1.555555555" == "1.55556" to be truthy but was false
+-  fails "Kernel#sprintf float formats G the exponent is greater than or equal to the precision (6 by default) converts a floating point number using exponential form" # Expected "1.234567E+06" == "1.23457E+06" to be truthy but was false
+-  fails "Kernel#sprintf float formats a converts floating point argument as [-]0xh.hhhhp[+-]dd" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf float formats a displays Float::INFINITY as Inf" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf float formats a displays Float::NAN as NaN" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf float formats g otherwise cuts excessive digits in fractional part and keeps only 4 ones" # Expected "12.12341111" == "12.1234" to be truthy but was false
+-  fails "Kernel#sprintf float formats g otherwise cuts fraction part to have only 6 digits at all" # Expected "1.1234567" == "1.12346" to be truthy but was false
+-  fails "Kernel#sprintf float formats g otherwise rounds the last significant digit to the closest one in fractional part" # Expected "1.555555555" == "1.55556" to be truthy but was false
+-  fails "Kernel#sprintf float formats g the exponent is greater than or equal to the precision (6 by default) converts a floating point number using exponential form" # Expected "1.234567e+06" == "1.23457e+06" to be truthy but was false
++  fails "Kernel#spawn executes the given command" # NotImplementedError: NotImplementedError
++  fails "Kernel#spawn is a private method" # Expected Kernel to have private instance method 'spawn' but it does not
++  fails "Kernel#sprintf %c raises error when a codepoint isn't representable in an encoding of a format string" # Expected RangeError (out of char range) but no exception was raised ("Ԇ" was returned)
++  fails "Kernel#sprintf %c uses the encoding of the format string to interpret codepoints" # Exception: Invalid code point 9415601
++  fails "Kernel#sprintf can produce a string with invalid encoding" # Expected #<Encoding:ASCII-8BIT> == #<Encoding:UTF-8> to be truthy but was false
+   fails "Kernel#sprintf integer formats d works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
+   fails "Kernel#sprintf integer formats i works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
+   fails "Kernel#sprintf integer formats u works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
+-  fails "Kernel#sprintf other formats % alone raises an ArgumentError" # Expected ArgumentError but no exception was raised ("%" was returned)
+-  fails "Kernel#sprintf other formats c raises TypeError if argument is nil" # Expected TypeError (/no implicit conversion from nil to integer/) but got: TypeError (no implicit conversion of NilClass into Integer)
+-  fails "Kernel#sprintf other formats c raises TypeError if argument is not String or Integer and cannot be converted to them" # Expected TypeError (/no implicit conversion of Array into Integer/) but got: ArgumentError (too few arguments)
+-  fails "Kernel#sprintf other formats c raises TypeError if converting to Integer with to_int returns non-Integer" # Expected TypeError (/can't convert BasicObject to String/) but got: NoMethodError (undefined method `respond_to?' for #<BasicObject:0x3e00a>)
+-  fails "Kernel#sprintf other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (/can't convert BasicObject to String/) but got: NoMethodError (undefined method `respond_to?' for #<BasicObject:0x3e032>)
+-  fails "Kernel#sprintf other formats c tries to convert argument to Integer with to_int" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x3e012>
+-  fails "Kernel#sprintf other formats c tries to convert argument to String with to_str" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x3e028>
+-  fails "Kernel#sprintf other formats s preserves encoding of the format string" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+-  fails "Kernel#sprintf precision float types controls the number of decimal places displayed in fraction part" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel#sprintf precision float types does not affect G format" # Expected "12.12340000" == "12.1234" to be truthy but was false
+-  fails "Kernel#sprintf precision string formats determines the maximum number of characters to be copied from the string" # Expected "1" == "[" to be truthy but was false
+-  fails "Kernel#sprintf raises Encoding::CompatibilityError if both encodings are ASCII compatible and there are not ASCII characters" # ArgumentError: unknown encoding name - windows-1252
+-  fails "Kernel#sprintf width specifies the minimum number of characters that will be written to the result" # Expected "         1.095200e+02" == "        1.095200e+02" to be truthy but was false
++  fails "Kernel#sprintf other formats c raises TypeError if argument is nil" # Expected TypeError (no implicit conversion from nil to integer) but got: TypeError (no implicit conversion of NilClass into Integer)
++  fails "Kernel#sprintf other formats c raises TypeError if converting to Integer with to_int returns non-Integer" # Expected TypeError (can't convert BasicObject to Integer) but got: TypeError (can't convert BasicObject into Integer (BasicObject#to_int gives String))
++  fails "Kernel#sprintf other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (can't convert BasicObject to String) but no exception was raised ("f" was returned)
++  fails "Kernel#sprintf raises Encoding::CompatibilityError if both encodings are ASCII compatible and there are not ASCII characters" # Expected CompatibilityError but no exception was raised ("Ä Ђ" was returned)
++  fails "Kernel#sprintf returns a String in the same encoding as the format String if compatible" # Expected #<Encoding:UTF-8> to be identical to #<Encoding:KOI8_U (dummy)>
+   fails "Kernel#srand is a private method" # Expected Kernel to have private instance method 'srand' but it does not
+   fails "Kernel#srand returns the system-initialized seed value on the first call" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x46d76 @seed=6933182541716747>
++  fails "Kernel#system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "foo\n" Backtrace
++  fails "Kernel#system does not write to stderr when command execution fails" # Expected (STDERR): ""           but got: "'sad' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n" Backtrace
++  fails "Kernel#system is a private method" # Expected Kernel to have private instance method 'system' but it does not
++  fails "Kernel#system raises Errno::ENOENT when `exception: true` is given and the specified command does not exist" # Expected Errno::ENOENT but got: RuntimeError (Command failed with exit 1: feature_14386)
++  fails "Kernel#test is a private method" # Expected Kernel to have private instance method 'test' but it does not
++  fails "Kernel#trap is a private method" # Expected Kernel to have private instance method 'trap' but it does not
+   fails "Kernel#warn :uplevel keyword argument converts first arg using to_s" # Expected:   $stderr: /core\/kernel\/fixtures\/classes.rb:453: warning: false/       got:   $stderr:  "ruby/core/kernel/fixtures/classes.rb:453:7: warning: false "
+   fails "Kernel#warn :uplevel keyword argument converts value to Integer" # TypeError: no implicit conversion of Number into Integer
+   fails "Kernel#warn :uplevel keyword argument prepends a message with specified line from the backtrace" # Expected:   $stderr: /core\/kernel\/fixtures\/classes.rb:453: warning: foo/       got:   $stderr:  "ruby/core/kernel/fixtures/classes.rb:453:7: warning: foo "
+@@ -325,81 +268,53 @@ opal_filter "Kernel" do
+   fails "Kernel.__method__ returns the caller from block inside define_method too" # Expected [nil, nil] == ["dm_block", "dm_block"] to be truthy but was false
+   fails "Kernel.__method__ returns the caller from blocks too" # Expected [nil, nil] == ["in_block", "in_block"] to be truthy but was false
+   fails "Kernel.__method__ returns the caller from define_method too" # Expected nil == "dm" to be truthy but was false
++  fails "Kernel.at_exit both exceptions in a handler and in the main script are printed" # Expected  "<internal:corelib/kernel.rb>:531:37:in `raise': main_script_error (RuntimeError) \tfrom __main__:1:36:in `Opal.modules.__main__' \tfrom <internal:runtime/boot.js>:478:7:in `Opal.load_normalized' \tfrom <internal:runtime/boot.js>:513:5:in `require' \tfrom <internal:corelib/kernel.rb>:605:1:in `require' \tfrom (entry):2:3:in `undefined' \tfrom <internal:runtime/boot.js>:529:9:in `undefined'  ".include? "at_exit_error (RuntimeError)" to be truthy but was false
++  fails "Kernel.at_exit gives access to the last raised exception - global variables $! and $@" # Expected ["<internal:corelib/kernel.rb>:531:37:in `raise': foo (RuntimeError)\n",  "\tfrom __main__:6:9:in `Opal.modules.__main__'\n",  "\tfrom <internal:runtime/boot.js>:478:7:in `Opal.load_normalized'\n",  "\tfrom <internal:runtime/boot.js>:513:5:in `require'\n",  "\tfrom <internal:corelib/kernel.rb>:605:1:in `require'\n",  "\tfrom (entry):2:3:in `undefined'\n",  "\tfrom <internal:runtime/boot.js>:529:9:in `undefined'\n",  "\n"].include?  "The exception matches: true (message=foo) " to be truthy but was false
++  fails "Kernel.at_exit is a private method" # Expected Kernel to have private instance method 'at_exit' but it does not
++  fails "Kernel.at_exit runs handlers even if the main script fails to parse" # Expected  "__main__:2:1: error: unex...
+   fails "Kernel.autoload calls #to_path on non-String filenames" # Mock 'path' expected to receive to_path("any_args") exactly 1 times but received it 0 times
+   fails "Kernel.autoload when called from included module's method setups the autoload on the included module" # Expected nil == "ruby/core/kernel/fixtures/autoload_from_included_module2.rb" to be truthy but was false
+   fails "Kernel.autoload when called from included module's method the autoload relative to the included module works" # NameError: uninitialized constant KernelSpecs::AutoloadMethod2::AutoloadFromIncludedModule2
++  fails "Kernel.exit raises the SystemExit in the main thread if it reaches the top-level handler of another thread" # NotImplementedError: Thread creation not available
++  fails "Kernel.exit! exits when called from a fiber" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! exits when called from a thread" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! overrides the original exception and exit status when called from #at_exit" # Expected exit status is 21 but actual is 1 for command ruby_exe("bundle exec opal /home/jan/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
++  fails "Kernel.exit! skips ensure clauses" # Expected "" ==  "before " to be truthy but was false
++  fails "Kernel.fork marks threads from the parent as killed" # NotImplementedError: Thread creation not available
+   fails "Kernel.global_variables finds subset starting with std" # NoMethodError: undefined method `global_variables' for #<MSpecEnv:0xb3298 @i=0>
+   fails "Kernel.lambda does not create lambda-style Procs when captured with #method" # Expected true to be false
+   fails "Kernel.lambda raises an ArgumentError when no block is given" # Expected ArgumentError but got: Exception (Cannot add property $$is_lambda, object is not extensible)
+   fails "Kernel.lambda returns the passed Proc if given an existing Proc through super" # Expected true to be false
+   fails "Kernel.lambda returns the passed Proc if given an existing Proc" # Expected true to be false
+   fails "Kernel.loop returns StopIteration#result, the result value of a finished iterator" # Expected nil == "stopped" to be truthy but was false
+-  fails "Kernel.printf calls write on the first argument when it is not a string" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x4046a @name=nil @stdout=#<IO:0xa @fd=1 @flags="w" @eof=false @closed="read" @write_proc=#<Proc:0x40474> @tty=true>>
+-  fails "Kernel.printf formatting io is not specified other formats c raises TypeError if argument is nil" # Expected TypeError (/no implicit conversion from nil to integer/) but got: TypeError (no implicit conversion of NilClass into Integer)
+-  fails "Kernel.printf formatting io is not specified other formats c raises TypeError if argument is not String or Integer and cannot be converted to them" # Expected TypeError (/no implicit conversion of Array into Integer/) but got: ArgumentError (too few arguments)
+-  fails "Kernel.printf formatting io is not specified other formats c raises TypeError if converting to Integer with to_int returns non-Integer" # Expected TypeError (/can't convert BasicObject to String/) but got: NoMethodError (undefined method `respond_to?' for #<BasicObject:0x407ec>)
+-  fails "Kernel.printf formatting io is not specified other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (/can't convert BasicObject to String/) but got: NoMethodError (undefined method `respond_to?' for #<BasicObject:0x407f6>)
+-  fails "Kernel.printf formatting io is not specified other formats c tries to convert argument to Integer with to_int" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x4080e>
+-  fails "Kernel.printf formatting io is not specified other formats c tries to convert argument to String with to_str" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x40800>
+-  fails "Kernel.printf formatting io is not specified other formats s preserves encoding of the format string" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+-  fails "Kernel.printf formatting io is specified other formats c raises TypeError if argument is nil" # Expected TypeError (/no implicit conversion from nil to integer/) but got: TypeError (no implicit conversion of NilClass into Integer)
+-  fails "Kernel.printf formatting io is specified other formats c raises TypeError if argument is not String or Integer and cannot be converted to them" # Expected TypeError (/no implicit conversion of Array into Integer/) but got: ArgumentError (too few arguments)
+-  fails "Kernel.printf formatting io is specified other formats c raises TypeError if converting to Integer with to_int returns non-Integer" # Expected TypeError (/can't convert BasicObject to Integer/) but got: NoMethodError (undefined method `respond_to?' for #<BasicObject:0x69e>)
+-  fails "Kernel.printf formatting io is specified other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (/can't convert BasicObject to String/) but got: NoMethodError (undefined method `respond_to?' for #<BasicObject:0x6cc>)
+-  fails "Kernel.printf formatting io is specified other formats c tries to convert argument to Integer with to_int" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x6a8>
+-  fails "Kernel.printf formatting io is specified other formats c tries to convert argument to String with to_str" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x6c2>
+-  fails "Kernel.printf formatting io is specified other formats s preserves encoding of the format string" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+-  fails "Kernel.printf writes to stdout when a string is the first argument" # NoMethodError: undefined method `tmp' for #<MSpecEnv:0x4046a @name=nil @stdout=#<IO:0xa @fd=1 @flags="w" @eof=false @closed="both" @write_proc=#<Proc:0x40474> @tty=true>>
++  fails "Kernel.printf formatting io is not specified integer formats d works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
++  fails "Kernel.printf formatting io is not specified integer formats i works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
++  fails "Kernel.printf formatting io is not specified integer formats u works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
++  fails "Kernel.printf formatting io is not specified other formats c raises TypeError if argument is nil" # Expected TypeError (no implicit conversion from nil to integer) but got: TypeError (no implicit conversion of NilClass into Integer)
++  fails "Kernel.printf formatting io is not specified other formats c raises TypeError if converting to Integer with to_int returns non-Integer" # Expected TypeError (can't convert BasicObject to Integer) but got: TypeError (can't convert BasicObject into Integer (BasicObject#to_int gives String))
++  fails "Kernel.printf formatting io is not specified other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (can't convert BasicObject to String) but no exception was raised ("f" was returned)
++  fails "Kernel.printf formatting io is specified integer formats d works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
++  fails "Kernel.printf formatting io is specified integer formats i works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
++  fails "Kernel.printf formatting io is specified integer formats u works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
++  fails "Kernel.printf formatting io is specified other formats c raises TypeError if argument is nil" # Expected TypeError (no implicit conversion from nil to integer) but got: TypeError (no implicit conversion of NilClass into Integer)
++  fails "Kernel.printf formatting io is specified other formats c raises TypeError if converting to Integer with to_int returns non-Integer" # Expected TypeError (can't convert BasicObject to Integer) but got: TypeError (can't convert BasicObject into Integer (BasicObject#to_int gives String))
++  fails "Kernel.printf formatting io is specified other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (can't convert BasicObject to String) but no exception was raised ("f" was returned)
+   fails "Kernel.proc returned the passed Proc if given an existing Proc" # Expected false to be true
+-  fails "Kernel.sprintf %c raises error when a codepoint isn't representable in an encoding of a format string" # Expected RangeError (/out of char range/) but no exception was raised ("Ԇ" was returned)
+-  fails "Kernel.sprintf %c uses the encoding of the format string to interpret codepoints" # ArgumentError: unknown encoding name - euc-jp
+-  fails "Kernel.sprintf can produce a string with invalid encoding" # Expected true to be false
+-  fails "Kernel.sprintf flags # applies to format o does nothing for negative argument" # Expected "0..7651" == "..7651" to be truthy but was false
+-  fails "Kernel.sprintf flags # applies to formats aAeEfgG changes format from dd.dddd to exponential form for gG" # Expected "1.234e+02" == "1.e+02" to be truthy but was false
+-  fails "Kernel.sprintf flags # applies to formats aAeEfgG forces a decimal point to be added, even if no digits follow" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf flags (digit)$ specifies the absolute argument number for this field" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf flags * left-justifies the result if specified with $ argument is negative" # Expected "1.095200e+2         " == "1.095200e+02        " to be truthy but was false
+-  fails "Kernel.sprintf flags * left-justifies the result if width is negative" # Expected "1.095200e+2         " == "1.095200e+02        " to be truthy but was false
+-  fails "Kernel.sprintf flags * raises ArgumentError when is mixed with width" # Expected ArgumentError but no exception was raised ("       112" was returned)
+-  fails "Kernel.sprintf flags * uses the previous argument as the field width" # Expected "         1.095200e+02" == "        1.095200e+02" to be truthy but was false
+-  fails "Kernel.sprintf flags * uses the specified argument as the width if * is followed by a number and $" # Expected "         1.095200e+02" == "        1.095200e+02" to be truthy but was false
+-  fails "Kernel.sprintf flags + applies to numeric formats bBdiouxXaAeEfgG adds a leading plus sign to non-negative numbers" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf flags - left-justifies the result of conversion if width is specified" # Expected "1.095200e+2         " == "1.095200e+02        " to be truthy but was false
+-  fails "Kernel.sprintf flags 0 (zero) applies to numeric formats bBdiouxXaAeEfgG and width is specified pads with zeros, not spaces" # Expected "0000000001.095200e+02" == "000000001.095200e+02" to be truthy but was false
+-  fails "Kernel.sprintf flags space applies to numeric formats bBdiouxXeEfgGaA does not leave a space at the start of negative numbers" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf flags space applies to numeric formats bBdiouxXeEfgGaA leaves a space at the start of non-negative numbers" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf flags space applies to numeric formats bBdiouxXeEfgGaA treats several white spaces as one" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf float formats A converts floating point argument as [-]0xh.hhhhp[+-]dd and use uppercase X and P" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf float formats A displays Float::INFINITY as Inf" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf float formats A displays Float::NAN as NaN" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf float formats G otherwise cuts excessive digits in fractional part and keeps only 4 ones" # Expected "12.12341111" == "12.1234" to be truthy but was false
+-  fails "Kernel.sprintf float formats G otherwise cuts fraction part to have only 6 digits at all" # Expected "1.1234567" == "1.12346" to be truthy but was false
+-  fails "Kernel.sprintf float formats G otherwise rounds the last significant digit to the closest one in fractional part" # Expected "1.555555555" == "1.55556" to be truthy but was false
+-  fails "Kernel.sprintf float formats G the exponent is greater than or equal to the precision (6 by default) converts a floating point number using exponential form" # Expected "1.234567E+06" == "1.23457E+06" to be truthy but was false
+-  fails "Kernel.sprintf float formats a converts floating point argument as [-]0xh.hhhhp[+-]dd" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf float formats a displays Float::INFINITY as Inf" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf float formats a displays Float::NAN as NaN" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf float formats g otherwise cuts excessive digits in fractional part and keeps only 4 ones" # Expected "12.12341111" == "12.1234" to be truthy but was false
+-  fails "Kernel.sprintf float formats g otherwise cuts fraction part to have only 6 digits at all" # Expected "1.1234567" == "1.12346" to be truthy but was false
+-  fails "Kernel.sprintf float formats g otherwise rounds the last significant digit to the closest one in fractional part" # Expected "1.555555555" == "1.55556" to be truthy but was false
+-  fails "Kernel.sprintf float formats g the exponent is greater than or equal to the precision (6 by default) converts a floating point number using exponential form" # Expected "1.234567e+06" == "1.23457e+06" to be truthy but was false
++  fails "Kernel.spawn executes the given command" # Expected (STDOUT): "spawn\n"           but got: "" Backtrace
++  fails "Kernel.sprintf %c raises error when a codepoint isn't representable in an encoding of a format string" # Expected RangeError (out of char range) but no exception was raised ("Ԇ" was returned)
++  fails "Kernel.sprintf %c uses the encoding of the format string to interpret codepoints" # Exception: Invalid code point 9415601
++  fails "Kernel.sprintf can produce a string with invalid encoding" # Expected #<Encoding:ASCII-8BIT> == #<Encoding:UTF-8> to be truthy but was false
+   fails "Kernel.sprintf integer formats d works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
+   fails "Kernel.sprintf integer formats i works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
+   fails "Kernel.sprintf integer formats u works well with large numbers" # Expected "1234567890987654400" == "1234567890987654321" to be truthy but was false
+-  fails "Kernel.sprintf other formats % alone raises an ArgumentError" # Expected ArgumentError but no exception was raised ("%" was returned)
+-  fails "Kernel.sprintf other formats c raises TypeError if argument is nil" # Expected TypeError (/no implicit conversion from nil to integer/) but got: TypeError (no implicit conversion of NilClass into Integer)
+-  fails "Kernel.sprintf other formats c raises TypeError if argument is not String or Integer and cannot be converted to them" # Expected TypeError (/no implicit conversion of Array into Integer/) but got: ArgumentError (too few arguments)
+-  fails "Kernel.sprintf other formats c raises TypeError if converting to Integer with to_int returns non-Integer" # Expected TypeError (/can't convert BasicObject to String/) but got: NoMethodError (undefined method `respond_to?' for #<BasicObject:0x3e8be>)
+-  fails "Kernel.sprintf other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (/can't convert BasicObject to String/) but got: NoMethodError (undefined method `respond_to?' for #<BasicObject:0x3e8e6>)
+-  fails "Kernel.sprintf other formats c tries to convert argument to Integer with to_int" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x3e8c6>
+-  fails "Kernel.sprintf other formats c tries to convert argument to String with to_str" # NoMethodError: undefined method `respond_to?' for #<BasicObject:0x3e8e2>
+-  fails "Kernel.sprintf other formats s preserves encoding of the format string" # Expected #<Encoding:UTF-8> == #<Encoding:US-ASCII> to be truthy but was false
+-  fails "Kernel.sprintf precision float types controls the number of decimal places displayed in fraction part" # NotImplementedError: `A` and `a` format field types are not implemented in Opal yet
+-  fails "Kernel.sprintf precision float types does not affect G format" # Expected "12.12340000" == "12.1234" to be truthy but was false
+-  fails "Kernel.sprintf precision string formats determines the maximum number of characters to be copied from the string" # Expected "1" == "[" to be truthy but was false
+-  fails "Kernel.sprintf raises Encoding::CompatibilityError if both encodings are ASCII compatible and there are not ASCII characters" # ArgumentError: unknown encoding name - windows-1252
+-  fails "Kernel.sprintf returns a String in the same encoding as the format String if compatible" # NameError: uninitialized constant Encoding::KOI8_U
+-  fails "Kernel.sprintf width specifies the minimum number of characters that will be written to the result" # Expected "         1.095200e+02" == "        1.095200e+02" to be truthy but was false
++  fails "Kernel.sprintf other formats c raises TypeError if argument is nil" # Expected TypeError (no implicit conversion from nil to integer) but got: TypeError (no implicit conversion of NilClass into Integer)
++  fails "Kernel.sprintf other formats c raises TypeError if converting to Integer with to_int returns non-Integer" # Expected TypeError (can't convert BasicObject to Integer) but got: TypeError (can't convert BasicObject into Integer (BasicObject#to_int gives String))
++  fails "Kernel.sprintf other formats c raises TypeError if converting to String with to_str returns non-String" # Expected TypeError (can't convert BasicObject to String) but no exception was raised ("f" was returned)
++  fails "Kernel.sprintf raises Encoding::CompatibilityError if both encodings are ASCII compatible and there are not ASCII characters" # Expected CompatibilityError but no exception was raised ("Ä Ђ" was returned)
++  fails "Kernel.sprintf returns a String in the same encoding as the format String if compatible" # Expected #<Encoding:UTF-8> to be identical to #<Encoding:KOI8_U (dummy)>
++  fails "Kernel.system does not expand shell variables when given multiples arguments" # Expected (STDOUT): "$TEST_SH_EXPANSION\n"           but got: "foo\n" Backtrace
++  fails "Kernel.system does not write to stderr when command execution fails" # Expected (STDERR): ""           but got: "'sad' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n" Backtrace
++  fails "Kernel.system raises Errno::ENOENT when `exception: true` is given and the specified command does not exist" # Expected Errno::ENOENT but got: RuntimeError (Command failed with exit 1: feature_14386)
+   fails_badly "Kernel#autoload registers a file to load the first time the named constant is accessed" # NoMethodError: undefined method `autoload?' for #<MSpecEnv:0x5b168>
+   fails_badly "Kernel#autoload when called from included module's method setups the autoload on the included module"
+   fails_badly "Kernel#autoload when called from included module's method the autoload is reachable from the class too"
+diff --git a/spec/opal/core/kernel/at_exit_spec.rb b/spec/opal/core/kernel/at_exit_spec.rb
+deleted file mode 100644
+--- a/spec/opal/core/kernel/at_exit_spec.rb
++++ /dev/null
+@@ -1,72 +0,0 @@
+-# backtick_javascript: true
+-
+-module KernelExit
+-  extend self
+-  attr_accessor :status, :original_proc, :proc, :out
+-
+-  self.original_proc = `Opal.exit`
+-  self.proc = `function(status){ #{KernelExit.status = `status`} }`
+-
+-  def out_after_exit
+-    `Opal.exit = #{proc}`
+-    exit
+-    out
+-  ensure
+-    `Opal.exit = #{original_proc}`
+-  end
+-
+-  def reset!
+-    self.out = []
+-  end
+-end
+-
+-describe "Kernel.at_exit" do
+-  before { KernelExit.reset! }
+-
+-  def print(n)
+-    KernelExit.out << n
+-  end
+-
+-  it "runs after all other code" do
+-    Kernel.at_exit {print 5}
+-    print 6
+-
+-    KernelExit.out_after_exit.should == [6,5]
+-  end
+-
+-  it "runs in reverse order of registration" do
+-    at_exit {print 4}
+-    at_exit {print 5}
+-    print 6
+-    at_exit {print 7}
+-
+-    KernelExit.out_after_exit.should == [6,7,5,4]
+-  end
+-
+-  it "allows calling exit inside at_exit handler" do
+-    at_exit {print 3}
+-    at_exit {
+-      print 4
+-      exit
+-      # print 5 # This one is added to out because Opal.exit doesn't actually exit
+-    }
+-    at_exit {print 6}
+-
+-    KernelExit.out_after_exit.should == [6,4,3]
+-  end
+-
+-  # INCOMPLETE: the spec implementation is tricky here
+-  # it "gives access to the last raised exception" do
+-  #   begin
+-  #     at_exit do
+-  #       print $!.message
+-  #     end
+-  #     raise 'foo' rescue nil
+-  #     p [:err, $!]
+-  #   rescue
+-  #   end
+-  #
+-  #   KernelExit.out_after_exit.should == ['foo']
+-  # end
+-
+-end
+diff --git a/spec/opal/core/kernel/puts_spec.rb b/spec/opal/core/kernel/puts_spec.rb
+--- a/spec/opal/core/kernel/puts_spec.rb
++++ b/spec/opal/core/kernel/puts_spec.rb
+@@ -1,7 +1,7 @@
+ describe "IO#puts" do
+   before :each do
+     @before_separator = $/
+-    @io = IO.new(123)
++    @io = IO.new(123, 'w')
+     ScratchPad.record []
+     def @io.write(str)
+       ScratchPad << str
+diff --git a/spec/filters/bugs/ruby-32.rb b/spec/filters/bugs/ruby-32.rb
+--- a/spec/filters/bugs/ruby-32.rb
++++ b/spec/filters/bugs/ruby-32.rb
+@@ -3,14 +3,6 @@
+   fails "A block yielded a single Array does not autosplat single argument to required arguments when a keyword rest argument is present" # ArgumentError: expected kwargs
+   fails "Fixnum is no longer defined" # Expected Object.const_defined? "Fixnum" to be falsy but was true
+   fails "Kernel#=~ is no longer defined" # Expected #<Object:0x11214>.respond_to? "=~" to be falsy but was true
+-  fails "Kernel#sprintf other formats c displays no characters if argument is an empty string" # ArgumentError: %c requires a character
+-  fails "Kernel#sprintf other formats c displays only the first character if argument is a string of several characters" # ArgumentError: %c requires a character
+-  fails "Kernel.printf formatting io is not specified other formats c displays no characters if argument is an empty string" # ArgumentError: %c requires a character
+-  fails "Kernel.printf formatting io is not specified other formats c displays only the first character if argument is a string of several characters" # ArgumentError: %c requires a character
+-  fails "Kernel.printf formatting io is specified other formats c displays no characters if argument is an empty string" # ArgumentError: %c requires a character
+-  fails "Kernel.printf formatting io is specified other formats c displays only the first character if argument is a string of several characters" # ArgumentError: %c requires a character
+-  fails "Kernel.sprintf other formats c displays no characters if argument is an empty string" # ArgumentError: %c requires a character
+-  fails "Kernel.sprintf other formats c displays only the first character if argument is a string of several characters" # ArgumentError: %c requires a character
+   fails "Keyword arguments delegation does not work with call(*ruby2_keyword_args) with missing ruby2_keywords in between" # Expected [[], {}] == [[{}], {}] to be truthy but was false
+   fails "Method#owner returns the class on which public was called for a private method in ancestor" # Expected MethodSpecs::InheritedMethods::B == MethodSpecs::InheritedMethods::C to be truthy but was false
+   fails "Method#parameters adds * rest arg for \"star\" argument" # Expected [["rest"]] == [["rest", "*"]] to be truthy but was false
+@@ -31,9 +23,6 @@
+   fails "Regexp.timeout raises Regexp::TimeoutError after global timeout elapsed" # NoMethodError: undefined method `timeout=' for Regexp
+   fails "Regexp.timeout raises Regexp::TimeoutError after timeout keyword value elapsed" # NoMethodError: undefined method `timeout=' for Regexp
+   fails "Regexp.timeout returns global timeout" # NoMethodError: undefined method `timeout=' for Regexp
+-  fails "String#% other formats c displays no characters if argument is an empty string" # ArgumentError: %c requires a character
+-  fails "String#% other formats c displays only the first character if argument is a string of several characters" # ArgumentError: %c requires a character
+-  fails "String#% supports only the first character as argument for %c" # ArgumentError: %c requires a character
+   fails "String#dedup deduplicates frozen strings" # Expected "this string is frozen" not to be identical to "this string is frozen"
+   fails "String#dedup does not deduplicate a frozen string when it has instance variables" # Exception: Cannot create property 'a' on string 'this string is frozen'
+   fails "String#dedup interns the provided string if it is frozen" # NoMethodError: undefined method `dedup' for "this string is unique and frozen 0.698166086070234"
+diff --git a/spec/opal/core/runtime/exit_spec.rb b/spec/opal/core/runtime/exit_spec.rb
+deleted file mode 100644
+--- a/spec/opal/core/runtime/exit_spec.rb
++++ /dev/null
+@@ -1,31 +0,0 @@
+-# backtick_javascript: true
+-
+-describe "Exit (Kernel#exit / Opal.exit())" do
+-  it "forwards the status code to Opal.exit(status)" do
+-    received_status { Kernel.exit }.should == 0
+-
+-    received_status { Kernel.exit(0) }.should == 0
+-    received_status { Kernel.exit(1) }.should == 1
+-    received_status { Kernel.exit(2) }.should == 2
+-    received_status { Kernel.exit(123) }.should == 123
+-
+-    received_status { Kernel.exit(true) }.should == 0
+-    received_status { Kernel.exit(false) }.should == 1
+-
+-    lambda { received_status { Kernel.exit(Object.new) } }.should raise_error(TypeError)
+-    lambda { received_status { Kernel.exit([]) } }.should raise_error(TypeError)
+-    lambda { received_status { Kernel.exit(/123/) } }.should raise_error(TypeError)
+-  end
+-
+-  def received_status
+-    received_status = nil
+-    original_exit = `Opal.exit`
+-    begin
+-      `Opal.exit = function(status) { #{received_status = `status`} }`
+-      yield
+-    ensure
+-      `Opal.exit = #{original_exit}`
+-    end
+-    received_status
+-  end
+-end
+diff --git a/stdlib/await.rb b/stdlib/await.rb
+--- a/stdlib/await.rb
++++ b/stdlib/await.rb
+@@ -52,7 +52,7 @@
+         status = $coerce_to(status, #{Integer}, 'to_int')
+       }
+ 
+-      Opal.exit(status);
++      Opal.platform.exit(status);
+     }
+     nil
+   end
+diff --git a/spec/filters/platform/chrome/kernel.rb b/spec/filters/platform/chrome/kernel.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..644edd4ba9b76b8d40327f9da060e2275d67a307
+--- /dev/null
++++ b/spec/filters/platform/chrome/kernel.rb
+@@ -0,0 +1,16 @@
++# NOTE: run bin/format-filters after changing this file
++opal_filter "Kernel" do
++  fails "Kernel#exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips ensure clauses" # NotImplementedError: NotImplementedError
++  fails "Kernel#p flushes output if receiver is a File" # NotImplementedError: NotImplementedError
++  fails "Kernel#p is not affected by setting $\\, $/ or $," # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit allows calling exit inside a handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit calls the nested handler right after the outer one if a handler is nested into another handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit decides the exit status if both at_exit and the main script raise SystemExit" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs after all other code" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs all handlers even if some raise exceptions" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs in reverse order of registration" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
++end
+diff --git a/spec/filters/platform/edge/kernel.rb b/spec/filters/platform/edge/kernel.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..644edd4ba9b76b8d40327f9da060e2275d67a307
+--- /dev/null
++++ b/spec/filters/platform/edge/kernel.rb
+@@ -0,0 +1,16 @@
++# NOTE: run bin/format-filters after changing this file
++opal_filter "Kernel" do
++  fails "Kernel#exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips ensure clauses" # NotImplementedError: NotImplementedError
++  fails "Kernel#p flushes output if receiver is a File" # NotImplementedError: NotImplementedError
++  fails "Kernel#p is not affected by setting $\\, $/ or $," # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit allows calling exit inside a handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit calls the nested handler right after the outer one if a handler is nested into another handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit decides the exit status if both at_exit and the main script raise SystemExit" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs after all other code" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs all handlers even if some raise exceptions" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs in reverse order of registration" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
++end
+diff --git a/spec/filters/platform/firefox/kernel.rb b/spec/filters/platform/firefox/kernel.rb
+index b158c786aa4cabe60dccae4086ee38a7a069bbfa..6877dcacf047b31d75f65f51d9c1cc43071a9255 100644
+--- a/spec/filters/platform/firefox/kernel.rb
++++ b/spec/filters/platform/firefox/kernel.rb
+@@ -1,4 +1,16 @@
+ # NOTE: run bin/format-filters after changing this file
+ opal_unsupported_filter "Kernel" do
+-  fails "Kernel#caller includes core library methods defined in Ruby"
++  fails "Kernel#exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips ensure clauses" # NotImplementedError: NotImplementedError
++  fails "Kernel#p flushes output if receiver is a File" # NotImplementedError: NotImplementedError
++  fails "Kernel#p is not affected by setting $\\, $/ or $," # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit allows calling exit inside a handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit calls the nested handler right after the outer one if a handler is nested into another handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit decides the exit status if both at_exit and the main script raise SystemExit" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs after all other code" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs all handlers even if some raise exceptions" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs in reverse order of registration" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
+ end
+diff --git a/spec/filters/platform/node/windows/kernel.rb b/spec/filters/platform/node/windows/kernel.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcd23ff6de27da7501f22fb63b14255b1c45f5ec
+--- /dev/null
++++ b/spec/filters/platform/node/windows/kernel.rb
+@@ -0,0 +1,17 @@
++# NOTE: run bin/format-filters after changing this file
++opal_filter "Kernel" do
++  fails "Kernel#` raises an Errno::ENOENT if the command is not executable" # Expected Errno::ENOENT but no exception was raised ("" was returned)
++  fails "Kernel#` returns the standard output of the executed sub-process" # Expected  "disc world\r " ==  "disc world " to be truthy but was false
++  fails "Kernel#exec runs the specified command, replacing current process" # Expected exit status is 0 but actual is 1 for command ruby_exe("bundle exec opal -Rnode C:/Users/Administrator/workspace/opal/tmp/rubyspec_temp/rubyexe.rb") Output:
++  fails "Kernel#system does expand shell variables when given multiples arguments" # Expected (STDOUT): "foo\n"           but got: "\"foo\"\r\n" Backtrace
++  fails "Kernel#system executes the specified command in a subprocess" # Expected (STDOUT): "a\n"           but got: "a\r\n" Backtrace
++  fails "Kernel#system expands shell variables when given a single string argument" # Expected (STDOUT): "foo\n"           but got: "foo\r\n" Backtrace
++  fails "Kernel#system returns nil when command execution fails" # Expected false to be nil
++  fails "Kernel#system runs commands starting with any number of @ using shell" # Expected "false" == "nil" to be truthy but was false
++  fails "Kernel.` tries to convert the given argument to String using #to_str" # Expected  "test\r " ==  "test " to be truthy but was false
++  fails "Kernel.system does expand shell variables when given multiples arguments" # Expected (STDOUT): "foo\n"           but got: "\"foo\"\r\n" Backtrace
++  fails "Kernel.system executes the specified command in a subprocess" # Expected (STDOUT): "a\n"           but got: "a\r\n" Backtrace
++  fails "Kernel.system expands shell variables when given a single string argument" # Expected (STDOUT): "foo\n"           but got: "foo\r\n" Backtrace
++  fails "Kernel.system returns nil when command execution fails" # Expected false to be nil
++  fails "Kernel.system runs commands starting with any number of @ using shell" # Expected "false" == "nil" to be truthy but was false
++end
+diff --git a/spec/filters/platform/quickjs/kernel.rb b/spec/filters/platform/quickjs/kernel.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..644edd4ba9b76b8d40327f9da060e2275d67a307
+--- /dev/null
++++ b/spec/filters/platform/quickjs/kernel.rb
+@@ -0,0 +1,16 @@
++# NOTE: run bin/format-filters after changing this file
++opal_filter "Kernel" do
++  fails "Kernel#exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips ensure clauses" # NotImplementedError: NotImplementedError
++  fails "Kernel#p flushes output if receiver is a File" # NotImplementedError: NotImplementedError
++  fails "Kernel#p is not affected by setting $\\, $/ or $," # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit allows calling exit inside a handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit calls the nested handler right after the outer one if a handler is nested into another handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit decides the exit status if both at_exit and the main script raise SystemExit" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs after all other code" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs all handlers even if some raise exceptions" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs in reverse order of registration" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
++end
+diff --git a/spec/filters/platform/safari/kernel.rb b/spec/filters/platform/safari/kernel.rb
+index b158c786aa4cabe60dccae4086ee38a7a069bbfa..6877dcacf047b31d75f65f51d9c1cc43071a9255 100644
+--- a/spec/filters/platform/safari/kernel.rb
++++ b/spec/filters/platform/safari/kernel.rb
+@@ -1,4 +1,16 @@
+ # NOTE: run bin/format-filters after changing this file
+ opal_unsupported_filter "Kernel" do
+-  fails "Kernel#caller includes core library methods defined in Ruby"
++  fails "Kernel#exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
++  fails "Kernel#exit! skips ensure clauses" # NotImplementedError: NotImplementedError
++  fails "Kernel#p flushes output if receiver is a File" # NotImplementedError: NotImplementedError
++  fails "Kernel#p is not affected by setting $\\, $/ or $," # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit allows calling exit inside a handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit calls the nested handler right after the outer one if a handler is nested into another handler" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit decides the exit status if both at_exit and the main script raise SystemExit" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs after all other code" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs all handlers even if some raise exceptions" # NotImplementedError: NotImplementedError
++  fails "Kernel.at_exit runs in reverse order of registration" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! exits with the given status" # NotImplementedError: NotImplementedError
++  fails "Kernel.exit! skips at_exit handlers" # NotImplementedError: NotImplementedError
+ end
+diff --git a/test/opal/unsupported_and_bugs.rb b/test/opal/unsupported_and_bugs.rb
+--- a/test/opal/unsupported_and_bugs.rb
++++ b/test/opal/unsupported_and_bugs.rb
+@@ -60,6 +60,14 @@
+   # also check commented lines in RANGES in test_io_buffer.rb
+ end
+ 
++class TestOpalError
++  if %w[firefox safari].include?(::Opal.JS[:platform].JS[:name])
++    bug :test_should_get_stack
++    bug :test_should_preserve_stack
++    bug :test_should_set_stack
++  end
++end
++
+ # These are only supposed to work on node compatible platforms
+ if %w[node nodejs].include?(::Opal.JS[:platform].JS[:name])
+   class TestEtc
