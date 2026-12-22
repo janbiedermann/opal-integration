@@ -55,6 +55,8 @@ consolidated tree:
   gaps to identify their original positions.
 - Patch 0100 incorporates the Integer#chr filter restoration from original
   commit `11473a1aac2058e2affe4a76068cb1c5d8c65e77` (formerly 0116).
+- Patch 0573 incorporates the backtrace filter removals from original commit
+  `3de530183ca58cc72e687570422d58b2948ffcd9` (formerly 0574).
 - Patch 00570525 incorporates the browser TestOpalError test-class fix from
   original `6c80da93f911b11ee75432e4432085f5be76ed60` (formerly 0117),
   alongside the exclusions that require it.
