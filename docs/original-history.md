@@ -118,6 +118,8 @@ consolidated tree:
   original commit `c6ce4af4efedf8ebd7fc4c1e32802478d55af289` (formerly 0120).
 - Patch 0285 incorporates the VS Code language-client configuration fix from
   original commit `e1a16c6c188f02efa34cbabbd70532ae06ec9674` (formerly 0292).
+- Patch 0335 includes the setup build step from original commit
+  `fe9ce32b01e0f4b9deee426213f5aece4472f7f9` (formerly 0337).
 - Patch 0014 introduces the fixture-generation script under the final name
   from original commit `86f94bd5f28bd0017310256657f65c54e0d2377d` (formerly
   0325); intervening patch context uses the same name.
